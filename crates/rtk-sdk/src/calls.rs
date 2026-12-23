@@ -523,7 +523,8 @@ fn apply(
                     if !actor.join {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    record(ctx, &mut state, sender, device, &proof, at, message.seq)?;
+                    let at = (message.seq, at);
+                    record(ctx, &mut state, (sender, device), &proof, at)?;
                 }
                 CallCommand::Join {
                     announcement,
@@ -639,16 +640,15 @@ pub struct CallRecordingDecision {
 }
 /// The recorder's evidence that the recording is consented, declared and ledgered before it
 /// starts: the separated ceremony confirmation, its updated plaintext egress declaration, and
-/// the signed attempt carrying the disclosure intent.
+/// the signed attempt carrying the disclosure intent. Members judge what it says; whether the
+/// device that signed the confirmation may confirm for the recorder is judged by the recorder's
+/// endpoint, and by whoever audits it later.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CallRecordingProof {
     pub proposal: rtk_proto::Proposal,
     pub confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
     pub inventory: rtk_proto::Signed<crate::GatewayInventory>,
     pub event: rtk_proto::AttemptEvent,
-    /// The org-signed posture of the confirming device, so that every member checks the
-    /// separation against the same facts (§12.1).
-    pub posture: rtk_proto::Signed<crate::MemberPosture>,
 }
 fn recording_destination(recorder: PrincipalId) -> Result<rtk_labels::inventory::Destination> {
     use rtk_labels::inventory::*;
@@ -661,16 +661,37 @@ fn recording_destination(recorder: PrincipalId) -> Result<rtk_labels::inventory:
     d.id = d.expected_id().map_err(|e| SdkError::from(e.outcome()))?;
     Ok(d)
 }
+/// The consent behind a recording: its human confirmed it, on a device of its own that the org says
+/// is separate from the agent's host. The recorder's endpoint requires this before it announces
+/// one. It rests on facts members learn at different times (the devices of a principal that are
+/// not in the group, their revocations, their postures), so it decides nothing for the others.
+fn check_consent(ctx: &Ctx<'_>, proof: &CallRecordingProof) -> Result<()> {
+    let principal = proof.proposal.principal;
+    let devices = crate::facts::load(ctx.tx, principal)?
+        .ok_or(Outcome::NotAdmitted)?
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    crate::ceremony::complete(
+        &proof.proposal,
+        &proof.confirmation,
+        &devices,
+        crate::ceremony::Separation::Required,
+        ctx.now,
+    )?;
+    crate::ceremony::separated_device(ctx, principal, proof.confirmation.statement.device)
+}
+
+/// Apply a sequenced recording. That a member records is a fact the others are told: who is shown
+/// as recording is judged by the announcement and the sequence alone, signed by the recorder's own
+/// device, and never by what a receiver happens to know of it. What each member then books about it
+/// is its own.
 fn record(
     ctx: &mut Ctx<'_>,
     state: &mut CallSession,
-    sender: PrincipalId,
-    device: DeviceId,
+    (sender, device): (PrincipalId, DeviceId),
     proof: &CallRecordingProof,
-    at: Timestamp,
-    seq: rtk_types::Seq,
+    (seq, at): (rtk_types::Seq, Timestamp),
 ) -> Result<()> {
-    use rtk_proto::*;
+    let space = state.call.space();
     let crate::TypedDecision::CallRecording(decision) = crate::ceremony::decision(&proof.proposal)?
     else {
         return Err(Outcome::PolicyDenied.into());
@@ -683,31 +704,17 @@ fn record(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let facts = crate::facts::load(ctx.tx, sender)?.ok_or(Outcome::NotAdmitted)?;
-    let devices = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
-    crate::ceremony::complete(
+    crate::ceremony::decided(
         &proof.proposal,
-        &proof.confirmation,
-        &devices,
+        &proof.confirmation.statement,
         crate::ceremony::Separation::Required,
         at,
     )?;
-    let posture = crate::posture::presented(
-        ctx.tx,
-        &ctx.inner.trust,
-        &proof.posture,
-        proof.confirmation.statement.device,
-        at,
-    )?;
-    if posture.principal != sender
-        || posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
-    {
-        return Err(Outcome::SeparationRequired.into());
-    }
-    let key = crate::facts::device_key(ctx.tx, at, &ctx.inner.trust, sender, device)?;
-    proof.event.record().verify(&key)?;
+    let author = crate::state_control::Author::of(&space::roster(ctx, space)?, device)?;
+    let attempt = proof.event.record();
+    author.made(attempt, sender, attempt.statement.executor)?;
     let intent = proof.event.disclosure().ok_or(Outcome::PolicyDenied)?;
-    intent.verify(&key)?;
+    author.made(intent, sender, intent.statement.actor)?;
     let expected = state
         .call
         .record_start(
@@ -717,42 +724,61 @@ fn record(
                 host_operated: false,
             },
             intent.statement.ledger_id,
-            proof.event.record().statement.attempt_id,
-            proof.event.record().statement.time,
+            attempt.statement.attempt_id,
+            attempt.statement.time,
         )
         .map_err(error)?;
     if intent.statement != expected.disclosure
         || intent.statement.time > at.saturating_add(crate::governance::CLOCK_SKEW)
-        || proof.event.record().statement.executor != device
-        || proof.event.record().statement.effect_class != rtk_types::EffectClass::E1
-        || proof.event.record().statement.request_id
-            != rtk_types::RequestId::from_bytes(state.call.id().0)
+        || attempt.statement.effect_class != rtk_types::EffectClass::E1
+        || attempt.statement.request_id != rtk_types::RequestId::from_bytes(state.call.id().0)
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let declaration = &proof.inventory.statement.declaration.statement;
-    if declaration.device != device
-        || declaration.member != sender
+    let inventory = &proof.inventory.statement.declaration;
+    let declaration = &inventory.statement;
+    author.made(&proof.inventory, declaration.member, declaration.device)?;
+    author.made(inventory, declaration.member, declaration.device)?;
+    if declaration.space != space
         || !declaration.persists_plaintext_to_disk
         || !declaration.destinations.contains(&decision.destination)
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    state.recordings.insert(device, intent.statement.ledger_id);
+    // The declaration, the label's history and the ledger as this member keeps them.
+    ctx.tx.raw().execute_batch("SAVEPOINT call_recording")?;
+    let booked = book(ctx, space, sender, seq, proof);
+    if booked.is_err() {
+        ctx.tx.raw().execute_batch("ROLLBACK TO call_recording")?;
+    }
+    ctx.tx.raw().execute_batch("RELEASE call_recording")?;
+    if let Err(outcome) = crate::receive::verdict(booked)? {
+        tracing::warn!(target: "rtk_sdk", %outcome, "a call recording is not in this device's ledger");
+    }
+    Ok(())
+}
+fn book(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    seq: rtk_types::Seq,
+    proof: &CallRecordingProof,
+) -> Result<()> {
     crate::gateway_inventory::apply(
         ctx,
-        state.call.space(),
+        space,
         sender,
         seq,
         &rtk_codec::to_vec(&proof.inventory)?,
     )?;
     crate::label_state::record_event(
         ctx,
-        state.call.space(),
-        &EvidenceEvent::Attempt(Box::new(proof.event.clone())),
+        space,
+        &rtk_proto::EvidenceEvent::Attempt(Box::new(proof.event.clone())),
     )?;
-    crate::effect::record_disclosure(ctx, intent)?;
-    state.recordings.insert(device, intent.statement.ledger_id);
-    Ok(())
+    let intent = proof.event.disclosure().ok_or(Outcome::PolicyDenied)?;
+    crate::effect::record_disclosure(ctx, intent)
 }
 
 /// Complete the recording ceremony: build the plaintext declaration, the ledgered attempt and
@@ -770,19 +796,6 @@ pub(crate) fn confirm_recording(
     }
     let state = load(ctx.tx, decision.announcement.space)?;
     reference(&state, decision.announcement)?;
-    let devices = crate::facts::load(ctx.tx, principal)?
-        .ok_or(Outcome::NotAdmitted)?
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    crate::ceremony::complete(
-        &pending,
-        &confirmation,
-        &devices,
-        crate::ceremony::Separation::Required,
-        ctx.now,
-    )?;
-    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
-    let posture = crate::posture::signed(ctx.tx, confirmation.statement.device)?
-        .ok_or(Outcome::SeparationRequired)?;
     let existing = crate::gateway_inventory::records(ctx, state.call.space())?
         .into_iter()
         .find(|d| d.statement.declaration.statement.device == ctx.inner.device)
@@ -839,13 +852,14 @@ pub(crate) fn confirm_recording(
         )?),
         Default::default(),
     )?;
-    let command = CallCommand::Record(Box::new(CallRecordingProof {
+    let proof = CallRecordingProof {
         proposal: pending.clone(),
         confirmation,
         inventory,
         event,
-        posture,
-    }));
+    };
+    check_consent(ctx, &proof)?;
+    let command = CallCommand::Record(Box::new(proof));
     let outbox = queue_control(
         ctx,
         state.call.space(),
@@ -979,6 +993,9 @@ impl Endpoint {
             if !command.without_content() {
                 require_released(ctx, space)?;
             }
+            if let CallCommand::Record(proof) = &command {
+                check_consent(ctx, proof)?;
+            }
             ctx.tx.raw().execute_batch("SAVEPOINT call_preview")?;
             let preview = apply(
                 ctx,
@@ -1107,6 +1124,17 @@ impl Endpoint {
             Ok(state.checked.is_some() || !lapsed(ctx, &state)?.is_empty())
         })
         .await
+    }
+
+    /// Whether this device's own recording under `ledger` is in its declaration and its ledger, so
+    /// that it may start (§7.10: the exposure is recorded before it happens).
+    pub async fn call_recording_ledgered(
+        &self,
+        space: SpaceId,
+        ledger: rtk_proto::LedgerId,
+    ) -> Result<bool> {
+        self.run(move |ctx| crate::effect::disclosed(ctx.tx, space, ledger))
+            .await
     }
 
     /// Every space's current call. A fault in one space stays attached to that space.

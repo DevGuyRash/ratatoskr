@@ -2219,6 +2219,7 @@ pub fn commit(
         rotation: None,
         permissions: Vec::new(),
         consents,
+        rests_on: None,
     }
 }
 

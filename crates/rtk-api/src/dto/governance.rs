@@ -928,6 +928,71 @@ pub struct AuthorityView {
     pub roles: Vec<HeldRoleView>,
     pub grants: Vec<ScopedGrantView>,
     pub decision: Option<AuthorityDecisionView>,
+    /// What `authority.set` states about the member now.
+    pub stated: MemberAuthority,
+}
+
+/// What the space's policy issuer states about one member (§12.1, §12.2). Each write names all of
+/// it: what is left out is withdrawn.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemberAuthority {
+    /// Rights the member does not have here, whatever its roles and grants confer.
+    #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
+    pub withheld_rights: Vec<rtk_policy::Right>,
+    /// Operations the member may not carry out, by name.
+    pub withheld_operations: Vec<String>,
+    /// The enforcement class the member needs to use a right (§12.6).
+    pub minimum_enforcement: Vec<RightMinimum>,
+    /// Whether the member may disclose the space's content over paths the host can read (§3.5). A
+    /// host-confidential space refuses it.
+    pub host_exports: bool,
+    /// What the member may take out of the space, and to whom (§7.9).
+    pub exports: Vec<ExportPermission>,
+    /// The contained secret uses the member may be handed, where the space names them (§7.11).
+    pub contained_secret_uses: Vec<String>,
+}
+
+/// The enforcement class one right needs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RightMinimum {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[schemars(with = "Via<EnforcementClass>")]
+    pub enforcement: EnforcementClass,
+}
+
+/// Leave to take content of one space, or of one thread of it, into another for exactly this
+/// audience: `project` for a selection, `declassify` where the destination protects it less. It
+/// lasts as long as a capability token at most.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPermission {
+    #[schemars(with = "Via<rtk_policy::Right>")]
+    pub right: rtk_policy::Right,
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    #[schemars(with = "Via<SpaceId>")]
+    pub destination: SpaceId,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub audience: Vec<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+}
+
+/// State one member's authority at the policy generation `authority.get` shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthoritySetRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Generation>")]
+    pub if_generation: Generation,
+    pub authority: MemberAuthority,
 }
 
 /// A named role a member holds and the version in force.

@@ -29,7 +29,8 @@ pub enum CallVoice {
     /// This device muted itself or was muted: capture is discarded.
     Muted,
     /// Capture is discarded because a message from this member would be held too: the space's
-    /// audience grew and nobody confirmed it yet (§4.3).
+    /// audience grew and nobody confirmed it yet (§4.3), or the space was not verified recently
+    /// enough (§7.7).
     Held {
         #[schemars(with = "Via<Outcome>")]
         outcome: Outcome,

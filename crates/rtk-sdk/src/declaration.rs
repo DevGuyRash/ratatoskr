@@ -11,6 +11,7 @@ use crate::Result;
 use crate::endpoint::{Ctx, Endpoint};
 use crate::posture::{ControllerLocation, MemberPosture, current, held, record};
 use crate::store::Tx;
+use crate::trust::SignedBy;
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_identity::{
     CustodyBasis, DeviceClasses, IdentityAuthorityKeyCertificate, IdentityRecord, OrgRoot,
@@ -149,11 +150,28 @@ pub(crate) fn verify(signed: &Signed<MemberPosture>, root: &OrgRoot) -> Result<(
             if issued.authority.org != root.org() {
                 return Err(Outcome::PolicyDenied.into());
             }
-            issued.authority.verify(root, signed.statement.at)?;
+            root.certified(&issued.authority)
+                .verify(root, signed.statement.at)?;
             signed.verify(&issued.authority.key)?
         }
     };
     Ok(())
+}
+/// Which root of `org` stands behind a declaration: the one that signed it, or the one that
+/// certifies the identity authority that did.
+pub(crate) fn behind(
+    tx: &Tx<'_>,
+    trust: &crate::TrustAnchors,
+    org: rtk_types::OrgId,
+    signed: &Signed<MemberPosture>,
+) -> Result<SignedBy> {
+    let Some(issued) = &signed.statement.issued else {
+        return crate::trust::signed_by(tx, trust, org, signed);
+    };
+    if issued.authority.org != org || signed.verify(&issued.authority.key).is_err() {
+        return Ok(SignedBy::Unknown);
+    }
+    crate::trust::certified_by(tx, trust, &issued.authority, signed.statement.at)
 }
 /// The controller set a declaration of `facts`' principal is held to: the one its identity journal
 /// put in force, where that was read here; before that, the one the authority signed the
