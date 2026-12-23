@@ -142,7 +142,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
         records
             .issued
             .iter()
-            .all(|held| held.credential.principal_id != **principal)
+            .all(|held| held.credential.principal_id != *principal)
     }) {
         return Err(Error::refused(
             Outcome::NotFound,
