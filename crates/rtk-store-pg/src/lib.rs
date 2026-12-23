@@ -350,6 +350,19 @@ impl PrimaryStore for PostgresPrimaryStore {
             .map_err(pg_error)
     }
 
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2",
+                &[&space_bytes(space), &recipient.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(pg_error)?
+            .map(|row| i64_u64(row.get(0), "cursor").map(Seq))
+            .transpose()
+    }
+
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let client = TransactionClient::begin(self.client().await?).await?;
         let row = client.query_opt("SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE", &[&space.as_bytes().as_slice()]).await.map_err(pg_error)?;
@@ -1630,7 +1643,7 @@ async fn check_restore(client: &TransactionClient, effect_or_authority: bool) ->
 impl rtk_store::RestoreStore for PostgresPrimaryStore {
     async fn set_restore_decision(&self, decision: &rtk_store::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
-        let local_only = decision.local_only();
+        let local_only = decision.evidence_gap_only();
         let client = TransactionClient::begin(self.client().await?).await?;
         client
             .query_one("SELECT pg_advisory_xact_lock($1)", &[&RESTORE_LOCK])

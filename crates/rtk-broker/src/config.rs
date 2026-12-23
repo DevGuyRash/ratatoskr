@@ -203,10 +203,6 @@ pub struct StateConfig {
     /// witness (§5.1, §7.6): the broker dates its own checkpoints.
     #[serde(default)]
     pub member_operated_log: bool,
-    /// This broker runs inside a member's own daemon (§5.1). It decides what a restored broker
-    /// without independent journals still accepts, so a server for others leaves it out.
-    #[serde(default)]
-    pub embedded: bool,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -560,6 +556,8 @@ pub struct RateLimits {
     /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
     /// they do not count as a stranger's join requests.
     pub readmissions: Rate,
+    /// Revocations of secrets a member asks for in its spaces (§7.11), per identity.
+    pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
     /// Directory searches, per caller.
@@ -594,6 +592,7 @@ impl Default for RateLimits {
             introductions: Rate::new(20, 3_600_000),
             introductions_in_org: Rate::new(600, 3_600_000),
             readmissions: Rate::new(600, 3_600_000),
+            secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
             space_searches: Rate::new(600, 60_000),

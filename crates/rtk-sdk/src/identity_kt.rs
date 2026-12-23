@@ -300,6 +300,18 @@ impl Endpoint {
                 controller_set,
                 attributes,
             };
+            // The custodians its other devices certified and journaled (§7.11, §25 F2), then this
+            // one's, which its journal may not say yet.
+            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
+                .0
+                .custodians
+            {
+                crate::custodian_kt::publish(
+                    &mut entry,
+                    *device,
+                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+                );
+            }
             crate::custodian_kt::publish(
                 &mut entry,
                 ctx.inner.device,

@@ -116,6 +116,17 @@ impl Member {
     }
     /// Enroll here as human `n`, through the org's authority.
     async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) -> support::Human {
+        let until = org.human_plan(n).credential_expiry;
+        self.enroll_until(org, host, n, until).await
+    }
+    /// [`enroll`](Self::enroll) with a credential that ends at `until`.
+    async fn enroll_until(
+        &self,
+        org: &mut Org,
+        host: &Daemon,
+        n: u8,
+        until: rtk_types::Timestamp,
+    ) -> support::Human {
         use rtk_crypto::KeyStore;
         let open = || rtkd_core::endpoint::EndpointRuntime::open(self.state.path());
         let device = open().await.unwrap().device();
@@ -131,7 +142,10 @@ impl Member {
         .unwrap();
         let key = keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
         drop(keys);
-        let plan = org.human_plan(n);
+        let plan = rtk_authority::EnrollmentPlan {
+            credential_expiry: until,
+            ..org.human_plan(n)
+        };
         let (ticket, bearer) = issued(
             host.call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
                 .await
@@ -588,5 +602,52 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
         applied["result"]["root"],
         hex(trust_of(&rotated[2]).anchor.root)
     );
+    running.stop().await;
+}
+
+/// §4.1, §4.7: the org's own authority renews its members, who do nothing for it: one whose
+/// credential is about to end, and one whose credential ended while the machine was off. Somebody
+/// revoked stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
+    use rtk_types::DurationMs;
+    let mut org = Org::new();
+    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let running = host(&org).await;
+    let [present, away, revoked] = [(); 3].map(|()| Member::new(&provision, &kt));
+    let start = SystemClock.now();
+    let soon = start.saturating_add(DurationMs::from_days(2));
+    let at_once = start.saturating_add(DurationMs::from_secs(45));
+    let present_human = present.enroll_until(&mut org, &running, 2, soon).await;
+    let away_human = away.enroll_until(&mut org, &running, 3, at_once).await;
+    let revoked_human = revoked.enroll_until(&mut org, &running, 4, at_once).await;
+    let revoke = org.command(rtk_authority::Revoke {
+        id: rtk_proto::RevocationId::from_bytes([9; 16]),
+        target: rtk_proto::RevocationTarget::Principal(revoked_human.principal),
+        compromised_since: None,
+    });
+    running
+        .call(AuthorityRequest::Revoke(revoke))
+        .await
+        .unwrap();
+
+    assert_eq!(present.up(&provision)["status"], "completed");
+    let left = at_once.saturating_since(SystemClock.now()).as_millis();
+    tokio::time::sleep(std::time::Duration::from_millis(left + 1_000)).await;
+    let back = away.up(&provision);
+    assert_eq!(back["status"], "completed", "{back}");
+    assert_ne!(revoked.up(&provision)["status"], "completed");
+
+    let renewed = start.saturating_add(DurationMs::from_days(29));
+    for human in [&present_human, &away_human] {
+        let entry = org.kt_entry(&running, human.principal).await.unwrap();
+        assert!(entry.credentials.iter().all(|held| held.expiry > renewed));
+    }
+    let entry = org.kt_entry(&running, revoked_human.principal).await;
+    assert!(entry.is_none_or(|entry| entry.credentials.iter().all(|held| held.expiry <= at_once)));
+    for member in [&present, &away] {
+        let status = member.done(&["daemon", "status"]);
+        assert!(status["expiring"].is_null(), "{status}");
+    }
     running.stop().await;
 }

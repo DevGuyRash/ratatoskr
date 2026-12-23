@@ -4,16 +4,53 @@
 //! account's write access before it is used, what may be installed is decided by the release
 //! channel ([`crate::release`], §7.8) under the trust the first installation pinned, and the
 //! receipt is written before anything else, so that an interrupted run is finished by the next one
-//! or removed by `uninstall`. An upgrade that fails before any service serves puts the previous
-//! version back, with the state its stores had; what that needs is on disk before the upgrade
-//! touches anything, so a run that is cut off while it goes back is finished by the next one too.
+//! or removed by `uninstall`.
+//!
+//! # An upgrade and its way back
+//!
+//! The stores hold keys and secrets nobody can make again. From the moment they are saved until a
+//! service of the new version has served, [`Undo`] is on disk and names the previous installation;
+//! nothing is saved while it is there, and the saved copies are deleted only after it is. Whoever
+//! finds it settles it first ([`settle`]): the next run, or this one after an error.
+//!
+//! An upgrade runs through these steps. It can end after each, by a crash, a power cut or a full
+//! disk, and an error in one is the same as an end before it.
+//!
+//! | Ended | On disk | What settles it |
+//! |---|---|---|
+//! | 1. before the small files are saved | the old installation, serving | nothing to do |
+//! | 2. before the services are stopped | the same, and spare copies | the copies are deleted before the next are made |
+//! | 3. while the stores are saved | the old installation, stopped; part of a copy | the same; the old services start again |
+//! | 4. `Undo` written, receipt still the old one | nothing changed; whole copies | the receipt equals the one `Undo` names: it is given up, the old services start |
+//! | 5. receipt `Installing` | old and new files mixed; no service starts ([`Installation::for_service`](super::Installation::for_service)) | go back |
+//! | 6. receipt `Complete`, no service has served | the new version; it may have migrated a store | go back |
+//! | 7. a service has served | the new version, in use: going back would undo what others saw | the new version stays, `Undo` is given up |
+//! | 8. `Undo` deleted | the new version; spare copies | as 2 |
+//!
+//! Whether a service has served is its own word, written before it acts for anyone
+//! ([`Installation::mark_serving`](super::Installation::mark_serving)), so a restart of the machine
+//! in 6 decides it as this run would have.
+//!
+//! Going back can end after each of its steps too, and each can be repeated:
+//!
+//! | Ended | On disk | What settles it |
+//! |---|---|---|
+//! | a. before the receipt says `Installing` | as 6: the machine may start the new version, which then serves or not | as 6 or 7 |
+//! | b. among the files or the executable | mixed files; no service starts | go back again: every saved file is still there, or in place |
+//! | c. a store removed, its copy not yet in place | the copy | the copy is moved into place; one that is gone is in place already |
+//! | d. on another file system, a copy partly made | the whole copy | the part is removed and copied again |
+//! | e. the old receipt written | the old installation; whole or spare copies | as 4: nothing is copied again over a store that is in use |
+//!
+//! A first installation has nothing to go back to and saves nothing; its next run goes on with the
+//! same accounts, seeds and stores. If a service of it served although another did not start, it
+//! stays installed, and the next run is an upgrade.
 use super::{
     CONFIGURATION, CUSTODIAN_USER, PREFIX, Service, SystemInstall, SystemInstallRequest,
     custody_root,
     installation::{
         CONFORMANCE, CREDENTIALS, MAX_EXECUTABLE, MAX_FILE, OPERATOR, Progress, RECEIPT, RELEASE,
         Receipt, cell_init, check_path, credential_file, executable, hex, operator_file,
-        read_receipt, read_root_owned, within,
+        read_receipt, read_root_owned, served, within,
     },
 };
 use crate::{Error, Result, process::BridgePlatform};
@@ -418,11 +455,9 @@ impl SystemInstaller {
                 "a removal was interrupted; run uninstall again first",
             ));
         }
-        if let Some(cut_off) = old.as_ref().filter(|old| old.restoring.is_some()) {
-            eprintln!(
-                "rtkd: an earlier run was cut off while it put the previous version back; finishing that first"
-            );
-            go_back(root, cut_off)?;
+        if undo(root)?.is_some() {
+            eprintln!("rtkd: an earlier upgrade was cut off; settling that first");
+            settle(root)?;
             old = read_receipt(root)?;
         }
         let mut channel = self.channel(old.as_ref())?;
@@ -488,84 +523,64 @@ impl SystemInstaller {
         let upgrade = old
             .as_ref()
             .filter(|old| old.progress == Progress::Complete);
-        if let Some(old) = upgrade {
-            save(root, old)?;
-        }
-        write_receipt(root, &receipt)?;
-        rtk_env::failpoint!("install.receipt_written").map_err(|_| {
-            Error::refused(Outcome::Failed, "installation interrupted before its files")
-        })?;
-        if live && old.is_some() {
-            // Units an interrupted first run never wrote cannot be stopped.
-            let _ = systemctl(root, "stop", &units(&known));
-        }
-        // Its stores as the previous version left them: a later one may write what the previous
-        // cannot read. Without a whole copy, on a full disk, the previous version goes on.
         if let Some(old) = upgrade
-            && let Err(error) = save_state(root, &known)
+            && let Err(error) = prepare(root, old, &known)
         {
-            remove_tree(&saved_state(root))?;
-            write_receipt(root, old)?;
-            forget(root)?;
+            // Without whole copies, on a full disk, the previous version simply goes on.
+            give_up_undo(root)?;
             if live {
-                start(root, &known, &mut false)?;
+                start(root, &known)?;
             }
             return Err(error);
         }
-        let mut serving = false;
-        let applied = self
-            .put_in_place(&plan, &receipt, &services, operator_uid)
+        if live && upgrade.is_none() && old.is_some() {
+            // Units an interrupted first run never wrote cannot be stopped.
+            let _ = systemctl(root, "stop", &units(&known));
+        }
+        let point = |name: &str| {
+            rtk_env::failpoint!(name)
+                .map_err(|_| Error::refused(Outcome::Failed, "installation interrupted"))
+        };
+        let applied = write_receipt(root, &receipt)
+            .and_then(|()| point("install.receipt_written"))
+            .and_then(|()| self.put_in_place(&plan, &receipt, &services, operator_uid))
             .and_then(|()| {
                 receipt.progress = Progress::Complete;
                 receipt.previous = BTreeMap::new();
                 write_receipt(root, &receipt)?;
+                point("install.complete")?;
                 if live {
-                    start(root, &services, &mut serving)
-                } else {
-                    Ok(())
+                    start(root, &services)?;
                 }
+                point("install.started")
             });
-        match (applied, upgrade) {
-            (Ok(()), _) => forget(root),
-            // What a service did since it began to serve cannot be taken back, and its stores
-            // may hold what the previous version cannot read: this version stays.
-            (Err(error), Some(_)) if serving => {
-                forget(root)?;
-                eprintln!(
-                    "rtkd: the new version is installed and serving, but not every service started ({error})"
-                );
-                Err(Error::refused(
-                    rtk_types::HasOutcome::outcome(&error),
-                    "the new version is installed; a service of it did not start, and the previous version cannot be put back once another served",
-                ))
-            }
-            (Err(error), Some(old)) => {
-                eprintln!("rtkd: the upgrade failed ({error}); putting the previous version back");
-                for (path, digest) in &old.files {
-                    receipt
-                        .previous
-                        .entry(path.clone())
-                        .or_default()
-                        .insert(digest.clone());
-                }
-                receipt.progress = Progress::Installing;
-                receipt.restoring = Some(Box::new(old.clone()));
-                write_receipt(root, &receipt)?;
-                go_back(root, &receipt)?;
-                Err(Error::refused(
-                    rtk_types::HasOutcome::outcome(&error),
-                    "the upgrade failed; the previous version is installed again",
-                ))
-            }
-            (Err(error), None) => {
+        let Err(error) = applied else {
+            return give_up_undo(root);
+        };
+        let outcome = rtk_types::HasOutcome::outcome(&error);
+        if upgrade.is_none() {
+            // Once a service of a first installation served, there is something to keep: it stays
+            // installed, and the next run is an upgrade that saves it.
+            if receipt.progress != Progress::Complete || !served(root, &services, &receipt.attempt)
+            {
                 if live {
                     let _ = systemctl(root, "stop", &units(&services));
                 }
                 receipt.progress = Progress::Installing;
                 write_receipt(root, &receipt)?;
-                Err(error)
             }
+            return Err(error);
         }
+        eprintln!("rtkd: the upgrade failed ({error})");
+        Err(Error::refused(
+            outcome,
+            match settle(root)? {
+                Settled::Back => "the upgrade failed; the previous version is installed again",
+                Settled::Kept => {
+                    "the new version is installed; a service of it did not start, and the previous version cannot be put back once another served"
+                }
+            },
+        ))
     }
 
     /// The release channel this installation pinned, or the one this first run pins (§7.8).
@@ -699,19 +714,121 @@ impl SystemInstaller {
     }
 }
 
-/// Put back what `failed`, the receipt of an upgrade that did not come up, replaced. Every step
-/// can be repeated: nothing that was saved is given up before it is in place again.
-fn go_back(root: &Path, failed: &Receipt) -> Result<()> {
-    let old = failed
-        .restoring
-        .as_deref()
-        .ok_or_else(|| Error::malformed("installation receipt"))?;
+/// The way back from an upgrade, on disk while there is one.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Undo {
+    /// The installation that was whole before it.
+    old: Receipt,
+}
+
+fn undo_path(root: &Path) -> PathBuf {
+    within(root, &Path::new(STATE).join("undo.json"))
+}
+
+fn undo(root: &Path) -> Result<Option<Undo>> {
+    match read_root_owned(&undo_path(root), MAX_FILE) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| Error::malformed("the record of an unfinished upgrade")),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete [`Undo`], and only then what it would have gone back to.
+fn give_up_undo(root: &Path) -> Result<()> {
+    remove(&undo_path(root))?;
+    rtk_crypto::private_fs::sync_directory(within(root, Path::new(STATE)))?;
+    rtk_env::failpoint!("install.undo_given_up")
+        .map_err(|_| Error::refused(Outcome::Failed, "installation interrupted at its end"))?;
+    forget(root)
+}
+
+/// Stop `services`, save everything `old` consists of, and write [`Undo`] once all of it is on the
+/// disk. Nothing of the installation changes here.
+fn prepare(root: &Path, old: &Receipt, services: &BTreeSet<Service>) -> Result<()> {
+    let point = |name: &str| {
+        rtk_env::failpoint!(name)
+            .map_err(|_| Error::refused(Outcome::Failed, "saving the previous version"))
+    };
+    save(root, old)?;
+    point("install.files_saved")?;
+    if root == Path::new("/") {
+        stop(root, services)?;
+    }
+    save_state(root, services)?;
+    point("install.stores_saved")?;
+    settle_disk(&saved_state(root))?;
+    let bytes = serde_json::to_vec_pretty(&Undo { old: old.clone() })
+        .map_err(|_| Error::malformed("installation receipt"))?;
+    replace(&undo_path(root), &bytes, 0o600, 0)?;
+    point("install.undo_written")
+}
+
+/// Which version an upgrade that did not finish left.
+enum Settled {
+    /// The one before it, whole.
+    Back,
+    /// The new one, because it served.
+    Kept,
+}
+
+/// Bring an upgrade that did not finish to one of its two ends (see the tables above).
+fn settle(root: &Path) -> Result<Settled> {
+    let live = root == Path::new("/");
+    let undo = undo(root)?.ok_or_else(|| Error::malformed("no unfinished upgrade"))?;
+    let current =
+        read_receipt(root)?.ok_or_else(|| Error::denied("the installation receipt is missing"))?;
+    let services = current.services()?;
+    if current == undo.old {
+        give_up_undo(root)?;
+        if live {
+            start(root, &services)?;
+        }
+        return Ok(Settled::Back);
+    }
+    let kept =
+        || current.progress == Progress::Complete && served(root, &services, &current.attempt);
+    if kept() {
+        give_up_undo(root)?;
+        return Ok(Settled::Kept);
+    }
+    if live {
+        // One that is just starting may serve until it is stopped.
+        stop(root, &services)?;
+        if kept() {
+            give_up_undo(root)?;
+            start(root, &services)?;
+            return Ok(Settled::Kept);
+        }
+    }
+    eprintln!("rtkd: putting the previous version back");
+    go_back(root, &current, &undo.old)?;
+    Ok(Settled::Back)
+}
+
+/// Put `old` back in place of `failed`, whose services are stopped and never served.
+fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
     let live = root == Path::new("/");
     let services = failed.services()?;
     let kept = old.services()?;
-    if live {
-        let _ = systemctl(root, "stop", &units(&services));
+    let mut going = failed.clone();
+    going.progress = Progress::Installing;
+    for (path, digest) in &old.files {
+        going
+            .previous
+            .entry(path.clone())
+            .or_default()
+            .insert(digest.clone());
     }
+    // From here on no service starts, also after a restart of the machine.
+    write_receipt(root, &going)?;
+    let point = |name: &str| {
+        rtk_env::failpoint!(name)
+            .map_err(|_| Error::refused(Outcome::Failed, "going back was interrupted"))
+    };
+    point("install.going_back")?;
     let added: BTreeSet<_> = services.difference(&kept).copied().collect();
     if !added.is_empty() {
         let _ = systemctl(root, "disable", &units(&added));
@@ -734,6 +851,10 @@ fn go_back(root: &Path, failed: &Receipt) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         renamed => renamed?,
     }
+    // On the disk before anything says that the previous version is back: `/opt` may be a file
+    // system of its own.
+    rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
+    point("install.files_back")?;
     restore_state(root, &kept)?;
     credentials(root, &kept, operator_account(root, &old.operator)?)?;
     if live {
@@ -742,18 +863,29 @@ fn go_back(root: &Path, failed: &Receipt) -> Result<()> {
     for service in &added {
         remove_service(root, *service)?;
     }
-    // From here on the previous version is the installation, and what was saved is spare.
+    for (path, digest) in &old.files {
+        match read_root_owned(&within(root, path), MAX_EXECUTABLE) {
+            Ok(bytes) if hex(rtk_crypto::sha256(&bytes)) != *digest => {
+                return Err(Error::denied(
+                    "a file of the previous version did not come back; its stores are kept",
+                ));
+            }
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            read => drop(read?),
+        }
+    }
+    point("install.stores_back")?;
     write_receipt(root, old)?;
-    forget(root)?;
+    point("install.old_receipt")?;
+    give_up_undo(root)?;
     if live {
-        start(root, &kept, &mut false)?;
+        start(root, &kept)?;
     }
     Ok(())
 }
 
-/// The executable an upgrade replaced, until the new one is up.
 fn previous(root: &Path) -> PathBuf {
-    within(root, &Path::new(PREFIX).join("rtkd.previous"))
+    within(root, &super::installation::previous())
 }
 
 /// Where the services' stores are kept while an upgrade can still go back.
@@ -768,6 +900,11 @@ fn saved_file(root: &Path, path: &Path) -> PathBuf {
 
 /// Give up what an upgrade could have gone back to.
 fn forget(root: &Path) -> Result<()> {
+    if undo(root)?.is_some() {
+        return Err(Error::denied(
+            "an unfinished upgrade still needs what was saved",
+        ));
+    }
     remove(&previous(root))?;
     remove_tree(&within(root, &Path::new(STATE).join("files")))?;
     remove_tree(&saved_state(root))
@@ -811,8 +948,8 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     )
 }
 
-/// Everything written below `path` so far is on the disk before anything that replaces it.
-fn settle(path: &Path) -> Result<()> {
+/// Everything written to the file system of `path` so far is on the disk.
+fn settle_disk(path: &Path) -> Result<()> {
     tool(
         "sync",
         &["--file-system".into(), path.as_os_str().to_owned()],
@@ -827,9 +964,7 @@ fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
             copy_tree(&state, &copy)?;
         }
     }
-    rtk_env::failpoint!("install.stores_saved")
-        .map_err(|_| Error::refused(Outcome::Failed, "saving the services' stores"))?;
-    settle(&saved_state(root))
+    Ok(())
 }
 
 /// Put each saved store in place of the one the failed version left. The saved one is moved, never
@@ -845,10 +980,10 @@ fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
         })?;
         match fs::rename(&copy, &state) {
             // Another file system: the copy stays whole until the receipt names the version it
-            // belongs to.
+            // belongs to, and is spare then.
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 copy_tree(&copy, &state)?;
-                settle(&state)?;
+                settle_disk(&state)?;
             }
             renamed => {
                 renamed?;
@@ -890,6 +1025,7 @@ fn save(root: &Path, old: &Receipt) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 linked => linked?,
             }
+            rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
             continue;
         }
         let limit = if *path == cell_init() {
@@ -931,10 +1067,33 @@ fn seed(root: &Path, service: Service, name: &str) -> Result<Zeroizing<[u8; 32]>
     Ok(seed)
 }
 
+/// Stop every service, and make sure of it: a store that is still written to cannot be saved, nor
+/// another put in its place.
+fn stop(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+    // A unit that was never put in place cannot be stopped, and is not running.
+    let _ = systemctl(root, "stop", &units(services));
+    for unit in units(services) {
+        let state = Command::new("/usr/bin/systemctl")
+            .args(["show", "--property=ActiveState", "--value"])
+            .arg(&unit)
+            .env_clear()
+            .output()?;
+        if !matches!(
+            String::from_utf8_lossy(&state.stdout).trim(),
+            "inactive" | "failed"
+        ) {
+            return Err(Error::refused(
+                Outcome::Failed,
+                "a service did not stop; nothing was changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Start every service: the custodians, which act for nobody yet, and then each service in turn.
-/// The units report readiness, so one that cannot serve fails here. `serving` says whether a
-/// service began to act for someone.
-fn start(root: &Path, services: &BTreeSet<Service>, serving: &mut bool) -> Result<()> {
+/// The units report readiness, so one that cannot serve fails here.
+fn start(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     // An earlier failure must not count against this start's limit.
     let _ = systemctl(root, "reset-failed", &units(services));
     let custodians: Vec<OsString> = services
@@ -946,7 +1105,6 @@ fn start(root: &Path, services: &BTreeSet<Service>, serving: &mut bool) -> Resul
         let unit: OsString = service.unit().into();
         systemctl(root, "start", std::slice::from_ref(&unit))?;
         systemctl(root, "is-active", &[unit])?;
-        *serving = true;
     }
     // `is-active` with several names succeeds if any one is active.
     for unit in custodians {
@@ -1047,9 +1205,10 @@ pub fn uninstall(root: &Path) -> Result<()> {
     if root == Path::new("/") {
         systemctl(root, "daemon-reload", &[])?;
     }
-    // The receipt goes last: until then a run started again finishes the removal.
-    remove(&within(root, Path::new(RECEIPT)))?;
+    // The receipt goes last: until then a run started again finishes the removal. An unfinished
+    // upgrade's copies hold keys, so they go before it.
     remove_tree(&within(root, Path::new(STATE)))?;
+    remove(&within(root, Path::new(RECEIPT)))?;
     let configuration = within(root, Path::new(CONFIGURATION));
     // Anything an administrator added beside it stays.
     let _ = fs::remove_dir(configuration);

@@ -2446,6 +2446,42 @@ async fn a_removed_device_joins_the_same_space_again() {
     t.close(vec![c, d]).await;
 }
 
+/// Leaving is asked for once per stay (§12.4): Carol leaves, is admitted again, and leaves again.
+/// The first leave, long carried out, does not answer for the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_joined_again_can_leave_again() {
+    let t = team(10_281).await;
+    let (carol, mut c) = carol_of(&t, 10_283).await;
+    let mut before = None;
+    for _ in 0..2 {
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        assert_eq!(t.state(&carol).await, SpaceState::Active);
+        let leave = carol.endpoint.request_space_leave(t.space).await.unwrap();
+        assert_eq!(t.state(&carol).await, SpaceState::Leaving);
+        assert_ne!(before.replace(leave), Some(leave));
+        // Asking twice is one leave.
+        let repeated = carol.endpoint.request_space_leave(t.space).await.unwrap();
+        assert_eq!(repeated, leave);
+        c.flush();
+        eventually(&carol.endpoint, || async {
+            t.state(&carol).await == SpaceState::Removed
+        })
+        .await;
+        for member in [&t.alice, &t.bob] {
+            eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(t.space).await.unwrap();
+                !info.members.contains(&carol.principal)
+            })
+            .await;
+        }
+        c.close().await;
+        c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+        c.connected(WAIT).await.unwrap();
+    }
+    t.close(vec![c]).await;
+}
+
 /// Carol knows who Alice is, and never got the org's word on where Alice keeps her keys. Alice's
 /// right to invite needs it (§25 F1), so her admission of Dave presents it: Carol follows a commit
 /// everybody else accepts.
@@ -2867,6 +2903,86 @@ async fn a_control_the_broker_misdescribes_is_missed() {
         );
         t.close(vec![]).await;
     }
+}
+
+/// The broker dates what Carol reads back to when Bob was still a member: an admission, a role and a
+/// text of his. Its two signatures contradict each other, so she takes none of them, stops, and
+/// holds it against nobody else (§18.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_counts_that_the_broker_dates_back() {
+    for (seed, what) in [(10_281, "text"), (10_291, "role"), (10_301, "add")] {
+        let clock = clock_at(-60 * 60 * 1000);
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.with_an_editor(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        c.close().await;
+        let before = t.pki.now();
+        clock.advance(DurationMs::from_mins(20));
+        aside(&t, &t.alice).await;
+        clock.advance(DurationMs::from_mins(1));
+        let guest = person(&t, seed + 3, &[&t.alice, &t.bob, &carol]).await;
+        let dated = match what {
+            "text" => {
+                let bob = &t.bob.endpoint;
+                let thread = bob.space_info(t.space).await.unwrap().main_thread;
+                let id = bob.send_text(t.space, thread, "back then".into()).await;
+                let b = t.b.as_ref().unwrap();
+                b.wait_accepted(id.unwrap(), WAIT).await.unwrap()
+            }
+            "role" => {
+                let role = new_role(&t, "backdated", &t.bob, &t.bob);
+                t.bob_sends(ROLE, role, |_| {}, |_| {}).await.unwrap()
+            }
+            _ => t.admit(&guest.0).await,
+        };
+        t.away().await;
+        for mut item in t.broker.log(t.space).await {
+            let mut annotation = item.annotation.statement.clone();
+            if annotation.seq == dated {
+                annotation.delivered_at = before;
+                item.annotation = Signed::sign(annotation, &t.pki.broker).unwrap();
+            }
+            carol.endpoint.process_delivery(item).await.unwrap();
+        }
+        assert!(t.info_cursor(&carol).await < dated, "{what}");
+        assert_eq!(t.state(&carol).await, SpaceState::Contradicted, "{what}");
+        let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
+        assert_eq!(reasons, ["broker-signed-time-regression"]);
+        t.close(vec![guest.1]).await;
+    }
+}
+
+/// What the broker dates two hours ahead of Carol's clock waits until that time is near. Neither
+/// clock is known to be wrong, so nothing stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_dated_ahead_waits_for_its_time() {
+    let clock = clock_at(-4 * 60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), 10_311).await;
+    let (carol, c) = carol_of(&t, 10_313).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    c.close().await;
+    let early = aside(&t, &t.alice).await;
+    let log = t.broker.log(t.space).await;
+    let mut item = log
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == early)
+        .unwrap();
+    let mut annotation = item.annotation.statement.clone();
+    annotation.delivered_at = annotation
+        .delivered_at
+        .saturating_add(DurationMs::from_hours(2));
+    item.annotation = Signed::sign(annotation, &t.pki.broker).unwrap();
+    let endpoint = &carol.endpoint;
+    endpoint.process_delivery(item.clone()).await.unwrap();
+    assert!(t.info_cursor(&carol).await < early);
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    clock.advance(DurationMs::from_mins(61));
+    endpoint.process_delivery(item).await.unwrap();
+    assert_eq!(t.info_cursor(&carol).await, early);
+    t.close(vec![]).await;
 }
 
 impl Team {

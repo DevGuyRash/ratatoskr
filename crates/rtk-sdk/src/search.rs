@@ -19,6 +19,9 @@ fn key(term: &[u8; 32], message: MessageRef) -> Vec<u8> {
     key
 }
 pub(crate) fn index(tx: &Tx<'_>, message: MessageRef, body: &SealedBody) -> Result<()> {
+    if let Some((original, _)) = crate::reshare::open(tx, body)? {
+        return index(tx, message, &original);
+    }
     if let Some(text) = rtk_delivery::readable_text(&body.payload)? {
         let terms = terms(&text);
         for term in &terms {

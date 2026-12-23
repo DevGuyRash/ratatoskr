@@ -1,0 +1,925 @@
+//! What a member can do with a space over its life, through the daemon's local API and the native
+//! broker: closing it (PRD §8.4), the burns that wait for an event (§8.4–§8.6), burning one's own
+//! copy (§8.2), `hide-until-floor` (§8.3), sharing history with a newcomer (§7.3) and size
+//! padding (§5).
+#![cfg(unix)]
+
+#[path = "support/ops_l_api.rs"]
+mod api;
+#[path = "support/governance.rs"]
+mod support;
+
+use api::{Api, completed};
+use rtk_api::{dto::*, ops};
+use rtk_sdk::BlobTransport;
+use rtk_store::PrimaryStore;
+use rtk_types::{
+    BurnTrigger, DurationMs, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
+    WakeLevel,
+};
+use support::{Fixture, WAIT, until};
+
+struct Life {
+    f: Fixture,
+    /// The local API of each member's daemon. The first administers the space.
+    api: Vec<Api>,
+    next: std::sync::atomic::AtomicU8,
+}
+
+impl Life {
+    async fn new() -> Self {
+        let f = Fixture::new().await;
+        let mut api = Vec::new();
+        for (dir, member) in f.dirs.iter().zip(&f.members) {
+            api.push(Api::start(dir.path(), member.clone()).await);
+        }
+        Self {
+            f,
+            api,
+            next: 1.into(),
+        }
+    }
+    fn space(&self) -> SpaceId {
+        self.f.space
+    }
+    fn key(&self) -> RequestId {
+        let next = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RequestId::from_bytes([next; 16])
+    }
+    fn message(&self, text: &str, burn: Option<BurnChoice>) -> MessageSendRequest {
+        MessageSendRequest {
+            automatic: None,
+            role_mentions: Vec::new(),
+            space: self.space(),
+            thread: None,
+            text: text.into(),
+            idempotency_key: self.key(),
+            reply_to: None,
+            quote: None,
+            mentions: Vec::new(),
+            refs: Vec::new(),
+            attachments: Vec::new(),
+            wake: WakeLevel::None,
+            wake_targets: Vec::new(),
+            retention: None,
+            burn,
+            derivative_policy: None,
+        }
+    }
+    /// `from` sends the message; returns once every other member of the space reads it.
+    async fn send(&self, from: usize, request: MessageSendRequest) -> MessageRef {
+        assert_outcome(
+            &self.api[from].call::<ops::MessageSend>(&request).await,
+            Outcome::DurablyQueued,
+        );
+        let mut found = None;
+        until(async || {
+            found = self.find(from, &request.text).await;
+            found.is_some()
+        })
+        .await;
+        let message = found.unwrap();
+        for member in 0..2 {
+            until(async || self.read(member, message).await.is_ok()).await;
+        }
+        message
+    }
+    async fn find(&self, member: usize, text: &str) -> Option<MessageRef> {
+        let page = PageRequest {
+            space: Some(self.space()),
+            cursor: None,
+            limit: 64,
+        };
+        completed(
+            self.api[member]
+                .call::<ops::MessageSearch>(&SearchRequest {
+                    space: Some(self.space()),
+                    query: text.into(),
+                    page,
+                })
+                .await,
+        )
+        .items
+        .into_iter()
+        .find(|view| view.text.as_deref() == Some(text) && view.shared.is_none())
+        .map(|view| view.message)
+    }
+    async fn read(&self, member: usize, message: MessageRef) -> Result<MessageView, Outcome> {
+        match self.api[member]
+            .call::<ops::MessageRead>(&MessageRequest { message })
+            .await
+            .reply
+        {
+            Reply::Completed { result } => Ok(result),
+            Reply::Reported { outcome, .. } => Err(outcome),
+        }
+    }
+    /// What the broker's store holds of a message: nothing once it burned.
+    async fn host(&self, message: MessageRef) -> Option<rtk_broker::wire::MessageRecord> {
+        let store =
+            rtk_store::SqlitePrimaryStore::open(self.f.dirs[0].path().join("broker/primary.db"))
+                .unwrap();
+        let item = store
+            .read_space_from(message.space, message.seq, 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.seq == message.seq)?;
+        match rtk_broker::wire::LogRecord::decode(&item.ciphertext).unwrap() {
+            rtk_broker::wire::LogRecord::Message(record) => Some(record),
+            _ => None,
+        }
+    }
+    async fn gone(&self, member: usize, message: MessageRef) {
+        until(async || {
+            matches!(
+                self.read(member, message).await,
+                Err(Outcome::TargetBurned | Outcome::NotVisible)
+            )
+        })
+        .await;
+    }
+    async fn view(&self, member: usize) -> SpaceView {
+        let space = self.space();
+        completed(
+            self.api[member]
+                .call::<ops::SpaceGet>(&SpaceRequest { space })
+                .await,
+        )
+    }
+    /// The first member changes the retention envelope; returns once the second applied it.
+    async fn envelope(&self, floor: DurationMs, default_burn: Option<BurnTrigger>) {
+        let current = self.view(0).await.policy_generation;
+        completed(
+            self.api[0]
+                .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                    space: self.space(),
+                    if_generation: current,
+                    retention: RetentionClass::new(floor, Some(DurationMs::from_days(30))).unwrap(),
+                    allowed_triggers: vec![
+                        BurnTriggerKind::AfterAck,
+                        BurnTriggerKind::OnOperationalClose,
+                        BurnTriggerKind::OnDisputeClose,
+                        BurnTriggerKind::OnSpaceClose,
+                    ],
+                    default_burn,
+                    compact_tombstones: false,
+                    force_mls_update: true,
+                    reporting: false,
+                    auditor: None,
+                })
+                .await,
+        );
+        let changed = self.view(0).await.policy_generation;
+        assert_ne!(changed, current);
+        until(async || self.view(1).await.policy_generation == changed).await;
+    }
+    /// The first member admits the third, who reads the space from then on.
+    async fn admit_newcomer(&self) -> PrincipalId {
+        let (host, newcomer) = (&self.f.members[0], &self.f.members[2]);
+        let invitation = host
+            .endpoint()
+            .invite(self.space(), newcomer.principal())
+            .await
+            .unwrap();
+        let rtk_sdk::JoinDecision::Offer(offer) = newcomer
+            .endpoint()
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        else {
+            panic!("test manifest allows admission")
+        };
+        let pending = host.endpoint().admit(*offer).await.unwrap();
+        host.sequencer()
+            .await
+            .unwrap()
+            .wait_accepted(pending.commit, WAIT)
+            .await
+            .unwrap();
+        newcomer
+            .endpoint()
+            .accept_welcome(host.endpoint().welcome(pending).await.unwrap())
+            .await
+            .unwrap();
+        for member in &self.f.members {
+            until(async || {
+                let info = member.endpoint().space_info(self.space()).await.unwrap();
+                info.members.contains(&newcomer.principal())
+            })
+            .await;
+        }
+        newcomer.principal()
+    }
+    async fn close(self) {
+        for api in self.api {
+            api.close().await;
+        }
+        self.f.close().await;
+    }
+}
+
+fn burn(trigger: BurnTrigger, hide_until_floor: bool) -> Option<BurnChoice> {
+    Some(BurnChoice {
+        triggers: vec![trigger],
+        hide_until_floor,
+    })
+}
+
+fn assert_outcome<T: std::fmt::Debug>(response: &Response<T>, expected: Outcome) {
+    assert!(
+        matches!(&response.reply, Reply::Reported { outcome, .. } if *outcome == expected),
+        "expected {expected}: {response:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_space_burns_what_was_to_burn_with_it_and_leaves_the_rest_readable() {
+    let life = Life::new().await;
+    let space = life.space();
+    let kept = life.send(0, life.message("kept", None)).await;
+    let brief = life
+        .send(
+            1,
+            life.message("until the end", burn(BurnTrigger::OnSpaceClose, false)),
+        )
+        .await;
+    let request = SpaceRequest { space };
+    // Only an administrator closes a general space.
+    assert_outcome(
+        &life.api[1].call::<ops::SpaceClose>(&request).await,
+        Outcome::PolicyDenied,
+    );
+    assert!(life.read(0, brief).await.is_ok());
+    let closed = completed(life.api[0].call::<ops::SpaceClose>(&request).await);
+    // Asking again names the same statement.
+    assert_eq!(
+        completed(life.api[0].call::<ops::SpaceClose>(&request).await),
+        closed
+    );
+    for member in 0..2 {
+        until(async || life.view(member).await.closed.is_some()).await;
+        let by = life.view(member).await.closed.unwrap().by;
+        assert_eq!(by, life.f.members[0].principal());
+        life.gone(member, brief).await;
+        assert_eq!(
+            life.read(member, kept).await.unwrap().text.as_deref(),
+            Some("kept")
+        );
+        // Nothing new: not a message, not a member, not a policy.
+        assert_outcome(
+            &life.api[member]
+                .call::<ops::MessageSend>(&life.message("too late", None))
+                .await,
+            Outcome::PolicyDenied,
+        );
+    }
+    assert_outcome(
+        &life.api[0]
+            .call::<ops::SpaceInvite>(&InviteRequest {
+                space,
+                target: PrincipalTarget::Id {
+                    principal: life.f.members[2].principal(),
+                },
+                note: None,
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
+    // The sequencer burned it too, with the statement as its authorization, which each member
+    // checks before its copy counts as burned.
+    until(async || life.host(brief).await.is_none()).await;
+    assert!(life.host(kept).await.is_some());
+    until(async || {
+        life.f.members[1]
+            .endpoint()
+            .history_entry(brief)
+            .await
+            .unwrap()
+            .is_some_and(|entry| entry.status == rtk_sdk::HistoryStatus::Burned)
+    })
+    .await;
+    // What is left can still be burned by whoever wrote it.
+    completed(
+        life.api[0]
+            .call::<ops::Burn>(&BurnRequest {
+                message: kept,
+                preserve_for_report: None,
+            })
+            .await,
+    );
+    life.gone(1, kept).await;
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_burns_once_every_recipient_acknowledged_it() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    life.admit_newcomer().await;
+    let message = life
+        .send(
+            0,
+            life.message("read and burn", burn(BurnTrigger::AfterAck, false)),
+        )
+        .await;
+    until(async || life.read(2, message).await.is_ok()).await;
+    let ack = async |member: usize| {
+        assert_outcome(
+            &life.api[member]
+                .call::<ops::Ack>(&AckRequest {
+                    message,
+                    acted_upon: false,
+                })
+                .await,
+            Outcome::DurablyQueued,
+        );
+    };
+    ack(1).await;
+    // One recipient has not acknowledged yet, so it stays, for the others too.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    for member in 0..3 {
+        assert!(life.read(member, message).await.is_ok(), "member {member}");
+    }
+    ack(2).await;
+    for member in 0..3 {
+        life.gone(member, message).await;
+    }
+    until(async || life.host(message).await.is_none()).await;
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_and_its_inputs_burn_when_it_is_cancelled() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnOperationalClose))
+        .await;
+    let submit = async |byte: u8| {
+        let request = RequestId::from_bytes([byte; 16]);
+        completed(
+            life.api[0]
+                .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    independently_reproducible_evidence: false,
+                    space: life.space(),
+                    thread: life.f.members[0]
+                        .endpoint()
+                        .space_info(life.space())
+                        .await
+                        .unwrap()
+                        .main_thread,
+                    request,
+                    operation: "send".into(),
+                    args: serde_json::json!({"input": byte}),
+                    capability_ref: None,
+                    parent_request: None,
+                    deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                        .saturating_add(DurationMs::from_hours(1)),
+                    wake: WakeLevel::None,
+                    targets: Vec::new(),
+                    idempotency_key: request,
+                })
+                .await,
+        );
+        request
+    };
+    let cancelled = submit(201).await;
+    let open = submit(202).await;
+    let message_of = async |member: usize, request: RequestId| {
+        let mut found = None;
+        until(async || {
+            found = life.f.members[member]
+                .endpoint()
+                .history(life.space())
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.kind == rtk_types::Kind::Request)
+                .nth(usize::from(request == open))
+                .map(|entry| entry.message);
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    };
+    let (gone, kept) = (message_of(1, cancelled).await, message_of(1, open).await);
+    completed(
+        life.api[0]
+            .call::<ops::RequestCancel>(&CancelRequest {
+                space: life.space(),
+                request: cancelled,
+                reason: "not needed".into(),
+            })
+            .await,
+    );
+    for member in 0..2 {
+        life.gone(member, gone).await;
+        assert!(life.read(member, kept).await.is_ok(), "member {member}");
+    }
+    until(async || life.host(gone).await.is_none()).await;
+    assert!(life.host(kept).await.is_some());
+    life.close().await;
+}
+
+impl Life {
+    /// The first member asks something of `target`, or of everybody.
+    async fn ask(&self, byte: u8, target: Option<PrincipalId>) -> RequestId {
+        let request = RequestId::from_bytes([byte; 16]);
+        completed(
+            self.api[0]
+                .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    independently_reproducible_evidence: false,
+                    space: self.space(),
+                    thread: self.thread().await,
+                    request,
+                    operation: "send".into(),
+                    args: serde_json::json!({"input": byte}),
+                    capability_ref: None,
+                    parent_request: None,
+                    deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                        .saturating_add(DurationMs::from_hours(1)),
+                    wake: WakeLevel::None,
+                    targets: target.into_iter().collect(),
+                    idempotency_key: request,
+                })
+                .await,
+        );
+        request
+    }
+    async fn thread(&self) -> rtk_types::ThreadId {
+        let info = self.f.members[0].endpoint().space_info(self.space()).await;
+        info.unwrap().main_thread
+    }
+    /// `member` queued `id`: what the sequencer made of it, once every reader applied it.
+    async fn accepted(&self, member: usize, id: rtk_sdk::OutboxId) -> MessageRef {
+        let sender = &self.f.members[member];
+        let client = sender.sequencer().await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let message = sender.endpoint().sent_ref(id).await.unwrap();
+        for reader in &self.f.members {
+            let Ok(info) = reader.endpoint().space_info(self.space()).await else {
+                continue;
+            };
+            if info.members.contains(&reader.principal()) {
+                until(async || {
+                    let info = reader.endpoint().space_info(self.space()).await.unwrap();
+                    info.cursor >= message.seq
+                })
+                .await;
+            }
+        }
+        message
+    }
+    /// The second member claims the request and answers it.
+    async fn answer(&self, request: RequestId, output: &[u8]) -> MessageRef {
+        let worker = self.f.members[1].endpoint();
+        let (space, thread) = (self.space(), self.thread().await);
+        until(async || worker.request_result(space, request).await.is_ok()).await;
+        let claim = worker
+            .claim(space, thread, request, rtk_types::Generation(1))
+            .await
+            .unwrap();
+        self.accepted(1, claim).await;
+        let result = worker
+            .send_result(
+                space,
+                thread,
+                request,
+                rtk_proto::ResultStatus::Completed,
+                output.to_vec(),
+            )
+            .await
+            .unwrap();
+        self.accepted(1, result).await
+    }
+    /// A message of `member` that belongs to `request`.
+    async fn about(
+        &self,
+        member: usize,
+        request: RequestId,
+        text: &str,
+        burn: Option<BurnTrigger>,
+        change: Option<rtk_proto::StateChange>,
+    ) -> MessageRef {
+        let mut compose = rtk_sdk::Compose::new(
+            self.space(),
+            self.thread().await,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.burn = burn.map(|trigger| rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        compose.request = Some(rtk_sdk::RequestHeader {
+            request_id: request,
+            parent: None,
+            op_class: rtk_types::OpClass::Inform,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+        compose.state_change = change.map(|change| (change, rtk_types::Generation(0)));
+        let id = self.f.members[member]
+            .endpoint()
+            .send(compose)
+            .await
+            .unwrap();
+        self.accepted(member, id).await
+    }
+}
+
+/// PRD §8.6, §12.4: evidence that waits for a dispute to end is not everybody's to end. The
+/// worker is no party that may resolve one, and the third member knows the request by its header
+/// alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_party_closes_a_request_for_the_others() {
+    let life = Life::new().await;
+    life.admit_newcomer().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(211, Some(life.f.members[1].principal())).await;
+    life.answer(request, b"done").await;
+    let trigger = Some(BurnTrigger::OnDisputeClose);
+    let evidence = life.about(0, request, "evidence", trigger, None).await;
+    assert!(life.read(2, evidence).await.is_ok());
+    for change in [
+        rtk_proto::StateChange::Dispute,
+        rtk_proto::StateChange::ResolveDispute,
+    ] {
+        life.about(1, request, "closing it for you", None, Some(change))
+            .await;
+    }
+    for member in 0..3 {
+        assert!(life.read(member, evidence).await.is_ok(), "member {member}");
+    }
+    assert!(life.host(evidence).await.is_some());
+    // The requester's word ends it.
+    life.about(
+        0,
+        request,
+        "settled",
+        None,
+        Some(rtk_proto::StateChange::ResolveDispute),
+    )
+    .await;
+    life.gone(2, evidence).await;
+    until(async || life.host(evidence).await.is_none()).await;
+    life.close().await;
+}
+
+/// PRD §8.1, §8.4: `on-operational-close` is for what goes into a request, not for what comes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_outlives_the_close_that_burns_its_inputs() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnOperationalClose))
+        .await;
+    let request = life.ask(212, None).await;
+    let trigger = Some(BurnTrigger::OnOperationalClose);
+    let input = life.about(0, request, "an input", trigger, None).await;
+    let result = life.answer(request, b"the answer").await;
+    for member in 0..2 {
+        life.gone(member, input).await;
+        assert!(life.read(member, result).await.is_ok(), "member {member}");
+    }
+    until(async || life.host(input).await.is_none()).await;
+    assert!(life.host(result).await.is_some());
+    life.close().await;
+}
+
+/// PRD §8.3, §8.4: a trigger that could never fire is refused, not accepted in silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_without_a_request_waits_for_none() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, Some(BurnTrigger::OnOperationalClose))
+        .await;
+    for trigger in [BurnTrigger::OnOperationalClose, BurnTrigger::OnDisputeClose] {
+        let refused = life.message("never burns", burn(trigger, false));
+        assert_outcome(
+            &life.api[0].call::<ops::MessageSend>(&refused).await,
+            Outcome::PolicyDenied,
+        );
+    }
+    let plain = life.send(0, life.message("an ordinary one", None)).await;
+    let class = life.host(plain).await.unwrap().header.statement.burn_class;
+    assert_eq!(class, Default::default());
+    life.close().await;
+}
+
+/// PRD §8.1: a closure the sequencer cannot burn by deletes at the members when it happens,
+/// whether or not anybody reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_close_deletes_the_inputs_before_anybody_reads() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let request = life.ask(213, None).await;
+    let trigger = Some(BurnTrigger::OnOperationalClose);
+    let input = life.about(0, request, "an input", trigger, None).await;
+    completed(
+        life.api[0]
+            .call::<ops::RequestForceClose>(&RequestRef {
+                space: life.space(),
+                request,
+            })
+            .await,
+    );
+    for member in &life.f.members[..2] {
+        until(async || member.endpoint().erasure(input).await.unwrap() != rtk_sdk::Erasure::Held)
+            .await;
+    }
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_burns_its_own_copy_and_the_floor_holds_it_back() {
+    let life = Life::new().await;
+    let message = life.send(0, life.message("mine and yours", None)).await;
+    let own = MessageRequest { message };
+    completed(life.api[1].call::<ops::BurnOwnCopy>(&own).await);
+    life.gone(1, message).await;
+    assert_eq!(life.find(1, "mine and yours").await, None);
+    // The other copy is not touched, now or later.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(life.read(0, message).await.is_ok());
+
+    life.envelope(DurationMs::from_days(1), None).await;
+    let held = life.send(0, life.message("on record", None)).await;
+    assert_outcome(
+        &life.api[1]
+            .call::<ops::BurnOwnCopy>(&MessageRequest { message: held })
+            .await,
+        Outcome::BurnConflictsRetentionFloor,
+    );
+    assert!(life.read(1, held).await.is_ok());
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::from_days(1), None).await;
+    for trigger in [BurnTrigger::OnSpaceClose, BurnTrigger::AfterAck] {
+        assert_outcome(
+            &life.api[0]
+                .call::<ops::MessageSend>(&life.message("refused", burn(trigger, false)))
+                .await,
+            Outcome::BurnConflictsRetentionFloor,
+        );
+    }
+    let acknowledged = life
+        .send(
+            0,
+            life.message("hidden by ack", burn(BurnTrigger::AfterAck, true)),
+        )
+        .await;
+    let closed = life
+        .send(
+            0,
+            life.message("hidden by close", burn(BurnTrigger::OnSpaceClose, true)),
+        )
+        .await;
+    let label = life.read(1, closed).await.unwrap().burn_label.unwrap();
+    assert!(label.contains("deleted at the retention floor"), "{label}");
+    assert_outcome(
+        &life.api[1]
+            .call::<ops::Ack>(&AckRequest {
+                message: acknowledged,
+                acted_upon: false,
+            })
+            .await,
+        Outcome::DurablyQueued,
+    );
+    for member in 0..2 {
+        life.gone(member, acknowledged).await;
+    }
+    completed(
+        life.api[0]
+            .call::<ops::SpaceClose>(&SpaceRequest {
+                space: life.space(),
+            })
+            .await,
+    );
+    for member in 0..2 {
+        life.gone(member, closed).await;
+        for text in ["hidden by ack", "hidden by close"] {
+            assert_eq!(life.find(member, text).await, None, "{text}");
+        }
+        // Hidden, not deleted: the copy is there until the floor.
+        for message in [acknowledged, closed] {
+            assert!(life.host(message).await.is_some());
+            let entry = life.f.members[member]
+                .endpoint()
+                .history_entry(message)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(entry.status, rtk_sdk::HistoryStatus::Burned);
+        }
+    }
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_shares_history_with_a_newcomer_as_its_author_allows() {
+    let life = Life::new().await;
+    let space = life.space();
+    let shared = life.send(0, life.message("worth knowing", None)).await;
+    let mut private = life.message("not for newcomers", None);
+    private.derivative_policy = Some(rtk_proto::DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Deny,
+        ..Default::default()
+    });
+    let private = life.send(0, private).await;
+    let share = |message: MessageRef, to: PrincipalId| ReshareRequest {
+        messages: vec![message],
+        to: vec![to],
+        idempotency_key: life.key(),
+    };
+    let newcomer = life.f.members[2].principal();
+    // The space keeps no history for newcomers yet, and the third member is not in it.
+    assert_outcome(
+        &life.api[1]
+            .call::<ops::MessageReshare>(&share(shared, newcomer))
+            .await,
+        Outcome::NotAdmitted,
+    );
+    life.admit_newcomer().await;
+    assert_outcome(
+        &life.api[1]
+            .call::<ops::MessageReshare>(&share(shared, newcomer))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    let generation = life.view(0).await.policy_generation;
+    completed(
+        life.api[0]
+            .call::<ops::SpaceUpdate>(&SpaceUpdateRequest {
+                register_writers: None,
+                space,
+                if_generation: generation,
+                confidentiality: None,
+                discoverability: None,
+                retention: None,
+                required_capabilities: None,
+                policy: None,
+                profile: None,
+                history_policy: Some(HistoryPolicy::ReShare),
+                archive_custodians: None,
+                witnesses: None,
+                kt_max_staleness: None,
+                verified_within: None,
+                goes_public: false,
+            })
+            .await,
+    );
+    let generation = life.view(0).await.policy_generation;
+    for member in [1, 2] {
+        until(async || life.view(member).await.policy_generation == generation).await;
+    }
+    // Still nothing of the past reaches the newcomer by itself.
+    assert!(life.read(2, shared).await.is_err());
+    assert_outcome(
+        &life.api[1]
+            .call::<ops::MessageReshare>(&share(private, newcomer))
+            .await,
+        Outcome::DeclinedByRecipientPolicy,
+    );
+    let request = share(shared, newcomer);
+    let sent = completed(life.api[1].call::<ops::MessageReshare>(&request).await);
+    let copy = sent[0].message;
+    assert_eq!(
+        completed(life.api[1].call::<ops::MessageReshare>(&request).await),
+        sent,
+        "a retry shares nothing twice"
+    );
+    until(async || life.read(2, copy).await.is_ok()).await;
+    let view = life.read(2, copy).await.unwrap();
+    assert_eq!(view.text.as_deref(), Some("worth knowing"));
+    assert_eq!(view.author, life.f.members[1].principal());
+    let from = view.shared.unwrap();
+    assert_eq!(from.original, shared);
+    assert_eq!(from.author, life.f.members[0].principal());
+    assert!(from.author_verified);
+
+    // The author's burn takes the copy, which the newcomer alone holds the original's text in.
+    completed(
+        life.api[0]
+            .call::<ops::Burn>(&BurnRequest {
+                message: shared,
+                preserve_for_report: None,
+            })
+            .await,
+    );
+    life.gone(2, copy).await;
+    assert_outcome(
+        &life.api[1]
+            .call::<ops::MessageReshare>(&share(shared, newcomer))
+            .await,
+        Outcome::TargetBurned,
+    );
+    life.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sizes_are_padded_by_default_and_to_the_buckets_a_space_chose() {
+    let life = Life::new().await;
+    // What the host sees of a message.
+    let size = async |message: MessageRef| {
+        let record = life.host(message).await.unwrap();
+        let bucket = record.header.statement.size_bucket.0;
+        assert!(record.mls.len() > bucket as usize);
+        (bucket, record.mls.len())
+    };
+    let short = life.send(0, life.message("a", None)).await;
+    let longer = life.send(0, life.message(&"b".repeat(120), None)).await;
+    assert_eq!(size(short).await, size(longer).await);
+    assert!(rtk_proto::DEFAULT_SIZE_BUCKETS.contains(&size(short).await.0));
+    assert_eq!(
+        life.view(0).await.size_buckets,
+        rtk_proto::DEFAULT_SIZE_BUCKETS
+    );
+    let set = |if_generation, buckets: Option<Vec<u32>>| PaddingRequest {
+        space: life.space(),
+        if_generation,
+        size_buckets: buckets,
+    };
+    let generation = life.view(0).await.policy_generation;
+    assert_outcome(
+        &life.api[0]
+            .call::<ops::SpacePolicySetPadding>(&set(generation, Some(vec![1])))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    completed(
+        life.api[0]
+            .call::<ops::SpacePolicySetPadding>(&set(generation, Some(vec![16_384])))
+            .await,
+    );
+    until(async || life.view(1).await.size_buckets == [16_384]).await;
+    let padded = life.send(1, life.message("c", None)).await;
+    assert_eq!(size(padded).await.0, 16_384);
+    let large = life.send(1, life.message(&"d".repeat(20_000), None)).await;
+    assert_eq!(size(large).await.0, 32_768);
+    life.close().await;
+}
+
+/// PRD §8.1, §8.5: a burned photo leaves the host too, whether somebody burned its message or its
+/// time ran out, and no other message loses its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_attachments_of_a_burned_message_leave_the_host() {
+    let life = Life::new().await;
+    let sender = life.f.members[0].endpoint();
+    let client = life.f.members[0].sequencer().await.unwrap();
+    let thread = sender.space_info(life.space()).await.unwrap().main_thread;
+    let mut sent = Vec::new();
+    for (text, brief) in [("burned", false), ("expired", true), ("kept", false)] {
+        let prepared = sender
+            .prepare_attachment(
+                life.space(),
+                std::io::Cursor::new(text.as_bytes().to_vec()),
+                format!("{text}.jpg"),
+                "image/jpeg".into(),
+                text.len() as u64,
+                client.as_ref(),
+            )
+            .await
+            .unwrap();
+        let blob = prepared.info().ciphertext_hash;
+        let mut compose = rtk_sdk::Compose::new(
+            life.space(),
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.attachments.push(prepared);
+        if brief {
+            compose.burn = Some(rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new([BurnTrigger::AfterDuration {
+                    after: DurationMs::from_secs(5),
+                }]),
+                hide_until_floor: false,
+            });
+        }
+        let id = sender.send(compose).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        sent.push((sender.sent_ref(id).await.unwrap(), blob));
+    }
+    // Anybody in the space can ask the host for the ciphertext.
+    let other = life.f.members[1].sequencer().await.unwrap();
+    let stored = async |blob| other.get(life.space(), blob, 0).await.is_ok();
+    assert!(stored(sent[0].1).await && stored(sent[2].1).await);
+    completed(
+        life.api[0]
+            .call::<ops::Burn>(&BurnRequest {
+                message: sent[0].0,
+                preserve_for_report: None,
+            })
+            .await,
+    );
+    until(async || !stored(sent[0].1).await).await;
+    until(async || !stored(sent[1].1).await).await;
+    assert!(stored(sent[2].1).await);
+    life.close().await;
+}

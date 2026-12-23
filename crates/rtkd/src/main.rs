@@ -6,6 +6,8 @@ use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
+#[cfg(any(unix, windows))]
+mod release;
 #[cfg(all(any(unix, windows), feature = "broker"))]
 mod server;
 
@@ -384,6 +386,31 @@ enum Command {
         channel: PathBuf,
         #[arg(long)]
         install: PathBuf,
+    },
+    /// Sign, log and publish releases of this software, as one of the parties who may (§7.8).
+    #[cfg(any(unix, windows))]
+    #[command(subcommand)]
+    Release(release::Step),
+    /// Sign this witness's declaration, write the configuration `rtkd witness` runs with, and
+    /// print the record that others pin.
+    #[cfg(any(unix, windows))]
+    WitnessConfigure {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// JSON: name, operator, infrastructure, endpoint and independence.
+        #[arg(long)]
+        declaration: PathBuf,
+        /// The first log to witness; others register themselves.
+        #[arg(long)]
+        log_origin: String,
+        /// That log's public key, as `release log-key` prints it.
+        #[arg(long)]
+        log_key: PathBuf,
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        /// The TLS certificate chain in DER, the server's own first.
+        #[arg(long = "certificate", required = true)]
+        certificates: Vec<PathBuf>,
     },
     /// Provision an encrypted witness role key and print its public C2SP key.
     #[cfg(any(unix, windows))]
@@ -836,6 +863,26 @@ fn entry() -> Result<()> {
                 .map_err(|_| Error::refused(Outcome::Failed, "authority public keys output"))
         }
         #[cfg(any(unix, windows))]
+        Command::Release(step) => release::run(step),
+        #[cfg(any(unix, windows))]
+        Command::WitnessConfigure {
+            state_dir,
+            declaration,
+            log_origin,
+            log_key,
+            listen,
+            certificates,
+        } => release::print(&rtkd_core::roles::configure_witness(
+            &state_dir,
+            release::read(&declaration)?,
+            rtkd_core::roles::WitnessLogRegistration {
+                origin: log_origin,
+                key: release::read(&log_key)?,
+            },
+            listen,
+            release::files(&certificates)?,
+        )?),
+        #[cfg(any(unix, windows))]
         Command::WitnessKey { state_dir, name } => {
             let key =
                 runtime()?.block_on(rtkd_core::roles::witness_public_key(&state_dir, &name))?;
@@ -992,10 +1039,17 @@ fn entry() -> Result<()> {
                 }
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
+                    if announce_lan && config.server.client_ca.is_none() {
+                        // §5.1: a sequencer found on a local network is reached over mutual TLS.
+                        return Err(Error::refused(
+                            Outcome::PolicyDenied,
+                            "--announce-lan needs server.client_ca",
+                        ));
+                    }
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
                     // A server directory put back from a copy says so until its broker served.
                     let restored =
-                        restored || rtkd_core::server::Layout::restored(&config.state.dir)?;
+                        restored || rtk_broker::is_restored(&config.state.dir).map_err(service_error)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(|error| {
@@ -1004,9 +1058,6 @@ fn entry() -> Result<()> {
                         })?;
                     if restored {
                         eprintln!("{}", server::restored(&broker.report));
-                        if broker.mode() == rtk_broker::ServingMode::Serving {
-                            rtkd_core::server::Layout::accept_restore(&config.state.dir)?;
-                        }
                     }
                     #[cfg(feature = "lan")]
                     let announced = if announce_lan {
@@ -1374,9 +1425,9 @@ impl rtkd_core::api::ApiExecutor for Control {
     async fn consent_step(
         &self,
         caller: rtkd_core::api::ApiCaller,
-        step: rtkd_core::consent::Step,
+        request: rtkd_core::consent::Request,
     ) -> Result<serde_json::Value> {
-        self.context.consent_step(caller, step).await
+        self.context.consent_step(caller, request).await
     }
     async fn decide_in_shell(
         &self,
@@ -1611,6 +1662,28 @@ async fn run(
         if enrollment_enabled {
             peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
+        // The stores of the installation's other agents open before anything acts for anyone.
+        let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
+        let endpoint = Arc::new(endpoint);
+        let agents = rtkd_core::api::AgentDirectory::open(
+            bootstrap.id(),
+            &tokens,
+            &state_dir,
+            endpoint.clone(),
+        )
+        .await?;
+        agents
+            .configure_operational_defaults(config.operational())
+            .await?;
+        let delegates = rtkd_core::delegates::Delegates::default();
+        delegates.open(&state_dir, &endpoint, &agents).await?;
+        agents.apply_consent(config.consent()).await?;
+        // Every store opened under this version. What follows attaches to a broker and acts for its
+        // principals: from here on an upgrade is not taken back.
+        #[cfg(target_os = "linux")]
+        if let Some((service, custodian)) = &installed {
+            custodian.installation().mark_serving(*service)?;
+        }
         // Every start reopens an installation's local broker: the links it serves live until
         // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
         // resuming never recreates a missing store.
@@ -1639,8 +1712,6 @@ async fn run(
         };
         // Only a one-command session must see its broker accept a send before it ends.
         let embedded_broker = (resumed || attached) && resume_embedded;
-        let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
-        let endpoint = Arc::new(endpoint);
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(endpoint.clone()),
             config: config_store,
@@ -1651,26 +1722,14 @@ async fn run(
             state_dir: state_dir.clone(),
             embedded_broker,
             gateway: Default::default(),
-            delegates: Default::default(),
+            delegates,
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::open(
-                bootstrap.id(),
-                &tokens,
-                &state_dir,
-                endpoint,
-            )
-            .await?,
+            agents,
             caller: None,
             lifecycle: Default::default(),
         });
-        context
-            .agents
-            .configure_operational_defaults(config.operational())
-            .await?;
-        context.delegates.open(&context).await?;
-        context.agents.apply_consent(config.consent()).await?;
         context.agents.attach().await;
         context.resume_joins().await;
         context.resume_calls().await;

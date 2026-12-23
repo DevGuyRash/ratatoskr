@@ -347,6 +347,9 @@ pub enum IdentityRecord {
         #[serde(with = "serde_bytes")]
         declaration: Vec<u8>,
     },
+    /// The identity authority renewed the principal's credential (§4.1). It changes nothing but
+    /// how long the principal stays certified, so it bears on no statement and no window.
+    Renewal(crate::renewal::CredentialRenewal),
 }
 
 /// A change of a principal's device set: each is signed by a device already in the set or by
@@ -437,6 +440,7 @@ impl IdentityRecord {
             Self::OrgCustody(custody) => custody.custody.statement.principal,
             Self::Custodian(custodian) => custodian.statement.principal,
             Self::Posture { principal, .. } => *principal,
+            Self::Renewal(renewal) => renewal.credential.statement.principal_id,
         }
     }
 
@@ -453,7 +457,8 @@ impl IdentityRecord {
             | Self::DeviceStanding(_)
             | Self::OrgCustody(_)
             | Self::Custodian(_)
-            | Self::Posture { .. } => None,
+            | Self::Posture { .. }
+            | Self::Renewal(_) => None,
         }
     }
 
@@ -1488,7 +1493,8 @@ fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
                 | IdentityRecord::DeviceStanding(_)
                 | IdentityRecord::OrgCustody(_)
                 | IdentityRecord::Custodian(_)
-                | IdentityRecord::Posture { .. },
+                | IdentityRecord::Posture { .. }
+                | IdentityRecord::Renewal(_),
             ) => {}
         }
     }
@@ -1521,11 +1527,7 @@ pub fn replay_custody(
                 if let Some(key) = device_set.device_key_at(device, entry.point())
                     && let Ok(standing) = DeviceStanding::verify(signed, owner, &key)
                 {
-                    records
-                        .standings
-                        .entry(device)
-                        .or_default()
-                        .push(standing.clone());
+                    records.state(standing.clone());
                 }
             }
             IdentityRecord::OrgCustody(custody) => {

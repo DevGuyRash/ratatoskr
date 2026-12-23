@@ -187,6 +187,11 @@ impl<T> Bridge<T> {
         {
             return Err(missing());
         }
+        // A bridge that cannot learn what burned serves nothing that may have (PRD §8.5).
+        self.endpoint
+            .require_fresh_authority()
+            .await
+            .map_err(mapped)?;
         self.endpoint
             .message_facts(held.message)
             .await

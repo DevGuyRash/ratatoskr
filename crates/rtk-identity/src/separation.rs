@@ -198,7 +198,8 @@ impl DeviceStanding {
         } == *other
     }
 
-    fn holds(&self, key: &KeyMaterial) -> bool {
+    /// Whether it lists `key` among the controller keys it holds.
+    pub fn holds(&self, key: &KeyMaterial) -> bool {
         matches!(key, KeyMaterial::Ed25519(key)
             if self.controllers.iter().any(|holding| holding.statement.key == *key))
     }
@@ -288,6 +289,8 @@ impl Statement for DeviceCustodian {
 pub struct CustodyRecords {
     /// The standings of each device, oldest first.
     pub standings: BTreeMap<DeviceId, Vec<DeviceStanding>>,
+    /// The devices that served no agent when they said so, on a machine where none was known.
+    apart: BTreeSet<DeviceId>,
     /// The org's latest statement.
     pub org: Option<OrgControllerCustody>,
     /// The custodian each device stated last.
@@ -295,20 +298,59 @@ pub struct CustodyRecords {
 }
 
 impl CustodyRecords {
+    /// Take on what a device states of itself, in the order of the journal.
+    pub fn state(&mut self, standing: DeviceStanding) {
+        // Decided when it is said: no later statement, whoever makes it, takes it back.
+        let apart = !standing.serves_agents
+            && self
+                .standings
+                .values()
+                .flatten()
+                .filter(|earlier| earlier.serves_agents)
+                .all(|agents| standing.host.same_machine(&agents.host) != Some(true));
+        if apart {
+            self.apart.insert(standing.device);
+        }
+        self.standings
+            .entry(standing.device)
+            .or_default()
+            .push(standing);
+    }
+
     /// Whether some device that serves no agent was ever stated on a machine no agent-serving
     /// device was then known to run on. A device removed since still counts.
     pub fn had_separate_device(&self) -> bool {
-        let agents = || {
-            self.standings
-                .values()
-                .flatten()
-                .filter(|standing| standing.serves_agents)
-        };
-        self.standings
-            .values()
-            .flatten()
-            .filter(|standing| !standing.serves_agents)
-            .any(|own| agents().all(|agent| own.host.same_machine(&agent.host) != Some(true)))
+        !self.apart.is_empty()
+    }
+
+    /// Whether what `device` signs is its person's decision (§20.1 condition 1), by the principal's
+    /// journal alone. How a device was let in proves only that somebody let it in, and what it says
+    /// of itself is the word of whoever can use its key:
+    ///
+    /// | How it came in | What that proves of it |
+    /// |---|---|
+    /// | it founded the principal | nothing: agents run there |
+    /// | a person compared the code it showed (`rtkd device join`) | its keys were made controllers in the same step |
+    /// | another device of the principal confirmed the link | the person let it in |
+    /// | the recovery code | somebody had the code |
+    ///
+    /// So a device decides only if it holds a key of `set`, the controllers in force, itself: that
+    /// is what the person gave to it and to no agent. One that ever served agents decides nothing,
+    /// whatever it states later.
+    pub fn decides(
+        &self,
+        device: DeviceId,
+        set: &ControllerSet,
+        active: &BTreeSet<DeviceId>,
+    ) -> bool {
+        self.apart.contains(&device)
+            && self
+                .standings
+                .get(&device)
+                .is_some_and(|said| said.iter().all(|standing| !standing.serves_agents))
+            && controller_custody(set, device, active, self)
+                .iter()
+                .any(|key| key.basis == CustodyBasis::OwnDevice)
     }
 
     /// The standing in force for `device`.

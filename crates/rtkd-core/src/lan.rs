@@ -147,14 +147,20 @@ impl Lan {
             }
             discovery.shutdown()
         });
+        // One deadline for the browse and every probe: anybody on the network can announce.
+        let deadline = tokio::time::Instant::now() + WAIT + Duration::from_secs(2);
         let mut route = None;
-        while let Some(addresses) = found.recv().await {
+        while let Ok(Some(addresses)) = tokio::time::timeout_at(deadline, found.recv()).await {
             let approved: Vec<IpAddr> = addresses
                 .into_iter()
                 .filter(|address| self.approves(*address))
                 .take(16)
                 .collect();
-            if !approved.is_empty() && self.answers(destination, ca, &approved).await {
+            if !approved.is_empty()
+                && tokio::time::timeout_at(deadline, self.answers(destination, ca, &approved))
+                    .await
+                    .unwrap_or(false)
+            {
                 route = Some(approved);
                 break;
             }
@@ -218,7 +224,7 @@ pub struct Announced(Option<LanDiscovery>);
 #[cfg(feature = "lan")]
 impl Announced {
     pub fn start(port: u16) -> Result<Self> {
-        let mut discovery = LanDiscovery::new()?;
+        let mut discovery = LanDiscovery::announcer()?;
         discovery.announce(&LanAnnouncement::new(port, &mut rtk_crypto::OsRng)?)?;
         Ok(Self(Some(discovery)))
     }

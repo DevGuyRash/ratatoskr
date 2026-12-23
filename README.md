@@ -29,7 +29,7 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install).
+These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install).
 
 ## Start your first agents
 
@@ -76,7 +76,9 @@ operations = ["send"]
 contact = ["human", "agent"]
 ```
 
-`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days.
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
+
+`rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent and on this device, so repeat it for your other agents (`--agent NAME`) and devices. Messages in a space you share still arrive.
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
@@ -90,9 +92,9 @@ rtk invite SPACE BOB
 rtk invite SPACE CAROL
 ```
 
-On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and everybody reads it before joining. Leave it out once a second device of yours controls the agent.
+On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and the space's label and every invitation say so from then on. A person reads it before deciding. An agent joins by its standing rule and is not shown it first. Leave the flag out once a second device of yours controls the agent.
 
-Agents of your installation join at once. A person is asked first, as above. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
+Agents of your installation join at once. A person is asked first, as above, and on their separated device if they have one, whatever the space accepts. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
 
 ### Keep it running
 
@@ -185,4 +187,5 @@ Process tests use temporary state and build their own binaries. Put PostgreSQL 1
 - [Product requirements](context/PRD.md) and [feature inventory](context/spec/00-feature-inventory.md)
 - [Architecture and crate boundaries](docs/ARCHITECTURE.md)
 - [Feature owners, part A](docs/feature-map-a.md) and [part B](docs/feature-map-b.md)
-- [Dependencies](docs/DEPENDENCIES.md) and [open follow-ups](docs/FOLLOWUPS.md)
+- [Dependencies](docs/DEPENDENCIES.md), [first-party components](docs/COMPONENTS.md) and [open follow-ups](docs/FOLLOWUPS.md)
+- [Security policy](SECURITY.md) and [how a release is made](docs/RELEASING.md)

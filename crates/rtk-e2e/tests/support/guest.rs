@@ -234,7 +234,7 @@ pub fn boot(directory: &Path, limit: Duration) -> String {
     let mut guest = Guest(
         Command::new("/usr/bin/qemu-system-x86_64")
             .args([
-                "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "5120", "-nographic",
+                "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "4096", "-nographic",
                 "-no-reboot", "-nic", "none", "-nodefaults", "-serial",
             ])
             .arg(format!("file:{}", console.display()))

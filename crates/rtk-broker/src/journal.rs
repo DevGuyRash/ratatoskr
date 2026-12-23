@@ -16,9 +16,10 @@
 //!   dispatch, admission, claims, links, webhooks, bridge posts, notices, E2/E3 attempts or
 //!   authority events; cursor reads only. An incomplete evidence journal also marks every E2/E3
 //!   request since the last witnessed head `outcome-unknown: evidence-gap` (step 4). A restore
-//!   from a backup (`restored = true`) over a `LocalOnly` journal, which can never prove its
-//!   completeness, keeps E2/E3 work and authority changes fail-closed while messages flow
-//!   (§5.1). Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
+//!   from a backup (`restored = true`) over a `LocalOnly` authority journal, which can never prove
+//!   its completeness, is fail-closed too. Over a complete authority journal and a `LocalOnly`
+//!   evidence journal, E2/E3 work and authority changes stay closed while messages flow.
+//!   Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
 //!   heads, completeness is judged against the primary's applied positions, and the gap window
 //!   starts at the epoch (over-marking, never under-marking).
 //!
@@ -172,10 +173,12 @@ pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, Aut
     Ok((record.event, record.data))
 }
 
-/// The authority event in an entry of a scope that also holds certified enrollment statuses, which
-/// are no events of their own: `None` for one of those.
+/// The authority event in an entry, or `None` for the two records that are no events of their own:
+/// a principal's certified enrollment status, and a KT publication.
 pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
-    if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok() {
+    if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok()
+        || decode::<crate::kt::KtRecord>(body).is_ok()
+    {
         return Ok(None);
     }
     authority_record(body).map(Some)
@@ -191,13 +194,13 @@ mod vectors;
 pub enum ServingMode {
     /// Both journals are complete.
     Serving,
-    /// Embedded in a member's own daemon and restored from a backup over a journal with no
-    /// independent store, which can never prove its completeness (§5.1): the evidence-gap requests are `outcome-unknown: evidence-gap`,
+    /// Restored from a backup with a complete authority journal, over an execution-evidence
+    /// journal that nothing shows to be complete (§19 step 4): the evidence-gap requests are `outcome-unknown: evidence-gap`,
     /// and new E2/E3 attempts and authority events are refused; messages flow.
     EvidenceGap,
     /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
-    /// head, or a broker of its own was restored over a journal with no independent store (§19
-    /// step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
+    /// head, or a backup was restored over an authority journal with no independent store, which
+    /// can never show that it is complete (§19 step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
     /// notices, E2/E3 attempts or authority events; cursor reads only.
     FailClosed,
 }
@@ -323,6 +326,13 @@ pub struct RestoreReport {
     pub failures: Vec<(JournalKind, Scope, RestoreFailure)>,
     /// Every request marked `outcome-unknown: evidence-gap`, by space.
     pub evidence_gaps: Vec<(SpaceId, EvidenceGap)>,
+    /// Scopes a restore found in a journal that the witnessed heads do not name: they were
+    /// first used after the heads were published. Their chains are unbroken, but only the
+    /// journal says that they are whole.
+    pub unwitnessed: Vec<(JournalKind, Scope)>,
+    /// Whether the hosted KT log holds every publication the journal does. While it does not,
+    /// the broker serves no part of it.
+    pub kt_complete: bool,
 }
 
 /// An outstanding read can straddle both marking and clearing a scope.
@@ -941,19 +951,24 @@ where
     }
 
     /// Startup: repair every scope, inspect both journals against their last witnessed heads
-    /// (when given), and decide the serving mode. Only a broker `embedded` in a member's own daemon
-    /// may let messages flow over journals that cannot prove what a backup lacks (§5.1): on any
-    /// other, a member removed after the backup would be back.
+    /// (when given), and decide the serving mode.
     pub(crate) async fn restore(
         &self,
         restored: bool,
-        embedded: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> RestoreReport {
         let registry = self.registry().await.unwrap_or_default();
         let mut failures = Vec::new();
         let mut healths = Vec::new();
+        let mut unwitnessed = Vec::new();
+        // One verified head shows that the bundle is genuine. It was published as a whole, so
+        // a scope it does not name did not exist then.
+        let anchored = witnessed.is_some_and(|witnessed| {
+            [JournalKind::Authority, JournalKind::Evidence]
+                .into_iter()
+                .any(|kind| witnessed.verified(kind, now).values().any(Option::is_some))
+        });
         let mut evidence_heads = std::collections::BTreeMap::new();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
@@ -963,7 +978,7 @@ where
             // downgrade to the local-only exception of §5.1.
             let anchors_required = restored
                 && (witnessed.is_some() || journal.qualification() != Qualification::LocalOnly);
-            if anchors_required && heads.is_empty() {
+            if anchors_required && !anchored {
                 failures.push((kind, Scope::Deployment, RestoreFailure::BehindWitness));
                 healths.push((kind, JournalHealth::unavailable()));
             }
@@ -992,12 +1007,12 @@ where
                         continue;
                     }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
-                    None if anchors_required => {
-                        failures.push((kind, scope, RestoreFailure::BehindWitness));
-                        healths.push((kind, JournalHealth::unavailable()));
-                        continue;
+                    None => {
+                        if anchors_required {
+                            unwitnessed.push((kind, scope));
+                        }
+                        self.repair_scope(kind, scope, None).await
                     }
-                    None => self.repair_scope(kind, scope, None).await,
                 };
                 for failure in health.failures() {
                     failures.push((kind, scope, failure.clone()));
@@ -1059,7 +1074,7 @@ where
                 ));
             }
         }
-        let mode = if embedded && decision.local_only() {
+        let mode = if decision.evidence_gap_only() {
             ServingMode::EvidenceGap
         } else if matches!(decision, RestoreDecision::Serve) {
             ServingMode::Serving
@@ -1086,6 +1101,9 @@ where
             mode,
             failures,
             evidence_gaps,
+            unwitnessed,
+            // `crate::kt::recover` decides, once the journals are repaired.
+            kt_complete: false,
         }
     }
 
@@ -1275,6 +1293,20 @@ pub(crate) struct SpaceState {
     /// without any keeps the shape stored before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) changes: Option<AuthorityChanges>,
+    /// The time of the latest item. Members judge an item by its time, so times never go back
+    /// ([`Self::stamp`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_at: Option<Timestamp>,
+}
+
+impl SpaceState {
+    /// The time of the next item, sequenced at `now`: a clock that was set back, or another broker's
+    /// that runs behind, must not date it before the one it follows.
+    pub(crate) fn stamp(&mut self, now: Timestamp) -> Timestamp {
+        let at = self.last_at.map_or(now, |last| last.max(now));
+        self.last_at = Some(at);
+        at
+    }
 }
 
 impl<'de> Deserialize<'de> for SpaceState {
@@ -1289,6 +1321,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             noticed_through: u64,
             #[serde(default)]
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
+            #[serde(default)]
+            last_at: crate::wire::compat::Newer<Option<Timestamp>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
         Ok(Self {
@@ -1298,6 +1332,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             policy_generation: fields.policy_generation,
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
+            last_at: fields.last_at.0,
         })
     }
 }
@@ -1344,6 +1379,7 @@ impl Default for SpaceState {
             policy_generation: rtk_types::Generation(0),
             noticed_through: 0,
             changes: None,
+            last_at: None,
         }
     }
 }
@@ -1375,6 +1411,10 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
         if let Ok(record) = decode::<crate::wire::PrincipalStatusSubmit>(entry.body()) {
             let key = crate::authority::principal_status_key(record.status.statement.org);
             return tx.put(key, store_encode(&record.status)?).await;
+        }
+        // The log itself is the projection of its publications (`crate::kt`).
+        if decode::<crate::kt::KtRecord>(entry.body()).is_ok() {
+            return Ok(());
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
         if let Some(retention) = data.retention {
@@ -1476,6 +1516,13 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 generation, policy, ..
             } => {
                 let (policy, floor) = crate::floor::decode_policy(policy).map_err(store_invalid)?;
+                let before = tx
+                    .get(policy_key())
+                    .await?
+                    .map(|bytes| {
+                        rtk_codec::from_slice::<crate::SpacePolicy>(&bytes).map_err(store_invalid)
+                    })
+                    .transpose()?;
                 tx.put(policy_key(), store_encode(&policy)?).await?;
                 if let Some(floor) = floor {
                     tx.put(crate::floor::state_key(), store_encode(&floor)?)
@@ -1489,6 +1536,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     None => SpaceState::default(),
                 };
                 state.policy_generation = *generation;
+                crate::posts::policy_applied(tx, before.as_ref(), &policy, state.next_seq).await?;
                 tx.put_sequenced(
                     StateTable::Registers,
                     space_state_key(),

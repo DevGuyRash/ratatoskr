@@ -237,7 +237,13 @@ impl Database {
         reads
             .send(Box::new(move |db| {
                 if !reply.is_closed() {
-                    let _ = reply.send(operation(db));
+                    // One snapshot for the whole operation: a space can move, or an entry be
+                    // applied, between two of its statements.
+                    let result = db
+                        .unchecked_transaction()
+                        .map_err(error)
+                        .and_then(|_snapshot| operation(db));
+                    let _ = reply.send(result);
                 }
             }))
             .await

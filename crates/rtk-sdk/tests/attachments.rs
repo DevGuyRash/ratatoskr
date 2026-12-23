@@ -464,3 +464,145 @@ async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
         .unwrap();
     assert_eq!(restored.0.as_slice(), plaintext.as_slice());
 }
+
+/// PRD §5: the host sees the bucket an attachment falls in, not its size, and the reader gets
+/// exactly what was attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachment_sizes_are_padded_and_read_back_exactly() {
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{MessageRef, SpaceId};
+
+    /// Records the ciphertext bytes the host stores for each upload.
+    struct Measured<'a> {
+        inner: &'a common::blobs::Blobs,
+        stored: std::sync::Mutex<usize>,
+    }
+    impl BlobTransport for Measured<'_> {
+        async fn put(
+            &self,
+            space: SpaceId,
+            hash: [u8; 32],
+            index: u32,
+            ciphertext: Vec<u8>,
+        ) -> rtk_sdk::Result<()> {
+            *self.stored.lock().unwrap() += ciphertext.len();
+            self.inner.put(space, hash, index, ciphertext).await
+        }
+        async fn seal(&self, space: SpaceId, hash: [u8; 32], chunks: u32) -> rtk_sdk::Result<()> {
+            self.inner.seal(space, hash, chunks).await
+        }
+        async fn get(
+            &self,
+            space: SpaceId,
+            hash: [u8; 32],
+            index: u32,
+        ) -> rtk_sdk::Result<Vec<u8>> {
+            self.inner.get(space, hash, index).await
+        }
+        async fn delete(
+            &self,
+            space: SpaceId,
+            hash: [u8; 32],
+            message: MessageRef,
+        ) -> rtk_sdk::Result<()> {
+            self.inner.delete(space, hash, message).await
+        }
+    }
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 4531, PrincipalKind::Human).await;
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let inner = common::blobs::Blobs::start(&pki).await;
+    const TAG: usize = 16;
+    const CHUNK: usize = 64 * 1024;
+    for (size, stored) in [
+        (0, 256 + TAG),
+        (1, 256 + TAG),
+        (256, 256 + TAG),
+        (257, 1024 + TAG),
+        (20_000, CHUNK + TAG),
+        (CHUNK, CHUNK + TAG),
+        (CHUNK + 1, 2 * (CHUNK + TAG)),
+        (3 * CHUNK - 5, 3 * (CHUNK + TAG)),
+    ] {
+        let blobs = Measured {
+            inner: &inner,
+            stored: std::sync::Mutex::new(0),
+        };
+        let bytes: Vec<u8> = (0..size).map(|index| (index % 251) as u8 + 1).collect();
+        let prepared = member
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(bytes.clone()),
+                "sized".into(),
+                "application/octet-stream".into(),
+                size as u64,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*blobs.stored.lock().unwrap(), stored, "{size} bytes");
+        let mut compose = Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: "sized".into(),
+                supersedes: None,
+            }),
+        );
+        compose.attachments.push(prepared);
+        let id = member.endpoint.send(compose).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let message = member.endpoint.sent_ref(id).await.unwrap();
+        let read = member
+            .endpoint
+            .read_attachment(message, 0, size as u64, &blobs)
+            .await
+            .unwrap();
+        assert_eq!(*read, bytes, "{size} bytes");
+        let (range, total) = member
+            .endpoint
+            .read_attachment_range(
+                message,
+                0,
+                (size / 2) as u64,
+                (size - size / 2) as u32,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        assert_eq!((&range[..], total), (&bytes[size / 2..], size as u64));
+        // A copy in the same space is padded like its original.
+        *blobs.stored.lock().unwrap() = 0;
+        member
+            .endpoint
+            .copy_stored_attachment(
+                message,
+                0,
+                space,
+                "copy".into(),
+                "application/octet-stream".into(),
+                size as u64,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *blobs.stored.lock().unwrap(),
+            stored,
+            "{size} bytes, copied"
+        );
+    }
+}

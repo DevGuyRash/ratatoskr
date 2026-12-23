@@ -12,6 +12,19 @@ use rtk_testkit::TestCa;
 use rtk_types::KeyCustody;
 use std::sync::Arc;
 
+/// Takes every member for the owner of the secret it revokes.
+struct AnySecret;
+impl rtk_broker::SecretRevocations for AnySecret {
+    fn authorize(
+        &self,
+        _: rtk_types::PrincipalId,
+        _: rtk_types::SpaceId,
+        _: rtk_types::SecretHandleId,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 pub struct Deployment {
     pub pki: sdk::Pki,
     pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
@@ -88,6 +101,7 @@ impl Deployment {
             signers: None,
         }])
         .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
+        .secret_revocations(Arc::new(AnySecret))
         .start()
         .await
         .unwrap();
@@ -123,6 +137,7 @@ impl Deployment {
                 },
                 self.pki.now(),
             )
+            .await
             .unwrap();
     }
     pub fn connector(&self) -> WssConnector {

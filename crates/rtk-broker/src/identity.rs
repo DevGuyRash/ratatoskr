@@ -128,7 +128,7 @@ where
     let kt = shared.kt.clone();
     let access = access.clone();
     crate::space::run_compute(shared, move || {
-        let entry = kt.entry(principal).ok_or_else(BrokerError::not_found)?;
+        let entry = kt.entry(principal)?.ok_or_else(BrokerError::not_found)?;
         if entry.credentials.is_empty()
             || entry
                 .credentials
@@ -148,9 +148,9 @@ where
 }
 
 /// Whether `event` is one of the records the identity authority of `access` journals for
-/// `principal` (§4.6, §12.9): its veto of a one-key set's change, or a re-issuance or a
-/// re-establishment it announced, each about `principal` and signed by the access's authority
-/// key; its declaration of one of the principal's devices (§12.1), whose signature every
+/// `principal` (§4.1, §4.6, §12.9): its veto of a one-key set's change, a re-issuance or a
+/// re-establishment it announced, or a renewed credential, each about `principal` and signed by
+/// the access's authority key; its declaration of one of the principal's devices (§12.1), whose signature every
 /// reader checks; or the announcement of a device it admitted on the recovery signer's word, which
 /// that device signed and cannot be trusted to send. Anything else a device or the recovery signer
 /// signs goes in only through the principal's own sessions.
@@ -191,11 +191,27 @@ fn authority_record(
             authority: None,
             certificate: Some(certificate),
         }) => announces_recovery(&announcement, &certificate, principal, now),
+        Ok(IdentityRecord::Renewal(renewal)) => {
+            renewal.credential.statement.principal_id == principal
+                && renewal.authority == access.authority
+                && renewal.credential.verify(&access.authority.key).is_ok()
+        }
         Ok(IdentityRecord::Posture {
             principal: declared,
             ..
         }) => declared == principal,
         _ => false,
+    }
+}
+
+/// The renewed principal credential `event` carries, if it is one.
+fn renewed_credential(event: &AuthorityEvent) -> Option<rtk_proto::PrincipalCredential> {
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return None;
+    };
+    match rtk_identity::IdentityRecord::decode(record) {
+        Ok(rtk_identity::IdentityRecord::Renewal(renewal)) => Some(renewal.credential.statement),
+        _ => None,
     }
 }
 
@@ -217,13 +233,13 @@ fn announces_recovery(
 fn newly_recovered<P, J>(
     shared: &Shared<P, J>,
     entry: &rtk_kt::KtEntry,
-) -> Vec<rtk_proto::DeviceCertificate>
+) -> BrokerResult<Vec<rtk_proto::DeviceCertificate>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let held = shared.kt.entry(entry.principal);
-    entry
+    let held = shared.kt.entry(entry.principal)?;
+    Ok(entry
         .devices
         .iter()
         .filter(|device| {
@@ -235,7 +251,7 @@ where
                 })
         })
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// Journal the announcements among `records` of the devices that `entry` newly names and a
@@ -249,7 +265,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let new = newly_recovered(shared, entry);
+    let new = newly_recovered(shared, entry)?;
     if new.is_empty() {
         return Ok(());
     }
@@ -289,7 +305,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut missing: std::collections::BTreeSet<_> = newly_recovered(shared, entry)
+    let mut missing: std::collections::BTreeSet<_> = newly_recovered(shared, entry)?
         .into_iter()
         .map(|device| device.device)
         .collect();
@@ -378,6 +394,18 @@ where
     let scope = Scope::Principal(principal);
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
+    // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7). One that a
+    // clock far ahead renewed is taken by nobody whose clock is right, so it is not journaled.
+    if let Some(renewed) = renewed_credential(event)
+        && (rtk_identity::overlong(renewed.expiry, shared.now())
+            || shared
+                .journals
+                .authority_state(scope, crate::journal::revoked_principal_key())
+                .await?
+                .is_some())
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
     let lease = crate::authority::scope_lease(shared, scope).await?;
     let now = shared.now();
     let outcome = shared
@@ -484,7 +512,7 @@ where
     };
     let kt = shared.kt.clone();
     crate::space::run_compute(shared, move || {
-        Ok(kt.entry(principal).is_some_and(|entry| {
+        Ok(kt.entry(principal)?.is_some_and(|entry| {
             !entry.credentials.is_empty()
                 && entry
                     .credentials
@@ -705,6 +733,20 @@ where
     let signed = publish.publication.clone();
     crate::space::run_compute(shared, move || {
         let (root, authorities) = trust.current()?;
+        // An org's authority gives names in the namespace its root signed, and in no other.
+        for attribute in &signed.statement.entry.attributes {
+            if let rtk_kt::KtAttribute::Handle(binding) = attribute
+                && (binding.principal != signed.statement.entry.principal
+                    || root.namespace()
+                        != rtk_identity::normalize_handle(&binding.handle)
+                            .ok()
+                            .filter(|handle| handle.as_str() == binding.handle)
+                            .map(|handle| handle.org)
+                            .as_deref())
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+        }
         if authorities.iter().any(|authority| {
             authority.verify(root, now).is_ok() && signed.verify(&authority.key).is_ok()
         }) {
@@ -728,16 +770,16 @@ where
         return Err(BrokerError::refused(Outcome::CasConflict));
     }
     require_announced(shared, &publication.entry).await?;
-    let kt = shared.kt.clone();
-    let (head, digest) = crate::space::run_compute(shared, move || {
-        kt.publish(
-            publication.org,
-            publication.previous,
-            publication.entry.clone(),
-            now,
-        )
-    })
-    .await?;
+    let digest = crate::wire::kt_entry_digest(&publication.entry)?;
+    let head = crate::kt::publish(
+        shared,
+        crate::kt::Replaces::Exactly(publication.org, publication.previous),
+        rtk_kt::LookupIdentifier::Principal(principal),
+        publication.entry.clone(),
+        now,
+    )
+    .await?
+    .head;
     tracing::info!(%principal, size = head.size, "identity authority KT publication");
     Ok(KtPublished {
         size: head.size,

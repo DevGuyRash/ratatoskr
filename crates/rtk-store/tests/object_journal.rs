@@ -377,23 +377,105 @@ async fn qualified_object_store_checks_every_c3_condition_and_retains_writes() {
 #[path = "common/qualified_journal.rs"]
 mod qualified;
 
+/// A lost answer does not leave the caller guessing: the store is asked, and a write that has not
+/// landed by then can never land.
 #[tokio::test]
-async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
+async fn a_lost_head_answer_is_resolved_and_a_late_write_cannot_commit() {
+    use std::sync::atomic::Ordering::SeqCst;
     let _serial = SERIAL.lock().await;
-    use rtk_types::HasOutcome;
     let (endpoint, state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new(&endpoint, client).await.unwrap();
+    let scope = Scope::Deployment;
     let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
     journal
-        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .advance_generation(scope, lease.generation, lease.holder)
         .await
         .unwrap();
-    state
-        .lose_head_ack
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let error = journal
+    // The write landed and only its answer was lost.
+    state.lose_head_ack.store(true, SeqCst);
+    let append = |position, prev, key: u8| {
+        journal.append_cas(scope, position, lease, prev, DedupKey([key; 32]), vec![key])
+    };
+    let AppendOutcome::Committed(head) = append(1, EntryHash::GENESIS, 1).await.unwrap() else {
+        panic!("a landed write is committed");
+    };
+    assert_eq!(journal.head(scope).await.unwrap(), head);
+    assert!(matches!(
+        append(1, EntryHash::GENESIS, 1).await.unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
+    // The write is still on its way when its connection is lost.
+    state.delay_head_write.store(true, SeqCst);
+    assert!(matches!(
+        append(2, head.hash, 2).await,
+        Err(StoreError::Unavailable)
+    ));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        journal.head(scope).await.unwrap(),
+        head,
+        "what was reported as not committed stays so"
+    );
+    let AppendOutcome::Committed(head) = append(2, head.hash, 2).await.unwrap() else {
+        panic!("the retry commits");
+    };
+    assert_eq!(head.position, 2);
+    task.abort();
+    let _ = task.await;
+}
+
+/// An append whose answer is lost may be followed by another holder's before the store is asked:
+/// the entry is in the chain, so its writer hears that it is committed.
+#[tokio::test]
+async fn a_commit_that_a_successor_built_on_is_still_a_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let _serial = SERIAL.lock().await;
+    let (endpoint, _state, task, client) = fake_s3().await;
+    let scope = Scope::Deployment;
+    let successor = ObjectJournalStore::new(&endpoint, client.clone())
+        .await
+        .unwrap();
+    let armed = std::sync::Arc::new(AtomicBool::new(false));
+    let journal = {
+        let armed = armed.clone();
+        let transport = move |request: http::Request<Vec<u8>>| {
+            let lost = request.method() == http::Method::PUT
+                && request.uri().path().ends_with("/head")
+                && armed.swap(false, SeqCst);
+            let (client, successor) = (client.clone(), successor.clone());
+            Box::pin(async move {
+                let response = client(request).await?;
+                if !lost {
+                    return Ok(response);
+                }
+                let head = successor.head(scope).await?;
+                let next =
+                    rtk_store::SequencerLease::new(Generation(2), BrokerId::from_bytes([2; 32]));
+                successor
+                    .advance_generation(scope, next.generation, next.holder)
+                    .await?;
+                successor
+                    .append_cas(scope, 2, next, head.hash, DedupKey([2; 32]), vec![2])
+                    .await?;
+                Err(StoreError::CommitUnknown)
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn Future<Output = rtk_store::StoreResult<http::Response<Vec<u8>>>> + Send,
+                    >,
+                >
+        };
+        ObjectJournalStore::new(&endpoint, transport).await.unwrap()
+    };
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    armed.store(true, SeqCst);
+    let AppendOutcome::Committed(head) = journal
         .append_cas(
-            Scope::Deployment,
+            scope,
             1,
             lease,
             EntryHash::GENESIS,
@@ -401,23 +483,13 @@ async fn lost_object_head_cas_ack_is_unknown_and_retry_deduplicates() {
             vec![1],
         )
         .await
-        .unwrap_err();
-    assert_eq!(error.outcome().to_string(), "outcome-unknown");
-    assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
-    assert!(matches!(
-        journal
-            .append_cas(
-                Scope::Deployment,
-                1,
-                lease,
-                EntryHash::GENESIS,
-                DedupKey([1; 32]),
-                vec![1]
-            )
-            .await
-            .unwrap(),
-        AppendOutcome::Deduplicated(_)
-    ));
+        .unwrap()
+    else {
+        panic!("the entry landed");
+    };
+    let entries = journal.read_from(scope, 1, 8).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].hash(), head.hash);
     task.abort();
     let _ = task.await;
 }

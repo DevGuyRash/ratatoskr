@@ -99,10 +99,7 @@
   "availability.declare": {
     "dormant_capable": true,
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "quiet_hours": {
-      "from": 22,
-      "until": 7
-    }
+    "show_quiet_hours": true
   },
   "availability.list": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1444,5 +1441,36 @@
   "ext.remove": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "namespace": "example"
+  },
+  "space.policy.set_padding": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "if_generation": 3,
+    "size_buckets": [
+      256,
+      1024
+    ]
+  },
+  "space.close": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "message.reshare": {
+    "messages": [
+      {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 7,
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "to": [
+      "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "idempotency_key": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "burn.own_copy": {
+    "message": {
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 7,
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
   }
 }

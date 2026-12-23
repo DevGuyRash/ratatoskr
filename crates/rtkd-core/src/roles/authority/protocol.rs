@@ -177,6 +177,14 @@ pub enum AuthorityResponse {
         entry: Box<rtk_kt::KtEntry>,
         recoveries: Vec<rtk_identity::IdentityRecord>,
     },
+    /// A principal's credential as it stands, renewed if that was due, one of its devices and its
+    /// KT entry (§4.1).
+    Certified {
+        renewal: Box<rtk_identity::CredentialRenewal>,
+        device: rtk_types::DeviceId,
+        entry: Box<rtk_kt::KtEntry>,
+        recoveries: Vec<rtk_identity::IdentityRecord>,
+    },
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),
     Feed(Box<AuthorityFeed>),

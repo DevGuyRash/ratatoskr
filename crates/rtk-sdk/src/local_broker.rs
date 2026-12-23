@@ -103,7 +103,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     };
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
+         [state]\ndir = {path}\nmember_operated_log = true\n\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          {journal}\n\
          [trust]\nanchors = [\"trust.rce\"]\n\
@@ -186,7 +186,10 @@ async fn provision(
     // Bootstrap is not an identity-authority update. In particular, restarting an endpoint
     // must not replace a device set that may have acquired other devices or revocations.
     let enrollment = directory.join("enrollment.rce");
-    let digest = rtk_proto::tagged_digest("ratatoskr.local-broker.enrollment/1", identity)?;
+    // The device's certificate names whose broker this is. The credential beside it is renewed
+    // (§4.1), so it is no part of that.
+    let digest =
+        rtk_proto::tagged_digest("ratatoskr.local-broker.enrollment/2", &identity.certificate)?;
     match std::fs::read(&enrollment) {
         Ok(previous) if previous == digest => return Ok(()),
         Ok(_) => return Err(Outcome::PolicyInputStale.into()),
@@ -384,6 +387,8 @@ pub(crate) fn initial_policy(
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
         policy.visibility = rtk_types::Discoverability::Unlisted;
+        policy.awaiting_card =
+            record.policy.policy.discoverability == rtk_types::Discoverability::Listed;
         policy.join_mode = record.policy.policy.join_mode;
     }
     policy.confidentiality = record.policy.policy.confidentiality;

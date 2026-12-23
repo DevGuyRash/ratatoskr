@@ -95,6 +95,11 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether `id` was ever handed to a transport, so that it may have been sequenced.
+pub(crate) fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
+    Ok(current(ctx, id)?.is_some_and(|retry| retry.attempts > 0))
+}
+
 pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|r| r.exhausted))
 }

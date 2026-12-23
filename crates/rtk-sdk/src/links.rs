@@ -34,7 +34,8 @@ mod open;
 mod shortener;
 pub(crate) use open::certificate_of;
 
-pub use dropbox::{AbandonedDeposit, MAX_CIPHERTEXT, SecretDeposit};
+pub(crate) use dropbox::abandon as abandon_deposits;
+pub use dropbox::{DepositRef, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -125,22 +126,27 @@ struct Extras {
     admission_key: Option<rtk_crypto::X25519Public>,
 }
 
-/// Whether this endpoint builds the form asked for, and whether it is well formed. A form the
-/// PRD offers that is not built here (the gateway's L3 drop box) is `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
-/// machine's typed verdict (§13.5), so that the refusal is the policy's own.
+/// Whether the form asked for is well formed. Whether a level offers a verb at all (post on L0,
+/// say) is left to the link machine's typed verdict (§13.5), so that the refusal is the policy's
+/// own.
 fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
     // A ticket is never shortened (§13.7).
     if let Some(shortener) = &input.shortener {
         shortener.check(input.level, input.verb)?;
     }
     // An L3 link is served by the gateway its creator names, and only an L3 link is (§13.8).
-    // A gateway drop box takes its deposits through the gateway, which holds no receiver key
-    // of this endpoint's, so it is made with the gateway's own descriptor.
     if (input.level == LinkLevel::L3) != gateway {
         return Err(Outcome::PolicyDenied.into());
     }
-    if input.level == LinkLevel::L3 && input.verb != LinkVerb::View {
-        return Err(Outcome::CapabilityAbsent.into());
+    // A gateway reads what is posted through it before it seals it to the receiver, and a secret
+    // is for its custodian alone (§7.11).
+    if input.level == LinkLevel::L3
+        && input
+            .drop
+            .as_ref()
+            .is_some_and(|drop| drop.secret_receiver.is_some())
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     let bare = input.messages.is_empty() && !input.paste;
     let plain = bare && input.mode == RetrievalMode::Repeatable;
@@ -263,16 +269,59 @@ fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy)
         }
         ctx.tx.delete(SECRET, link.as_bytes())?;
         ctx.tx.delete(PASSPHRASE, link.as_bytes())?;
+        ctx.tx.delete(FALLEN, link.as_bytes())?;
     }
     crate::link_enroll::ended(ctx, link)?;
     note_ended(ctx, space, link)?;
     crate::egress::end_link_path(ctx, space, link)
 }
 
+/// A link of this device's whose creator lost its right, by link. That it was given back since
+/// does not matter (§13.6).
+const FALLEN: &str = "link-fallen";
+
+/// Mark this device's own links into `space` that stand no longer at `at`: the join links among
+/// `closed`, and the enrollment links, which the shared state does not hold. The next sweep ends
+/// them at the broker ([`BrokerClient::enforce_links`]).
+pub(crate) fn mark_fallen(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &crate::SpacePolicy,
+    closed: &[LinkId],
+    at: Timestamp,
+) -> Result<()> {
+    fall(ctx, space, |link| {
+        link.verb == LinkVerb::Enroll && !policy.stands(link, at) || closed.contains(&link.link)
+    })
+}
+
+/// This device is out of `space`: its enrollment links there end for good. Its join links ended in
+/// the shared state.
+pub(crate) fn left(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    fall(ctx, space, |link| link.verb == LinkVerb::Enroll)
+}
+
+fn fall(ctx: &Ctx<'_>, space: SpaceId, falls: impl Fn(&Declaration) -> bool) -> Result<()> {
+    for (_, saved) in ctx.tx.scan::<Saved>(RECORD, &[])? {
+        let live = saved.committed && saved.ended.is_none();
+        if !live || saved.draft.space != space || !falls(&saved.draft) {
+            continue;
+        }
+        ctx.tx.put(FALLEN, saved.link.as_bytes(), &())?;
+        if saved.draft.verb == LinkVerb::Enroll {
+            crate::link_enroll::ended(ctx, saved.link)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this device knows that its link `link` was revoked or had to end.
 pub(crate) fn has_ended(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
     let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
-    Ok(saved.is_none_or(|saved| saved.ended.is_some()))
+    Ok(
+        saved.is_none_or(|saved| saved.ended.is_some())
+            || ctx.tx.exists(FALLEN, link.as_bytes())?,
+    )
 }
 
 /// The space's state says a join link was revoked.
@@ -634,12 +683,6 @@ fn authorize_creation(
     intersection.ok_or_else(|| Outcome::PolicyDenied.into())
 }
 
-/// Whether `op` is the typed request that creates a link (`link:create:L<level>`).
-pub(crate) fn is_creation(op: &str) -> bool {
-    op.strip_prefix("link:create:")
-        .is_some_and(|level| matches!(level, "L0" | "L1" | "L2" | "L3"))
-}
-
 /// Whether the author of `reference` still allows a snapshot of it (§12.9, §8.8). A paste's
 /// note is the creator's own explicit act in its own note-to-self space: it allows the
 /// snapshot it was written to make for as long as the paste lives, though a published
@@ -888,7 +931,10 @@ fn plan(
             .map(|join| join.threads.clone())
             .unwrap_or_default(),
         enrollment_org: match input.enroll {
-            Some(_) => Some(ctx.identity()?.credential.statement.org),
+            Some(enroll) => {
+                crate::link_enroll::check_spec(ctx, link, enroll, input.expiry)?;
+                Some(ctx.identity()?.credential.statement.org)
+            }
             None => None,
         },
         receiver: extras.receiver.clone(),
@@ -978,6 +1024,9 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
                 Err(error) => return Err(error),
             }
         }
+    }
+    if ctx.tx.exists(FALLEN, d.link.as_bytes())? {
+        return Ok(Some(Cause::CreatorAuthorityLost));
     }
     // The creator's own authority: role rights, grants, restrictions and revocation, now.
     let record = crate::space::load(ctx.tx, d.space)?;
@@ -1977,6 +2026,14 @@ impl BrokerClient {
         link: LinkId,
         origin: String,
     ) -> Result<LinkSummary> {
+        summary(self.link_info(space, link).await?, &origin)
+    }
+
+    async fn link_info(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+    ) -> Result<rtk_links::endpoint::LinkInfo> {
         let level = self.link_level(space, link).await?;
         let frame = self
             .domain_request(
@@ -1989,7 +2046,7 @@ impl BrokerClient {
         if info.declaration.space != space || info.declaration.link != link {
             return Err(Outcome::TargetMismatch.into());
         }
-        summary(info, &origin)
+        Ok(info)
     }
 
     /// The space's links of every level, in ID order after `after`, at most `limit`.

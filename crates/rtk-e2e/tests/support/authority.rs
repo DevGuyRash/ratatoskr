@@ -457,6 +457,15 @@ impl Org {
         daemon: &Daemon,
         principal: PrincipalId,
     ) -> Vec<DeviceCertificate> {
+        let entry = self.kt_entry(daemon, principal).await;
+        entry.map_or_else(Vec::new, |entry| entry.devices.to_vec())
+    }
+    /// What the authority's log says of `principal`.
+    pub async fn kt_entry(
+        &self,
+        daemon: &Daemon,
+        principal: PrincipalId,
+    ) -> Option<rtk_kt::KtEntry> {
         let (AuthorityResponse::Lookup(result), _) = daemon
             .call(AuthorityRequest::Lookup(
                 rtk_kt::LookupIdentifier::Principal(principal),
@@ -467,12 +476,10 @@ impl Org {
             panic!("a KT lookup")
         };
         let rtk_kt::LookupResult::Found(found) = *result else {
-            return vec![];
+            return None;
         };
-        rtk_kt::verify_lookup(&found, self.configuration.organization.statement.kt_vrf)
-            .unwrap()
-            .devices
-            .to_vec()
+        let vrf = self.configuration.organization.statement.kt_vrf;
+        Some(rtk_kt::verify_lookup(&found, vrf).unwrap().clone())
     }
 }
 
