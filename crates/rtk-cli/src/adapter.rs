@@ -140,7 +140,7 @@ fn apply(request: &dto::AdapterHooksRequest) -> Result<dto::AdapterHooksResult, 
             })
             .collect()
     };
-    let next_step = (!report.installed.is_empty()).then(|| match harness {
+    let next_step = (!report.installed.is_empty()).then_some(match harness {
         Harness::ClaudeCode => {
             "Start Claude Code with RTK_AGENT set to the agent's name, or RTK_API_TOKEN to its \
              credential. In any other session the hooks do nothing."
