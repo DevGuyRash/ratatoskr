@@ -1358,7 +1358,7 @@ impl Sink<'_> {
     }
     /// A `compat-hmac` delivery: the custodian signs the whole event with the shared secret and
     /// sends it, and says only what the sink answered (§7.11 "Where the output goes").
-    async fn from_custody(
+    async fn through_custody(
         &self,
         permit: &EffectPermit,
         handle: SecretHandleId,
@@ -1508,7 +1508,7 @@ impl ExternalSystem for Sink<'_> {
         };
         if let Some(handle) = shared {
             return self
-                .from_custody(permit, handle, &event, recheck, &withheld, slot)
+                .through_custody(permit, handle, &event, recheck, &withheld, slot)
                 .await;
         }
         let result = rtk_webhooks::send::Sender {
