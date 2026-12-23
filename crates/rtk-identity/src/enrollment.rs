@@ -613,10 +613,10 @@ impl EnrollmentTicket {
     /// Redeems the ticket exactly once with an enrolling device's presentation (§4.2): unexpired,
     /// unused, with its bearer token and a valid proof of possession, for a device whose
     /// self-signed certificate starts the device set of exactly the principal the ticket names,
-    /// as a native client whose keys are held by whom the ticket names. The device key, the controller keys and the
-    /// recovery signer are all distinct. A human's first device brings the recovery signer it
-    /// generated and a second controller key, so that no one key changes the set (§4.5, §4.6,
-    /// §12.9). Nothing is consumed when a check fails.
+    /// as a native client whose keys are held by whom the ticket names. The device key, the
+    /// controller keys and the recovery signer are all distinct. A human's first device brings the
+    /// recovery signer it generated and a second controller key, so that no one key changes the
+    /// set (§4.5, §4.6, §12.9). Nothing is consumed when a check fails.
     ///
     /// A human's first device must also bring its enrollment ceremony, confirmed on a separated
     /// channel over `rendering` (the caller's rendering of the ceremony's proposal, which it has

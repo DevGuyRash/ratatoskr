@@ -1821,6 +1821,65 @@ fn a_presentation_without_a_ceremony_keeps_its_earlier_encoding() {
     assert!(rtk_codec::from_slice::<TicketPresentation>(&emptied).is_err());
 }
 
+/// Whoever issues a service's ticket says who holds its keys (§4.1). A device that claims another
+/// custody is not that service, and a device that claims an operator needs a ticket that says so.
+#[test]
+fn a_ticket_is_redeemed_only_with_the_custody_it_names() {
+    let mut rng = SeededRng::from_u64(12);
+    let (principal, device, _) = ids(99);
+    let at = Timestamp::from_millis(102);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let operator: rtk_types::OperatingParty = "Acme Gateways".parse().unwrap();
+    let issue = |mode, rng: &mut SeededRng| {
+        EnrollmentTicket::issue_default(
+            TicketIssuer::Principal(PrincipalId::from_bytes([94; 16])),
+            rtk_types::OrgId::from_bytes([94; 16]),
+            Some(principal),
+            mode,
+            Timestamp::from_millis(100),
+            rng,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        issue(EnrollmentMode::HumanFirstDevice, &mut rng)
+            .0
+            .operated_by(operator.clone())
+            .unwrap_err(),
+        IdentityError::PolicyDenied,
+        "a human holds their own keys"
+    );
+
+    let (mut ticket, token) = issue(EnrollmentMode::AgentTicket, &mut rng);
+    let held = presentation(&ticket, device, &key, &mut rng, false);
+    let declaring = |custody| {
+        let mut declared = held.clone();
+        declared.certificate = Signed::sign(
+            DeviceCertificate {
+                key_custody: custody,
+                ..held.certificate.statement.clone()
+            },
+            &key,
+        )
+        .unwrap();
+        declared
+    };
+    let operated = declaring(KeyCustody::OperatedBy(operator.clone()));
+    let other = declaring(KeyCustody::OperatedBy("Somebody Else".parse().unwrap()));
+    let redeem = |ticket: &mut EnrollmentTicket, presented: &TicketPresentation| {
+        ticket
+            .redeem_presentation(&token, presented, None, None, at)
+            .map(drop)
+    };
+    let refused = Err(IdentityError::NotAdmitted);
+    assert_eq!(redeem(&mut ticket, &operated), refused);
+    let mut ticket = ticket.operated_by(operator).unwrap();
+    assert_eq!(redeem(&mut ticket, &held), refused);
+    assert_eq!(redeem(&mut ticket, &other), refused);
+    assert!(!ticket.is_used());
+    redeem(&mut ticket, &operated).unwrap();
+}
+
 #[test]
 fn a_ticket_is_redeemed_only_by_a_native_first_device_of_its_principal() {
     let mut rng = SeededRng::from_u64(9);
