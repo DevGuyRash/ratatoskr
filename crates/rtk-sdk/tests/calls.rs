@@ -721,8 +721,28 @@ async fn raw_recording_requires_a_separated_confirmation_and_declared_ledgered_d
         confirmation: confirm(CeremonyChannel::SharedShell),
         inventory: declared.clone(),
         event,
-        posture: t.a.endpoint.posture(t.a.device).await.unwrap().unwrap(),
     };
+    // The recorder's own endpoint holds it to a confirmation by a device of its own.
+    let mut foreign = proof.clone();
+    foreign.confirmation = Signed::sign(
+        CeremonyConfirmation {
+            device: t.b.device,
+            ..confirm(CeremonyChannel::SeparateDevice).statement
+        },
+        &t.b.keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        t.a.endpoint
+            .call_command(t.space, t.thread, CallCommand::Record(Box::new(foreign)),)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
     t.raw(
         &t.a,
         &t.ac,
@@ -1489,6 +1509,82 @@ async fn a_member_that_never_recorded_the_recorders_posture_holds_the_same_recor
         message,
     )
     .await;
+    d.close().await;
+    c.close().await;
+    t.close().await;
+}
+
+/// Members know different devices of a principal that are not in the group, and hear of a
+/// revocation at different times. A confirmed the recording on such a device: B believes it
+/// revoked, C never heard of it, and both are told that A records, as A is.
+#[tokio::test]
+async fn a_recording_confirmed_on_a_device_not_everybody_knows_is_shown_to_everybody() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::*;
+    let mut t = Team::new().await;
+    let message = t.start().await;
+    let c = t.admit(15003, &[]).await;
+    t.command(&t.a, &t.ac, t.join_command(&t.a, message).await)
+        .await;
+    let tablet = t.a.link_device(&t.pki, 15005).await;
+    let posture = tablet.endpoint.posture(tablet.device).await.unwrap();
+    t.a.endpoint.record_posture(posture.unwrap()).await.unwrap();
+    let key = tablet
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    t.b.endpoint
+        .record_principal(t.a.facts.clone())
+        .await
+        .unwrap();
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: t.a.principal,
+        device: tablet.device,
+        removed_at: t.pki.now(),
+    };
+    t.b.endpoint
+        .record_device_removal(Signed::sign(removal, &key).unwrap(), key.verifying_key())
+        .await
+        .unwrap();
+    let id =
+        t.a.endpoint
+            .propose_call_recording(message, t.a.principal)
+            .await
+            .unwrap();
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: id,
+            class: CeremonyClass::DestinationGrowth,
+            decision: CeremonyDecision::Confirm,
+            rendered: t.a.endpoint.proposal(id).await.unwrap().digest,
+            channel: CeremonyChannel::SeparateDevice,
+            device: tablet.device,
+            confirmed_at: t.pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    let announced =
+        t.a.endpoint
+            .approve_with_ceremony(id, confirmation)
+            .await
+            .unwrap();
+    let seq = t.ac.wait_accepted(announced, WAIT).await.unwrap();
+    let members = [&t.a, &t.b, &c.member];
+    for member in members {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let state = member.endpoint.call_session(message).await.unwrap();
+        assert!(state.recordings.contains_key(&t.a.device));
+    }
+    let d = t.admit_unconfirmed(15004, &[&c]).await;
+    t.confirmed(&d.member).await;
+    for member in members {
+        assert!(!t.contradicted(member).await);
+    }
     d.close().await;
     c.close().await;
     t.close().await;
