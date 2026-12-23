@@ -204,8 +204,15 @@ pub struct PrincipalRecord {
 pub struct Recovery {
     /// The recovery signer that admitted the device.
     pub signer: VerifyingKey,
-    /// What was admitted, and the rotation that spent the code.
-    pub admission: rtk_identity::RecoveryAdmission,
+    /// The device it admitted.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The rotation that spent the code.
+    pub rotation: Signed<rtk_identity::RecoveryKeyRotation>,
+    /// The device's signature over the rotation.
+    pub device_signature: rtk_crypto::Signature,
+    /// The device's announcement, for the journal its principal's devices read. A recovery this
+    /// authority took over from another was announced there.
+    pub announcement: Option<Signed<rtk_identity::RecoveryAnnouncement>>,
 }
 impl PrincipalRecord {
     /// The recovery signer the device set began with.
@@ -1165,6 +1172,33 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             )));
         self.commit_kt(tx).await
     }
+    /// The record of `principal` with its credential renewed, if that is due (§4.1, §4.7). It is
+    /// decided from this authority's own record: whoever is revoked, or has no device left, is
+    /// refused and nothing is signed. Whoever asks gets nothing by it that KT does not show.
+    pub async fn renew_credential(&self, principal: PrincipalId) -> Result<PrincipalRecord> {
+        let record = self.principal(principal).await?;
+        let active = |device: &Signed<DeviceCertificate>| {
+            !record.revoked_devices.contains(&device.statement.device)
+        };
+        if record.revoked || !record.devices.iter().any(active) {
+            return Err(missing());
+        }
+        let now = self.clock.now();
+        let held = &record.enrollment.credential.statement;
+        if !rtk_identity::renewal_due(held.expiry, now) {
+            return Ok(record);
+        }
+        let authority = &self.config.authority;
+        let Some(next) = rtk_identity::CredentialRenewal::next(held, authority, now) else {
+            return Ok(record);
+        };
+        self.record_renewal(rtk_identity::CredentialRenewal {
+            credential: self.sign(next).await?,
+            authority: authority.clone(),
+        })
+        .await?;
+        self.principal(principal).await
+    }
     /// Take on a credential this authority's key renewed for a principal it holds (§4.1). A
     /// revoked principal keeps the one it had, which lapses.
     pub async fn record_renewal(&self, renewal: rtk_identity::CredentialRenewal) -> Result<()> {
@@ -1256,8 +1290,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             ) {
                 let recovery = recoveries.next().ok_or_else(missing)?;
                 set.rotate_recovery_key(
-                    recovery.admission.rotation.clone(),
-                    recovery.admission.device_signature,
+                    recovery.rotation.clone(),
+                    recovery.device_signature,
                     &certificate.statement.device_key,
                 )?;
             }
@@ -1659,11 +1693,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked || now >= record.enrollment.credential.statement.expiry {
             return Err(missing());
         }
-        if record
-            .recoveries
-            .iter()
-            .any(|recovery| recovery.admission == admission)
-        {
+        admission.announced(now)?;
+        if record.recoveries.iter().any(|recovery| {
+            recovery.certificate == admission.certificate && recovery.rotation == admission.rotation
+        }) {
             if record.revoked_devices.contains(&c.device) {
                 return Err(missing());
             }
@@ -1704,7 +1737,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         record.recovery_key = Some(rotation.new_key);
         record.recoveries.push(Recovery {
             signer,
-            admission: admission.clone(),
+            certificate: admission.certificate.clone(),
+            rotation: admission.rotation.clone(),
+            device_signature: admission.device_signature,
+            announcement: Some(admission.announcement.clone()),
         });
         // The chain checks both signatures of the rotation, and that no earlier code comes back.
         if self.device_set(&record).await?.is_none() {

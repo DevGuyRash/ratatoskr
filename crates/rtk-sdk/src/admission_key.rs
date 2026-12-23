@@ -547,6 +547,12 @@ pub(crate) fn open_join_request_ctx(
     {
         card.take(ctx)?;
     }
+    // Neither the request nor anything before it introduced this device: it may be known later.
+    if crate::facts::load(ctx.tx, request.requester)?
+        .is_none_or(|facts| facts.entry(request.device).is_none())
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,

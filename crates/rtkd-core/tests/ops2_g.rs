@@ -186,7 +186,7 @@ async fn register_and_governance_reads_cross_the_local_api() {
     let consent = client
         .call::<ops::ConsentList>(
             &ConsentRequest {
-                principal: endpoint.principal(),
+                principal: Some(endpoint.principal()),
                 space: Some(space),
             },
             Duration::from_secs(15),

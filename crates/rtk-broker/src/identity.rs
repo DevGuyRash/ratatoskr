@@ -150,10 +150,10 @@ where
 /// Whether `event` is one of the records the identity authority of `access` journals for
 /// `principal` (§4.1, §4.6, §12.9): its veto of a one-key set's change, a re-issuance or a
 /// re-establishment it announced, or a renewed credential, each about `principal` and signed by
-/// the access's authority key; or its declaration of one of the principal's devices (§12.1), whose
-/// signature every reader checks. Anything a device or the recovery signer signs goes in only
-/// through the principal's
-/// own sessions.
+/// the access's authority key; its declaration of one of the principal's devices (§12.1), whose signature every
+/// reader checks; or the announcement of a device it admitted on the recovery signer's word, which
+/// that device signed and cannot be trusted to send. Anything else a device or the recovery signer
+/// signs goes in only through the principal's own sessions.
 fn authority_record(
     event: &AuthorityEvent,
     principal: rtk_types::PrincipalId,
@@ -185,6 +185,11 @@ fn authority_record(
                 && authority == access.authority
                 && announcement.verify(&authority.key).is_ok()
         }
+        Ok(IdentityRecord::Recovery {
+            announcement,
+            authority: None,
+            certificate: Some(certificate),
+        }) => announces_recovery(&announcement, &certificate, principal),
         Ok(IdentityRecord::Renewal(renewal)) => {
             renewal.credential.statement.principal_id == principal
                 && renewal.authority == access.authority
@@ -198,13 +203,58 @@ fn authority_record(
     }
 }
 
-/// Whether `event` renews a principal credential.
-fn renews_credential(event: &AuthorityEvent) -> bool {
-    matches!(event, AuthorityEvent::IdentityRecord { record, .. }
-    if matches!(
-        rtk_identity::IdentityRecord::decode(record),
-        Ok(rtk_identity::IdentityRecord::Renewal(_))
-    ))
+/// The renewed principal credential `event` carries, if it is one.
+fn renewed_credential(event: &AuthorityEvent) -> Option<rtk_proto::PrincipalCredential> {
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return None;
+    };
+    match rtk_identity::IdentityRecord::decode(record) {
+        Ok(rtk_identity::IdentityRecord::Renewal(renewal)) => Some(renewal.credential.statement),
+        _ => None,
+    }
+}
+
+/// Whether `announcement` is what the device `certificate` admits says of its own recovery.
+fn announces_recovery(
+    announcement: &rtk_proto::Signed<rtk_identity::RecoveryAnnouncement>,
+    certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+    principal: rtk_types::PrincipalId,
+) -> bool {
+    certificate.statement.principal == principal
+        && rtk_identity::RecoveryAnnouncement::of_recovered(announcement, &certificate.statement)
+            .is_ok()
+}
+
+/// Journal the announcement of a recovery this broker's own authority admitted (§4.6).
+pub(crate) async fn announce<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    record: rtk_identity::IdentityRecord,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let refused = || BrokerError::refused(Outcome::PolicyDenied);
+    let rtk_identity::IdentityRecord::Recovery {
+        announcement,
+        authority: None,
+        certificate: Some(certificate),
+    } = &record
+    else {
+        return Err(refused());
+    };
+    // One dated after this broker's clock would be refused by every reader and open no window.
+    if !announces_recovery(announcement, certificate, principal)
+        || announcement.statement.proposed_at > shared.now()
+    {
+        return Err(refused());
+    }
+    let event = rtk_identity::IdentityEvent::Record(record)
+        .to_authority()
+        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+    shared.journals.require_not_fail_closed()?;
+    journal(shared, principal, &event).await.map(|_| ())
 }
 
 /// Journal one identity event of the caller's own principal, or a record of the identity
@@ -238,19 +288,35 @@ where
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     }
-    if encode(&submit.event)?.len() > MAX_EVENT_BYTES {
+    journal(shared, principal, &submit.event).await
+}
+
+/// Journal `event`, which the caller checked, in `principal`'s scope. The same event again keeps
+/// its first position and time.
+pub(crate) async fn journal<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    event: &AuthorityEvent,
+) -> BrokerResult<IdentityReceipt>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if encode(event)?.len() > MAX_EVENT_BYTES {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
     let scope = Scope::Principal(principal);
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
-    // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7).
-    if renews_credential(&submit.event)
-        && shared
-            .journals
-            .authority_state(scope, crate::journal::revoked_principal_key())
-            .await?
-            .is_some()
+    // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7). One that a
+    // clock far ahead renewed is taken by nobody whose clock is right, so it is not journaled.
+    if let Some(renewed) = renewed_credential(event)
+        && (rtk_identity::overlong(renewed.expiry, shared.now())
+            || shared
+                .journals
+                .authority_state(scope, crate::journal::revoked_principal_key())
+                .await?
+                .is_some())
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
@@ -260,8 +326,8 @@ where
         .journals
         .commit_authority_data(
             lease,
-            &submit.event,
-            submit.event.dedup_key()?,
+            event,
+            event.dedup_key()?,
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 ..Default::default()
@@ -283,7 +349,7 @@ where
     };
     tracing::info!(%principal, position, "identity event journaled");
     Ok(IdentityReceipt {
-        receipt: receipt(shared, principal, position, &submit.event, sequenced_at)?,
+        receipt: receipt(shared, principal, position, event, sequenced_at)?,
     })
 }
 

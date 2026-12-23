@@ -224,6 +224,21 @@ fn exchange(
             .extend([pair.first.clone(), pair.second.clone()]);
     }
     kind.verify_membership(a.principal, &policy)?;
+    if policy.is_transparent() && policy.membership != rtk_mls::MembershipLock::Unlocked {
+        // A locked space is a sealed space (§6.11): there is no such group.
+        let refusal = Group::create(&pa, space(), &alice, &a, policy.clone(), &v);
+        let nothing = rtk_mls::GroupSnapshot {
+            space: space(),
+            epoch: 0,
+            policy,
+            members: Vec::new(),
+            active: false,
+        };
+        return Ok((
+            matches!(refusal, Err(rtk_mls::Error::MembershipLock)),
+            nothing,
+        ));
+    }
     let group = Group::create(&pa, space(), &alice, &a, policy.clone(), &v)?;
     let ah = alice.sign_statement(template.clone())?;
     let bh = bob.sign_statement(PublicHeader {
@@ -240,6 +255,7 @@ fn exchange(
             key_package_ref: package.reference(),
             inviter_principal: a.principal,
             expiry: now.saturating_add(DurationMs::from_hours(1)),
+            redemption: None,
         })?;
         let proof =
             rtk_mls::VerifiedJoinConsent::verify(consent, &package, space(), a.principal, &v)?;

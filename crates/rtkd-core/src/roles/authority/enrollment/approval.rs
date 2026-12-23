@@ -114,12 +114,13 @@ async fn approve(
     }
     let rendered = decision.render()?;
     let digest = rendered_digest(&proposal, &rendered).map_err(domain)?;
-    let text = data_encoding::HEXLOWER.encode(&digest.0);
-    eprintln!(
-        "Compare code {code} and the device and principal IDs with the agent.\n{rendered}\nTo approve, type CONFIRM {text}"
-    );
     if input
-        .confirmed_by_human(&text, decision_deadline(&runtime, &proposal))
+        .confirmed_by_human(decision_deadline(&runtime, &proposal), |typed| {
+            eprintln!(
+                "Compare code {code} and the device and principal IDs with the agent.\n{rendered}\nTo approve, type CONFIRM {typed}"
+            );
+            Ok(())
+        })
         .await
         .is_err()
     {

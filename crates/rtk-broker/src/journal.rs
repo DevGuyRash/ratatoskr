@@ -1478,6 +1478,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             }
             AuthorityEvent::Burn(notice) => {
                 tx.burn_ciphertext(notice.seq).await?;
+                crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await
             }
             AuthorityEvent::PolicyGeneration {

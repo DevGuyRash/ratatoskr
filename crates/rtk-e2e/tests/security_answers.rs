@@ -1,0 +1,332 @@
+//! PRD §20: "each answer below is available as a typed result through the CLI and the local
+//! API." Every question is asked of one shipped daemon through both, about things made through
+//! the same two surfaces. The effect whose process was killed is in `extensions.rs`.
+#![cfg(target_os = "linux")]
+mod support;
+
+use rtk_api::{dto::*, ops};
+use rtk_labels::ux::*;
+use rtk_labels::{QuestionId, SecurityAnswer, TypedAnswer};
+use rtk_types::{DurationMs, RequestId, SpaceId, WakeLevel};
+use support::{Daemon, completed};
+
+struct Asked {
+    daemon: Daemon,
+    seen: Vec<QuestionId>,
+}
+impl Asked {
+    /// Ask through the CLI and the local API; both must give the same typed answer.
+    async fn ask(&mut self, arguments: &[&str], question: SecurityQuestion) -> SecurityAnswer {
+        let (status, reply) = self.daemon.cli(arguments, None).await;
+        assert!(status.success(), "{arguments:?}: {reply}");
+        let by_cli: SecurityAnswer =
+            completed(serde_json::from_value(reply).expect("a typed answer"));
+        let by_api = completed(self.daemon.call::<ops::SecurityAnswer>(&question).await);
+        assert_eq!(by_cli, by_api, "{arguments:?}");
+        assert!(!by_api.text().is_empty());
+        self.seen.push(by_api.question());
+        by_api
+    }
+}
+
+async fn send(daemon: &Daemon, space: SpaceId, key: u8, text: &str) -> rtk_types::MessageRef {
+    completed(
+        daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space,
+                thread: None,
+                text: text.into(),
+                idempotency_key: RequestId::from_bytes([key; 16]),
+                reply_to: None,
+                quote: None,
+                mentions: Vec::new(),
+                refs: Vec::new(),
+                attachments: Vec::new(),
+                wake: WakeLevel::None,
+                wake_targets: Vec::new(),
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await,
+    )
+    .message
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_api() {
+    let daemon = Daemon::start().await;
+    let (status, reply) = daemon.cli(&["up"], None).await;
+    assert!(status.success(), "{reply}");
+    let up: UpResult = completed(serde_json::from_value(reply).unwrap());
+    let space = up.solo.space;
+    let space_id = space.to_string();
+    let kept = send(&daemon, space, 1, "stays here").await;
+    let shared = send(&daemon, space, 2, "leaves by a link").await;
+    let link = completed(
+        daemon
+            .call::<ops::LinkCreate>(&LinkCreateRequest {
+                passphrase_transfer: None,
+                uses: None,
+                shortener: None,
+                space,
+                level: rtk_types::LinkLevel::L1,
+                verb: rtk_policy::LinkVerb::View,
+                mode: rtk_policy::RetrievalMode::Repeatable,
+                messages: vec![shared],
+                expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_hours(2)),
+                rights: vec![],
+                gateway: None,
+                approval: None,
+                gateway_endpoint: None,
+                secret_intake: None,
+            })
+            .await,
+    )
+    .link;
+    let devices = completed(
+        daemon
+            .call::<ops::DeviceList>(&PrincipalPageRequest {
+                principal: up.principal,
+                cursor: None,
+                limit: 16,
+            })
+            .await,
+    );
+    let device = devices.items[0]
+        .certificate
+        .decode()
+        .unwrap()
+        .statement
+        .device;
+    let mut asked = Asked {
+        daemon,
+        seen: Vec::new(),
+    };
+
+    let origin = asked
+        .ask(
+            &["security", "device-origin", &device.to_string()],
+            SecurityQuestion::DeviceOrigin { device },
+        )
+        .await;
+    assert_eq!(origin.text(), "new principal");
+
+    let growth = asked
+        .ask(
+            &["security", "growth", &space_id],
+            SecurityQuestion::Growth { space },
+        )
+        .await;
+    assert!(matches!(
+        growth.answer(),
+        TypedAnswer::PreSend(answer) if answer.changes.is_empty() && !answer.paused
+    ));
+
+    let readers = asked
+        .ask(
+            &["security", "readers", &space_id],
+            SecurityQuestion::Readers { space },
+        )
+        .await;
+    assert!(matches!(
+        readers.answer(),
+        TypedAnswer::Confidentiality(answer)
+            if answer.roster.len() == 1 && answer.roster[0].device == device
+    ));
+
+    let conversation = asked
+        .ask(
+            &["security", "two-person", &space_id],
+            SecurityQuestion::TwoPerson { space },
+        )
+        .await;
+    assert_eq!(conversation.text(), "locked to you alone");
+
+    let visibility = asked
+        .ask(
+            &["security", "visibility", &space_id],
+            SecurityQuestion::Visibility { space: Some(space) },
+        )
+        .await;
+    assert!(matches!(
+        visibility.answer(),
+        TypedAnswer::Visibility(Visibility::Private)
+    ));
+
+    // Nobody asked to be listed and no handle was issued.
+    let mine = asked
+        .ask(
+            &["security", "visibility"],
+            SecurityQuestion::Visibility { space: None },
+        )
+        .await;
+    assert!(matches!(
+        mine.answer(),
+        TypedAnswer::Visibility(Visibility::PrincipalPrivate)
+    ));
+
+    // The ledger tells the message that left from the one that did not.
+    let left = serde_json::to_string(&shared).unwrap();
+    let disclosed = asked
+        .ask(
+            &["security", "disclosures", &left],
+            SecurityQuestion::Disclosures { message: shared },
+        )
+        .await;
+    let TypedAnswer::Disclosure(ledger) = disclosed.answer() else {
+        panic!("UX-6")
+    };
+    assert_eq!(ledger.declared.len(), 1, "{ledger:?}");
+    assert_eq!(ledger.declared[0].path, "link L1");
+    let quiet = completed(
+        asked
+            .daemon
+            .call::<ops::SecurityAnswer>(&SecurityQuestion::Disclosures { message: kept })
+            .await,
+    );
+    assert!(matches!(
+        quiet.answer(),
+        TypedAnswer::Disclosure(ledger) if ledger.declared.is_empty()
+    ));
+
+    let panel = asked
+        .ask(
+            &["security", "link", &link.to_string()],
+            SecurityQuestion::Link { link },
+        )
+        .await;
+    let TypedAnswer::Link(answer) = panel.answer() else {
+        panic!("UX-7")
+    };
+    assert_eq!((answer.level.as_str(), answer.live), ("L1", true));
+    assert!(!answer.host_proof_paths.is_empty());
+
+    let consent = asked
+        .ask(&["security", "consent"], SecurityQuestion::Consent {})
+        .await;
+    assert!(matches!(consent.answer(), TypedAnswer::Consent(_)));
+
+    // A daemon on one machine cannot show that its agent is kept from the controller key.
+    let loosening = asked
+        .ask(
+            &["security", "consent-loosening"],
+            SecurityQuestion::ConsentLoosening {},
+        )
+        .await;
+    assert!(matches!(
+        loosening.answer(),
+        TypedAnswer::ConsentSelfLoosening { possible, .. } if *possible != Some(false)
+    ));
+
+    let controller = asked
+        .ask(&["security", "controller"], SecurityQuestion::Controller {})
+        .await;
+    let TypedAnswer::Controller(answer) = controller.answer() else {
+        panic!("UX-11")
+    };
+    assert_eq!(
+        controller.text().contains("one key"),
+        answer.controllers.len() == 1
+    );
+
+    let keys = asked
+        .ask(&["security", "keys"], SecurityQuestion::Keys {})
+        .await;
+    let TypedAnswer::Keys(answer) = keys.answer() else {
+        panic!("UX-12")
+    };
+    let holds = |role: KeyRole| {
+        answer
+            .keys
+            .iter()
+            .any(|key| key.roles.iter().any(|held| held.role == role))
+    };
+    assert!(holds(KeyRole::Device) && holds(KeyRole::Controller) && holds(KeyRole::RecoverySigner));
+
+    let verification = asked
+        .ask(
+            &["security", "verification", &space_id],
+            SecurityQuestion::Verification { space },
+        )
+        .await;
+    assert!(matches!(
+        verification.answer(),
+        TypedAnswer::Verification(answer) if !answer.sending_stopped
+    ));
+
+    let burn = asked
+        .ask(
+            &["security", "burn", &left],
+            SecurityQuestion::Burn { message: shared },
+        )
+        .await;
+    assert!(matches!(
+        burn.answer(),
+        TypedAnswer::Burn(answer) if answer.permitted == answer.outcome.is_none()
+    ));
+
+    // `rtk device` alone answers what losing the recovery code costs; nobody saved it yet.
+    let loss = asked
+        .ask(&["device"], SecurityQuestion::RecoveryLoss {})
+        .await;
+    let TypedAnswer::Loss(answer) = loss.answer() else {
+        panic!("UX-16")
+    };
+    assert_eq!(answer.live_devices, [device]);
+    assert!(answer.recovery_signer.is_some() && answer.code_unreleased);
+    assert!(
+        answer
+            .lost
+            .iter()
+            .any(|line| line.contains("note-to-self space")),
+        "{answer:?}"
+    );
+    assert!(loss.text().starts_with(&recovery_loss("the recovery code")));
+
+    let inbox = asked
+        .ask(
+            &["reconcile"],
+            SecurityQuestion::OutcomeUnknown { space: None },
+        )
+        .await;
+    assert!(matches!(
+        inbox.answer(),
+        TypedAnswer::OutcomeUnknown(answer) if answer.effects.is_empty()
+    ));
+
+    let guarantee = asked
+        .ask(
+            &[
+                "security",
+                "guarantee",
+                &space_id,
+                "--guarantee",
+                "burn-and-expiry",
+            ],
+            SecurityQuestion::Guarantee {
+                space,
+                guarantee: Some("burn-and-expiry".into()),
+            },
+        )
+        .await;
+    assert!(matches!(
+        guarantee.answer(),
+        TypedAnswer::Guarantee(answer) if answer.guarantees.len() == 1
+    ));
+
+    // The custodian answers for a secret and the authority journal for a revocation: a handle
+    // or an ID that names neither is an error, not an empty answer.
+    for arguments in [
+        ["security", "secret", "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["security", "revocation", "00000000000000000000000000000000"],
+    ] {
+        let (status, reply) = asked.daemon.cli(&arguments, None).await;
+        assert!(!status.success(), "{reply}");
+        assert_eq!(reply["reply"]["outcome"], "not-found", "{reply}");
+    }
+    asked.seen.sort();
+    asked.seen.dedup();
+    assert_eq!(asked.seen.len(), 16);
+}

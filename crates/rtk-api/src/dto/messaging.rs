@@ -656,6 +656,31 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
+/// A structured defect report (§11.8). It goes to the space's owner role, whoever holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefectReportRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The space's main thread when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+    /// What is defective.
+    pub target: String,
+    /// Steps to reproduce.
+    pub steps: Vec<String>,
+    pub observed: String,
+    pub expected: String,
+    #[schemars(with = "Via<rtk_proto::Severity>")]
+    pub severity: rtk_proto::Severity,
+    /// What makes two reports the same defect. Derived from `target` and `observed` when omitted.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[schemars(with = "Via<RequestId>")]
+    pub idempotency_key: RequestId,
+}
+
 /// Resolve a request's outstanding attempt. An explicit attempt must belong to the request.
 /// The endpoint derives the effect, next epoch, device and timestamp from authenticated
 /// state and signs the reconciliation record.
@@ -734,6 +759,23 @@ pub struct AndonRequest {
     #[schemars(with = "Via<rtk_proto::AndonScope>")]
     pub scope: rtk_proto::AndonScope,
     pub raised: bool,
+}
+
+/// One scope's andon in force (§14.5): which of the two controls are raised.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonView {
+    #[schemars(with = "Via<rtk_proto::AndonScope>")]
+    pub scope: rtk_proto::AndonScope,
+    /// No new work starts.
+    pub pause_dispatch: bool,
+    /// Work already running is interrupted.
+    pub stop_execution: bool,
+}
+
+/// The andons in force in a space, as far as this endpoint has received it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonsInForce {
+    pub andons: Vec<AndonView>,
 }
 
 /// Cooperative two-phase interrupt, with a required deadline.
@@ -931,6 +973,66 @@ pub struct SearchRequest {
     pub space: Option<SpaceId>,
     pub query: String,
     pub page: PageRequest,
+}
+
+/// Search the posts of a transparent space at its broker (PRD §6.10, §13.1). The broker reads the
+/// query. A sealed space is never searched there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceSearchRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Every word of it occurs in a post found; empty finds every post.
+    pub query: String,
+    #[serde(default)]
+    pub order: PostOrderView,
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: u32,
+    /// `next_cursor` of the page before.
+    pub cursor: Option<String>,
+}
+
+/// The order a search at the broker answers in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostOrderView {
+    /// Newest first.
+    #[default]
+    Newest,
+    /// Most reactions first, over the posts with a reaction, in a Listed space (PRD §6.9).
+    Reactions,
+}
+
+/// A post the broker found.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PostView {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// The author, once its device's signatures verified under a key this endpoint authenticated.
+    /// Absent for a device this endpoint knows nothing about: who wrote the post is then only the
+    /// broker's word.
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub author: Option<PrincipalId>,
+    pub text: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    /// The broker's count of the reactions to the post, in a Listed space.
+    pub reactions: std::collections::BTreeMap<String, u32>,
+}
+
+/// Hide a post of a transparent space from the broker's search and feed, or show it again, as a
+/// moderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post
+/// everywhere with `burn` instead.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageModerateRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

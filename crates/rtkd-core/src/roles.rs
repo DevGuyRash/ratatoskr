@@ -6,7 +6,7 @@ pub(crate) use authority::IDENTITY_KEY as AUTHORITY_IDENTITY_KEY;
 pub use authority::bridge;
 pub(crate) use authority::enrollment;
 pub use authority::enrollment::{approve_device_code, enrollment_broker};
-pub(crate) use authority::monitored_keys;
+pub(crate) use authority::{MONITOR_NETWORK_FILE, monitor_network, monitored_keys};
 mod witness;
 pub use authority::{
     AuthorityDatabase, AuthorityMonitorNetwork, AuthorityPostgres, AuthorityPublicKeys,

@@ -207,16 +207,13 @@ pub async fn spend() -> Result<()> {
         rotated_at: at,
     };
     print(&sheet(request.principal, &next))?;
-    let digest = data_encoding::HEXLOWER.encode(
-        &rtk_proto::tagged_digest("ratatoskr.daemon.recovery", &(&certificate, &rotation))
-            .map_err(domain)?[..8],
-    );
-    print(&serde_json::json!({
-        "rendered": "This uses the old code up. Confirm once you have written down the new one: without it the next loss of every device is final.",
-        "digest": digest,
-    }))?;
     input
-        .confirmed_by_human(&digest, tokio::time::Instant::now() + PERSON)
+        .confirmed_by_human(tokio::time::Instant::now() + PERSON, |code| {
+            print(&serde_json::json!({
+                "rendered": "This uses the old code up. Confirm once you have written down the new one: without it the next loss of every device is final.",
+                "code": code,
+            }))
+        })
         .await?;
     let proof = RecoveryProof {
         certificate: Signed {

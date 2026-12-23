@@ -2185,11 +2185,32 @@ fn rotated_root(
     rtk_identity::IdentityAuthorityKeyCertificate,
     rtk_crypto::SigningKey,
 ) {
+    rotated_root_since(pki, seed, pki.authority_cert.issued_at)
+}
+
+/// [`rotated_root`], where the authority's certificate under the new root begins at `since`.
+fn rotated_root_since(
+    pki: &Pki,
+    seed: u64,
+    since: rtk_types::Timestamp,
+) -> (
+    rtk_sdk::OrgRootStatement,
+    rtk_identity::IdentityAuthorityKeyCertificate,
+    rtk_crypto::SigningKey,
+) {
     let now = pki.now();
     let root = rtk_crypto::SigningKey::generate(
         &mut rtk_crypto::SeededRng::from_u64(seed),
         rtk_crypto::KeyClass::OrgRoot,
     );
+    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        since,
+        now.saturating_add(DurationMs::from_days(30)),
+        &root,
+    )
+    .unwrap();
     let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
         rtk_identity::OrgRootRotation {
             org: pki.org,
@@ -2198,23 +2219,14 @@ fn rotated_root(
             generation: 1,
             issued_at: now,
             signers: pki.signers(),
+            authorities: vec![authority.clone()],
         },
         &pki.root,
-    )
-    .unwrap();
-    rotation.add_signer(&pki.authority).unwrap();
-    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
-        pki.org,
-        pki.authority.verifying_key(),
-        pki.authority_cert.issued_at,
-        now.saturating_add(DurationMs::from_days(30)),
         &root,
     )
     .unwrap();
-    let statement = rtk_sdk::OrgRootStatement::Rotation {
-        rotation,
-        authorities: vec![authority.clone()],
-    };
+    rotation.add_signer(&pki.authority).unwrap();
+    let statement = rtk_sdk::OrgRootStatement::Rotation { rotation };
     (statement, authority, root)
 }
 
@@ -2710,12 +2722,42 @@ async fn a_grant_its_holder_is_ending_admits_nobody() {
 /// nobody who joins is refused for it (§4.2, §4.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_newcomer_counts_a_role_of_somebody_whose_credential_ran_out() {
+    counts_a_departed_editor(10_231, None).await;
+}
+
+/// The same after the org's root rotated too, whether the rotation certified the authority's key
+/// again or gave it up (§18.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_counts_a_role_from_before_a_root_rotation() {
+    counts_a_departed_editor(10_251, Some(true)).await;
+    counts_a_departed_editor(10_261, Some(false)).await;
+}
+
+/// `rotated`: whether the org's root rotates before the newcomer joins, and then whether it
+/// certifies the authority of the editor again, from then on, or gives that authority up.
+async fn counts_a_departed_editor(seed: u64, rotated: Option<bool>) {
     let clock = clock_at(-60 * 60 * 1000);
-    let t = team_on(Pki::new(clock.clone()), 10_231).await;
-    let mut editor = Member::enroll(&t.pki, 10_234, PrincipalKind::Human).await;
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let mut editor = Member::enroll(&t.pki, seed + 3, PrincipalKind::Human).await;
     let mut credential = editor.facts.credential.statement.clone();
     credential.expiry = t.pki.now().saturating_add(DurationMs::from_mins(30));
-    editor.facts.credential = Signed::sign(credential, &t.pki.authority).unwrap();
+    if rotated == Some(false) {
+        let former = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(seed + 8),
+            rtk_crypto::KeyClass::IdentityAuthority,
+        );
+        editor.facts.authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+            t.pki.org,
+            former.verifying_key(),
+            t.pki.authority_cert.issued_at,
+            t.pki.authority_cert.expiry,
+            &t.pki.root,
+        )
+        .unwrap();
+        editor.facts.credential = Signed::sign(credential, &former).unwrap();
+    } else {
+        editor.facts.credential = Signed::sign(credential, &t.pki.authority).unwrap();
+    }
     for member in [&t.alice, &t.bob] {
         introduce(member, &editor).await;
     }
@@ -2736,8 +2778,19 @@ async fn a_newcomer_counts_a_role_of_somebody_whose_credential_ran_out() {
         .await
         .unwrap();
     clock.advance(DurationMs::from_mins(31));
-    let (carol, c) = carol_of(&t, 10_233).await;
+    let (carol, c) = carol_of(&t, seed + 2).await;
+    if rotated.is_some() {
+        let (statement, _, root) = rotated_root_since(&t.pki, seed + 9, t.pki.now());
+        t.alice.endpoint.relay_org_root(statement).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        let posture = posture_under(&t.alice, &root).await;
+        t.alice.endpoint.record_posture(posture).await.unwrap();
+    }
     t.admit(&carol).await;
+    if rotated.is_some() {
+        let root = carol.endpoint.org_root(t.pki.org).await.unwrap();
+        assert_eq!(root.generation(), 1);
+    }
     assert_eq!(t.decision(&carol, "call:start").await.unwrap(), None);
     t.confirmed(&carol).await;
     t.close(vec![c, e]).await;

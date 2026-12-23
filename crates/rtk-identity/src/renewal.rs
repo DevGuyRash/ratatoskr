@@ -9,6 +9,9 @@
 //! the authority changes it on its own (§13.9), and it names the principal without giving it
 //! anything.
 //!
+//! A clock that runs far ahead certifies far into the future. Nobody with a right clock takes such
+//! a renewal on ([`overlong`]), and whoever made it replaces it once its own clock is right.
+//!
 //! The authority decides on its own, from what it recorded, whom it renews. No device asks for a
 //! renewal, so the holder of a stolen device key has nothing to ask with.
 
@@ -31,6 +34,15 @@ pub fn renewal_due(expiry: Timestamp, now: Timestamp) -> bool {
     expiry <= now.saturating_add(RENEWAL_LEAD)
 }
 
+/// Whether something that expires at `expiry` was renewed by a clock that ran ahead of `now`: no
+/// renewal lasts longer than [`CREDENTIAL_LIFETIME`]. An hour is left for clocks that differ.
+pub fn overlong(expiry: Timestamp, now: Timestamp) -> bool {
+    expiry
+        > now
+            .saturating_add(CREDENTIAL_LIFETIME)
+            .saturating_add(DurationMs::from_hours(1))
+}
+
 /// A renewed principal credential, as the identity authority journals it for the principal: every
 /// device of the principal and every member of its spaces reads it there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,13 +55,24 @@ pub struct CredentialRenewal {
 
 /// Whether `next` says what `held` says and lasts longer.
 pub fn renews(held: &PrincipalCredential, next: &PrincipalCredential) -> bool {
-    next.expiry > held.expiry
-        && *next
-            == PrincipalCredential {
-                expiry: next.expiry,
-                handle: next.handle.clone(),
-                ..held.clone()
-            }
+    next.expiry > held.expiry && says_the_same(held, next)
+}
+
+/// Whether `next` takes the place of `held` at `now`: it renews it, or `held` is one of a clock that
+/// ran ahead. Never one that is such itself.
+pub fn replaces(held: &PrincipalCredential, next: &PrincipalCredential, now: Timestamp) -> bool {
+    says_the_same(held, next)
+        && !overlong(next.expiry, now)
+        && (next.expiry > held.expiry || overlong(held.expiry, now))
+}
+
+fn says_the_same(held: &PrincipalCredential, next: &PrincipalCredential) -> bool {
+    *next
+        == PrincipalCredential {
+            expiry: next.expiry,
+            handle: next.handle.clone(),
+            ..held.clone()
+        }
 }
 
 impl IdentityAuthorityKeyCertificate {
@@ -75,22 +98,32 @@ impl IdentityAuthorityKeyCertificate {
 }
 
 impl CredentialRenewal {
-    /// Renew `held` with the authority key `authority` certifies, never beyond the certificate.
-    pub fn sign(
+    /// What the authority `authority` certifies makes of `held` at `now`: it never lasts beyond the
+    /// certificate. Nothing where that would not last longer.
+    pub fn next(
         held: &PrincipalCredential,
-        authority: IdentityAuthorityKeyCertificate,
-        key: &SigningKey,
+        authority: &IdentityAuthorityKeyCertificate,
         now: Timestamp,
-    ) -> Result<Self, IdentityError> {
+    ) -> Option<PrincipalCredential> {
         let next = PrincipalCredential {
             expiry: now
                 .saturating_add(CREDENTIAL_LIFETIME)
                 .min(authority.expiry),
             ..held.clone()
         };
-        if key.verifying_key() != authority.key || !renews(held, &next) {
-            return Err(IdentityError::PolicyDenied);
-        }
+        replaces(held, &next, now).then_some(next)
+    }
+
+    /// Renew `held` with the authority key `authority` certifies.
+    pub fn sign(
+        held: &PrincipalCredential,
+        authority: IdentityAuthorityKeyCertificate,
+        key: &SigningKey,
+        now: Timestamp,
+    ) -> Result<Self, IdentityError> {
+        let next = Self::next(held, &authority, now)
+            .filter(|_| key.verifying_key() == authority.key)
+            .ok_or(IdentityError::PolicyDenied)?;
         Ok(Self {
             credential: Signed::sign(next, key).map_err(|_| IdentityError::SignatureInvalid)?,
             authority,
@@ -105,9 +138,7 @@ impl CredentialRenewal {
         now: Timestamp,
     ) -> Result<(), IdentityError> {
         crate::core::verify_principal_credential(&self.credential, &self.authority, root, now)?;
-        if !renews(held, &self.credential.statement)
-            || self.credential.statement.expiry > now.saturating_add(CREDENTIAL_LIFETIME)
-        {
+        if !replaces(held, &self.credential.statement, now) {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(())

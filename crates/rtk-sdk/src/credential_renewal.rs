@@ -10,7 +10,9 @@
 //! refuses to journal a renewal for one that is revoked.
 
 use rtk_crypto::SigningKey;
-use rtk_identity::{CredentialRenewal, IdentityEvent, IdentityRecord, renewal_due, renews};
+use rtk_identity::{
+    CredentialRenewal, IdentityEvent, IdentityRecord, overlong, renewal_due, replaces,
+};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
 
 use crate::endpoint::{Ctx, IDENTITY};
@@ -20,6 +22,12 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 /// The renewal of this device's own credential that its principal's journal does not hold yet.
 const UNJOURNALED: &[u8] = b"credential-renewal-unjournaled";
 
+/// Whether what this authority made, and expires at `expiry`, is to be renewed: it is due, or a
+/// clock that ran ahead made it.
+fn to_renew(expiry: Timestamp, now: Timestamp) -> bool {
+    renewal_due(expiry, now) || overlong(expiry, now)
+}
+
 /// Take on `renewal` where it renews the credential held for its principal; `false` where it
 /// changes nothing or does not check.
 fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {
@@ -28,7 +36,7 @@ fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {
     let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(false);
     };
-    if !renews(&facts.credential.statement, next) {
+    if !replaces(&facts.credential.statement, next, ctx.now) {
         return Ok(false);
     }
     facts.credential = renewal.credential.clone();
@@ -119,9 +127,8 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let identity = ctx.identity()?;
             let held = &identity.credential.statement;
-            if !renewal_due(held.expiry, ctx.now)
-                && !renewal_due(identity.authority.expiry, ctx.now)
-            {
+            let certificate_due = to_renew(identity.authority.expiry, ctx.now);
+            if !to_renew(held.expiry, ctx.now) && !certificate_due {
                 return Ok(false);
             }
             let live = crate::trust::root(ctx, held.org)?;
@@ -139,7 +146,7 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let certificate = if renewal_due(identity.authority.expiry, ctx.now) {
+            let certificate = if certificate_due {
                 identity.authority.renewed(&root, ctx.now)?
             } else {
                 identity.authority.clone()
@@ -155,8 +162,24 @@ impl Endpoint {
         .await
     }
 
-    /// Journal the renewal [`Self::renew_founder`] made for this principal, so its other devices
-    /// and the members of its spaces take it on.
+    /// Take on the renewal of this principal's credential that its org's authority service answered
+    /// with; `false` where it changes nothing or does not check. [`Self::journal_renewal`] passes
+    /// it on.
+    pub async fn take_renewal(&self, renewal: CredentialRenewal) -> Result<bool> {
+        self.run_changed(move |ctx| {
+            if renewal.credential.statement.principal_id != ctx.principal()?
+                || !adopt(ctx, &renewal)?
+            {
+                return Ok(false);
+            }
+            ctx.tx.put(kind::SINGLETON, UNJOURNALED, &renewal)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Journal the renewal [`Self::renew_founder`] made or [`Self::take_renewal`] took on for this
+    /// principal, so its other devices and the members of its spaces take it on.
     pub async fn journal_renewal(&self, client: &BrokerClient) -> Result<()> {
         let Some(renewal) = self
             .run(|ctx| {
@@ -194,7 +217,7 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let held = &facts.credential.statement;
-            if !renewal_due(held.expiry, ctx.now) || !renewable(ctx, principal)? {
+            if !to_renew(held.expiry, ctx.now) || !renewable(ctx, principal)? {
                 return Ok(None);
             }
             let certificate = ctx.identity()?.authority;

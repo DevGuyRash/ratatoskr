@@ -9,11 +9,77 @@ use std::sync::Arc;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{Payload, PrincipalKind};
-use rtk_sdk::{BrokerClient, Compose, SpaceKind, SpaceState};
+use rtk_proto::{Payload, PrincipalKind, Signed};
+use rtk_sdk::{BrokerClient, Compose, PrincipalFacts, SpaceKind, SpaceState};
 use rtk_types::{DurationMs, Timestamp};
 
-async fn away_for(seed: u64, away: DurationMs) {
+/// What Bob learns elsewhere, from another space or a principal's journal, before he reads the Add.
+enum Learned {
+    Nothing,
+    /// The log listed the newcomer again later, and that is stale by now as well.
+    LaterLookup,
+    /// The newcomer's device was removed after the Add.
+    Removal,
+    /// The committer replaced its device key after the Add.
+    Rotation,
+}
+
+fn device_key(member: &Member) -> rtk_crypto::SigningKey {
+    rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap()
+}
+
+fn learned(pki: &Pki, what: &Learned, alice: &Member, carol: &Member) -> Option<PrincipalFacts> {
+    match what {
+        Learned::Nothing => None,
+        Learned::LaterLookup => {
+            let mut facts = carol.facts.clone();
+            facts
+                .kt
+                .push(pki.kt(facts.chain[0].certificate.statement.clone()));
+            Some(facts)
+        }
+        Learned::Removal => {
+            let key = device_key(carol);
+            let mut facts = carol.facts.clone();
+            facts.removals.push(rtk_sdk::DeviceRemoval {
+                after_certificates: facts.chain.len(),
+                removal: Signed::sign(
+                    rtk_identity::DeviceSetRemoval {
+                        principal: carol.principal,
+                        device: carol.device,
+                        removed_at: pki.now(),
+                    },
+                    &key,
+                )
+                .unwrap(),
+                signer: key.verifying_key(),
+            });
+            Some(facts)
+        }
+        Learned::Rotation => {
+            let next = rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::SeededRng::from_u64(alice.seed),
+                rtk_crypto::KeyClass::Device,
+            );
+            let mut facts = alice.facts.clone();
+            facts.rotations.push(rtk_sdk::KeyRotationRecord {
+                after_certificates: facts.chain.len(),
+                rotation: rtk_identity::DeviceKeyRotation::sign(
+                    alice.device,
+                    &device_key(alice),
+                    next.verifying_key(),
+                    pki.now(),
+                )
+                .unwrap(),
+            });
+            Some(facts)
+        }
+    }
+}
+
+async fn away_for(seed: u64, away: DurationMs, what: Learned) {
     // In the past until Bob is back: OpenMLS compares a leaf's lifetime with the host's clock too.
     let start = SystemClock.now().as_millis() - away.as_millis() - 60_000;
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
@@ -53,7 +119,14 @@ async fn away_for(seed: u64, away: DurationMs) {
     let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
     a.close().await;
 
-    clock.advance(away);
+    // The first half of the absence, and then what Bob learns before he reads the space.
+    let half = DurationMs::from_millis(away.as_millis() / 2);
+    clock.advance(half);
+    let news = learned(&pki, &what, &alice, &carol);
+    clock.advance(away.saturating_sub(half));
+    if let Some(facts) = news {
+        bob.endpoint.record_principal(facts).await.unwrap();
+    }
     let b = connect(&bob);
     b.connected(WAIT).await.unwrap();
     eventually(&bob.endpoint, || async {
@@ -72,16 +145,31 @@ async fn away_for(seed: u64, away: DurationMs) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_two_hours() {
-    away_for(12_101, DurationMs::from_hours(2)).await;
+    away_for(12_101, DurationMs::from_hours(2), Learned::Nothing).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_two_days() {
-    away_for(12_111, DurationMs::from_days(2)).await;
+    away_for(12_111, DurationMs::from_days(2), Learned::Nothing).await;
 }
 
 /// Longer than the credentials of that time lasted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_thirty_one_days() {
-    away_for(12_121, DurationMs::from_days(31)).await;
+    away_for(12_121, DurationMs::from_days(31), Learned::Nothing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_later_lookup_of_the_newcomer() {
+    away_for(12_131, DurationMs::from_hours(5), Learned::LaterLookup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_the_newcomer_lost_the_device() {
+    away_for(12_141, DurationMs::from_hours(5), Learned::Removal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_the_committer_replaced_its_key() {
+    away_for(12_151, DurationMs::from_hours(5), Learned::Rotation).await;
 }

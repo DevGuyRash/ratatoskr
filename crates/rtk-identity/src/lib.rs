@@ -110,7 +110,9 @@ pub use recovery::{
     member_visible_text_named, recovery_device_replacement_event, recovery_event,
     safe_rejoin_decision,
 };
-pub use renewal::{CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, renewal_due, renews};
+pub use renewal::{
+    CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
+};
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,
     RevocationRecord, RevocationTarget, StatementStatus, classify_statement, require_role,
@@ -163,6 +165,7 @@ mod invariants {
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,
+            crate::org::ORG_ROOT_ROTATION_NEW,
             crate::org::ORG_ROOT_ROTATION_SIGNER,
             crate::org::IDENTITY_AUTHORITY_KEY,
             crate::org::ORG_ROOT_COMPROMISE,

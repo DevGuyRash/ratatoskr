@@ -74,6 +74,7 @@ async fn state_custodian(endpoint: &EndpointRuntime, custodian: &CustodianPeer) 
             .certify_custodian(
                 info.identity.custodian_key,
                 info.identity.statement_key,
+                info.identity.earlier.clone(),
                 class,
                 statement.digest().map_err(domain)?,
             )

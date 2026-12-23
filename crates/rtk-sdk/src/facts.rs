@@ -54,6 +54,44 @@ pub struct KtProof {
     pub lookup: rtk_kt::LookupResponse,
 }
 
+impl KtProof {
+    /// Whether this is the lookup of a principal itself. A handle's (§13.9) is held beside it and
+    /// is no evidence of a device.
+    pub(crate) fn of_principal(&self) -> bool {
+        matches!(
+            self.lookup.identifier,
+            rtk_kt::LookupIdentifier::Principal(_)
+        )
+    }
+
+    /// Whether it is evidence of `certificate` for an admission, which rests on the principal's own
+    /// lookup (§4.3).
+    fn shows(&self, certificate: &DeviceCertificate) -> bool {
+        self.of_principal() && self.lookup.entry.devices.contains(certificate)
+    }
+
+    /// When the pinned witnesses last cosigned this proof, if that is recent enough for any space.
+    fn witnessed_at(&self, trust: &KtTrust, now: Timestamp) -> Option<Timestamp> {
+        let freshness = rtk_kt::evaluate_freshness(
+            &self.checkpoint,
+            None,
+            &[],
+            &trust.witnesses,
+            now,
+            LONGEST_STALENESS,
+            &trust.origin,
+            &trust.log_key,
+        )
+        .ok()?;
+        let until = freshness.require_fresh(now).ok()?.expires_at();
+        Some(Timestamp::from_millis(
+            until
+                .as_millis()
+                .saturating_sub(LONGEST_STALENESS.as_millis()),
+        ))
+    }
+}
+
 /// A device-set removal in its authenticated position relative to certificate admissions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRemoval {
@@ -157,6 +195,13 @@ impl PrincipalFacts {
     }
 
     pub(crate) fn sponsored_admission(&self) -> Option<&Signed<rtk_proto::SponsoredAdmission>> {
+        self.sponsoring_lookup()?.lookup.entry.sponsored_admission()
+    }
+
+    /// The newest lookup that shows how a device of another principal admitted the first one. The
+    /// chain replays only with it, and the log's newest entry no longer has it once that first
+    /// device is removed or its key rotated.
+    fn sponsoring_lookup(&self) -> Option<&KtProof> {
         let first = self.chain.first()?;
         self.kt
             .iter()
@@ -167,8 +212,134 @@ impl PrincipalFacts {
                         .entry
                         .devices
                         .contains(&first.certificate.statement)
+                    && proof.lookup.entry.sponsored_admission().is_some()
             })
-            .find_map(|proof| proof.lookup.entry.sponsored_admission())
+            .max_by_key(|proof| proof.lookup.head.size)
+    }
+
+    /// The principal's newest lookup of itself.
+    pub(crate) fn newest_lookup(&self) -> Option<&KtProof> {
+        self.kt
+            .iter()
+            .filter(|proof| proof.of_principal())
+            .max_by_key(|proof| proof.lookup.head.size)
+    }
+
+    /// These facts as a stranger needs them: with the principal's devices as the log shows them
+    /// now, and not every older lookup that showed them.
+    pub(crate) fn for_stranger(mut self) -> Self {
+        let mut kt: Vec<KtProof> = self.newest_lookup().cloned().into_iter().collect();
+        if let Some(sponsoring) = self.sponsoring_lookup()
+            && !kt.contains(sponsoring)
+        {
+            kt.push(sponsoring.clone());
+        }
+        self.kt = kt;
+        self
+    }
+
+    /// Whether the newest lookup shows every active device but those in `held`. A chain proves its
+    /// devices to whoever knows one of them; its first certificate vouches for itself, and a stolen
+    /// device can certify another. The log is what the principal itself watches (§7.6).
+    pub(crate) fn in_log(
+        &self,
+        tx: &Tx<'_>,
+        held: Option<&Self>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        let current = |facts: &Self| -> Result<Vec<DeviceCertificate>> {
+            let set = facts.device_set_with_trust(tx, now, trust)?;
+            Ok(set
+                .active_devices()
+                .filter_map(|device| set.device(device))
+                .map(rtk_identity::Device::current_certificate)
+                .collect())
+        };
+        let known = held.map(current).transpose()?.unwrap_or_default();
+        let newest = held
+            .into_iter()
+            .chain([self])
+            .filter_map(Self::newest_lookup)
+            .max_by_key(|proof| proof.lookup.head.size);
+        Ok(current(self)?.iter().all(|certificate| {
+            known.contains(certificate)
+                || newest.is_some_and(|proof| proof.lookup.entry.devices.contains(certificate))
+        }))
+    }
+
+    /// Whether the newest lookup lists `device` as it is now.
+    pub(crate) fn lists(
+        &self,
+        tx: &Tx<'_>,
+        device: DeviceId,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        let set = self.device_set_with_trust(tx, now, trust)?;
+        Ok(set.device(device).is_some_and(|device| {
+            let current = device.current_certificate();
+            self.newest_lookup()
+                .is_some_and(|proof| proof.lookup.entry.devices.contains(&current))
+        }))
+    }
+
+    /// Whether the newest lookup stays fresh for half of what admissions allow, and shows every
+    /// active device: what a daemon keeps true of its own principal and of whoever it admits.
+    pub(crate) fn log_current(
+        &self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        let half = rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 2;
+        Ok(self
+            .newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&trust.kt, now))
+            .is_some_and(|at| now.saturating_since(at).as_millis() <= half)
+            && self.in_log(tx, None, now, trust)?)
+    }
+
+    /// What a card adds to what is held of its principal: of two histories, one of which extends
+    /// the other, the longer one, with the credential issued last and the lookups of the card. Two
+    /// histories that part are left for [`record`] to refuse.
+    pub(crate) fn joined(self, held: &Self) -> Self {
+        let (own, other) = (&self.credential.statement, &held.credential.statement);
+        let latest = if own.issued_at > other.issued_at || rtk_identity::renews(other, own) {
+            &self
+        } else {
+            held
+        };
+        let (credential, authority) = (latest.credential.clone(), latest.authority.clone());
+        let longer = if held.chain.starts_with(&self.chain)
+            && held.removals.starts_with(&self.removals)
+            && held.rotations.starts_with(&self.rotations)
+            && held.recovery_changes.starts_with(&self.recovery_changes)
+        {
+            Self {
+                kt: self.kt,
+                ..held.clone()
+            }
+        } else {
+            self
+        };
+        Self {
+            credential,
+            authority,
+            ..longer
+        }
+    }
+
+    /// These facts with the credential `held` has, where that renews the one here: what somebody
+    /// recorded before a renewal never takes the principal back to the earlier one (§4.1).
+    fn with_latest_credential(mut self, held: Option<&Self>) -> Self {
+        if let Some(held) = held
+            && rtk_identity::renews(&self.credential.statement, &held.credential.statement)
+        {
+            self.credential = held.credential.clone();
+            self.authority = held.authority.clone();
+        }
+        self
     }
 
     /// Rebuild the authenticated device set, verifying every signature in the chain.
@@ -178,10 +349,11 @@ impl PrincipalFacts {
         now: Timestamp,
         trust: &TrustAnchors,
     ) -> Result<DeviceSet> {
-        // What the org's authority signed is read with the root as it is now, and stays readable
-        // while that root is compromised: only admissions wait then (§18.6).
-        let root = crate::trust::root_in(tx, trust, self.credential.statement.org)
-            .map(|root| root.for_history());
+        // What the org's authority signed stays readable after a rotation, with or without a new
+        // certificate for its key, and while the root is compromised: only admissions wait then
+        // (§18.6).
+        let org = self.credential.statement.org;
+        let root = crate::trust::root_behind(tx, trust, org, &self.authority);
         self.rebuild_device_set(now, root)
     }
     fn rebuild_device_set(&self, now: Timestamp, root: Result<OrgRoot>) -> Result<DeviceSet> {
@@ -221,8 +393,8 @@ impl PrincipalFacts {
                 return Err(Outcome::NotAdmitted.into());
             }
             let root = root?;
-            // The key's certificate may have lapsed or been issued again since. Whether the
-            // principal is still who the org said is asked of the credential.
+            // The key's certificate may have lapsed since. Whether the principal is still who the
+            // org said is asked of the credential.
             let authority = root.certified(&self.authority);
             DeviceSet::from_initial_org(
                 first.certificate.clone(),
@@ -427,23 +599,33 @@ impl PrincipalFacts {
     ) -> Result<KtAdmissionEvidence> {
         let certificate = self.certificate_at(tx, device, org_trust, now)?;
         let proof = self
-            .device_lookups(&certificate)
+            .kt
+            .iter()
+            .filter(|proof| proof.shows(&certificate))
             .max_by_key(|p| p.lookup.head.size)
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         evidence(proof, &certificate, trust, now, max_age)
     }
 
-    /// KT evidence for `certificate` as an item sequenced at `at` needs it (§4.3 check (b)): a
-    /// lookup that was fresh then, whenever this endpoint reads the item, or one made later that
-    /// still shows the certificate. With it the time at which it was fresh.
+    /// KT evidence for `certificate` as an item sequenced at `at` needs it (§4.3 check (b)), from
+    /// what is held here and the lookups `presented` with the item: one that was fresh then,
+    /// whenever this endpoint reads the item, or one made later that still shows the certificate.
     pub(crate) fn kt_evidence_at(
         &self,
+        presented: Option<&[KtProof]>,
         certificate: &DeviceCertificate,
         trust: &KtTrust,
         (now, at): (Timestamp, Timestamp),
         max_age: rtk_types::DurationMs,
-    ) -> Result<(KtAdmissionEvidence, Timestamp)> {
-        let mut proofs: Vec<_> = self.device_lookups(certificate).collect();
+    ) -> Result<KtAdmissionEvidence> {
+        // The clocks of the witnesses, the broker and this machine differ by a little.
+        const SKEW: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
+        let mut proofs: Vec<_> = self
+            .kt
+            .iter()
+            .chain(presented.unwrap_or_default())
+            .filter(|proof| proof.shows(certificate))
+            .collect();
         proofs.sort_by_key(|proof| std::cmp::Reverse(proof.lookup.head.size));
         let mut refused = SdkError::Outcome(Outcome::PolicyInputStale);
         for proof in proofs {
@@ -453,10 +635,15 @@ impl PrincipalFacts {
                 .iter()
                 .filter_map(|signature| rtk_kt::Cosignature::from_note_signature(signature).ok())
                 .map(|signature| Timestamp::from_millis(signature.timestamp.saturating_mul(1000)))
-                .filter(|signed| *signed > at && *signed <= now);
+                .filter(|signed| *signed > at && *signed <= now.saturating_add(SKEW));
             for judged in std::iter::once(at).chain(later) {
                 match evidence(proof, certificate, trust, judged, max_age) {
-                    Ok(evidence) => return Ok((evidence, judged)),
+                    Ok(evidence) => {
+                        return Ok(KtAdmissionEvidence {
+                            head_at: evidence.head_at.min(at),
+                            ..evidence
+                        });
+                    }
                     Err(error) => refused = error,
                 }
             }
@@ -478,23 +665,19 @@ impl PrincipalFacts {
             .map(rtk_identity::Device::current_certificate)
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
     }
-
-    /// The lookups of this principal that show `certificate`. Admission rests on the principal's
-    /// own lookup. A handle's lookup (§13.9) is held beside it and is no evidence of a device.
-    fn device_lookups<'a>(
-        &'a self,
-        certificate: &'a DeviceCertificate,
-    ) -> impl Iterator<Item = &'a KtProof> {
-        self.kt.iter().filter(move |p| {
-            matches!(p.lookup.identifier, rtk_kt::LookupIdentifier::Principal(_))
-                && p.lookup.entry.devices.contains(certificate)
-        })
-    }
 }
 
 /// The last moment something that ends at `expiry` counts.
 fn last_moment(expiry: Timestamp) -> Timestamp {
     Timestamp::from_millis(expiry.as_millis().saturating_sub(1))
+}
+
+/// When the credential and the authority certificate of `facts` are judged for an item sequenced at
+/// `at` and read at `now`.
+fn judged_at(facts: &PrincipalFacts, now: Timestamp, at: Timestamp) -> Timestamp {
+    at.max(facts.credential.statement.issued_at)
+        .max(facts.authority.issued_at)
+        .min(now)
 }
 
 /// Whether the org vouched for the principal of `facts` when an item was sequenced at `at`, which
@@ -511,10 +694,7 @@ pub(crate) fn standing_at(
     now: Timestamp,
     at: Timestamp,
 ) -> Result<PrincipalCredential> {
-    let judged = at
-        .max(facts.credential.statement.issued_at)
-        .max(facts.authority.issued_at)
-        .min(now);
+    let judged = judged_at(facts, now, at);
     if judged >= facts.credential.statement.expiry {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -659,21 +839,23 @@ pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> 
         })
 }
 
-/// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 /// How many principal lookups the facts of one principal keep (the newest by head).
-const PRINCIPAL_LOOKUPS_KEPT: usize = 64;
+const PRINCIPAL_LOOKUPS_KEPT: usize = 8;
+/// The longest `kt-max-staleness` a space may set (§3.9).
+const LONGEST_STALENESS: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
+/// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 pub(crate) fn record(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
     now: Timestamp,
     facts: PrincipalFacts,
 ) -> Result<()> {
-    record_credential_at(tx, trust, now, now, facts)
+    record_at(tx, trust, now, now, facts)
 }
 
-/// Record the facts of a principal presented in an item sequenced at `at`, judged as they stood
-/// then ([`standing_at`]).
+/// [`record`] the facts of a principal presented in an item sequenced at `at`: its credential is
+/// judged as it stood then, as [`standing_at`] does.
 pub(crate) fn record_at(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
@@ -681,11 +863,21 @@ pub(crate) fn record_at(
     at: Timestamp,
     facts: PrincipalFacts,
 ) -> Result<()> {
-    let judged = at
-        .max(facts.credential.statement.issued_at)
-        .max(facts.authority.issued_at)
-        .min(now);
-    record_credential_at(tx, trust, now, judged, facts)
+    let held = load(tx, facts.principal())?;
+    let facts = facts.with_latest_credential(held.as_ref());
+    let mut judged = judged_at(&facts, now, at);
+    // A credential held already was checked when it was taken on. That it has lapsed since is no
+    // reason to refuse what the principal's devices say, a removal least of all.
+    if held.as_ref().is_some_and(|held| {
+        held.credential == facts.credential && held.authority == facts.authority
+    }) {
+        judged = judged
+            .min(last_moment(facts.credential.statement.expiry))
+            .min(crate::trust::last_valid(&facts.authority));
+    }
+    let credential =
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, judged)?;
+    record_verified(tx, trust, now, &credential, held, facts)
 }
 
 /// Record the facts of somebody whose signature on a document of a space's state has to be checked
@@ -697,20 +889,19 @@ pub(crate) fn record_signer(
     now: Timestamp,
     facts: PrincipalFacts,
 ) -> Result<()> {
-    let ends = facts
-        .credential
-        .statement
-        .expiry
-        .min(facts.authority.expiry);
-    let last = Timestamp::from_millis(ends.as_millis().saturating_sub(1));
-    record_credential_at(tx, trust, now, now.min(last), facts)
+    let held = load(tx, facts.principal())?;
+    let facts = facts.with_latest_credential(held.as_ref());
+    let credential =
+        crate::trust::verify_departed(tx, trust, &facts.credential, &facts.authority, now)?;
+    record_verified(tx, trust, now, &credential, held, facts)
 }
 
-fn record_credential_at(
+fn record_verified(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
     now: Timestamp,
-    credential_at: Timestamp,
+    credential: &PrincipalCredential,
+    old: Option<PrincipalFacts>,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
     if facts.kt.len() > 4096
@@ -721,30 +912,6 @@ fn record_credential_at(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    // A snapshot taken before a renewal never takes the principal back to the earlier credential
-    // (§4.1).
-    let old = load(tx, facts.principal())?;
-    if let Some(old) = &old
-        && rtk_identity::renews(&facts.credential.statement, &old.credential.statement)
-    {
-        facts.credential = old.credential.clone();
-        facts.authority = old.authority.clone();
-    }
-    // A credential held already was checked when it was taken on. That it has lapsed since is no
-    // reason to refuse what the principal's devices say, a removal least of all.
-    let at = match &old {
-        Some(old) if old.credential == facts.credential && old.authority == facts.authority => {
-            let last = facts
-                .credential
-                .statement
-                .expiry
-                .min(facts.authority.expiry);
-            credential_at.min(Timestamp::from_millis(last.as_millis().saturating_sub(1)))
-        }
-        _ => credential_at,
-    };
-    let credential =
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, at)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -826,47 +993,45 @@ fn record_credential_at(
             }
         }
     }
+    // One state of the log shows one entry, so only the proof of it that stays fresh longest is
+    // kept: a log nobody writes to is witnessed again and again at the same size.
+    let mut kept: Vec<KtProof> = Vec::new();
+    for proof in std::mem::take(&mut facts.kt) {
+        match kept.iter_mut().find(|held| {
+            held.lookup.identifier == proof.lookup.identifier
+                && held.lookup.head == proof.lookup.head
+        }) {
+            Some(held)
+                if held.checkpoint == proof.checkpoint
+                    || held.witnessed_at(&trust.kt, now) >= proof.witnessed_at(&trust.kt, now) => {}
+            Some(held) => *held = proof,
+            None => kept.push(proof),
+        }
+    }
+    facts.kt = kept;
     // A principal lookup is evidence at its head, and readers take the newest one that shows
     // what they need. Only the newest are kept, so refreshing a peer's lookup whenever the
-    // held one goes stale never fills the record.
-    let principal_lookup = |proof: &KtProof| {
-        matches!(
-            proof.lookup.identifier,
-            rtk_kt::LookupIdentifier::Principal(_)
-        )
-    };
+    // held one goes stale never fills the record; the one its first device rests on stays.
     let mut heads: Vec<u64> = facts
         .kt
         .iter()
-        .filter(|proof| principal_lookup(proof))
+        .filter(|proof| proof.of_principal())
         .map(|proof| proof.lookup.head.size)
         .collect();
     if heads.len() > PRINCIPAL_LOOKUPS_KEPT {
         heads.sort_unstable_by(|a, b| b.cmp(a));
         let oldest_kept = heads[PRINCIPAL_LOOKUPS_KEPT - 1];
-        facts
-            .kt
-            .retain(|proof| !principal_lookup(proof) || proof.lookup.head.size >= oldest_kept);
+        let sponsoring = facts.sponsoring_lookup().cloned();
+        facts.kt.retain(|proof| {
+            !proof.of_principal()
+                || proof.lookup.head.size >= oldest_kept
+                || Some(proof) == sponsoring.as_ref()
+        });
     }
     if facts.kt.len() > 4096 {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     tx.put(kind::PEER, credential.principal_id.as_bytes(), &facts)
-}
-
-/// Keep `lookups` beside what is held of `principal`, whom this endpoint knows.
-pub(crate) fn add_lookups(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    lookups: Vec<KtProof>,
-) -> Result<()> {
-    let mut held = load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    for lookup in lookups {
-        if !held.kt.contains(&lookup) {
-            held.kt.push(lookup);
-        }
-    }
-    record(ctx.tx, &ctx.inner.trust, ctx.now, held)
 }
 
 /// The certificate check MLS asks applications to run (§4.3 check (a)): the certificate is
@@ -958,9 +1123,8 @@ pub(crate) fn sent<'a, T: rtk_proto::Statement + Serialize>(
     signed: &'a Signed<T>,
 ) -> Result<&'a T> {
     let keys = device_keys_at(ctx.tx, ctx.now, &ctx.inner.trust, principal, device)?;
-    let mut made = keys.iter().filter_map(|key| signed.verify(key).ok());
-    made.next()
-        .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))
+    verify_with_one(signed, &keys)?;
+    Ok(&signed.statement)
 }
 
 /// Every key `device` ever held, the latest first, if it was active at `at`: one of them signed

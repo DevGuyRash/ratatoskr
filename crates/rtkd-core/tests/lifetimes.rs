@@ -290,3 +290,24 @@ async fn a_revoked_principal_is_left_to_lapse() {
     );
     home.close().await;
 }
+
+/// A clock set years ahead certifies until then, and once it is right again that is taken back:
+/// nobody stays certified for longer than a renewal gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_that_ran_ahead_leaves_nothing_certified_for_years() {
+    let home = Installation::new().await;
+    let now = home.clock.now();
+    home.clock.advance(days(4 * 365));
+    // Only what needs no broker is certain to work with such a clock.
+    let _ = maintain(&home.founder, &home.founder).await;
+    assert!(home.expiry_of(home.founder.principal()).await > now.saturating_add(days(4 * 365)));
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.round().await;
+    for principal in [home.founder.principal(), home.agent.principal()] {
+        let expiry = home.expiry_of(principal).await;
+        assert!(expiry <= home.clock.now().saturating_add(days(31)));
+    }
+    home.works().await;
+    home.close().await;
+}

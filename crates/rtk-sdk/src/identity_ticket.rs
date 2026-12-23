@@ -145,6 +145,27 @@ fn issue(
     principal_kind: PrincipalKind,
     lifetime: Option<DurationMs>,
 ) -> Result<TicketGrant> {
+    let (ticket, token, claim_key) = issue_bearer(ctx, principal_kind, lifetime)?;
+    let sealed_token = rtk_crypto::hpke_seal(
+        &recipient,
+        rtk_identity::TICKET_GRANT_CONTEXT,
+        &ticket.id.0,
+        token.expose(),
+    )?;
+    Ok(TicketGrant {
+        ticket,
+        claim_key,
+        sealed_token,
+    })
+}
+
+/// Issue and record such a ticket, with the key its token is sealed back to. The caller sees to
+/// it that the token leaves only sealed: to a native client, or in a link's box.
+pub(crate) fn issue_bearer(
+    ctx: &mut Ctx<'_>,
+    principal_kind: PrincipalKind,
+    lifetime: Option<DurationMs>,
+) -> Result<(EnrollmentTicket, EnrollmentToken, X25519Public)> {
     let identity = ctx.identity()?;
     let mode = match principal_kind {
         PrincipalKind::Agent => EnrollmentMode::AgentTicket,
@@ -162,18 +183,8 @@ fn issue(
         ctx.rng,
     )?;
     let claim_key = claim_key(ctx)?.public_key();
-    let sealed_token = rtk_crypto::hpke_seal(
-        &recipient,
-        rtk_identity::TICKET_GRANT_CONTEXT,
-        &ticket.id.0,
-        token.expose(),
-    )?;
     ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
-    Ok(TicketGrant {
-        ticket,
-        claim_key,
-        sealed_token,
-    })
+    Ok((ticket, token, claim_key))
 }
 
 impl Endpoint {

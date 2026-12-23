@@ -140,7 +140,7 @@ async fn authorize(
     let sheet = client.next();
     assert_eq!(sheet["principal"], principal);
     let confirm = client.next();
-    client.say(&format!("CONFIRM {}", text(&confirm["digest"])));
+    client.say(&format!("CONFIRM {}", text(&confirm["code"])));
     let proof = client.next();
     assert!(client.child.wait().unwrap().success());
     let admission = done(
@@ -219,7 +219,7 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     keeper.say(&shown.to_string());
     let rendered = keeper.next();
     assert!(text(&rendered["rendered"]).contains("recovery code"));
-    keeper.say(&format!("CONFIRM {}", text(&rendered["digest"])));
+    keeper.say(&format!("CONFIRM {}", text(&rendered["code"])));
     let confirmation = keeper.next();
     // The org's declaration of the second device may still be on its way.
     let released = tokio::time::timeout(Duration::from_secs(90), async {
