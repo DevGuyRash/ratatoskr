@@ -75,6 +75,7 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 | Role, grant, mute or policy changes racing the Add or the anchor | They change later cuts, never the one named | `calls.rs` `honest_controls_racing_admissions_contradict_nobody` |
 | C removed while open | Its admission is dropped; a later one starts afresh | `a_newcomer_removed_while_unchecked_starts_afresh_when_it_returns` |
 | Clocks differ; a member reads the log late | Every change is judged at its sequenced time | `members_whose_clocks_differ_hold_the_same_state` |
+| A member catches up from a stale bundle | The state controls in it apply; its content is history only | `a_stale_bundle_brings_the_spaces_state_up_to_date` |
 | A member floods refused governance controls | They change no state and reset nothing: confirmation counts no votes | by construction |
 | The host reads, drops or alters the state | It is sealed; the Welcome is refused and the genuine one still works | `the_host_neither_reads_nor_alters_the_handed_state` |
 

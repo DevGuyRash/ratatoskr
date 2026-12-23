@@ -1353,7 +1353,7 @@ fn signed_by(
         return Ok(false);
     };
     for key in facts.keys() {
-        if crate::receive::verdict(verify(&key))?.is_ok() {
+        if crate::receive::verdict(verify(key))?.is_ok() {
             return Ok(true);
         }
     }

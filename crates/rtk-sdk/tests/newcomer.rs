@@ -999,6 +999,40 @@ async fn an_unchecked_newcomer_vouches_for_nobody_and_only_incriminates_itself()
     t.close(vec![c, d]).await;
 }
 
+/// A member that catches up from a bundle older than its own marks holds its content as history
+/// only (§5.1), and still follows the space's state: the next steps of it are in there and nowhere
+/// else. Left out, they would part it from the members for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_bundle_brings_the_spaces_state_up_to_date() {
+    let mut t = team(9961).await;
+    let (carol, c) = carol_of(&t, 9963).await;
+    t.away().await;
+    t.role(
+        RoleMutation::Create,
+        write("caller", 0, &["call:start"], &[t.bob.principal]),
+        &[&t.alice],
+    )
+    .await;
+    let bundles = t
+        .alice
+        .endpoint
+        .export_bundle(t.space, Seq(0), rtk_proto::MAX_BUNDLE_LEN, 100_000)
+        .await
+        .unwrap();
+    t.bob.endpoint.apply_feeds(t.pki.feeds(5)).await.unwrap();
+    for bundle in bundles {
+        let imported = t.bob.endpoint.import_bundle(bundle).await.unwrap();
+        assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    }
+    assert_eq!(t.decision(&t.bob, "call:start").await.unwrap(), None);
+    t.back().await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.agree(&[&t.alice, &t.bob, &carol]).await;
+    assert_eq!(t.state(&t.bob).await, SpaceState::Active);
+    t.close(vec![c]).await;
+}
+
 /// A clock that runs apart from the others', shared by nobody.
 fn clock_at(offset: i64) -> Arc<ManualClock> {
     let now = SystemClock.now().as_millis();
