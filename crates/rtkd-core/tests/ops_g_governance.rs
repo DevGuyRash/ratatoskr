@@ -986,7 +986,8 @@ async fn an_approval_is_taken_back_through_the_local_api() {
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     let join = JoinRequest {
-        space: f.space,
+        space: Some(f.space),
+        link: None,
         note: "let me in".into(),
         introduction: None,
     };
@@ -1835,8 +1836,10 @@ async fn preflight_send(api: &api::Api, space: rtk_types::SpaceId) -> PreflightR
                 text: "would you see this?".into(),
                 idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: Vec::new(),
+                role_mentions: Vec::new(),
                 refs: Vec::new(),
                 attachments: Vec::new(),
                 wake: rtk_types::WakeLevel::None,

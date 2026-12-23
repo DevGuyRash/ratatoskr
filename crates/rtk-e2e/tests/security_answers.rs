@@ -38,8 +38,10 @@ async fn send(daemon: &Daemon, space: SpaceId, key: u8, text: &str) -> rtk_types
                 text: text.into(),
                 idempotency_key: RequestId::from_bytes([key; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: Vec::new(),
+                role_mentions: Vec::new(),
                 refs: Vec::new(),
                 attachments: Vec::new(),
                 wake: WakeLevel::None,
@@ -81,6 +83,8 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
                 approval: None,
                 gateway_endpoint: None,
                 secret_intake: None,
+                join: None,
+                enroll: None,
             })
             .await,
     )
