@@ -849,9 +849,11 @@ async fn the_recipient_is_declared_before_use_and_a_restart_keeps_state_but_revi
     // Committed state survived, and the counter continues from it.
     let fresh = e.granted_invocation(&second, request, 50).await;
     let output = e.ok(request, fresh).await;
+    // The module is given the request's arguments as they were sent, in the form that says itself
+    // what each value is.
     assert_eq!(
         output.output[0].bytes,
-        rtk_codec::to_vec(&serde_json::json!({"n": 2})).unwrap()
+        rtk_sdk::encode_json(&serde_json::json!({"n": 2})).unwrap()
     );
     assert_eq!(output.output[1].bytes, [2]);
 }

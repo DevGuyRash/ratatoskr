@@ -14,14 +14,17 @@
 
 use rtk_mls::{Group, GroupPolicy};
 use rtk_proto::{ClearMessage, DeviceCertificate, SignedHeader, travels_clear};
-use rtk_types::{Confidentiality, Kind, Outcome, SpaceId};
+use rtk_types::{Confidentiality, DeviceId, Discoverability, Kind, Outcome, SpaceId};
 
 use crate::endpoint::{Ctx, with_mls, with_mls_read};
 use crate::error::{Result, SdkError};
+use crate::outbox::OutboxEntry;
 use crate::space::{SpacePolicy, SpaceRecord};
 
 /// The clear messages taken in the current epoch of a space, by header digest.
 const TAKEN: &str = "clear-message-taken";
+/// The last outbox position of a space when somebody else made it public.
+const BEFORE_PUBLIC: &str = "outbox-before-public";
 
 /// Make `group`, which does not exist yet, require what `policy` says of it.
 pub(crate) fn require(policy: &SpacePolicy, group: &mut GroupPolicy) -> Result<()> {
@@ -42,6 +45,56 @@ pub(crate) fn check_agreement(policy: &SpacePolicy, group: &GroupPolicy) -> Resu
         return Err(Outcome::HeaderMismatch.into());
     }
     Ok(())
+}
+
+/// Whether anyone can read what is said in a space with this policy: it is transparent and Listed.
+pub(crate) fn is_public(policy: &SpacePolicy) -> bool {
+    policy.policy.confidentiality == Confidentiality::Transparent
+        && policy.policy.discoverability == Discoverability::Listed
+}
+
+/// `space` took the policy `next` in place of `before`, by a change that `author` made. Whoever
+/// did not make a space public themselves is told before they send there again (`send_gate`), and
+/// what they wrote for it before and have not sent waits for that decision: listing a space
+/// publishes only what is said after it.
+pub(crate) fn policy_changed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (before, next): (&SpacePolicy, &SpacePolicy),
+    author: DeviceId,
+) -> Result<()> {
+    if !is_public(next) {
+        return ctx.tx.delete(BEFORE_PUBLIC, space.as_bytes());
+    }
+    // This device's own change left after everything it had written before.
+    if is_public(before) || author == ctx.inner.device {
+        return Ok(());
+    }
+    let last = crate::outbox::entries(ctx.tx, space)?
+        .last()
+        .map_or(0, |entry| entry.order);
+    ctx.tx.put(BEFORE_PUBLIC, space.as_bytes(), &last)
+}
+
+/// Whether somebody else made `space` public and this device's human has not decided about it.
+pub(crate) fn went_public(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    ctx.tx.exists(BEFORE_PUBLIC, space.as_bytes())
+}
+
+/// What this device wrote for `space` before it became public, would send in the clear, and has
+/// not sent, in its order.
+pub(crate) fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
+    let Some(last) = ctx.tx.get::<u64>(BEFORE_PUBLIC, space.as_bytes())? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = crate::outbox::entries(ctx.tx, space)?;
+    entries.retain(|entry| entry.order <= last && travels_clear(&entry.meta.kind));
+    Ok(entries)
+}
+
+/// This device's human decided about the space that [`went_public`].
+pub(crate) fn publish_decided(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    ctx.tx.delete(BEFORE_PUBLIC, space.as_bytes())
 }
 
 /// Frame the padded body `header` commits to for its space's current epoch: MLS ciphertext, or,

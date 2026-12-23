@@ -345,6 +345,7 @@ async fn a_custodians_second_device_fetches_what_the_first_archived() {
             },
             pki.now(),
         )
+        .await
         .unwrap();
     let s = world.deployment.client(&second).await;
     world.join((&alice, &a), (&second, &s), space).await;

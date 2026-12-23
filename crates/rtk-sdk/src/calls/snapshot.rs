@@ -3,7 +3,7 @@
 use super::{CallPhone, CallSession, MODE, STATE, SpeakingPolicy, save, speaking_policy};
 use crate::{Result, endpoint::Ctx};
 use rtk_calls::machine::Call;
-use rtk_types::{DeviceId, MessageRef, Outcome, SpaceId, ThreadId, Timestamp};
+use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +24,7 @@ struct Standing {
     forwarder: SocketAddr,
     thread: ThreadId,
     muted: BTreeSet<DeviceId>,
+    silenced: BTreeSet<PrincipalId>,
     recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
     phones: BTreeMap<DeviceId, CallPhone>,
     checked: Option<Timestamp>,
@@ -44,6 +45,7 @@ pub(crate) fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Vec<u8>>> 
             forwarder: s.forwarder,
             thread: s.thread,
             muted: s.muted,
+            silenced: s.silenced,
             recordings: s.recordings,
             phones: s.phones,
             checked: s.checked,
@@ -99,6 +101,7 @@ pub(crate) fn install(
                 offers: BTreeMap::new(),
                 answers: BTreeMap::new(),
                 muted: standing.muted,
+                silenced: standing.silenced,
                 recordings: standing.recordings,
                 phones: standing.phones,
                 checked: standing.checked,

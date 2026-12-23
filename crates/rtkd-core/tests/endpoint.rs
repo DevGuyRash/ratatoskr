@@ -80,25 +80,33 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     );
     assert!(!up.embedded_broker);
     assert_eq!(up.principal, credential.statement.principal_id);
-    let listed = api::completed(
+    let search = async || {
+        let request = DirectorySearchRequest {
+            direct_fetch_disclosed: true,
+            query: "remote owner regression".into(),
+            page: PageRequest {
+                space: None,
+                cursor: None,
+                limit: 10,
+            },
+        };
+        let found = api::completed(server.call::<ops::DirectorySearch>(&request).await);
+        found.items.iter().any(|entry| {
+            let card = entry.card.decode().unwrap();
+            card.subject == rtk_proto::CardSubject::Principal(runtime.principal())
+                && card.owner == runtime.principal()
+                && card.name == "remote owner regression"
+        })
+    };
+    // A display name lists nobody (PRD §13.1): its principal does that, and then it is the name
+    // the directory shows.
+    assert!(!search().await);
+    api::completed(
         server
-            .call::<ops::DirectorySearch>(&DirectorySearchRequest {
-                direct_fetch_disclosed: true,
-                query: "remote owner regression".into(),
-                page: PageRequest {
-                    space: None,
-                    cursor: None,
-                    limit: 10,
-                },
-            })
+            .call::<ops::DirectoryList>(&ListingEditRequest::default())
             .await,
     );
-    assert!(listed.items.iter().any(|entry| {
-        let card = entry.card.decode().unwrap();
-        card.subject == rtk_proto::CardSubject::Principal(runtime.principal())
-            && card.owner == runtime.principal()
-            && card.name == "remote owner regression"
-    }));
+    assert!(search().await);
     let located = api::completed(
         server
             .call::<ops::Locate>(&LocateRequest {

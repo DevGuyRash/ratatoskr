@@ -139,6 +139,8 @@ pub struct LabelDecision {
 }
 /// What every surface says of a transparent space (§3.5).
 pub const TRANSPARENT_TEXT: &str = "The host and its moderators can read this space.";
+/// What a transparent space that is Listed says besides (§6.9, §13.1, §17.5).
+pub const PUBLIC_TEXT: &str = "It is Listed: anyone can search what was said in it since then, and read the newest posts in a public feed.";
 
 impl LabelDecision {
     /// The assurance label is withheld when a security bound it depends on is outside §3.9.

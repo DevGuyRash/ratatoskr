@@ -14,7 +14,8 @@ use rtk_broker::config::{Limits, Rate, RateLimits};
 use rtk_broker::quorum::{QuorumState, QuorumTarget, QuorumWatch};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, BurnSubmit, ConsentFilterSubmit, PushPlatform, PushRegister,
-    QuietHoursCurrent, QuietHoursRead, QuietHoursSubmit, SpaceCreate, SpaceCreated, WelcomeDeliver,
+    QuietHoursChoice, QuietHoursCurrent, QuietHoursRead, QuietHoursSubmit, SpaceCreate,
+    SpaceCreated, WelcomeDeliver,
 };
 use rtk_broker::{RecordingPush, SpacePolicy};
 use rtk_identity::MembershipLock;
@@ -44,6 +45,7 @@ on_both! {
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
     expired_consent_filters_leave_dispatch_to_endpoints => expired_consent;
     quiet_hours_hold_wakes_back_until_their_principal_clears_them => quiet_hours;
+    a_broker_grants_by_what_another_one_was_told => another_broker;
     a_quorum_counts_distinct_members_and_keeps_its_decision => quorums;
     push_pings_are_content_free_and_rate_limited => push_pings;
     push_without_provider_credentials_is_capability_absent => push_absent;
@@ -776,6 +778,19 @@ async fn wakes(env: Env) {
     assert_eq!(deliver.header.statement.wake_requested, WakeLevel::Urgent);
     got[0].annotation().verify(&broker.key).unwrap();
 
+    // One target is no member: the sender is told, and the other one is woken all the same.
+    let outsider = PrincipalId::from_bytes([9; 16]);
+    let partly = Spec::text().wake(WakeLevel::Urgent, [member_id.principal, outsider]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &partly, b"both of you").await).unwrap();
+    assert_eq!(
+        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-denied: not-in-space")
+    );
+    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
+    let got = items_through(&mut member, accepted.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(wake_of(got.last().unwrap()), WakeLevel::Urgent);
+
     let up = Spec::text().wake(WakeLevel::Urgent, [owner_id.principal]);
     let accepted: SendAccepted =
         open_or_refusal(&send(&mut member, space, &up, b"urgent?").await).unwrap();
@@ -1081,6 +1096,7 @@ async fn quiet_hours(env: Env) {
     let submit = |after: u64, hours| QuietHoursSubmit {
         at: chosen.saturating_add(DurationMs::from_millis(after)),
         hours,
+        tighten: false,
     };
     let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
     let outcome = async |owner: &mut Client| {
@@ -1128,10 +1144,24 @@ async fn quiet_hours(env: Env) {
         refused(&member.call(&submit(3, None)).await),
         Outcome::PolicyInputStale
     );
-    assert_eq!(
-        current(&mut member).await,
-        Some(submit(4, Some(hours(WakeLevel::None))))
-    );
+    // An agent's looser choice does not win over the stricter one, however late it is dated.
+    for (tightened, expected) in [
+        (Some(hours(WakeLevel::Normal)), Err(Outcome::PolicyDenied)),
+        (None, Err(Outcome::PolicyDenied)),
+        (Some(hours(WakeLevel::None)), Ok(())),
+    ] {
+        let submit = QuietHoursSubmit {
+            tighten: true,
+            ..submit(5, tightened)
+        };
+        let reply = member.call(&submit).await;
+        assert_eq!(open_or_refusal::<AuthorityAck>(&reply).map(drop), expected);
+    }
+    let choice = QuietHoursChoice {
+        at: submit(5, None).at,
+        hours: Some(hours(WakeLevel::None)),
+    };
+    assert_eq!(current(&mut member).await, Some(choice));
     // One recipient woken and one held back: the sender's level is the lowest of the two.
     let several = Spec::text().wake(WakeLevel::Normal, [member_id.principal, other_id.principal]);
     let accepted: SendAccepted =
@@ -1154,6 +1184,99 @@ async fn quiet_hours(env: Env) {
     );
     owner.close().await;
     broker.stop().await;
+}
+
+/// Two brokers on the same stores: the one that grants a space's wakes goes by the quiet hours and
+/// the consent filter (§11.2, §12.9) that a member gave the other, though it asked before.
+async fn another_broker(env: Env) {
+    let start = || Start {
+        limits: Limits {
+            wake_window_ms: 1,
+            compute_threads: 2,
+            ..Limits::default()
+        },
+        ..Start::default()
+    };
+    let granting = env.start(start()).await;
+    let stores = Stores {
+        state: "other-state".into(),
+        ..Stores::main(&env)
+    };
+    let telling = env.start_with(&stores, env.seed, start(), None).await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut owner = Client::connect(granting.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(granting.addr, &env.ca, &member_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    member.close().await;
+    let mut member = Client::connect(telling.addr, &env.ca, &member_id).await;
+    let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
+    let mut outcome = async || {
+        // Each wake outside the window of the one before.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let reply = send(&mut owner, space, &wake, b"wake").await;
+        let accepted: SendAccepted = open_or_refusal(&reply).unwrap();
+        accepted.wake.map(|outcome| outcome.to_string())
+    };
+    assert_eq!(outcome().await, None);
+
+    let minute = u16::try_from(now().as_millis() / 60_000 % 1440).unwrap();
+    let hours = QuietHours {
+        from_minute: (minute + 1440 - 60) % 1440,
+        until_minute: (minute + 60) % 1440,
+        utc_offset_minutes: 0,
+        ceiling: WakeLevel::None,
+    };
+    for (hours, expected) in [
+        (Some(hours), Some("wake-denied: recipient-policy")),
+        (None, None),
+    ] {
+        let submit = QuietHoursSubmit {
+            at: now(),
+            hours,
+            tighten: false,
+        };
+        open_or_refusal::<AuthorityAck>(&member.call(&submit).await).unwrap();
+        assert_eq!(outcome().await.as_deref(), expected);
+    }
+
+    for (version, ceiling, expected) in [
+        (
+            1,
+            WakeLevel::Normal,
+            Some("wake-downgraded: recipient-policy"),
+        ),
+        (2, WakeLevel::Urgent, None),
+    ] {
+        let rule = ConsentRule::new(
+            ConsentSubject::Principal(owner_id.principal),
+            ConsentAction::Wake,
+            ConsentDecision::Allow,
+            Some(ceiling),
+            ConsentScope::Global,
+            Some(far()),
+            false,
+            None,
+            None,
+        );
+        let manifest = ConsentManifest {
+            principal: member_id.principal,
+            version,
+            base_version: None,
+            rules: vec![rule.unwrap()],
+            issued_at: now(),
+        };
+        let submit = ConsentFilterSubmit {
+            version,
+            projection: consent_filter(&member_id, telling.id, manifest),
+        };
+        open_or_refusal::<AuthorityAck>(&member.call(&submit).await).unwrap();
+        assert_eq!(outcome().await.as_deref(), expected);
+    }
+    member.close().await;
+    owner.close().await;
+    telling.stop().await;
+    granting.stop().await;
 }
 
 /// k of n over acknowledgments and claims (§6.6): distinct participants count once each, also

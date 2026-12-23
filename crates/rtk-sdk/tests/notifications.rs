@@ -524,3 +524,64 @@ async fn a_space_can_forbid_notify_even_when_the_recipient_allows_its_posture() 
         rtk_types::Outcome::PolicyDenied
     );
 }
+
+/// §6.6: a sequencer that cannot say for now how a quorum stands is asked again soon. Nothing else
+/// may happen in the space before the deadline, an hour away here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quorum_wake_outlasts_a_busy_sequencer() {
+    use rtk_wake::QuorumDecision::{Fired, Pending};
+    let t = Team::new(Arc::new(SystemClock), 471).await;
+    let message = t.alice_sends(text(t.space, t.thread, "please read")).await;
+    t._broker
+        .answer_quorums([Ok(Pending), Err(Outcome::Overloaded), Ok(Fired)]);
+    let spec = |targets: BTreeSet<PrincipalId>| rtk_sdk::QuorumWakeSpec {
+        space: t.space,
+        id: rtk_types::RequestId::from_bytes([1; 16]),
+        target: rtk_broker::quorum::QuorumTarget::Message(message),
+        required: 1,
+        participants: [t.bob.principal].into(),
+        deadline: SystemClock.now().saturating_add(DurationMs::from_hours(1)),
+        wake_targets: targets,
+        wake: WakeLevel::Normal,
+        text: "read by one".into(),
+    };
+    let outsider = PrincipalId::from_bytes([9; 16]);
+    let refused = t
+        .alice
+        .endpoint
+        .arrange_quorum(&t.a, spec([outsider].into()))
+        .await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    let arranged = t
+        .alice
+        .endpoint
+        .arrange_quorum(&t.a, spec([t.bob.principal].into()))
+        .await
+        .unwrap();
+    assert_eq!(arranged.progress, rtk_sdk::QuorumProgress::Pending);
+    eventually(&t.alice.endpoint, || async {
+        let quorums = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
+        matches!(quorums[0].progress, rtk_sdk::QuorumProgress::Fired(_))
+    })
+    .await;
+}
+
+/// §11.2: only members are woken, so a message that names anybody else is not queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_for_somebody_outside_the_space_is_refused() {
+    let t = Team::new(Arc::new(SystemClock), 473).await;
+    let outsider = PrincipalId::from_bytes([9; 16]);
+    let send = |targets: &[PrincipalId]| {
+        let mut compose = wake(t.space, t.thread, outsider);
+        compose.wake_targets = targets.iter().copied().collect();
+        t.alice.endpoint.send(compose)
+    };
+    for targets in [&[outsider][..], &[outsider, t.bob.principal]] {
+        assert_eq!(
+            send(targets).await.unwrap_err().outcome(),
+            Outcome::NotAdmitted
+        );
+    }
+    let id = send(&[t.bob.principal]).await.unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+}

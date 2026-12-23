@@ -61,6 +61,26 @@ pub struct MessageView {
     /// (PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a
     /// restored message of a space it has not joined again.
     pub host_readable: Option<bool>,
+    /// Set for a message a member shared with a newcomer (PRD §7.3). Everything shown is then the
+    /// original's, and `author` is the member who shared it.
+    pub shared: Option<SharedFrom>,
+    /// Says what a burn trigger does before the retention floor, when the sender chose
+    /// `hide-until-floor` (PRD §8.3).
+    pub burn_label: Option<String>,
+}
+
+/// The original of a shared message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SharedFrom {
+    #[schemars(with = "Via<MessageRef>")]
+    pub original: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub author: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub sent_at: Timestamp,
+    /// Whether this endpoint checked the author's own signature. Otherwise the author's device is
+    /// unknown here, and the member who shared the message names the author.
+    pub author_verified: bool,
 }
 
 /// What this endpoint established about the message.
@@ -75,10 +95,11 @@ pub enum MessageStateView {
     /// Accepted from a stale bundle as history (§5.1): its request is never executable.
     HistoryOnly,
     /// Read from this endpoint's archive or a restored backup (§7.3, §7.9): history, never
-    /// executable, and nothing about it was checked again.
+    /// executable, and nothing about it was checked again. It does not say whether a delegate of
+    /// the author wrote it.
     Archived,
     /// From a link's snapshot: the link's creator vouches for it, this endpoint did not validate
-    /// the original (§13.4).
+    /// the original (§13.4). It does not say whether a delegate of the author wrote it.
     LinkSnapshot,
     /// A `view-once` or `after-n-reads` message (§8.4). Its content is withheld here;
     /// `message.read` takes one of the views it permits.
@@ -249,6 +270,7 @@ pub enum MessageContent {
         subject: PrincipalId,
         #[schemars(with = "Via<SpaceId>")]
         proposed_space: SpaceId,
+        note_withheld: bool,
     },
     /// Sealed to the space's admission key and decided through the join operations (§13.9).
     JoinRequest,
@@ -289,7 +311,7 @@ pub enum MessageContent {
 }
 
 /// Whether the operation, arguments and scope of an approval request are those of the request it
-/// names.
+/// names. For a bridge or a webhook the registration in its own arguments is that request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalRequestCheck {

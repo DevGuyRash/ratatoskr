@@ -59,8 +59,7 @@ pub(crate) async fn confirm_in_shell(
     use rtk_crypto::KeyStore;
     // Whoever calls an installed service has its operator's credential, which their agents hold
     // too (§17.5): this shell is nobody's own channel there.
-    #[cfg(target_os = "linux")]
-    if runtime.installed_custodian().is_some() {
+    if runtime.is_installed() {
         return Err(crate::Error::refused(
             Outcome::SeparationRequired,
             "on a system install the person decides on their own device: use `rtkd device confirm` there",

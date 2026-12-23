@@ -197,6 +197,9 @@ pub struct CallSession {
     pub offers: BTreeMap<DeviceId, Sdp>,
     pub answers: BTreeMap<DeviceId, Sdp>,
     pub muted: BTreeSet<DeviceId>,
+    /// Who was muted by an administrator: they do not unmute themselves, and are muted again
+    /// when they come back, until an administrator lets them speak or the call is over.
+    pub silenced: BTreeSet<PrincipalId>,
     /// Devices recording, each with its disclosure-ledger entry.
     pub recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
     /// Participants that carry a telephone.
@@ -387,26 +390,74 @@ fn lapsed(ctx: &mut Ctx<'_>, state: &CallSession) -> Result<Vec<DeviceId>> {
     Ok(lapsed)
 }
 
+/// Whether the starter may no longer hold the call at `ctx.now`: `call:start` was taken away from it
+/// or ran out. The space's one call is not its to keep then.
+fn forfeited(ctx: &mut Ctx<'_>, state: &CallSession) -> Result<bool> {
+    let owner = state.call.owner();
+    let space = state.call.space();
+    let Some(starter) = space::roster(ctx, space)?
+        .into_iter()
+        .find(|member| member.device == owner)
+    else {
+        return Ok(false);
+    };
+    let record = space::load(ctx.tx, space)?;
+    let start = Right::new("call:start")?;
+    Ok(!crate::authority::may(
+        ctx,
+        &record,
+        starter.principal,
+        &start,
+    )?)
+}
+
 /// A tightening takes effect at once (§12.2), and a right that ran out ends what it allowed
 /// (§12.1): at the sequenced position of any change to what members may do, and of every commit
-/// and call control, the devices that may no longer join leave the call.
+/// and call control, the devices that may no longer join leave the call, and a call whose starter
+/// may start none any more ends.
 /// Returns the devices that left here.
 pub(crate) fn authority_changed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceId>> {
     let Some(mut state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())? else {
         return Ok(Vec::new());
     };
-    let left = lapsed(ctx, &state)?;
-    if left.is_empty() {
-        return Ok(left);
+    if !state.call.is_active() {
+        return Ok(Vec::new());
     }
-    for device in &left {
-        state.call.leave(*device).map_err(error)?;
-        state.retire(*device);
-    }
+    let left = if forfeited(ctx, &state)? {
+        let participants = state.call.participants().keys().copied().collect();
+        state.call.close().map_err(error)?;
+        ended(ctx.tx, &mut state)?;
+        participants
+    } else {
+        let left = lapsed(ctx, &state)?;
+        if left.is_empty() {
+            return Ok(left);
+        }
+        for device in &left {
+            state.call.leave(*device).map_err(error)?;
+            state.retire(*device);
+        }
+        left
+    };
     save(ctx.tx, &state)?;
     ctx.tx
         .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
     Ok(left)
+}
+
+/// The space closed: its call ends for everybody in it (§8.4).
+pub(crate) fn space_closed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some(mut state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())? else {
+        return Ok(());
+    };
+    if state.call.is_active() {
+        state.call.close().map_err(error)?;
+        ended(ctx.tx, &mut state)?;
+        save(ctx.tx, &state)?;
+        ctx.tx
+            .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Apply a sequenced call control, at its sequenced time.
@@ -450,7 +501,14 @@ fn apply(
     command: CallCommand,
     at: Timestamp,
 ) -> Result<()> {
+    let active = |tx: &Tx<'_>| -> Result<bool> {
+        let state = tx.get::<CallSession>(STATE, message.space.as_bytes())?;
+        Ok(state.is_some_and(|state| state.call.is_active()))
+    };
+    let running = active(ctx.tx)?;
     let lapsed = authority_changed(ctx, message.space)?;
+    // The call ended with its starter's right to it, right here.
+    let forfeited = running && !active(ctx.tx)?;
     // This guard runs on raw sequenced input as well as the sending path, before writes.
     let actor = authority(ctx, message.space, sender, device)?;
     let space = message.space;
@@ -511,6 +569,7 @@ fn apply(
                     offers: BTreeMap::new(),
                     answers: BTreeMap::new(),
                     muted: BTreeSet::new(),
+                    silenced: BTreeSet::new(),
                     recordings: BTreeMap::new(),
                     phones: BTreeMap::new(),
                     checked: None,
@@ -543,6 +602,15 @@ fn apply(
             ctx.tx
                 .put(MODE, space.as_bytes(), &SpeakingPolicy { mode, generation })?;
         }
+        // What settled that has nothing left to say about the call.
+        CallCommand::End { announcement }
+        | CallCommand::Leave { announcement }
+        | CallCommand::Check { announcement }
+        | CallCommand::Serving { announcement }
+            if forfeited =>
+        {
+            reference(&load(ctx.tx, space)?, announcement)?;
+        }
         command => {
             let mut state = load(ctx.tx, space)?;
             match command {
@@ -566,6 +634,9 @@ fn apply(
                         .join_reserved(actor, profile, stream)
                         .map_err(error)?;
                     state.offers.insert(device, offer);
+                    if state.silenced.contains(&sender) {
+                        state.muted.insert(device);
+                    }
                 }
                 CallCommand::Answer {
                     announcement,
@@ -654,9 +725,20 @@ fn apply(
                     {
                         return Err(Outcome::PolicyDenied.into());
                     }
+                    let whose = space::roster(ctx, space)?
+                        .into_iter()
+                        .find(|member| member.device == target)
+                        .ok_or(Outcome::NotAdmitted)?
+                        .principal;
                     if muted {
                         state.muted.insert(target);
+                        if whose != sender {
+                            state.silenced.insert(whose);
+                        }
+                    } else if state.silenced.contains(&whose) && !actor.administer {
+                        return Err(Outcome::PolicyDenied.into());
                     } else {
+                        state.silenced.remove(&whose);
                         state.muted.remove(&target);
                     }
                 }
@@ -991,9 +1073,6 @@ fn queue_control(
         let me = ctx.principal()?;
         compose.wake_targets = everyone.iter().copied().filter(|p| *p != me).collect();
     }
-    if !compose.wake_targets.is_subset(&everyone) {
-        return Err(Outcome::NotAdmitted.into());
-    }
     if compose.wake_targets.len() > rtk_wake::MAX_WAKE_TARGETS {
         return Err(Outcome::Overloaded.into());
     }
@@ -1094,6 +1173,13 @@ impl Endpoint {
             queue_control(ctx, space, thread, &command, wake)
         })
         .await
+    }
+
+    /// Take back a start nobody waits for any more. `false` if the sequencer may have it: once it
+    /// is accepted, the call has to be ended.
+    pub async fn withdraw_call_start(&self, id: OutboxId) -> Result<bool> {
+        self.run_changed(move |ctx| crate::outbox::withdraw(ctx, id, Outcome::TimedOut))
+            .await
     }
 
     /// The space's speaking-activity policy and the generation to compare-and-set against.
@@ -1198,7 +1284,9 @@ impl Endpoint {
         self.run(move |ctx| {
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
-            Ok(state.checked.is_some() || !lapsed(ctx, &state)?.is_empty())
+            Ok(state.checked.is_some()
+                || !lapsed(ctx, &state)?.is_empty()
+                || forfeited(ctx, &state)?)
         })
         .await
     }

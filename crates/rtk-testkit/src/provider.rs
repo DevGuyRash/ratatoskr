@@ -114,6 +114,9 @@ pub mod known {
     pub const CONVERSATION: &str = "19:channel@thread.tacv2";
 }
 
+fn blob(path: &str, sha: &str) -> Value {
+    json!({"html_url": format!("https://github.example/{path}"), "sha": sha})
+}
 struct Session {
     id: String,
     /// Every dispatch of the session, by sequence number, for a resume to replay.
@@ -130,6 +133,8 @@ struct Inner {
     /// Messages people sent the bridge's number, which Twilio's API reports.
     received: BTreeMap<String, Value>,
     media: BTreeMap<String, Vec<u8>>,
+    /// Files in the current state of a GitHub repository, by path, each with its blob's ID.
+    tree: BTreeMap<String, String>,
     /// Bearer tokens the token endpoint issued.
     tokens: Vec<String>,
     session: Option<Session>,
@@ -211,6 +216,7 @@ impl ProviderFake {
             provider,
             credential: Zeroizing::new(credential.into_bytes()),
             posts: Vec::new(),
+            tree: BTreeMap::new(),
             faults: VecDeque::new(),
             spared: 0,
             next: 1,
@@ -288,6 +294,10 @@ impl ProviderFake {
     fn telnyx_key(&self) -> ed25519_dalek::SigningKey {
         let seed: [u8; 32] = self.signing.as_slice().try_into().expect("a 32-byte seed");
         ed25519_dalek::SigningKey::from_bytes(&seed)
+    }
+    /// The files in the current state of the GitHub repository.
+    pub fn repository_files(&self) -> Vec<String> {
+        lock(&self.state).tree.keys().cloned().collect()
     }
     pub fn posts(&self) -> Vec<Posted> {
         lock(&self.state).posts.clone()
@@ -951,6 +961,9 @@ impl Inner {
                 return json_reply(200, message.clone());
             }
         }
+        if let Some(sha) = self.tree.get(path) {
+            return json_reply(200, blob(path, sha));
+        }
         json_reply(404, json!({"message": "Not Found"}))
     }
 
@@ -975,6 +988,17 @@ impl Inner {
     }
 
     fn write(&mut self, method: &Method, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+        if method == Method::DELETE && path.contains("/contents/") {
+            let asked: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            return match self.tree.get(path) {
+                Some(sha) if asked["sha"] == **sha => {
+                    self.tree.remove(path);
+                    json_reply(200, json!({"content": null}))
+                }
+                Some(_) => json_reply(409, json!({"message": "does not match"})),
+                None => json_reply(404, json!({"message": "Not Found"})),
+            };
+        }
         if method == Method::DELETE {
             let id = path.rsplit('/').next().unwrap_or("");
             let known = match self.provider {
@@ -1025,12 +1049,14 @@ impl Inner {
                     .map(|text| ((*issue).to_owned(), text.to_owned(), 0))
             }
             (Provider::GitHub, ["repos", _, _, "contents", ..]) if method == Method::PUT => {
-                return json_reply(
-                    201,
-                    json!({"content": {
-                        "html_url": format!("https://github.example/{path}"), "sha": "blob",
-                    }}),
-                );
+                if self.tree.contains_key(path) {
+                    return json_reply(422, json!({"message": "\"sha\" wasn't supplied."}));
+                }
+                self.next += 1;
+                let sha = format!("b10b{}", self.next);
+                let content = blob(path, &sha);
+                self.tree.insert(path.to_owned(), sha);
+                return json_reply(201, json!({"content": content}));
             }
             (Provider::Discord, ["api", "v10", "channels", channel, "messages"]) => {
                 let multipart = headers

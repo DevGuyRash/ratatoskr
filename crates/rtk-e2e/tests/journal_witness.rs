@@ -749,10 +749,13 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         controller_set: identity.credential.statement.controller_set.clone(),
         attributes: Vec::new(),
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(principal),
-        entry.clone(),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(principal),
+            entry.clone(),
+        )
+        .await;
     broker.running.checkpoint_journals().await.unwrap();
     let https = Https::new(broker.addr, &env.ca);
     let checkpoint = https
@@ -879,7 +882,8 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
     entry.devices.push(certificate);
     broker
         .running
-        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry);
+        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry)
+        .await;
     broker.running.checkpoint_journals().await.unwrap();
     let alert = wait_state(&runtime, rtk_sdk::MonitorState::Alert).await;
     assert!(alert.alerts.iter().any(|alert| matches!(alert, rtk_kt::MonitorAlert::UnexpectedDevice(device) if device.device == unexpected)));
@@ -997,10 +1001,13 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
         controller_set: identity.credential.statement.controller_set.clone(),
         attributes: Vec::new(),
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(principal),
-        entry.clone(),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(principal),
+            entry.clone(),
+        )
+        .await;
     broker.running.checkpoint_journals().await.unwrap();
     let https = Https::new(broker.addr, &env.ca);
     let checkpoint = rtk_kt::CheckpointNote::from_note(
@@ -1082,7 +1089,8 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
     ));
     broker
         .running
-        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry);
+        .kt_append(rtk_kt::LookupIdentifier::Principal(principal), entry)
+        .await;
     broker.running.checkpoint_journals().await.unwrap();
     let binding = endpoint
         .mail_encryption_binding(principal, Some(&source))

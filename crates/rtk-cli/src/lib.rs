@@ -127,6 +127,9 @@ pub enum SurfaceError {
         "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
+    /// The daemon's words about directories that keep an agent from being reached or added.
+    #[error("{0}")]
+    AgentsOff(String),
     #[error(
         "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
     )]
@@ -145,9 +148,11 @@ impl HasOutcome for SurfaceError {
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup | Self::DaemonEnded | Self::Unanswered => {
-                Outcome::TargetUnavailable
-            }
+            Self::TargetUnavailable
+            | Self::Startup
+            | Self::DaemonEnded
+            | Self::Unanswered
+            | Self::AgentsOff(_) => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,

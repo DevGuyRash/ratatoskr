@@ -1010,19 +1010,25 @@ pub fn validate_device_link(
     if !approving_device.is_active() || approving_device.current_key() != request.approving_key {
         return Err(IdentityError::NotAdmitted);
     }
+    // Once the principal has a device its agents cannot drive, the person confirms there and not on
+    // the machine that links the new one (§20.1). The caller checks where that device stands.
+    let confirming = device_set
+        .device(request.confirmation.statement.device)
+        .filter(|device| device.is_active())
+        .ok_or(IdentityError::NotAdmitted)?;
     let confirmation = request
         .confirmation
-        .verify(&request.approving_key)
+        .verify(&confirming.current_key())
         .map_err(|_| IdentityError::SignatureInvalid)?;
     if confirmation.proposal != request.proposal.id
         || request.proposal.principal != device_set.principal()
         || request.proposal.class != CeremonyClass::DeviceLinking
         || confirmation.class != request.proposal.class
         || confirmation.decision != CeremonyDecision::Confirm
-        || confirmation.device != request.approving_device
         || confirmation.confirmed_at < request.proposal.created_at
         || confirmation.confirmed_at >= request.proposal.expiry
-        || (confirmation.channel == CeremonyChannel::SharedShell && !request.first_separate_device)
+        || (confirmation.channel == CeremonyChannel::SharedShell
+            && (!request.first_separate_device || confirmation.device != request.approving_device))
         || rendered_digest(&request.proposal, &request.rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmation.rendered

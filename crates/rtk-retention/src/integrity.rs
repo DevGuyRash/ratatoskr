@@ -283,7 +283,9 @@ fn verify_authorization(
                 acknowledgments,
                 ReceiptKind::AcknowledgedByAgent,
                 target,
-                a.delivered_at..=t.time,
+                // The receipt names the message by its header digest, so none can predate it. Its
+                // time is the recipient's own clock, which decides nothing here.
+                Timestamp::from_millis(0)..=Timestamp::from_millis(u64::MAX),
                 &receipt_index,
                 c,
             )?;
@@ -378,9 +380,8 @@ fn verify_authorization(
                 close.operational_closed_at
             };
             require(
-                close.request == h.request_id
+                close.request == h.subject_request()
                     && closed_at <= t.time
-                    && closed_at >= a.delivered_at
                     && !transitions.is_empty()
                     && *transitions == close.transitions,
                 "request transition binding",
@@ -391,7 +392,7 @@ fn verify_authorization(
                 require(unique.insert(*digest), "duplicate transition")?;
                 let m = verify_state_message(*digest, h.space, &state_index, c)?;
                 require(
-                    m.header.statement.request_id == h.request_id
+                    m.header.statement.subject_request() == h.subject_request()
                         && m.annotation.statement.delivered_at <= closed_at,
                     "transition belongs to another request or future",
                 )?;
@@ -416,7 +417,7 @@ fn verify_authorization(
                 )?;
                 let end = window_end.ok_or(Error::Contradicted("missing dispute window"))?;
                 require(
-                    record.header.statement.request_id == h.request_id
+                    record.header.statement.subject_request() == h.subject_request()
                         && record.annotation.statement.delivered_at <= end
                         && end <= closed_at,
                     "dispute window not closed",

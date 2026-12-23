@@ -694,6 +694,8 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
 pub(crate) type EffectLocks =
     std::sync::Mutex<BTreeMap<(SpaceId, RequestId), Weak<tokio::sync::Mutex<()>>>>;
 
+/// What tells the members of a space of a disclosure (§7.10).
+pub(crate) const DISCLOSURE_CONTROL: &str = "rtk-sdk.disclosure";
 /// What a reconciler sends into the space with its journaled resolution, so executors learn it.
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
 
@@ -1635,127 +1637,163 @@ impl EffectRunner {
     /// `abandoned` ends it, `confirmed-not-done` allows one deliberate re-run under the next
     /// attempt epoch.
     ///
-    /// Where the evidence of earlier attempts is incomplete the decision is a person's (§20.1):
-    /// it is refused with a proposal, which [`Self::reconcile_evidence_gap`] completes.
+    /// The decision is a person's (§20.1) wherever a gap in the evidence is possible and cannot
+    /// be excluded, and wherever the attempt was resolved before, so that what a person decided is
+    /// changed only by a person. It is then refused with a proposal, which
+    /// [`Self::reconcile_evidence_gap`] completes. A token alone settles an attempt only if all of
+    /// this holds: the space's journal was replayed to its head just now and holds the attempt,
+    /// the broker marks no gap for the request, this device's own log has none, and nobody
+    /// resolved the attempt yet.
+    ///
+    /// `note` is the reconciler's reason. It goes into the space, sealed, with the resolution.
     pub async fn reconcile(
         &self,
         client: &BrokerClient,
         space: SpaceId,
         request: RequestId,
         resolution: Resolution,
+        note: String,
     ) -> Result<()> {
-        self.settle(client, space, request, resolution, false).await
+        let whole = client.evidence_is_whole(space, request).await;
+        let _guard = self.lock(space, request).await;
+        let attempt = self.latest_attempt(space, request).await?;
+        self.endpoint
+            .run_changed({
+                let note = note.clone();
+                move |ctx| {
+                    if !holds_reconcile(ctx, space)? {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+                    if whole && !needs_person(ctx, space, request, effect, attempt)? {
+                        return Ok(Ok(()));
+                    }
+                    let asked = crate::ceremony::require_once(
+                        ctx,
+                        crate::ceremony::TypedDecision::ReconcileEvidenceGap(
+                            crate::ceremony::GapResolution {
+                                space,
+                                request,
+                                attempt,
+                                resolution,
+                            },
+                        ),
+                        DurationMs::from_days(1),
+                    )?;
+                    // Beside the proposal and not in it: what a person confirms never shows the
+                    // words of whoever asked (§20.1).
+                    if let SdkError::CeremonyRequired(proposal) = &asked
+                        && !note.trim().is_empty()
+                    {
+                        ctx.tx.put_with_secret(
+                            GAP_NOTE,
+                            proposal.as_bytes(),
+                            &(),
+                            Some(note.as_bytes()),
+                        )?;
+                    }
+                    Ok(Err(asked))
+                }
+            })
+            .await??;
+        self.settle(client, space, request, attempt, resolution, note, None)
+            .await
     }
 
     /// Complete the evidence-gap decision `proposal` with the ceremony confirmation of the
-    /// person who made it, on a channel no agent can drive, and record it. The proposal is spent
-    /// once the resolution is journaled; until then the same confirmation resumes it.
+    /// person who made it, on a channel no agent can drive, and record it. The confirmation is
+    /// used up by the transaction that records the resolution; until then it resumes it. It
+    /// decides about the attempt it was shown with and about no later one.
     pub async fn reconcile_evidence_gap(
         &self,
         client: &BrokerClient,
         proposal: rtk_types::ProposalId,
         confirmation: Signed<rtk_proto::CeremonyConfirmation>,
     ) -> Result<()> {
-        let decided = self
+        let decided = {
+            let confirmation = confirmation.clone();
+            self.endpoint
+                .run(move |ctx| gap_decision(ctx, proposal, &confirmation))
+                .await?
+        };
+        // What the journal can still tell comes first: a later attempt is another decision.
+        let _ = client.synchronize_evidence(decided.space).await;
+        let _guard = self.lock(decided.space, decided.request).await;
+        let latest = self.latest_attempt(decided.space, decided.request).await?;
+        let note = self
             .endpoint
-            .run(move |ctx| {
-                use crate::ceremony::{self, TypedDecision};
-                let pending = ceremony::pending(ctx.tx, proposal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                let TypedDecision::ReconcileEvidenceGap(decided) = ceremony::decision(&pending)?
-                else {
-                    return Err(Outcome::Malformed.into());
-                };
-                ceremony::complete_own(
-                    ctx,
-                    &pending,
-                    &confirmation,
-                    ceremony::Separation::Required,
-                )?;
-                Ok(decided)
+            .run_changed(move |ctx| {
+                // Another confirmation may have completed it while this one waited.
+                let decided = gap_decision(ctx, proposal, &confirmation)?;
+                if !holds_reconcile(ctx, decided.space)? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                if latest != decided.attempt {
+                    ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                    ctx.tx.delete(GAP_NOTE, proposal.as_bytes())?;
+                    return Ok(Err(SdkError::Outcome(Outcome::PolicyInputStale)));
+                }
+                let note = ctx.tx.get_secret(GAP_NOTE, proposal.as_bytes())?;
+                Ok(Ok(note.map_or_else(String::new, |note| {
+                    String::from_utf8_lossy(&note).into_owned()
+                })))
             })
-            .await?;
+            .await??;
         self.settle(
             client,
             decided.space,
             decided.request,
+            decided.attempt,
             decided.resolution,
-            true,
+            note,
+            Some(proposal),
         )
-        .await?;
-        self.endpoint
-            .run(move |ctx| ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes()))
-            .await
+        .await
     }
 
+    /// The latest attempt of the request's effect that this device knows of: its own log's,
+    /// another executor's copy or the journal's.
+    async fn latest_attempt(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<AttemptId>> {
+        let effect = self
+            .endpoint
+            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .await?;
+        let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
+        prior.extend(
+            self.held_log(space, request)
+                .await?
+                .and_then(|log| log.record),
+        );
+        Ok(prior
+            .iter()
+            .max_by_key(|record| record.statement.time)
+            .map(|record| record.statement.attempt_id))
+    }
+
+    /// Journal and announce a resolution that was allowed; the caller holds the effect's lock.
+    /// With no attempt known, it names none and covers the effect as a whole.
+    #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
         client: &BrokerClient,
         space: SpaceId,
         request: RequestId,
+        attempt: Option<AttemptId>,
         resolution: Resolution,
-        confirmed: bool,
+        note: String,
+        decided: Option<rtk_types::ProposalId>,
     ) -> Result<()> {
-        let _guard = self.lock(space, request).await;
         let held = self.request_record(space, request).await?;
         let me = self.endpoint.device();
-        let allowed = self
-            .endpoint
-            .run(move |ctx| {
-                let record = space::load(ctx.tx, space)?;
-                Ok(record
-                    .policy
-                    .holds_at(ctx.principal()?, "reconcile", ctx.now))
-            })
-            .await?;
-        if !allowed {
-            return Err(SdkError::Outcome(Outcome::PolicyDenied));
-        }
         let effect = self
             .endpoint
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
-        let local = self.held_log(space, request).await?;
-        let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
-        if let Some(record) = local.as_ref().and_then(|log| log.record.clone())
-            && !prior.contains(&record)
-        {
-            prior.push(record);
-        }
-        // The latest attempt this reconciler knows of; with none known (an evidence gap with
-        // no copy), the resolution names no attempt and covers the effect as a whole.
-        let attempt_id = prior
-            .iter()
-            .max_by_key(|record| record.statement.time)
-            .map_or(AttemptId::from_bytes([0; 16]), |record| {
-                record.statement.attempt_id
-            });
-        if !confirmed {
-            let unattempted = prior.is_empty();
-            self.endpoint
-                .run_changed(move |ctx| {
-                    let gap = unattempted
-                        || match &local {
-                            Some(log) => pending_reconciliation(ctx, log)? == Some(true),
-                            None => false,
-                        };
-                    if !gap {
-                        return Ok(Ok(()));
-                    }
-                    Ok(Err(crate::ceremony::require(
-                        ctx,
-                        crate::ceremony::TypedDecision::ReconcileEvidenceGap(
-                            crate::ceremony::GapResolution {
-                                space,
-                                request,
-                                resolution,
-                            },
-                        ),
-                        DurationMs::from_days(1),
-                    )?))
-                })
-                .await??;
-        }
+        let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
         let previous: Vec<Signed<ReconciliationRecord>> = self
             .endpoint
             .run(move |ctx| {
@@ -1863,41 +1901,112 @@ impl EffectRunner {
                         }),
                     ),
                 )?;
+                if !note.trim().is_empty() {
+                    crate::outbox::queue(
+                        ctx,
+                        Compose::new(
+                            space,
+                            main,
+                            Payload::Control(ControlPayload::Domain {
+                                name: RECONCILIATION_NOTE_CONTROL.into(),
+                                body: rtk_codec::to_vec(&(request, note))?,
+                            }),
+                        ),
+                    )?;
+                }
+                if let Some(proposal) = decided {
+                    ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+                    ctx.tx.delete(GAP_NOTE, proposal.as_bytes())?;
+                }
                 Ok(())
             })
             .await
     }
 }
 
+fn holds_reconcile(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let record = space::load(ctx.tx, space)?;
+    Ok(record
+        .policy
+        .holds_at(ctx.principal()?, "reconcile", ctx.now))
+}
+
+/// The decision `proposal` asks for, if `confirmation` is its person's.
+fn gap_decision(
+    ctx: &Ctx<'_>,
+    proposal: rtk_types::ProposalId,
+    confirmation: &Signed<rtk_proto::CeremonyConfirmation>,
+) -> Result<crate::ceremony::GapResolution> {
+    use crate::ceremony::{self, TypedDecision};
+    let pending =
+        ceremony::pending(ctx.tx, proposal)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let TypedDecision::ReconcileEvidenceGap(decided) = ceremony::decision(&pending)? else {
+        return Err(Outcome::Malformed.into());
+    };
+    ceremony::complete_own(ctx, &pending, confirmation, ceremony::Separation::Required)?;
+    Ok(decided)
+}
+
+/// Whether a person has to decide about `attempt` although the journal was just replayed and the
+/// broker marks no gap: what this device holds leaves a gap possible, or the effect was decided
+/// about or ended before.
+fn needs_person(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    effect: EffectId,
+    attempt: Option<AttemptId>,
+) -> Result<bool> {
+    let Some(attempt) = attempt else {
+        // Nothing shows that nobody attempted it (§10.4).
+        return Ok(true);
+    };
+    // A device that is catching up after a restore does not know what it did since its snapshot.
+    if crate::rejoin::rejoin_state(ctx.tx)?.resync_pending {
+        return Ok(true);
+    }
+    // A sealed copy is not the journal: one the journal does not hold shows that it lost some.
+    let key = [effect.as_bytes().as_slice(), attempt.as_bytes()].concat();
+    if !ctx.tx.exists(crate::evidence::ATTEMPT, &key)? {
+        return Ok(true);
+    }
+    let definite =
+        |outcome: &Signed<OutcomeRecord>| outcome.statement.status != OutcomeStatus::Unknown;
+    if let Some(log) = read_log(ctx, &log_key(space, request))?
+        && (log.evidence_gap || log.outcome.as_ref().is_some_and(definite))
+    {
+        return Ok(true);
+    }
+    // To contradict an outcome on record is no routine either.
+    if ctx
+        .tx
+        .get::<Signed<OutcomeRecord>>(
+            crate::evidence::OUTCOME,
+            &crate::evidence::outcome_key(space, attempt),
+        )?
+        .as_ref()
+        .is_some_and(definite)
+    {
+        return Ok(true);
+    }
+    // A resolution that names no attempt covers the effect as a whole, and one that ended the
+    // effect covers what was attempted later. Only a re-run that `confirmed-not-done` allowed for
+    // an earlier attempt is a new question.
+    Ok(resolutions(ctx, space, request)?.iter().any(|earlier| {
+        earlier.attempt_id == attempt
+            || earlier.attempt_id == NO_ATTEMPT
+            || earlier.resolution != Resolution::ConfirmedNotDone
+    }))
+}
+
+/// What a resolution names when no attempt is known: the effect as a whole.
+const NO_ATTEMPT: AttemptId = AttemptId::from_bytes([0; 16]);
+
 /// Why a reconciler settled a request as it did, in its own words: `(request, note)`. The signed
 /// resolution is journaled where the host reads it, so the words travel apart from it, sealed.
 pub(crate) const RECONCILIATION_NOTE_CONTROL: &str = "rtk-sdk.reconciliation-note";
-
-impl Endpoint {
-    /// Tell `space` why this principal settled `request` as it did.
-    pub async fn note_reconciliation(
-        &self,
-        space: SpaceId,
-        request: RequestId,
-        note: String,
-    ) -> Result<crate::OutboxId> {
-        self.run_changed(move |ctx| {
-            let main = space::load(ctx.tx, space)?.main_thread;
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    main,
-                    Payload::Control(ControlPayload::Domain {
-                        name: RECONCILIATION_NOTE_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(request, note))?,
-                    }),
-                ),
-            )
-        })
-        .await
-    }
-}
+/// The reason given with a request to settle an evidence gap, until its person decides.
+const GAP_NOTE: &str = "evidence-gap-note";
 
 /// Record a reconciler's resolution received in the space. The reconciler must hold
 /// `reconcile` there and the record must verify under its device key.
@@ -1906,8 +2015,7 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
     let reconciler = record.statement.reconciler;
     let principal = crate::facts::principal_of(ctx.tx, reconciler)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, reconciler)?;
-    record.verify(&key)?;
+    crate::facts::sent(ctx, principal, reconciler, &record)?;
     let held = space::load(ctx.tx, space)?;
     if !held.policy.holds_at(principal, "reconcile", ctx.now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -1959,13 +2067,7 @@ pub(crate) fn receive_attempt_copy(
     }
     let principal = crate::facts::principal_of(ctx.tx, sender)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    attempt.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        principal,
-        sender,
-    )?)?;
+    crate::facts::sent(ctx, principal, sender, attempt)?;
     record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
     if let Some(id) = record.disclosure_ref {
         let storage = [space.as_bytes().as_slice(), id.as_bytes()].concat();
@@ -2288,7 +2390,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                     log.space,
                     log.thread,
                     Payload::Control(ControlPayload::Domain {
-                        name: "rtk-sdk.disclosure".into(),
+                        name: DISCLOSURE_CONTROL.into(),
                         body: rtk_codec::to_vec(intent)?,
                     }),
                 ))
@@ -2999,6 +3101,7 @@ impl Endpoint {
                 if !record.policy.holds_at(me, "read", ctx.now) {
                     continue;
                 }
+                let replayed = crate::evidence::complete(ctx, id, Timestamp::from_millis(0))?;
                 for (request, records) in &known {
                     let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
                         continue;
@@ -3020,7 +3123,15 @@ impl Endpoint {
                         crate::evidence::OUTCOME,
                         &crate::evidence::outcome_key(id, attempt.attempt_id),
                     )?;
-                    if held.result.is_some()
+                    let journaled = ctx.tx.exists(
+                        crate::evidence::ATTEMPT,
+                        &[effect.as_bytes().as_slice(), attempt.attempt_id.as_bytes()].concat(),
+                    )?;
+                    // A result says what its executor claims, not how the effect ended: only an
+                    // outcome or a resolution does. An outcome reaches this device with the
+                    // journal alone, so one it never read there proves nothing yet about work
+                    // that was reported finished; the answer names each journal it could not read.
+                    if (held.result.is_some() && !replayed && !journaled)
                         || outcome
                             .as_ref()
                             .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
@@ -3047,13 +3158,18 @@ impl Endpoint {
                         effect_class: Some(attempt.effect_class),
                         executor: Some(attempt.executor),
                         attempted_at: Some(attempt.time),
-                        evidence_gap: false,
+                        // A copy the replayed journal does not hold shows that it lost some.
+                        evidence_gap: replayed && !journaled,
                         call_started: None,
                         may_reconcile,
                     });
                 }
             }
-            inbox.unplaced = unplaced_attempts(ctx, &known)?;
+            // Nothing says which space an unplaced one belongs to, so only an answer about all
+            // of them counts it.
+            if space.is_none() {
+                inbox.unplaced = unplaced_attempts(ctx, &known)?;
+            }
             inbox
                 .effects
                 .sort_by_key(|effect| (effect.attempted_at, effect.space, effect.request));
@@ -3255,13 +3371,7 @@ pub(crate) fn receive_disclosure(
     if intent.statement.space != space || intent.statement.time > ctx.now {
         return Err(Outcome::PolicyDenied.into());
     }
-    intent.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        intent.statement.actor,
-    )?)?;
+    crate::facts::sent(ctx, sender, intent.statement.actor, &intent)?;
     record_disclosure(ctx, &intent)
 }
 

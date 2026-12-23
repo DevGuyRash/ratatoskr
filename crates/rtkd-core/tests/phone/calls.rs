@@ -50,19 +50,28 @@ impl Played {
 }
 /// `daemon`'s human hums at `frequency` for `time`, and hears what the call plays meanwhile.
 async fn hums(daemon: &Daemon, call: &CallRequest, frequency: f64, time: Duration) -> Played {
-    let until = tokio::time::Instant::now() + time;
+    // A microphone does not wait for an answer: what was captured meanwhile goes with the next call,
+    // as far as one call takes it.
+    const MOST: u128 = 10;
+    let began = tokio::time::Instant::now();
+    let until = began + time;
     let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sent = 0u128;
     let mut played = Vec::new();
     let mut at = 0usize;
     while tokio::time::Instant::now() < until {
         ticker.tick().await;
-        let samples = (at..at + 960)
+        let captured = began.elapsed().as_millis() / 20 + 1;
+        let frames = (captured - sent).clamp(1, MOST) as usize;
+        sent = captured;
+        let samples = (at..at + 960 * frames)
             .map(|index| {
                 let turn = std::f64::consts::TAU * frequency * index as f64 / 48_000.0;
                 (9_000.0 * turn.sin()) as i16
             })
             .collect();
-        at += 960;
+        at += 960 * frames;
         daemon
             .call::<ops::CallAudioWrite>(&CallAudioInput {
                 announcement: call.announcement,

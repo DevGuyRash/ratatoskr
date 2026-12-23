@@ -342,7 +342,7 @@ async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
                 name: "message.burn".into(),
                 args: serde_json::json!({"message":42}),
             },
-            None,
+            TypedBy::Linked(account.clone()),
             now,
             &mut rng,
         )
@@ -456,7 +456,8 @@ async fn loop_tombstone_survives_a_real_process_restart() {
         .remember_post(
             Platform::Slack,
             "team".into(),
-            "own-post".into(),
+            "own-post F1".into(),
+            1,
             rtk_types::RegistrationId::from_bytes([8; 16]),
             rtk_types::MessageRef {
                 space: SpaceId::from_bytes([1; 16]),

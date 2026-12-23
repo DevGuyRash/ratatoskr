@@ -171,17 +171,20 @@ pub(crate) fn observe(
     if today >= DAILY {
         return Ok(());
     }
-    ctx.tx.put(SIGNAL, &key(&signal), &signal)?;
-    // The subject sees it where it can be reached: in the space it happened in. A space this
-    // endpoint cannot send in leaves the signal here.
+    // The subject sees it where it can be reached: in the space it happened in. A signal that
+    // cannot be shown to it there is not kept either (§13.3).
     ctx.tx.raw().execute_batch("SAVEPOINT reputation_show")?;
-    match verdict(show(ctx, signal)) {
+    let kept = ctx
+        .tx
+        .put(SIGNAL, &key(&signal), &signal)
+        .and_then(|()| show(ctx, signal));
+    match verdict(kept) {
         Ok(Ok(())) => ctx.tx.raw().execute_batch("RELEASE reputation_show")?,
         Ok(Err(outcome)) => {
             ctx.tx
                 .raw()
                 .execute_batch("ROLLBACK TO reputation_show; RELEASE reputation_show")?;
-            tracing::debug!(target: "rtk_sdk", %outcome, "a reputation signal was not shown to its subject");
+            tracing::debug!(target: "rtk_sdk", %outcome, "no reputation signal: its subject cannot be shown it");
         }
         Err(error) => return Err(error),
     }

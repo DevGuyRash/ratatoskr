@@ -10,7 +10,9 @@ use rtk_sdk::services::{
     http_signatures,
     policy::{CapabilityToken, OperationRequest, Right},
     store::{EndpointStore, StoreError},
-    types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp},
+    types::{
+        HasOutcome, OperatingParty, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp,
+    },
 };
 use rtk_sdk::{DelegateContext, Endpoint};
 use rusqlite::OptionalExtension;
@@ -20,6 +22,26 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 use zeroize::Zeroizing;
+
+/// A service outside this gateway that a delegate hands content to (§7.5, §17.4). One whose
+/// operator nobody states counts as the host's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegateService {
+    pub name: String,
+    #[serde(default)]
+    pub operator: Option<OperatingParty>,
+    #[serde(default)]
+    pub infrastructure: Option<OperatingParty>,
+}
+impl From<&str> for DelegateService {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            operator: None,
+            infrastructure: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegateRegistration {
@@ -34,7 +56,7 @@ pub struct DelegateRegistration {
     #[serde(default)]
     pub rights: BTreeSet<Right>,
     pub assistant: Option<Assistant>,
-    pub services: Vec<String>,
+    pub services: Vec<DelegateService>,
     /// The credential expiry when the trusted provisioner knows it. File-configured
     /// delegates may omit it; action-time Biscuit verification still enforces their token.
     #[serde(default)]
@@ -203,7 +225,7 @@ impl AuthStore {
             || registration
                 .services
                 .iter()
-                .any(|s| s.is_empty() || s.len() > 1024)
+                .any(|s| s.name.is_empty() || s.name.len() > 1024)
         {
             return Err(Outcome::Malformed.into());
         }
@@ -417,6 +439,25 @@ impl AuthStore {
             self.endpoint.set_delegate_revoked(principal, false).await?;
         }
         Ok(())
+    }
+    /// Whether a newer record than `release` was accepted for `assistant` already.
+    pub(crate) async fn superseded(
+        &self,
+        assistant: &Assistant,
+        release: &rtk_sdk::services::kt::ReleaseUpdate,
+    ) -> Result<bool> {
+        let key = accepted_key(assistant);
+        let version = release.artifact.version;
+        let private = self.private.clone();
+        Ok(self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let accepted: Option<rtk_sdk::services::kt::ReleaseArtifact> = get(tx, &key)?;
+                    Ok(accepted.is_some_and(|accepted| accepted.version > version))
+                })
+            })?
+            .await??)
     }
     /// An operator's own failed check (A1: "not shown (date)"). It needs no signature, because
     /// it can only close what a signed record opened.

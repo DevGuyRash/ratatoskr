@@ -569,7 +569,8 @@ async fn w6_webhooks_bridges_links() {
         };
         broker
             .running
-            .kt_append(rtk_kt::LookupIdentifier::Principal(member.principal), entry);
+            .kt_append(rtk_kt::LookupIdentifier::Principal(member.principal), entry)
+            .await;
     }
     let limits = rtk_webhooks::workers::WorkerLimits {
         max_sinks: 200,
