@@ -13,7 +13,9 @@ use rtk_mls::{ApprovedProfiles, Provider, RustCrypto};
 use rtk_policy::OperationRegistry;
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalCredential, Signed};
 use rtk_store::EndpointStore;
-use rtk_types::{CapabilityId, DeviceId, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{
+    CapabilityId, DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
