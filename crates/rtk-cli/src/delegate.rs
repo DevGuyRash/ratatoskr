@@ -141,6 +141,8 @@ impl ScopeArgs {
             secrets: self.secret,
             expiry: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(self.expires),
             program: (!command.is_empty()).then_some(DelegateProgram { command, workspace }),
+            services: Vec::new(),
+            assistant: None,
         })
     }
 }

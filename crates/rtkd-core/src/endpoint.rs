@@ -771,9 +771,6 @@ impl EndpointRuntime {
             })
             .await
     }
-    pub(crate) fn state_dir(&self) -> &Path {
-        &self.state_dir
-    }
     pub async fn stop_monitoring(&self) {
         if let Some(extensions) = &self.extensions {
             let client = self.sequencer().await.ok();

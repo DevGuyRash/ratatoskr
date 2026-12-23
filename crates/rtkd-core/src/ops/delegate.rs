@@ -83,6 +83,11 @@ async fn create(input: dto::DelegateCreateRequest, context: Arc<DispatchContext>
     if input.principal.is_some() {
         return Err(Error::malformed("a local delegate is named after its key"));
     }
+    if !input.services.is_empty() || input.assistant.is_some() {
+        return Err(Error::malformed(
+            "services and a hosted assistant belong to a gateway delegate",
+        ));
+    }
     if input.class == Some(DelegateClass::D3) {
         return crate::api::reported(
             OperationId::DelegateCreate,

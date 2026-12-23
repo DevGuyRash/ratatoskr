@@ -215,6 +215,9 @@ The daemon, local API and CLI create, list, inspect, open, revoke and explain L0
 
 - **What a header-only delegate may claim (reading of PRD §13.5 against §17.4)**. §13.5 closes every right whose operation class is `act` to links, bridges and bearer-class delegates. §17.4 gives the R1 class claims and results by name, and its mandatory success case has an agent that can only send a header and a `POST` claim a request and return a result. A gateway's bearer credential may therefore carry `claim` (`rtk_policy::gateway_bearer_allowed`). Links and bridges stay closed to it, and every other `act` right stays closed to all three.
 - **A bearer credential lasts an hour at most (§3.9)**. The operator creates the next one with the same principal. The PRD describes no way for a delegate to renew its own.
+- **A hosted assistant is examined only if it is named (§25 A1)**. `delegate.create` takes `assistant`, and an unexamined one gets no credential. An operator who leaves the field out gets a credential for an agent that the gateway cannot tell apart from its own.
+- **A stolen organization root (§18.6)**. A gateway follows a signed rotation by itself. After a root was declared stolen and replaced, it has to be enrolled again, like an installed service. An organization that `rtkd server init` founded has no root signers, so replacing is its only way, and that does not rewrite the server's `connection.toml` yet.
+- **Three broker operations have no caller left**: `gateway.register`, `gateway.startup` and `gateway.evidence` in `rtk-broker/src/gateway.rs`. The gateway takes the path every endpoint takes. They can go with their tests.
 
 ## Local delegates
 

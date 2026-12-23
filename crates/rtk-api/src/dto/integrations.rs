@@ -952,7 +952,8 @@ pub struct DelegateCreateRequest {
     pub class: Option<DelegateClass>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    /// The threads it may act in. A local delegate names at least one, `GD` at most one.
+    /// The threads it may act in. A local delegate names at least one; for `GD`, none means the
+    /// space's main thread.
     #[serde(default)]
     #[schemars(with = "Vec<Via<ThreadId>>")]
     pub threads: Vec<ThreadId>,
@@ -967,6 +968,28 @@ pub struct DelegateCreateRequest {
     pub expiry: Timestamp,
     #[serde(default)]
     pub program: Option<DelegateProgram>,
+    /// For `GD`: who else receives the content it reads, such as its model provider. The members
+    /// see these names. While none is named, they see that nobody named them.
+    #[serde(default)]
+    pub services: Vec<DelegateService>,
+    /// For `GD`: the hosted assistant behind it. One that was not examined, or failed, gets no
+    /// credential (§25 A1).
+    #[serde(default)]
+    pub assistant: Option<HostedAssistant>,
+}
+
+/// A service outside the gateway that a delegate hands content to (PRD §7.5, §17.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateService {
+    pub name: String,
+    /// Who operates it.
+    #[schemars(with = "Via<OperatingParty>")]
+    pub operator: OperatingParty,
+    /// Whose infrastructure it runs on, where that is another party's.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<OperatingParty>>")]
+    pub infrastructure: Option<OperatingParty>,
 }
 
 /// What a local delegate runs, confined: only system files, `rtk`, `rtk-mcp`, its own files and

@@ -1117,6 +1117,8 @@ async fn a_delegate_reaches_the_gate_only_for_the_secrets_it_was_given() {
                     secrets,
                     expiry: SystemClock.now().saturating_add(DurationMs::from_mins(10)),
                     program: None,
+                    services: Vec::new(),
+                    assistant: None,
                 },
                 DEADLINE,
             )

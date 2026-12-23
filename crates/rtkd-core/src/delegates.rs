@@ -370,7 +370,7 @@ impl Live {
 }
 
 fn credential_directory(endpoint: &EndpointRuntime) -> PathBuf {
-    endpoint.state_dir().join("delegates")
+    endpoint.state_directory().join("delegates")
 }
 
 /// What a new delegate is to be.

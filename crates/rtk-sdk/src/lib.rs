@@ -161,7 +161,7 @@ mod governance;
 pub mod identity_ops;
 pub mod installation;
 mod runtime_facts;
-pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GatewayInventory};
+pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GATEWAY_UNNAMED_SERVICES, GatewayInventory};
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handling;

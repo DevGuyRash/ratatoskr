@@ -5,7 +5,6 @@ use crate::{Error, Result};
 use rtk_sdk::services::{
     crypto::{self, ComputePool, KeyClass, KeyStore, SigningKey, VerifyingKey},
     env::Clock,
-    identity::OrgRoot,
     mls, policy,
     proto::Signed,
     store::EndpointStore,
@@ -69,6 +68,14 @@ impl Trust {
         clock: Arc<dyn Clock>,
     ) -> Result<Endpoint> {
         let release = signing_key(keys.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
+        // With its generation and signers, so that this gateway can follow a rotation (§18.6), and
+        // with the authority keys the organization certified again after one.
+        let root = self.0.broker.anchor.org_root().map_err(|e| {
+            Error::new(
+                e.outcome(),
+                "the organization's root in the connection file",
+            )
+        })?;
         let path = state.join("endpoint.db");
         let store = pool.submit(move || EndpointStore::open(path))?.await??;
         Ok(Endpoint::open_or_create(
@@ -81,10 +88,7 @@ impl Trust {
                 profiles: approved_profiles(&release)?,
                 trust: TrustAnchors {
                     kt: self.0.kt.clone(),
-                    org_roots: vec![OrgRoot::new(
-                        self.0.broker.anchor.org,
-                        self.0.broker.anchor.root,
-                    )],
+                    org_roots: vec![root],
                     broker: self.0.broker.broker,
                     release_signers: vec![release.verifying_key()],
                 },
@@ -162,6 +166,11 @@ pub(crate) async fn attach(
         }
         report("key transparency was not refreshed", &error.outcome);
     }
+    // A root that rotated or was declared compromised meanwhile decides whom to believe.
+    endpoint
+        .sync_org_roots(&client)
+        .await
+        .map_err(|e| Error::new(e.outcome(), "the organization's root was not read"))?;
     client
         .refresh_authority()
         .await
@@ -191,9 +200,11 @@ pub(crate) async fn observe(endpoint: &Endpoint, observer: &rtk_sdk::KtSource) -
     Ok(())
 }
 
-/// Learn what changed about this gateway's own principal and the other members: devices linked,
-/// removed or rotated, and principals recovered or replaced (§4.5–§4.7).
+/// Learn what changed about the organization's root (§18.6), and about this gateway's own principal
+/// and the other members: devices linked, removed or rotated, and principals recovered or replaced
+/// (§4.5–§4.7).
 pub(crate) async fn identities(endpoint: &Endpoint, client: &BrokerClient) -> Result<()> {
+    endpoint.sync_org_roots(client).await?;
     endpoint.submit_device_set_changes(client).await?;
     endpoint.sync_identity(client).await?;
     endpoint.sync_member_identities(client).await?;

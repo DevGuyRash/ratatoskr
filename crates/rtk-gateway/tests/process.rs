@@ -303,7 +303,7 @@ async fn scenario(mut env: Env) {
                 namespace: None,
                 probationary: false,
                 generation: 0,
-                signers: None,
+                signers: Some(pki.signers()),
             }]),
             ..Default::default()
         })
@@ -679,7 +679,7 @@ async fn scenario(mut env: Env) {
                 namespace: None,
                 probationary: false,
                 generation: 0,
-                signers: None,
+                signers: Some(pki.signers()),
             },
             addresses: vec![broker.addr.ip()],
         },
@@ -1595,6 +1595,8 @@ async fn scenario(mut env: Env) {
             threads: Vec::new(),
             secrets: Vec::new(),
             program: None,
+            services: Vec::new(),
+            assistant: None,
             rights: vec![rtk_policy::Right::new("read").unwrap()],
             expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
         }),
@@ -1712,10 +1714,29 @@ async fn scenario(mut env: Env) {
     stop(child).await;
     #[cfg(feature = "acme")]
     tls_renewal::exercise(&config, &path("config.json")).await;
+    // The organization's root changes hands while the gateway is stopped (§18.6). It follows at its
+    // next start, with the connection file it has: the old root and the signers vouch for the new.
+    sender
+        .endpoint
+        .publish_org_root(&sender_client, rotated_root(&pki))
+        .await
+        .unwrap();
+    let followed = || {
+        rusqlite::Connection::open(path("endpoint.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sdk_records WHERE kind = 'org-root'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(followed(), 0);
     // This sealed group explicitly sequenced host-export authority above. Host placement is
     // therefore permitted here; protected Team-space rejection is checked by label_contract.
     declare(&path("config.json"), "Example Operator").await;
     let host = start_standalone(&path("config.json")).await;
+    assert_eq!(followed(), 1);
     assert_eq!(
         http(&network, format!("{origin}/"), None, None, None)
             .await
@@ -1731,6 +1752,36 @@ async fn scenario(mut env: Env) {
     }
     sender_client.close().await;
     broker.stop().await;
+}
+
+/// The statement by which the organization of `pki` gives itself another root.
+fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
+    let now = pki.now();
+    let root = SigningKey::generate(&mut SeededRng::from_u64(77), KeyClass::OrgRoot);
+    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        pki.authority_cert.issued_at,
+        now.saturating_add(DurationMs::from_days(30)),
+        &root,
+    )
+    .unwrap();
+    let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
+        rtk_identity::OrgRootRotation {
+            org: pki.org,
+            old_root: pki.root.verifying_key(),
+            new_root: root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            signers: pki.signers(),
+            authorities: vec![authority],
+        },
+        &pki.root,
+        &root,
+    )
+    .unwrap();
+    rotation.add_signer(&pki.authority).unwrap();
+    rtk_sdk::OrgRootStatement::Rotation { rotation }
 }
 
 async fn run_process_scenario(env: Env) {

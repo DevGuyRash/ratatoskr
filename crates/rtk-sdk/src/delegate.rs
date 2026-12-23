@@ -637,7 +637,7 @@ pub(crate) fn recorded_attribution(
     Ok(signed)
 }
 pub(crate) fn receive(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
     bytes: &[u8],
@@ -645,6 +645,13 @@ pub(crate) fn receive(
     let signed: Signed<DelegateAttribution> = rtk_codec::from_slice(bytes)?;
     let a = &signed.statement;
     if a.space != space || a.gateway != sender || a.operation.len() > 128 {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    // A delegate is no member: under a member's name its words would pass for that member's.
+    if crate::space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.principal == a.principal)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::facts::sent(ctx, sender, a.device, &signed)?;
