@@ -428,7 +428,7 @@ impl Endpoint {
             }
         }
         let sent = self
-            .run_changed(|ctx| {
+            .run(|ctx| {
                 let mut open = Vec::new();
                 for (key, sent) in ctx.tx.scan::<Sent>(SENT, &[])? {
                     if sent.until <= ctx.now {
@@ -579,7 +579,7 @@ impl Endpoint {
             }
             Some(Received::Held(key)) => {
                 let answer = self
-                    .run_changed(move |ctx| {
+                    .run(move |ctx| {
                         if space::in_airlock(ctx, space)? {
                             return Ok(None);
                         }
@@ -627,7 +627,7 @@ impl Endpoint {
             // still stands, so it is signed again over a fresh KeyPackage.
             Some(Received::Answered(key)) => {
                 let answer = self
-                    .run_changed(move |ctx| {
+                    .run(move |ctx| {
                         if space::offer_stands(ctx, space)? {
                             return Ok(None);
                         }

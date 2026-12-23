@@ -58,6 +58,9 @@ pub(super) async fn dispatch(
     }
 }
 
+/// Beats an endpoint whose state stands still waits between two looks at the broker.
+const IDLE_BEATS: u32 = 10;
+
 impl DispatchContext {
     /// Send, receive and answer introductions for the owner and managed agents.
     pub async fn run_introductions(self: Arc<Self>) {
@@ -77,6 +80,9 @@ impl DispatchContext {
                 tracing::debug!(outcome = %error.outcome(), "an introduction waits for the next pass");
             }
         };
+        // The broker is asked at every beat only while this endpoint's own state moves, as it
+        // does when a controller decides; what another principal did is looked for less often.
+        let mut asked = std::collections::HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -85,6 +91,15 @@ impl DispatchContext {
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
+                let (changes, idle) = asked
+                    .entry(runtime.device())
+                    .or_insert_with(|| (runtime.endpoint().changes(), IDLE_BEATS));
+                *idle += 1;
+                if !changes.has_changed().unwrap_or(true) && *idle < IDLE_BEATS {
+                    continue;
+                }
+                changes.mark_unchanged();
+                *idle = 0;
                 // A stop ends a pass midway: every step it interrupts is committed or not.
                 tokio::select! {
                     () = stop.cancelled() => return,

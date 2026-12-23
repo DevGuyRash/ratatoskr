@@ -269,6 +269,9 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
             }
         }
     };
+    if state.through >= record.cursor {
+        return Ok(false);
+    }
     let epoch = epoch_key(ctx, record, retention)?;
     let page: Vec<(Vec<u8>, MessageRecord)> = ctx.tx.scan_after(
         kind::MESSAGE,
@@ -332,7 +335,12 @@ fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Resu
             rotated: ctx.now,
         });
     let policy_changed = state.checked != record.policy.generation;
-    if policy_changed || ctx.now.saturating_since(state.swept) >= SWEEP {
+    let sweep_due = policy_changed || ctx.now.saturating_since(state.swept) >= SWEEP;
+    let rotation_due = ctx.now.saturating_since(state.rotated) >= ROTATE;
+    if !sweep_due && !rotation_due {
+        return Ok(false);
+    }
+    if sweep_due {
         each_entry(ctx, archive, None, |ctx, at, entry| {
             let header = &entry.header.statement;
             let shortened = crate::space_management::message_envelope(ctx.tx, record, header)?
@@ -347,7 +355,7 @@ fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Resu
         state.checked = record.policy.generation;
         state.swept = ctx.now;
     }
-    if ctx.now.saturating_since(state.rotated) >= ROTATE {
+    if rotation_due {
         let mut after = None;
         let mut lost = false;
         while !lost {
@@ -756,7 +764,16 @@ impl Endpoint {
     /// the others; the first fault is returned after the pass.
     pub async fn maintain_archives(&self) -> Result<()> {
         let mut failure = None;
-        for space in self.spaces().await? {
+        let archived = self
+            .run(|ctx| {
+                Ok(space::all(ctx.tx)?
+                    .into_iter()
+                    .filter(|record| record.state == SpaceState::Active && policy(record).is_some())
+                    .map(|record| record.space)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for space in archived {
             for step in [Step::Archive, Step::Sweep, Step::Answer, Step::Fetch] {
                 let result = self
                     .run(move |ctx| {
