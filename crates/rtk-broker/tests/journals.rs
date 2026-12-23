@@ -10,8 +10,8 @@ mod common;
 use common::*;
 use rtk_broker::ServingMode;
 use rtk_broker::wire::{
-    AuthorityAck, KtPublication, KtPublish, KtPublished, MemberRevoke, PolicyChange, RevokeSubmit,
-    SpaceCreate,
+    AuthorityAck, KtCurrent, KtPublication, KtPublish, KtPublished, KtRead, MemberRevoke,
+    PolicyChange, RevokeSubmit, SpaceCreate,
 };
 use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarget, Scope};
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
@@ -28,6 +28,8 @@ on_both! {
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
     a_forged_key_transparency_record_is_refused_and_admits_nobody => kt_record_forged;
     a_server_that_another_replaced_leaves_the_key_transparency_log_usable => kt_two_servers;
+    a_crash_between_a_key_transparency_record_and_the_log_is_completed => kt_crash;
+    a_first_lease_the_journal_did_not_take_is_tried_again => first_lease_failed;
 }
 
 /// A link service that serves every link, a frame service that answers every frame, and a sink
@@ -847,6 +849,82 @@ async fn kt_record_forged(env: Env) {
             Some(Outcome::JournalUnavailable)
         );
     }
+    broker.stop().await;
+}
+
+/// A publication is committed once it is journaled: a broker that dies before its log holds it
+/// serves it at the next start.
+async fn kt_crash(env: Env) {
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let alice = env.org.identity();
+    let entry = kt_entry_of(alice.principal, &alice.credential, &[&alice.certificate]);
+    let process = Process::spawn(&config, Some("broker.kt_after_journal=crash"), false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &alice).await;
+    let publish = KtPublish {
+        publication: env.org.sign_kt(KtPublication {
+            org: env.org.id,
+            entry: entry.clone(),
+            previous: None,
+            journal: 0,
+            issued_at: now(),
+        }),
+    };
+    assert!(client.try_call(&publish).await.is_none());
+    let mut process = process;
+    assert!(!process.exit().await.success(), "aborted at the failpoint");
+
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &alice).await;
+    let current: KtCurrent = open_or_refusal(
+        &client
+            .call(&KtRead {
+                principal: alice.principal,
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!((current.entry, current.size), (Some(entry), 1));
+    client.close().await;
+    process.stop().await;
+}
+
+/// A scope's first event takes a lease and tells the journal of it. When the journal cannot be
+/// told, the event is refused, and the next try is not fenced by a lease nobody else knows.
+async fn first_lease_failed(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: laptop_id.principal,
+            device: phone_id.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let (block, unblock) = match env.backend {
+        Backend::Sqlite => (
+            "CREATE TRIGGER refuse_heads BEFORE INSERT ON journal_heads \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            "DROP TRIGGER refuse_heads",
+        ),
+        Backend::Postgres => (
+            "ALTER TABLE journal_heads ADD CONSTRAINT refuse_heads CHECK (false) NOT VALID",
+            "ALTER TABLE journal_heads DROP CONSTRAINT refuse_heads",
+        ),
+    };
+    env.execute(Db::Authority, block, &[]).await;
+    assert!(
+        open_or_refusal::<AuthorityAck>(&laptop.call(&revoke).await).is_err(),
+        "nothing is acknowledged that the journal does not hold"
+    );
+    env.execute(Db::Authority, unblock, &[]).await;
+    let ack: AuthorityAck = open_or_refusal(&laptop.call(&revoke).await).unwrap();
+    assert_eq!(ack.position, 1);
+    laptop.close().await;
     broker.stop().await;
 }
 
