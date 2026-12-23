@@ -1060,6 +1060,8 @@ async fn run(
         .await?;
         let admission = tokio::spawn(context.clone().run_admission());
         let readmission = tokio::spawn(context.clone().run_readmission());
+        let introductions = tokio::spawn(context.clone().run_introductions());
+        let archives = tokio::spawn(context.clone().run_archives());
         let reminders = tokio::spawn(context.clone().run_reminders());
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
@@ -1130,6 +1132,8 @@ async fn run(
         context.lifecycle.shutdown.cancel();
         let _ = admission.await;
         let _ = readmission.await;
+        let _ = introductions.await;
+        let _ = archives.await;
         let _ = reminders.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;

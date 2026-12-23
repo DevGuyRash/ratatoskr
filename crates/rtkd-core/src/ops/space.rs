@@ -255,7 +255,7 @@ pub(super) async fn dispatch(
                         .open_direct_from_bridged(from_bridged, template)
                         .await
                 }
-                DmRequest::Direct { target, new } => {
+                DmRequest::Direct { target, new, note } => {
                     let peer = match target {
                         PrincipalTarget::Id { principal } => principal,
                         PrincipalTarget::Handle { handle } => endpoint
@@ -266,7 +266,7 @@ pub(super) async fn dispatch(
                     };
                     endpoint
                         .endpoint()
-                        .open_direct(template, peer, new, None)
+                        .open_direct(template, peer, new, note)
                         .await
                 }
             }
@@ -283,6 +283,14 @@ pub(super) async fn dispatch(
                     ),
                 ),
                 rtk_sdk::DirectSpace::Proposed { invitation, .. } => {
+                    // The daemon seals it to the peer's devices and opens the space when the
+                    // peer's controller accepts; the proposal carries the same invitation for a
+                    // peer that is reached another way.
+                    endpoint
+                        .endpoint()
+                        .introduce((*invitation).clone())
+                        .await
+                        .map_err(domain)?;
                     let proposal = endpoint
                         .endpoint()
                         .prepare_outgoing_invitation(*invitation)

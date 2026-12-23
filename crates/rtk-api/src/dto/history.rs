@@ -1,0 +1,189 @@
+//! What an endpoint holds beside its live messages: a space's archive (PRD §7.3, §7.9), the user's
+//! endpoint backup (§7.9, §4.6) and the airlock (§12.9).
+use super::*;
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Read this endpoint's archive of a space whose history policy is `archive`, in sequence order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveReadRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Return what follows this position.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<Seq>>")]
+    pub after: Option<Seq>,
+    #[serde(deserialize_with = "super::common::page_limit")]
+    #[schemars(range(min = 1, max = 256))]
+    pub limit: u32,
+}
+
+/// The archive as this endpoint holds it. A member that joined later receives what came before it
+/// from a custodian; `complete` says that all of it has arrived.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchiveView {
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub custodians: Vec<PrincipalId>,
+    #[schemars(with = "Via<DurationMs>")]
+    pub retention: DurationMs,
+    /// Whether this endpoint's principal is one of the custodians.
+    pub custodian: bool,
+    /// This endpoint's archive epoch, once it holds one.
+    pub epoch: Option<u64>,
+    pub complete: bool,
+    pub messages: Vec<MessageView>,
+    /// Where the next page starts; none when this is the last.
+    #[schemars(with = "Option<Via<Seq>>")]
+    pub next: Option<Seq>,
+}
+
+/// The archive epoch in force after a rotation. Copies on other devices rotate with those devices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchiveEpochView {
+    pub epoch: u64,
+}
+
+/// Which plaintext history a backup carries: none unless the user opts in (§7.9). A message with
+/// a burn class and a secret are never carried.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BackupHistory {
+    #[default]
+    None,
+    /// These messages of the backup's space.
+    Messages {
+        #[schemars(with = "Vec<Via<MessageRef>>", length(min = 1, max = 1024))]
+        messages: Vec<MessageRef>,
+    },
+    /// The newest 1024 messages this endpoint holds of the backup's space.
+    Recent,
+}
+
+/// Back up this endpoint: contacts, device sets, verification state, the consent manifest and
+/// external-key bindings, with the history opted into. Never MLS state, never a secret.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupCreateRequest {
+    /// The space whose ledger records the backup, and whose history it may carry; the solo space
+    /// when none is named.
+    #[serde(default)]
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
+    #[serde(default)]
+    pub history: BackupHistory,
+    /// The recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits.
+    pub recovery_key: String,
+    /// A completed private transfer holding a passphrase that also opens it.
+    #[serde(default)]
+    pub passphrase: Option<TransferId>,
+    /// When the backup, and every copy restored from it, stops being readable.
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+}
+
+/// A created backup: only ciphertext, as a caller-owned transfer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupView {
+    pub backup: CompletedTransfer,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+    /// What the user must know about it, in the PRD's words.
+    pub notices: Vec<String>,
+}
+
+/// Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a
+/// private transfer, never in this request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRestoreRequest {
+    /// A completed transfer holding the backup.
+    pub backup: TransferId,
+    pub key: BackupKey,
+}
+/// What opens a backup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BackupKey {
+    /// A completed transfer holding the 32-byte recovery key seed.
+    Recovery { upload: TransferId },
+    /// A completed transfer holding the passphrase.
+    Passphrase { upload: TransferId },
+}
+
+/// What this endpoint took from the backup. Its spaces are rejoined, never restored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupRestoreView {
+    /// Contacts whose authenticated facts were new or newer here.
+    pub contacts: u64,
+    /// Whether the backed-up consent manifest is in force here now; one that would loosen the
+    /// manifest already in force is not restored.
+    pub consent: bool,
+    /// Messages readable through `backup.read` until the backup expires.
+    pub messages: u64,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+}
+
+/// Read the history restored from backups, in space and sequence order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupReadRequest {
+    #[serde(default)]
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub after: Option<MessageRef>,
+    #[serde(deserialize_with = "super::common::page_limit")]
+    #[schemars(range(min = 1, max = 256))]
+    pub limit: u32,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupHistoryView {
+    pub messages: Vec<MessageView>,
+    /// Where the next page starts; none when this is the last.
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub next: Option<MessageRef>,
+}
+
+/// What waits for this principal's controller, and the introductions it sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AirlockView {
+    pub held: Vec<AirlockItemView>,
+    pub sent: Vec<SentIntroductionView>,
+}
+/// An invitation in the airlock. Everything its sender wrote is untrusted; nothing of it reaches
+/// a model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AirlockItemView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub sender: PrincipalId,
+    #[schemars(with = "Option<Via<OrgId>>")]
+    pub org: Option<OrgId>,
+    /// Whether the sender shares no space with this principal.
+    pub introduction: bool,
+    /// Whether it proposes a direct space.
+    pub direct: bool,
+    pub note: Option<String>,
+    /// When it burns unaccepted.
+    #[schemars(with = "Via<Timestamp>")]
+    pub until: Timestamp,
+    /// The ceremony proposal that accepts it.
+    #[schemars(with = "Via<ProposalId>")]
+    pub proposal: ProposalId,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SentIntroductionView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub recipient: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub until: Timestamp,
+    pub accepted: bool,
+    /// How it ended without a space; none while it waits, whatever it waits for.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub outcome: Option<Outcome>,
+}

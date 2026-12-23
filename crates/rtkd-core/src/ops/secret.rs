@@ -261,45 +261,7 @@ async fn backup(
         disclose_backup(&endpoint, *space, digest).await?;
     }
     for space in spaces {
-        let sdk = endpoint.endpoint();
-        let current = sdk
-            .space_inventories(space)
-            .await
-            .map_err(domain)?
-            .declarations
-            .into_iter()
-            .filter(|(_, declaration)| declaration.statement.device == endpoint.device())
-            .max_by_key(|(sequence, _)| *sequence)
-            .map(|(_, declaration)| declaration.statement);
-        let info = sdk.space_info(space).await.map_err(domain)?;
-        let mut declaration = current.unwrap_or_else(|| rtk_labels::inventory::EgressDeclaration {
-            space,
-            member: endpoint.principal(),
-            device: endpoint.device(),
-            policy_generation: info.policy_generation,
-            issued_at: sdk.now(),
-            refresh_interval: rtk_types::DurationMs::from_days(1),
-            destinations: Vec::new(),
-            persists_plaintext_to_disk: false,
-            user_backup: false,
-            backup_includes_custodian_keys: false,
-            unmediated_paths: Vec::new(),
-            unknown_paths: Vec::new(),
-        });
-        declaration.issued_at = sdk.now();
-        declaration.policy_generation = info.policy_generation;
-        declaration.user_backup = true;
-        declaration.backup_includes_custodian_keys = true;
-        let outbox = sdk
-            .publish_egress_declaration(declaration, None)
-            .await
-            .map_err(domain)?;
-        endpoint
-            .sequencer()
-            .await?
-            .wait_accepted(outbox, std::time::Duration::from_secs(30))
-            .await
-            .map_err(domain)?;
+        super::backup::declare(&endpoint, space, true).await?;
     }
     crate::api::completed(
         OperationId::SecretBackup,
