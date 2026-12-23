@@ -1226,15 +1226,18 @@ where
     };
     if let Some((authority, device, entry)) = reply.admission {
         let org = authority.org;
-        if !shared.anchor(org).is_some_and(|anchor| {
-            anchor.authorities.contains(&authority)
-                && authority
-                    .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
-                    .is_ok()
-        }) || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
+        let trust = crate::org_root::trust(&shared, org).await;
+        if !trust
+            .as_ref()
+            .ok()
+            .and_then(|trust| trust.current().ok())
+            .is_some_and(|(root, authorities)| {
+                authorities.contains(&authority) && authority.verify(root, shared.now()).is_ok()
+            })
+            || shared
+                .is_revoked(entry.principal, device)
+                .await
+                .unwrap_or(true)
             || shared.journals.mode() != crate::ServingMode::Serving
         {
             return not_found();

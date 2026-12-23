@@ -124,10 +124,7 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let org = statement.org;
-    let anchor = shared
-        .anchor(org)
-        .cloned()
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = crate::org_root::trust(shared, org).await?;
     let kt = shared.kt.clone();
     let access = access.clone();
     crate::space::run_compute(shared, move || {
@@ -140,8 +137,8 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-        if access.authority.org != org || access.authority.verify(&root, now).is_err() {
+        let (root, _) = trust.current()?;
+        if access.authority.org != org || access.authority.verify(root, now).is_err() {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
         access.access.verify(&access.authority.key)?;
@@ -489,11 +486,9 @@ where
                 break;
             }
             through = entry.position();
-            // Certified enrollment status records are a different journal payload.
-            if decode::<crate::wire::PrincipalStatusSubmit>(entry.body()).is_ok() {
+            let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                 continue;
-            }
-            let (event, data) = crate::journal::authority_record(entry.body())?;
+            };
             if !matches!(
                 event,
                 AuthorityEvent::ControllerSetChange(_)
@@ -557,15 +552,12 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    let anchor = shared
-        .anchor(publication.org)
-        .cloned()
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = crate::org_root::trust(shared, publication.org).await?;
     let signed = publish.publication.clone();
     crate::space::run_compute(shared, move || {
-        let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-        if anchor.authorities.iter().any(|authority| {
-            authority.verify(&root, now).is_ok() && signed.verify(&authority.key).is_ok()
+        let (root, authorities) = trust.current()?;
+        if authorities.iter().any(|authority| {
+            authority.verify(root, now).is_ok() && signed.verify(&authority.key).is_ok()
         }) {
             Ok(())
         } else {
