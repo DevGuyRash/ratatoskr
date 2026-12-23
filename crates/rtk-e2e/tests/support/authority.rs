@@ -315,6 +315,8 @@ pub struct Human {
     pub device: DeviceId,
     pub device_key: SigningKey,
     pub controllers: Vec<SigningKey>,
+    /// Read by the targets that recover somebody.
+    #[allow(dead_code)]
     pub recovery_code: [u8; 16],
 }
 /// What a device sends to redeem a ticket; `bearer` is its private payload.
