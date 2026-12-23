@@ -45,6 +45,16 @@ pub fn dispatch(args: &[String]) -> bool {
         None::<&str>,
     )
     .unwrap();
+    // systemd-tmpfiles refuses to work without it.
+    std::fs::create_dir(root.join("proc")).unwrap();
+    mount(
+        Some("/proc"),
+        &root.join("proc"),
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .unwrap();
     for name in ["bin", "sbin", "lib", "lib64"] {
         let source = Path::new("/").join(name);
         if source.exists() {
@@ -240,27 +250,31 @@ fn image() {
     refused(uninstall(image), Outcome::NotFound);
 }
 
-pub fn run() {
-    let probe = Command::new("/usr/bin/unshare")
-        .args([
-            "--user",
-            "--map-root-user",
-            "--map-auto",
-            "--mount",
-            "/usr/bin/true",
-        ])
+/// `program` as root of a user namespace that has a range of subordinate users, or `None` where
+/// this user has no such range.
+pub fn namespace_root(program: &Path) -> Option<Command> {
+    let command = |program: &Path| {
+        let mut command = Command::new("/usr/bin/unshare");
+        command
+            .args(["--user", "--map-root-user", "--map-auto", "--mount"])
+            .arg(program);
+        command
+    };
+    command(Path::new("/usr/bin/true"))
         .output()
-        .unwrap();
-    if !probe.status.success() {
+        .is_ok_and(|probe| probe.status.success())
+        .then(|| command(program))
+}
+
+pub fn run() {
+    let Some(mut installer) = namespace_root(&std::env::current_exe().unwrap()) else {
         println!(
             "installer image test skipped: no unprivileged user namespace with subordinate users"
         );
         return;
-    }
+    };
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new("/usr/bin/unshare")
-        .args(["--user", "--map-root-user", "--map-auto", "--mount"])
-        .arg(std::env::current_exe().unwrap())
+    let output = installer
         .arg("installation-namespace")
         .arg(root.path())
         .output()
