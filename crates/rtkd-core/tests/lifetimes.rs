@@ -7,8 +7,8 @@
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_sdk::local_broker::{self, LocalSequencer};
 use rtk_types::{DurationMs, PrincipalId, Timestamp};
-use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
 use rtkd_core::config::ConsentConfig;
+use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;

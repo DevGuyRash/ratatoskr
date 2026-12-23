@@ -1881,8 +1881,10 @@ fn foreign_delivery(
     let labeled_commit = header.statement.op_class == OpClass::Membership;
     let mut is_commit = None;
     let tx = ctx.tx;
-    let now = ctx.now;
     let inner = ctx.inner;
+    // MLS judges the item, and the devices in it, by the time the broker sequenced it (§4.3).
+    let at = annotation.statement.delivered_at;
+    let now = std::mem::replace(&mut ctx.now, at);
     let processed = with_savepoint(tx, || {
         with_mls(ctx, |p, v| {
             let group = Group::from_space(space_id);
@@ -1906,7 +1908,6 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
-                    let at = annotation.statement.delivered_at;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
@@ -1916,13 +1917,13 @@ fn foreign_delivery(
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
-                    let v = rtk_mls::Validation { now: at, ..*v };
-                    group.merge(p, *staged, &consents, &v, |_| Ok(()))?;
+                    group.merge(p, *staged, &consents, v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }
             }
         })
     });
+    ctx.now = now;
     let (plaintext, aad, sender) = match processed {
         Ok(Decrypted::Application(parts)) => *parts,
         Ok(Decrypted::Commit(summary)) => {

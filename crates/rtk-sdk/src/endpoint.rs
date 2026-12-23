@@ -920,7 +920,7 @@ impl Endpoint {
         admission: Signed<rtk_identity::CommitterAdmission>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            facts::record_committer_admission(ctx, admission)?;
+            facts::record_committer_admission(ctx, ctx.now, admission)?;
             crate::receive::retry_waiting(ctx)
         })
         .await

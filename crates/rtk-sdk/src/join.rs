@@ -36,14 +36,8 @@ pub(crate) fn verify_intent(
     if value.space != space || value.requester != requester || value.expires <= now {
         return Err(Outcome::NotAdmitted.into());
     }
-    intent.verify(&crate::facts::device_key(
-        tx,
-        now,
-        trust,
-        requester,
-        value.device,
-    )?)?;
-    Ok(())
+    let keys = crate::facts::device_keys_at(tx, now, trust, requester, value.device)?;
+    crate::facts::verify_with_one(intent, &keys)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

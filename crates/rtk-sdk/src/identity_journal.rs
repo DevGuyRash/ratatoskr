@@ -363,7 +363,7 @@ fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.device_set_with_trust(tx, now, trust)?;
+    let device_set = facts.clone().device_set_at(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
