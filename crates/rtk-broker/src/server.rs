@@ -1242,10 +1242,19 @@ where
         let kt = shared.kt.clone();
         let now = shared.now();
         let publication = crate::space::run_compute(shared, move || {
-            // None requires absence under the KT lock. A racing retry may have
-            // published the very same admission before this attempt.
+            // An entry the authority changed since follows the one held, compared under the KT
+            // lock; none held requires absence. A racing retry may have published the very same
+            // entry before this attempt.
             let principal = entry.principal;
-            match kt.publish(org, None, entry.clone(), now) {
+            let held = kt.entry(principal);
+            if held.as_ref() == Some(&entry) {
+                return Ok(());
+            }
+            let previous = held
+                .as_ref()
+                .map(crate::wire::kt_entry_digest)
+                .transpose()?;
+            match kt.publish(org, previous, entry.clone(), now) {
                 Ok(_) => Ok(()),
                 Err(BrokerError::Refused(Outcome::CasConflict))
                     if kt.entry(principal).as_ref() == Some(&entry) =>

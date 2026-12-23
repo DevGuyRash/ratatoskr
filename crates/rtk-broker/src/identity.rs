@@ -153,7 +153,8 @@ where
 /// Whether `event` is one of the records the identity authority of `access` journals for
 /// `principal` (§4.6, §12.9): its veto of a one-key set's change, or a re-issuance or a
 /// re-establishment it announced, each about `principal` and signed by the access's authority
-/// key. Anything a device or the recovery signer signs goes in only through the principal's
+/// key; or its declaration of one of the principal's devices (§12.1), whose signature every
+/// reader checks. Anything a device or the recovery signer signs goes in only through the principal's
 /// own sessions.
 fn authority_record(
     event: &AuthorityEvent,
@@ -186,6 +187,10 @@ fn authority_record(
                 && authority == access.authority
                 && announcement.verify(&authority.key).is_ok()
         }
+        Ok(IdentityRecord::Posture {
+            principal: declared,
+            ..
+        }) => declared == principal,
         _ => false,
     }
 }
