@@ -44,7 +44,7 @@ fn client(
     member: &sdk::Member,
     address: std::net::SocketAddr,
 ) -> BrokerClient {
-    BrokerClient::start(
+    BrokerClient::start_bootstrap(
         member.endpoint.clone(),
         rtk_sdk::WssConnector::new(
             sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
@@ -192,6 +192,8 @@ async fn invited(world: &World) -> (Seat, Seat, SpaceId) {
         .publish_space(&alice_client, space)
         .await
         .unwrap();
+    alice_client.flush();
+    bob_client.flush();
     (
         Seat {
             member: alice,
@@ -223,20 +225,33 @@ async fn texts(member: &sdk::Member, space: SpaceId) -> Vec<String> {
     texts
 }
 
+/// Alice's endpoint admits Bob's, as the shipped daemons do it.
+async fn joins(alice: &Seat, bob: &Seat, space: SpaceId) {
+    let (a, b) = (&alice.member.endpoint, &bob.member.endpoint);
+    let invitation = a.invite(space, bob.member.principal).await.unwrap();
+    let held = b.consider_invitation(invitation).await.unwrap();
+    assert!(matches!(held, rtk_sdk::JoinDecision::Held { .. }));
+    let offer = sdk::accept_from_airlock(&bob.member, space).await;
+    let pending = a.admit(offer).await.unwrap();
+    a.bind_native_admission(pending).await.unwrap();
+    alice.client.flush();
+    a.commit_native_change(&alice.client, pending.commit)
+        .await
+        .unwrap();
+    let welcome = a.welcome(pending).await.unwrap();
+    b.accept_welcome(welcome).await.unwrap();
+    bob.client.flush();
+    // Bob is in once he holds the key the committer sends him right after the commit.
+    sdk::eventually(b, || async { b.create_space_locator(space).await.is_ok() }).await;
+}
+
 /// What the two do where one broker serves both orgs: the fixture of the test below is sound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_of_two_orgs_talk_at_one_broker() {
     logged();
     let world = World::shared().await;
     let (alice, bob, space) = invited(&world).await;
-    sdk::join(
-        &world.a_pki,
-        &alice.member,
-        &alice.client,
-        &bob.member,
-        space,
-    )
-    .await;
+    joins(&alice, &bob, space).await;
     say(&alice.member, &alice.client, space, "from one org").await;
     say(&bob.member, &bob.client, space, "from the other").await;
     for seat in [&alice, &bob] {
