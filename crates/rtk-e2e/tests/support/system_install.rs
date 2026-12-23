@@ -1665,6 +1665,18 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
             .to_string(),
     ]);
     refused(&backup, "capability-absent");
+    // The same key for everything else the endpoint remembers.
+    let backup = ask(&[
+        "backup",
+        "create",
+        "--recovery-key",
+        &mine,
+        "--with-history",
+        "--output-dir",
+        "/home/operator/taken",
+    ]);
+    refused(&backup, "capability-absent");
+    assert!(!Path::new("/home/operator/taken").exists());
     // Settings that would move the endpoint to another custodian, or trust another release.
     for settings in [
         format!(
