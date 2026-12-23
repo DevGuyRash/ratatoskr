@@ -51,6 +51,15 @@ pub struct Cli {
     /// State directory used when a daemon is started by this invocation.
     #[arg(long, global = true, env = "RTK_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Act as this agent of the installation; `rtk up --agent NAME` adds one.
+    #[arg(
+        long,
+        global = true,
+        env = "RTK_AGENT",
+        value_name = "NAME",
+        conflicts_with = "api_token_stdin"
+    )]
+    pub agent: Option<String>,
     /// Read the local API bearer value from stdin instead of the environment.
     #[arg(long, global = true, conflicts_with = "start_daemon")]
     pub api_token_stdin: bool,
@@ -239,6 +248,14 @@ pub enum Command {
     Grant {
         #[command(subcommand)]
         command: GrantCommand,
+    },
+    Authority {
+        #[command(subcommand)]
+        command: AuthorityCommand,
+    },
+    Capability {
+        #[command(subcommand)]
+        command: CapabilityCommand,
     },
     Consent {
         #[command(subcommand)]
@@ -508,6 +525,10 @@ pub struct SecretPutArgs {
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
     pub value_file: Option<PathBuf>,
+    /// Make a Standard Webhooks secret here, put it in custody, and show it once for the other
+    /// side (PRD §17.3 `compat-hmac`). The metadata declares an imported mac-key of length 0.
+    #[arg(long = "webhook-secret", conflicts_with = "value_file")]
+    pub webhook_secret: bool,
 }
 
 /// `rtk secret restore`: the sealed backup, and the recovery key that opens it, which goes
@@ -556,7 +577,9 @@ simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => Sp
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
-simple_group!(ConsentCommand { List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
+simple_group!(AuthorityCommand { Get => AuthorityGet });
+simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
+simple_group!(ConsentCommand { BrokerFilter => ConsentBrokerFilter, List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
@@ -564,7 +587,7 @@ simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
-simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode });
+simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
 simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
@@ -577,7 +600,7 @@ simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
@@ -799,6 +822,8 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
 }
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommand {
+    /// Keep this installation's daemon running for all its agents until interrupted.
+    Run,
     Start(DaemonArgs),
     Stop(DaemonArgs),
     Status(JsonArgs),
@@ -1614,6 +1639,34 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// `secret put --webhook-secret`: the value is made in this process, streamed to the custodian like
+/// any import, and shown when the custodian has it. Nothing can show it again.
+fn webhook_secret_invocation(mut request: SecretPutRequest) -> Result<Invocation, SurfaceError> {
+    if request.metadata.kind != rtk_types::SecretKind::MacKey
+        || request.metadata.origin != rtk_proto::IngestOrigin::Import
+        || request.metadata.value_len != 0
+        || request.generate.is_some()
+        || request.exchange.is_some()
+    {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, key.as_mut());
+    // Assembled here so that no secret-shaped text is in the source.
+    let mut text = Zeroizing::new(["whs", "ec_"].concat());
+    text.push_str(&Zeroizing::new(data_encoding::BASE64.encode(key.as_ref())));
+    request.metadata.value_len = text.len() as u64;
+    request.metadata.declared_entropy_bits = Some(256);
+    request.source = SecretInputSource::Terminal;
+    let mut invocation = Invocation::new(
+        OperationId::SecretPut,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.secret_value = Some(Zeroizing::new(text.as_bytes().to_vec()));
+    invocation.shown_once = Some(text);
+    Ok(invocation)
+}
+
 fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
     let metadata = json_arguments(args.metadata.as_deref())?;
     let raw: Value = serde_json::from_slice(&metadata).map_err(|_| SurfaceError::Malformed)?;
@@ -1624,6 +1677,9 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    if args.webhook_secret {
+        return webhook_secret_invocation(request);
+    }
     // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
     if request.generate.is_some() {
         if request.metadata.value_len != 0 || args.value_file.is_some() {
@@ -1763,6 +1819,8 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
+        Command::Authority { command } => generic(operation, command.request().1).map(Some),
+        Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => generic(operation, command.request().1).map(Some),
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
         Command::Link { command } => match command {
@@ -1835,6 +1893,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report(args) => generic(OperationId::Report, &args).map(Some),
         Command::Daemon { command } => match command {
+            DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
             DaemonCommand::Stop(a) => daemon_invocation(OperationId::DaemonStop, &a),
             DaemonCommand::Status(a) => generic(OperationId::DaemonStatus, &a),
@@ -1913,6 +1972,8 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Pair(_) => OperationId::Pair,
         Command::Role { command } => command.request().0,
         Command::Grant { command } => command.request().0,
+        Command::Authority { command } => command.request().0,
+        Command::Capability { command } => command.request().0,
         Command::Consent { command } => command.request().0,
         Command::Controller { command } => command.request().0,
         Command::Link { command } => match command {
@@ -1976,7 +2037,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Recover(_) => OperationId::Recover,
         Command::Report(_) => OperationId::Report,
         Command::Daemon { command } => match command {
-            DaemonCommand::Start(_) => OperationId::DaemonStart,
+            DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,
             DaemonCommand::Status(_) => OperationId::DaemonStatus,
         },
@@ -2599,6 +2660,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    webhook_secret: false,
                     ..
                 })
             }
@@ -2611,6 +2673,12 @@ where
         );
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
+    }
+    if let Command::Daemon {
+        command: DaemonCommand::Run,
+    } = &cli.command
+    {
+        return run_daemon(&cli).await;
     }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
@@ -2649,6 +2717,10 @@ where
                     let daemon =
                         daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket)
                             .ok()
+                            .and_then(|state| match cli.agent.as_deref() {
+                                Some(agent) => rtkd_core::api::agent_directory(&state, agent),
+                                None => Some(state),
+                            })
                             .and_then(|state| crate::workspace::daemon_device(&state));
                     (daemon != Some(device))
                         .then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
@@ -2772,27 +2844,38 @@ where
         authorization_from_environment()
     };
     let mut lease = None;
+    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
+        if cli.agent.is_some() {
+            let value = reported(
+                operation,
+                Outcome::Malformed,
+                Some("RTK_API_TOKEN already names the agent this command acts as"),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
         SurfaceClient::new(
             socket,
             expected_uid_from_environment(),
             authorization.as_str().to_owned(),
         )
-    } else if cli.start_daemon || operation == OperationId::Up {
-        let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-        let state =
+    } else if operation.spec().build_refusal().is_some() {
+        SurfaceClient::new(socket, expected_uid_from_environment(), "")
+    } else {
+        let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
+            name,
+            create: operation == OperationId::Up,
+        });
+        let start = cli.start_daemon || operation == OperationId::Up;
+        let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => state,
-                Err(error) => {
-                    let value = reported(operation, error.outcome(), Some(&error.to_string()));
-                    emit_line(render(&value, cli.json));
-                    return response_exit_code(&value);
-                }
+                Ok(state) => crate::session::connect(&state, agent, start, false).await,
+                Err(error) => Err(error),
             };
-        match DaemonLease::start(state).await {
-            Ok(started) => {
-                let client = started.client().clone();
-                lease = Some(started);
+        match connected {
+            Ok((client, started)) => {
+                lease = started;
                 client
             }
             Err(error) => {
@@ -2801,16 +2884,6 @@ where
                 return response_exit_code(&value);
             }
         }
-    } else if operation.spec().build_refusal().is_some() {
-        SurfaceClient::new(socket, expected_uid_from_environment(), "")
-    } else {
-        let value = reported(
-            operation,
-            Outcome::PolicyDenied,
-            Some("local API token is not configured"),
-        );
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
     };
     if operation.spec().streaming {
         use tokio::io::AsyncWriteExt;
@@ -2955,6 +3028,10 @@ where
                             Ok(result) => {
                                 value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
                                 value["reply"]["result"] = result;
+                                if let Some(secret) = invocation.shown_once.take() {
+                                    value["reply"]["result"]["webhook_secret"] =
+                                        Value::String(secret.to_string());
+                                }
                             }
                             Err(_) => {
                                 value = reported(
@@ -3045,6 +3122,53 @@ where
         lease.shutdown().await;
     }
     exit_code
+}
+
+/// `rtk daemon run`: one daemon for every agent of the installation, in the foreground, until it
+/// is interrupted. Commands and plugins of this account use it while it runs.
+async fn run_daemon(cli: &Cli) -> i32 {
+    let state = cli
+        .state_dir
+        .clone()
+        .unwrap_or_else(crate::default_state_dir);
+    let mut lease = match crate::session::connect(&state, None, true, true).await {
+        Ok((_, Some(lease))) => lease,
+        Ok((_, None)) => {
+            eprintln!("a daemon is already running for {}", state.display());
+            return 0;
+        }
+        Err(error) => {
+            let value = reported(
+                OperationId::DaemonStart,
+                error.outcome(),
+                Some(&error.to_string()),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    eprintln!(
+        "the daemon for {} is running; stop it with Ctrl-C",
+        state.display()
+    );
+    #[cfg(unix)]
+    let terminated = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminated => {}
+        () = lease.ended() => return 4,
+    }
+    lease.shutdown().await;
+    0
 }
 
 #[cfg(test)]

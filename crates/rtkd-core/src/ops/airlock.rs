@@ -62,6 +62,39 @@ pub(super) async fn dispatch(
 const IDLE_BEATS: u32 = 10;
 
 impl DispatchContext {
+    /// The direct space an introduction between two agents of this installation opened. Both are
+    /// served here, so what the peer's consent decides is known at once: `None` when it waits
+    /// for a controller, was declined, or took longer than a caller should be kept.
+    pub(super) async fn introduced(
+        &self,
+        endpoint: &EndpointRuntime,
+        peer: rtk_types::PrincipalId,
+        space: rtk_types::SpaceId,
+    ) -> Option<rtk_sdk::SpaceInfo> {
+        let peer = self.agents.local(peer).await?;
+        let decided = async {
+            loop {
+                self.lifecycle.introductions.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let sent = endpoint.endpoint().sent_introductions().await.ok()?;
+                match sent.into_iter().find(|sent| sent.space == space)?.status {
+                    IntroductionStatus::Accepted => {
+                        return endpoint.endpoint().space_info(space).await.ok();
+                    }
+                    IntroductionStatus::Ended(_) => return None,
+                    IntroductionStatus::Pending => {}
+                }
+                let held = peer.endpoint().airlock().await.ok()?;
+                if held.iter().any(|item| item.space == space) {
+                    return None;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), decided)
+            .await
+            .ok()?
+    }
+
     /// Send, receive and answer introductions for the owner and managed agents.
     pub async fn run_introductions(self: Arc<Self>) {
         let stop = &self.lifecycle.shutdown;
@@ -87,6 +120,7 @@ impl DispatchContext {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
+                () = self.lifecycle.introductions.notified() => asked.clear(),
                 _ = beat.tick() => {}
             }
             let agents = self.agents.endpoints().await;

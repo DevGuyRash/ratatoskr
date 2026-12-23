@@ -282,47 +282,41 @@ fn link_view(
             summary.state,
             rtk_links::machine::State::Revoked | rtk_links::machine::State::ServingRevoked
         ),
+        short_url: None,
+        shortener_outcome: None,
     }
 }
 
 /// A shortener is called with the creator's own shlink key, held as a sealed secret and used
 /// through the custodian's bound shlink adapter (§13.7, E5). That is an S2 use, which needs SC-1
 /// or SC-2 custody and X1 or X2 on the path of use (§7.11, §12.6): the refusal `secret.use`
-/// gives. Whether the request itself is well formed is decided first, so a ticket or a handle
-/// with a shortener is refused as the policy refuses it, whatever the custody.
-///
-/// A caller with a separated custodian ([`rtk_sdk::links::BrokerClient::shorten_link`] takes the
-/// [`rtk_sdk::ExternalSystem`] that uses it) attaches its shortener after the link is live; this
-/// build assembles neither the system-install separation nor a remote custodian.
-fn shortener_refusal(
-    shortener: &rtk_api::dto::ShortenerInput,
+/// gives, before anything is created. Whether the request itself is well formed is decided
+/// first, so a ticket or a handle with a shortener is refused as the policy refuses it,
+/// whatever the custody.
+fn shortener_of(
     input: &rtk_api::dto::LinkCreateRequest,
     context: &DispatchContext,
-) -> Error {
-    let spec = match u32::try_from(shortener.max_visits) {
-        Ok(max_visits) => rtk_sdk::links::ShortenSpec {
-            origin: shortener.origin.clone(),
-            credential: shortener.credential,
-            max_visits,
-            tags: shortener.tags.clone(),
-        },
-        Err(_) => return Error::malformed("shortener visit limit"),
+) -> Result<Option<rtk_sdk::links::ShortenSpec>> {
+    let Some(shortener) = &input.shortener else {
+        return Ok(None);
     };
-    if let Err(error) = spec.check(input.level, input.verb) {
-        return domain(error);
-    }
+    let spec = rtk_sdk::links::ShortenSpec {
+        origin: shortener.origin.clone(),
+        credential: shortener.credential,
+        max_visits: u32::try_from(shortener.max_visits)
+            .map_err(|_| Error::malformed("shortener visit limit"))?,
+        tags: shortener.tags.clone(),
+    };
+    spec.check(input.level, input.verb).map_err(domain)?;
     if context.classes.custodian == rtk_types::CustodianClass::Sc3
         || context.classes.enforcement == rtk_types::EnforcementClass::X0
     {
-        return Error::refused(
+        return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
             "a shortener's key is an S2 use and needs SC-1 or SC-2 custody and X1 or X2 on the path of use",
-        );
+        ));
     }
-    Error::refused(
-        Outcome::CapabilityAbsent,
-        "a shortener needs a separated custodian construction this build lacks",
-    )
+    Ok(Some(spec))
 }
 
 async fn create(
@@ -331,33 +325,21 @@ async fn create(
     endpoint: &Arc<EndpointRuntime>,
     context: &Arc<DispatchContext>,
 ) -> Result<Value> {
-    if input.gateway.is_some() || input.approval.is_some() {
+    if input.approval.is_some() {
         return Err(Error::refused(
             Outcome::CapabilityAbsent,
-            "this link form is not available yet",
+            "a creation approval is given through its ceremony",
         ));
     }
-    if let Some(shortener) = &input.shortener {
-        return Err(shortener_refusal(shortener, &input, context));
-    }
-    // Levels L0 to L2 are the broker's own; L3 is served through a named gateway.
-    if !matches!(
-        input.level,
-        rtk_types::LinkLevel::L0 | rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2
-    ) {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "this link level is not available yet",
-        ));
-    }
+    let shortener = shortener_of(&input, context)?;
+    let gateway = gateway_of(&input)?;
     let drop = match input.verb {
-        rtk_policy::LinkVerb::View if input.uses.is_none() => None,
-        rtk_policy::LinkVerb::Post => Some(rtk_sdk::links::DropSpec {
-            uses: input
+        rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,
+        rtk_policy::LinkVerb::Post => Some(
+            input
                 .uses
                 .ok_or_else(|| Error::malformed("a drop box needs its quota"))?,
-            secret_receiver: None,
-        }),
+        ),
         rtk_policy::LinkVerb::View => return Err(Error::malformed("a quota is for a drop box")),
         rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll => {
             return Err(Error::refused(
@@ -366,36 +348,131 @@ async fn create(
             ));
         }
     };
+    // A secret box's deposits are sealed to a key only the custodian holds (§13.5).
+    let intake = match &input.secret_intake {
+        None => None,
+        Some(metadata) => Some(intake_of(&input, metadata, endpoint, context).await?),
+    };
+    let secret_receiver = intake
+        .as_ref()
+        .map(|(_, recipient)| rtk_links::machine::DropReceiver {
+            principal: endpoint.principal(),
+            age_recipient: recipient.clone(),
+            secret: true,
+        });
     let pass = passphrase_of(context, input.passphrase_transfer).await?;
     create_native(
         operation,
-        rtk_sdk::links::LinkCreate {
-            space: input.space,
-            level: input.level,
-            verb: input.verb,
-            mode: input.mode,
-            messages: input.messages,
-            expiry: input.expiry,
-            rights: input.rights.into_iter().collect(),
-            paste: false,
-            drop,
-            shortener: None,
+        Native {
+            link: rtk_sdk::links::LinkCreate {
+                space: input.space,
+                level: input.level,
+                verb: input.verb,
+                mode: input.mode,
+                messages: input.messages,
+                expiry: input.expiry,
+                rights: input.rights.into_iter().collect(),
+                paste: false,
+                drop: drop.map(|uses| rtk_sdk::links::DropSpec {
+                    uses,
+                    secret_receiver,
+                }),
+                shortener,
+            },
+            pass,
+            gateway,
+            intake: intake.map(|(intake, _)| intake),
         },
-        pass,
         endpoint,
         context,
     )
     .await
 }
 
+/// The gateway an L3 request names, with the declaration its creator gives (§13.8).
+fn gateway_of(
+    input: &rtk_api::dto::LinkCreateRequest,
+) -> Result<Option<rtk_sdk::links::NamedGateway>> {
+    match (input.level, input.gateway, &input.gateway_endpoint) {
+        (rtk_types::LinkLevel::L3, Some(principal), Some(endpoint)) => {
+            Ok(Some(rtk_sdk::links::NamedGateway {
+                principal,
+                origin: endpoint.origin.clone(),
+                declaration: rtk_policy::GatewayDeclaration {
+                    operator: endpoint.operator.clone(),
+                    infrastructure: endpoint.infrastructure.clone(),
+                    host_independent: endpoint.host_independent,
+                },
+            }))
+        }
+        (rtk_types::LinkLevel::L3, ..) => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "an L3 link names its gateway and the gateway's declaration",
+        )),
+        (_, None, None) => Ok(None),
+        _ => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "only an L3 link is served through a gateway",
+        )),
+    }
+}
+
+/// A secret box's intake and the age recipient its custodian derives for it.
+async fn intake_of(
+    input: &rtk_api::dto::LinkCreateRequest,
+    metadata: &rtk_api::dto::SecretMetadataInput,
+    endpoint: &Arc<EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<(crate::link_duties::Intake, String)> {
+    if input.verb != rtk_policy::LinkVerb::Post || metadata.space != input.space {
+        return Err(Error::malformed("secret intake is a drop box of its space"));
+    }
+    let custodian = context
+        .custodian
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+    custodian.ingests_locally()?;
+    crate::ops::secret::check_intake(metadata, endpoint, context).await?;
+    // The same request names the same box, so a retried creation finds the same link.
+    let drop_box = rtk_proto::tagged_digest(
+        "ratatoskr.daemon.secret-drop-box/1",
+        &(
+            endpoint.device(),
+            serde_json::to_string(input).map_err(|_| Error::malformed("box"))?,
+        ),
+    )
+    .map_err(domain)?;
+    let recipient = custodian.drop_box_recipient(drop_box).await?;
+    Ok((
+        crate::link_duties::Intake {
+            drop_box,
+            metadata: metadata.clone(),
+        },
+        recipient,
+    ))
+}
+
+/// One planned creation and what the daemon keeps or does beside it.
+struct Native {
+    link: rtk_sdk::links::LinkCreate,
+    pass: Option<zeroize::Zeroizing<Vec<u8>>>,
+    gateway: Option<rtk_sdk::links::NamedGateway>,
+    intake: Option<crate::link_duties::Intake>,
+}
+
 /// Plan, run and report one creation, staging the creator's private factor for the caller.
 async fn create_native(
     operation: OperationId,
-    native: rtk_sdk::links::LinkCreate,
-    pass: Option<zeroize::Zeroizing<Vec<u8>>>,
+    native: Native,
     endpoint: &Arc<EndpointRuntime>,
     context: &Arc<DispatchContext>,
 ) -> Result<Value> {
+    let Native {
+        link: native,
+        pass,
+        gateway,
+        intake,
+    } = native;
     let info = endpoint
         .endpoint()
         .space_info(native.space)
@@ -410,11 +487,21 @@ async fn create_native(
             .await
             .map_err(domain)?;
     }
-    let prepared = endpoint
-        .endpoint()
-        .prepare_link(native, origin, pass)
-        .await
-        .map_err(domain)?;
+    let shortener = native.shortener.clone();
+    let prepared = match gateway {
+        Some(gateway) => {
+            endpoint
+                .endpoint()
+                .prepare_gateway_link(native, origin, gateway)
+                .await
+        }
+        None => endpoint.endpoint().prepare_link(native, origin, pass).await,
+    }
+    .map_err(domain)?;
+    // Deposits are imported under this from the moment the box serves.
+    if let Some(intake) = &intake {
+        crate::link_duties::save_intake(context, prepared.link, intake)?;
+    }
     let created = match client.create_link(prepared.link).await {
         Ok(created) => created,
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
@@ -430,17 +517,34 @@ async fn create_native(
     // The creation is durable; what follows only hands the creator its factor, and its failure
     // is never reported as a failed creation.
     let continuation = async {
-        let transfer = match &created.credential {
-            Some(bytes) => Some((
-                super::transfer::stage_bytes(context, bytes).await?,
-                u32::try_from(bytes.len()).map_err(|_| Error::malformed("link credential"))?,
-            )),
+        let mut view = link_view(created.summary.clone(), None);
+        // The link is live without its short name, whatever the shortener answers (§10.6).
+        if let Some(spec) = shortener {
+            let uses = crate::bound_use::BoundUses::default();
+            let system = crate::link_duties::shortener(context, endpoint, &uses, &spec);
+            match client.shorten_link(view.link, &system).await {
+                Ok(short) => view.short_url = Some(short.as_str().to_owned()),
+                Err(error) => {
+                    view.shortener_outcome = Some(rtk_types::HasOutcome::outcome(&error));
+                }
+            }
+        }
+        let handoff = match &created.credential {
+            Some(_) if view.level == rtk_types::LinkLevel::L3 => {
+                Some(gateway_handoff(endpoint, view.link).await?)
+            }
+            Some(bytes) => Some(zeroize::Zeroizing::new(bytes.to_vec())),
             None => None,
         };
+        if let Some(bytes) = handoff {
+            view.credential_transfer = Some(super::transfer::stage_bytes(context, &bytes).await?);
+            view.credential_size =
+                Some(u32::try_from(bytes.len()).map_err(|_| Error::malformed("link credential"))?);
+        }
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
-        crate::api::completed(operation, link_view(created.summary.clone(), transfer))
+        crate::api::completed(operation, view)
     };
     continuation.await.map_err(|_| {
         Error::refused(
@@ -448,6 +552,27 @@ async fn create_native(
             "link created; local continuation unavailable",
         )
     })
+}
+
+/// What a new L3 link's creator hands the gateway operator and its readers.
+async fn gateway_handoff(
+    endpoint: &EndpointRuntime,
+    link: rtk_types::LinkId,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let handoff = endpoint
+        .endpoint()
+        .gateway_handoff(link)
+        .await
+        .map_err(domain)?;
+    let handoff = rtk_api::dto::LinkGatewayHandoff {
+        public_url: handoff.public_url,
+        authorization: handoff.authorization.to_string(),
+        creation: serde_json::to_value(&handoff.creation)
+            .map_err(|_| Error::malformed("gateway creation"))?,
+    };
+    serde_json::to_vec(&handoff)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|_| Error::malformed("gateway handoff"))
 }
 
 /// The one-off share (§13.10): the content is a message in a transient note-to-self space of
@@ -528,27 +653,31 @@ async fn paste(
         .map_err(domain)?;
     create_native(
         operation,
-        rtk_sdk::links::LinkCreate {
-            space,
-            level: if pass.is_some() {
-                rtk_types::LinkLevel::L2
-            } else {
-                rtk_types::LinkLevel::L1
+        Native {
+            link: rtk_sdk::links::LinkCreate {
+                space,
+                level: if pass.is_some() {
+                    rtk_types::LinkLevel::L2
+                } else {
+                    rtk_types::LinkLevel::L1
+                },
+                verb: rtk_policy::LinkVerb::View,
+                mode: if input.once {
+                    rtk_policy::RetrievalMode::Once
+                } else {
+                    rtk_policy::RetrievalMode::Repeatable
+                },
+                messages: vec![message],
+                expiry: input.expiry,
+                rights: Default::default(),
+                paste: true,
+                drop: None,
+                shortener: None,
             },
-            verb: rtk_policy::LinkVerb::View,
-            mode: if input.once {
-                rtk_policy::RetrievalMode::Once
-            } else {
-                rtk_policy::RetrievalMode::Repeatable
-            },
-            messages: vec![message],
-            expiry: input.expiry,
-            rights: Default::default(),
-            paste: true,
-            drop: None,
-            shortener: None,
+            pass,
+            gateway: None,
+            intake: None,
         },
-        pass,
         endpoint,
         context,
     )
@@ -669,9 +798,15 @@ fn snapshot_view(
     message: rtk_links::snapshot::SnapshotMessage,
 ) -> Result<rtk_api::dto::MessageView> {
     let kind = message.payload.kind();
+    let mut provenance = None;
     let text = match message.payload {
         rtk_proto::Payload::Text(payload) => Some(payload.text),
-        rtk_proto::Payload::External(payload) => String::from_utf8(payload.content).ok(),
+        rtk_proto::Payload::External(payload) => {
+            super::message::outside(&payload).and_then(|(content, statement)| {
+                provenance = Some(statement);
+                String::from_utf8(content).ok()
+            })
+        }
         // A secret is never a snapshot's content (§13.5).
         rtk_proto::Payload::Secret(_) => {
             return Err(Error::refused(
@@ -687,6 +822,7 @@ fn snapshot_view(
         thread: message.thread,
         kind,
         text,
+        provenance,
         secret: None,
         reply_to: message.reply_to,
         refs: message

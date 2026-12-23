@@ -98,7 +98,7 @@ impl Endpoint {
         }
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(SdkError::Outcome(Outcome::NotVisible));
             }
             let mut prefix = terms

@@ -1,9 +1,9 @@
 #![cfg(feature = "test-support")]
 mod common;
 use common::*;
-use rtk_calls::{BuildGate, Error, keys::*, machine::*};
+use rtk_calls::{Error, keys::*, machine::*};
 use rtk_mls::{ExporterPurpose, Group, GroupPolicy, Provider};
-use rtk_types::{DeviceId, HasOutcome, Outcome};
+use rtk_types::DeviceId;
 
 fn authority(device: DeviceId) -> Authority {
     Authority {
@@ -15,7 +15,6 @@ fn authority(device: DeviceId) -> Authority {
 }
 fn call(w: &World, group: Group, alice: &mut Device, members: &[DeviceId]) -> Call {
     let mut call = Call::start(
-        BuildGate::for_test(),
         authority(alice.certificate.device),
         StartCall {
             id: CallId([3; 16]),
@@ -31,12 +30,8 @@ fn call(w: &World, group: Group, alice: &mut Device, members: &[DeviceId]) -> Ca
     )
     .unwrap();
     for device in members {
-        call.join(
-            BuildGate::for_test(),
-            authority(*device),
-            SendProfile::HIDDEN_AUDIO,
-        )
-        .unwrap();
+        call.join(authority(*device), SendProfile::HIDDEN_AUDIO)
+            .unwrap();
     }
     call
 }
@@ -58,37 +53,15 @@ fn lifecycle_denials_cap_and_recording_effects() {
     let group = a.create(&w, space(), GroupPolicy::default());
     let id = a.certificate.device;
     let mut c = call(&w, group, &mut a, &[id]);
-    assert_eq!(
-        BuildGate::current().check().unwrap_err().to_string(),
-        "unproven in this build"
-    );
-    assert_eq!(
-        BuildGate::current().check().unwrap_err().outcome(),
-        Outcome::CapabilityAbsent
-    );
-    assert!(BuildGate::current().offered_capabilities().is_empty());
     assert!(matches!(
         c.join(
-            BuildGate::current(),
-            authority(id),
-            SendProfile::HIDDEN_AUDIO
-        ),
-        Err(Error::Unproven)
-    ));
-    assert!(matches!(
-        c.join(
-            BuildGate::for_test(),
             authority(DeviceId::from_bytes([9; 16])),
             SendProfile::HIDDEN_AUDIO
         ),
         Err(Error::PolicyDenied)
     ));
     assert!(matches!(
-        c.join(
-            BuildGate::for_test(),
-            authority(id),
-            SendProfile::HIDDEN_AUDIO
-        ),
+        c.join(authority(id), SendProfile::HIDDEN_AUDIO),
         Err(Error::Conflict)
     ));
     let recording = c
@@ -120,34 +93,16 @@ fn lifecycle_denials_cap_and_recording_effects() {
         )
         .is_err()
     );
-    let stream = c
-        .join(
-            BuildGate::for_test(),
-            authority(id),
-            SendProfile::HIDDEN_AUDIO,
-        )
-        .unwrap();
+    let stream = c.join(authority(id), SendProfile::HIDDEN_AUDIO).unwrap();
     assert_ne!(old_stream, stream);
     let all: Vec<_> = (1..=4).map(|n| DeviceId::from_bytes([n; 16])).collect();
     c.update_roster(1, all.iter().copied().collect()).unwrap();
-    c.join(
-        BuildGate::for_test(),
-        authority(all[1]),
-        SendProfile::HIDDEN_AUDIO,
-    )
-    .unwrap();
-    c.join(
-        BuildGate::for_test(),
-        authority(all[2]),
-        SendProfile::HIDDEN_AUDIO,
-    )
-    .unwrap();
+    c.join(authority(all[1]), SendProfile::HIDDEN_AUDIO)
+        .unwrap();
+    c.join(authority(all[2]), SendProfile::HIDDEN_AUDIO)
+        .unwrap();
     assert!(matches!(
-        c.join(
-            BuildGate::for_test(),
-            authority(all[3]),
-            SendProfile::HIDDEN_AUDIO
-        ),
+        c.join(authority(all[3]), SendProfile::HIDDEN_AUDIO),
         Err(Error::ParticipantCap)
     ));
     assert_eq!(c.mode(), SpeakingMode::Hidden);

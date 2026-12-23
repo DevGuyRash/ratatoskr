@@ -162,6 +162,10 @@ pub struct StateConfig {
     /// RCE-encoded principal KT entries installed by an operator before first service use.
     #[serde(default)]
     pub bootstrap_kt: Vec<PathBuf>,
+    /// The members of its spaces operate this broker, and its KT log has no independent
+    /// witness (§5.1, §7.6): the broker dates its own checkpoints.
+    #[serde(default)]
+    pub member_operated_log: bool,
 }
 
 /// The primary store.

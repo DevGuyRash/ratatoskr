@@ -583,7 +583,7 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -
         let member = roster
             .iter()
             .any(|m| m.device == asked.device && m.principal == asked.principal);
-        if !member || !record.policy.holds(asked.principal, "read") {
+        if !member || !record.policy.holds_at(asked.principal, "read", ctx.now) {
             continue;
         }
         let mut page = build_page(ctx, space, archive, asked.ask.after, asked.at)?;
@@ -753,7 +753,7 @@ fn unanswered(
 /// answer.
 fn fetch(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -> Result<bool> {
     let space = record.space;
-    if !record.policy.holds(ctx.principal()?, "read") {
+    if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
         return Ok(false);
     }
     let waiting = unanswered(ctx, record, custodians)?;
@@ -1129,7 +1129,7 @@ impl Endpoint {
             if policy(&record).is_none() {
                 return Err(Outcome::NotFound.into());
             }
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let archive = archive_id(space)?;

@@ -40,8 +40,8 @@ use rtk_policy::{CapabilityToken, Right, SpaceTemplate};
 use rtk_proto::{AndonControl, Deliver, DispatchPayload, Payload, PrincipalKind};
 use rtk_sdk::{
     Andon, AndonScope, BrokerClient, ClientStatus, Connector, DelegateContext, Erasure,
-    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, SdkError,
-    SessionStep, SpaceKind, SpaceState, StartupState,
+    HistoryStatus, InboxState, MAX_APPLY_ATTEMPTS, OutboxId, OutboxStatus, RoleMutation, RoleWrite,
+    SdkError, SessionStep, SpaceKind, SpaceState, StartupState,
 };
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq, SpaceId,
@@ -1988,10 +1988,10 @@ struct PlantedRecord {
     key: Vec<u8>,
 }
 impl PlantedRecord {
-    fn undecodable(member: &Member, kind: &'static str) -> Self {
+    fn undecodable(member: &Member, kind: &'static str, space: SpaceId) -> Self {
         let database = rusqlite::Connection::open(&member.db).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
-        let key = vec![0xff; 4];
+        let key = [space.as_bytes().as_slice(), &[0xff; 4]].concat();
         database
             .execute(
                 "INSERT INTO sdk_records(kind, key, value) VALUES (?1, ?2, x'ffff')",
@@ -2038,7 +2038,7 @@ async fn a_leave_request_that_cannot_be_read_holds_the_client() {
         .await
         .unwrap();
 
-    let planted = PlantedRecord::undecodable(&alice, "incoming-space-leave");
+    let planted = PlantedRecord::undecodable(&alice, "incoming-space-leave", space);
     let sessions = Arc::new(AtomicUsize::new(0));
     let a = BrokerClient::start(
         alice.endpoint.clone(),
@@ -2239,20 +2239,23 @@ async fn a_control_that_meets_unreadable_state_is_not_void() {
         ..
     } = pair(137).await;
     let worker = || "worker".to_owned();
+    let write = |expected, rights: &[&str]| RoleWrite {
+        role: worker(),
+        expected: Generation(expected),
+        rights: rights.iter().map(|r| Right::new(*r).unwrap()).collect(),
+        constraints: BTreeSet::new(),
+        holders: BTreeSet::new(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "named role".into(),
+        stop: BTreeSet::new(),
+    };
 
     // Bob holds version 1 of a role.
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
     let created = alice
         .endpoint
-        .write_role(
-            space,
-            worker(),
-            Generation(0),
-            BTreeSet::from([Right::new("send").unwrap()]),
-            Vec::new(),
-            None,
-            RoleMutation::Create,
-        )
+        .write_role(space, write(0, &["send"]), RoleMutation::Create)
         .await
         .unwrap();
     a.wait_accepted(created, WAIT).await.unwrap();
@@ -2271,20 +2274,12 @@ async fn a_control_that_meets_unreadable_state_is_not_void() {
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
     let edited = alice
         .endpoint
-        .write_role(
-            space,
-            worker(),
-            Generation(1),
-            BTreeSet::from([Right::new("send").unwrap(), Right::new("claim").unwrap()]),
-            Vec::new(),
-            None,
-            RoleMutation::Edit,
-        )
+        .write_role(space, write(1, &["send", "claim"]), RoleMutation::Edit)
         .await
         .unwrap();
     a.wait_accepted(edited, WAIT).await.unwrap();
     let edit = items_after(&broker, space, cursor).await.remove(0);
-    let damage = Damage::undecodable(&bob, "role");
+    let damage = Damage::undecodable(&bob, "role-edit-audit");
     assert!(
         bob.endpoint.process_delivery(edit.clone()).await.is_err(),
         "the delivery reports the endpoint's fault"

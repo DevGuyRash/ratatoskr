@@ -91,6 +91,20 @@ impl Platform {
             _ => OutboundKind::BridgeChat,
         }
     }
+    /// Whether the bridge can say something to one account alone, which linking an account and
+    /// starting a conversation need (PRD §17.6). A forge has no private channel to an account, and
+    /// a link code said in a comment would let whoever reads it link the account to themselves.
+    pub const fn reaches_accounts(self) -> bool {
+        matches!(
+            self,
+            Self::Email | Self::Slack | Self::Discord | Self::Sms | Self::Teams
+        )
+    }
+    /// Whether the platform's API can take back a post. A text message is on the recipient's phone
+    /// once it is sent, and a mail in their mailbox: neither has a deletion to request.
+    pub const fn deletes_posts(self) -> bool {
+        !matches!(self, Self::Email | Self::Sms | Self::Voice)
+    }
     pub const fn connection_transport(self) -> &'static str {
         match self {
             Self::Email => "IMAP IDLE",

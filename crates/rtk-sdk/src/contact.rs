@@ -1,6 +1,7 @@
 //! Introductions to a principal this one shares no space with (PRD §12.9, §6.11; spec 10 §2.16):
 //! the invitation to a direct space travels through the broker, sealed to the recipient's current
-//! devices, lands in its airlock, and is answered there only by its controller's ceremony.
+//! devices, lands in its airlock, and is answered only by its controller: there in a ceremony, or
+//! beforehand by a contact rule it signed.
 //!
 //! Each device publishes an [`IntroductionCard`]: an encryption key its certified device key
 //! signs, with the principal's authenticated facts. The sender encrypts only to the devices whose
@@ -860,7 +861,7 @@ impl Endpoint {
             } => {
                 match self.outbox_status(pending.commit).await? {
                     crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
-                    crate::OutboxStatus::Queued => {
+                    crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_) => {
                         // The space went live here with the offer: its sequencer learns of it now.
                         self.publish_space(client, space).await?;
                         client.flush();

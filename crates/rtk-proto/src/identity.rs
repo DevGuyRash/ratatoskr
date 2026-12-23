@@ -127,7 +127,7 @@ pub enum PrincipalKind {
     ExtensionHost,
 }
 
-/// Key material that can play the controller or recovery-signer role (§4.11).
+/// Key material an external-key role binding can name (§4.11).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KeyMaterial {
@@ -155,6 +155,13 @@ pub enum KeyMaterial {
         /// The COSE public key.
         #[serde(with = "serde_bytes")]
         cose_key: Vec<u8>,
+    },
+    /// An S/MIME signing key, by its DER `SubjectPublicKeyInfo`: the key and not the certificate
+    /// around it, which its issuer renews. It can sign inbound mail (§17.6) and nothing else.
+    X509 {
+        /// The `SubjectPublicKeyInfo`.
+        #[serde(with = "serde_bytes")]
+        spki: Vec<u8>,
     },
 }
 
