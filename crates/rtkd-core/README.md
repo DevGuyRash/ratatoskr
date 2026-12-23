@@ -137,6 +137,28 @@ A bridge's operator gives its principal a second device as above. `rtk --service
 
 The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end tests](../rtk-e2e/README.md#system-install-proof).
 
+## User service
+
+`rtk install` puts the signed `rtkd` in `<state>/bin`, registers it to start when its user logs in, and starts it (`user_service`, PRD §17.5). Nothing needs an administrator. `rtk install --no-service` installs the executable only.
+
+| Platform | Registration | After a failure |
+|---|---|---|
+| Linux | a systemd user unit, `~/.config/systemd/user/ratatoskr-<id>.service` | systemd restarts it |
+| macOS | a launchd agent, `~/Library/LaunchAgents/org.ratatoskr.ratatoskr-<id>.plist` | launchd restarts it |
+| Windows | the user's `Run` registry key | nothing restarts it before the next logon |
+
+`<id>` comes from the state directory, so one user can have a service for each. Windows runs a real service only when an administrator registers it, which is a system install and is not built. A Linux service ends with the user's last session unless the user enables lingering (`loginctl enable-linger`). A host without a service manager for the user answers `capability-absent`, with the executable installed.
+
+The service shares its token with its user's commands as `rtk daemon run` does, so `rtk`, `rtk --agent NAME` and `rtk-mcp --start-daemon` use the running service. The token comes from a seed in `<state>/service/token`, which only that user can read, and `rtkd token --state-dir` uses it when no other credential is given. An agent that must not have the bootstrap credential needs a token of its own from `rtkd token`, and confinement if it runs as the same user.
+
+`rtkd release-update --state-dir <state> --channel FILE --install <state>/bin/rtkd` upgrades through the release channel and restarts the service on the accepted release. If the new release does not answer, the command says so and leaves it in place: it may already have migrated the state. `rtk install --remove` stops the service and deletes its registration, its credential and the installed executables. The state directory keeps the identity, its keys and its messages.
+
+The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/tests/support/user_service.rs) under a systemd user manager of its own. The macOS and Windows registrations have been compiled and their definitions tested as text; neither has run on its platform.
+
+## Secrets through the local API
+
+`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs SC-1 or SC-2 custody and an activated secret. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome and never causes a second effect. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
+
 ## Local API and supervised roles
 
 `api::LocalApi::bind` uses `rtk_ipc::UnixPeerListener` and an optional numeric loopback listener. `run` owns at most 64 connection tasks and handles bounded headers, 8 MiB JSON, per-request tokens, the registry's exact operation paths, OpenAPI and SSE. `ApiExecutor` is the public domain-dispatch seam: its input is the exhaustive `rtk_api::Request`, its output is checked against the operation's response contract, and its change feed wakes authorized SSE reads without producer tasks. `ApiCaller.frontend` carries local-bundle versus host-origin browser provenance, without weakening an enrolled device's own class. `api::completed` and `reported` preserve the common envelopes. `api::bootstrap_token` supports the initial client and daemon sharing one fresh seed through a private inherited pipe. API tests drive real Unix/TCP sockets, token revocation, SSE, curl, and wrong peer UIDs. These tests prove the transport, not execution of every domain operation.
@@ -155,11 +177,11 @@ The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end 
 
 ## Webhooks
 
-A ping tells an HTTPS sink that something happened in a space, never what. The broker delivers it and so knows the sink. An egress webhook sends the plaintext of selected messages from this endpoint, and the broker never learns where. An ingest webhook takes a provider's signed events into a space through a listener of this process. A ping can add `kind` and `wake-granted` (`include`), which its sink then holds. Registering any of them needs `webhook:register:ping`, `webhook:register:egress` or `webhook:register:ingest` in the space.
+A ping tells an HTTPS sink that something happened in a space, never what. The broker delivers it and so knows the sink. An egress webhook sends the plaintext of selected messages from this endpoint, and the broker never learns where. An ingest webhook takes a provider's signed events into a space through a listener of this process. A ping can add `kind` and `wake-granted` (`include`), which its sink then holds. Registering any of them needs `webhook:register:ping`, `webhook:register:egress` or `webhook:register:ingest` in the space, and each stops when that right is withdrawn. A space whose policy sets `webhooks_allowed` to `false` (`space.update`) has none of them.
 
-An egress webhook is the space's decision. The first `webhook.register` returns `ceremony-required` with a proposal. Another member runs `approval.propose` on the request that appears in the space and confirms it on an enrolled device. The registrant's own approval does not count. Repeat the call with `approval` set to the proposal. The selector is `all` or a combination of `thread:<id>`, `from:<principal>` and `kind:<kind>`. It covers whatever a member says: text, notices, requests and their results, register writes, secrets and the rest. Controls, receipts, reports and join requests never match. A message leaves only when its author's message policy and published decision both allow webhooks, and it is checked again after connecting. View-limited messages never leave, and a secret leaves as its handle.
+An egress webhook is the space's decision. Its registration names who runs the sink (`operator`) and on whose hardware or cloud (`infrastructure`). Approvers are shown both, every member finds them among the space's declared destinations, and the space's label follows from them. A sink that names neither counts as the host's, and is refused where the space lets its host read nothing. The first `webhook.register` returns `ceremony-required` with a proposal. Another member finds it with `approval.list`, runs `approval.propose` on its message and confirms it on an enrolled device. The registrant's own approval does not count. Repeat the call with `approval` set to the proposal. The selector is `all` or a combination of `thread:<id>`, `from:<principal>` and `kind:<kind>`. It covers whatever a member says: text, notices, requests and their results, register writes, secrets and the rest. Controls, receipts, reports and join requests never match. A message leaves only when its author's message policy and published decision both allow webhooks, and it is checked again after connecting. View-limited messages never leave, and a secret leaves as its handle.
 
-`webhook.get` lists what did not arrive. An `outcome-unknown` delivery is not sent again until `reconcile` settles the request it names. A dead letter can be redriven for 7 days. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
+`webhook.get` lists what did not arrive. An `outcome-unknown` delivery is not sent again until `reconcile` settles the request it names, whichever connection was lost. A dead letter can be redriven for 7 days, and then its content is deleted. A burn deletes the content of every delivery of the message at once. What may already have happened stays listed until it is reconciled. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
 
 For a sink that cannot verify Ed25519, set `signing` to `compat-hmac`. Both sides can forge with a shared secret, and the approval says so. A ping's secret is made by the broker and returned once as `secret`. An egress webhook's secret is put in custody first:
 
@@ -167,7 +189,24 @@ For a sink that cannot verify Ed25519, set `signing` to `compat-hmac`. Both side
 rtk --json secret put --webhook-secret --metadata @webhook-secret.json
 ```
 
-The metadata declares an imported `mac-key` of length 0 with `reveal` set to `never` and one bound use, `deliver_event` of the adapter `webhook-v1` (`deliver_keyed_event` for an E2 sink), for the sink's origin and exact `path`. The command prints `webhook_secret` once, for the sink. Register with its handle as `signing_handle`. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
+```json
+{
+  "space": "space:…", "display_name": "build hook", "kind": "mac-key", "origin": "import",
+  "value_len": 0, "declared_entropy_bits": 256, "recipients": ["principal:…"],
+  "policy": {
+    "bound_uses": [{
+      "adapter": "webhook-v1", "operation": "deliver_event",
+      "parameters": {"path": {"kind": "enumeration", "values": ["/hook"]}},
+      "destination": {"kind": "origin", "origin": "https://sink.example.org", "method": null, "path_prefix": null},
+      "charged": false, "rate": {"uses": 100, "per": 60000}
+    }],
+    "budget": {"mode": "none"}, "expiry": 1800000000000, "reveal": "never",
+    "acknowledgments": ["acknowledged: reveal-equivalent"], "require_charged": false
+  }
+}
+```
+
+The use names the sink's origin and exact path (`deliver_keyed_event` for an E2 sink). No adapter of a shipped custodian has an independent review on record, so the use is labeled reveal-equivalent, needs that acknowledgment and is confirmed on another device. The command prints `webhook_secret` once, for the sink, and the proposal to confirm. Then register with the handle as `signing_handle`. The custodian must run under its own service identity: a user install answers `unsupported-for-recipient` to a registration that names a shared secret in custody (PRD §7.11, §17.5), and can use `ed25519` or a ping instead. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
 
 ```toml
 [webhooks]
@@ -186,13 +225,19 @@ key = "/etc/rtkd/events.key"
 
 The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.standard-webhooks-v1/1` or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. A Standard Webhooks secret needs the bound use `verify` of the adapter `webhook-verify`. The provider must support TLS 1.3. Give it the `callback_url` that registration returns.
 
-A member without a listener can use placement `i2` with the broker's own name as `domain`. The broker then ends TLS, sees every payload and judges the signature. This is a labeled downgrade, and a host-confidential space refuses it. The broker makes the secret for a provider that shares one and returns it once as `secret`. `message.read` says "verified by the host, not by a member" of every event taken in this way.
+A member without a listener can use placement `i2` with the broker's own name as `domain`. The broker then ends TLS, sees every payload and judges the signature. This is a labeled downgrade, and a host-confidential space refuses it. The broker makes the secret for a provider that shares one and returns it once as `secret`. `message.read` says "verified by the host, not by a member" of every event taken in this way. It believes this, and what a bridge says of a platform user, only from the member that declared the webhook and from a bridge the space approved for that platform. The same content from anyone else is shown as that member's own claim.
+
+Each verdict on a shared secret is recorded in the secret's space. Anyone who knows a callback URL can cause a failed one, so failures are told of together, at most every 10 minutes, and an address that has only ever failed is answered `429` after 10 of them.
 
 ## Bridge process
 
-`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs. Email, Slack and Discord take no such section.
+`rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs; it fetches the files of mirrored messages from the same listener, under `<url>/media/`. Email, Slack and Discord take no such section.
 
 The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint.
+
+A bridge attachment waits for another member the same way, in `approval.list`.
+
+A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. `bridge.confirm` runs it as whoever confirms it first.
 
 ## Authority service
 

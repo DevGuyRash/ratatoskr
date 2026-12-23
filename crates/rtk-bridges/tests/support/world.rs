@@ -336,22 +336,12 @@ impl Base {
         approver: &sdk::Member,
         attachment: &rtk_sdk::BridgeAttachment,
     ) -> (rtk_types::ProposalId, rtk_sdk::RenderedProposal) {
-        let space = self.space;
-        sdk::eventually(&approver.endpoint, || async {
-            approver
-                .endpoint
-                .bridge_attach_asks(space)
-                .await
-                .is_ok_and(|asks| asks.iter().any(|ask| ask.attachment == *attachment))
-        })
-        .await;
-        let ask = approver
+        // The same typed arguments the ask carries. An approver finds the ask itself in their list
+        // (rtk-sdk tests/bridge_approval.rs, rtkd-core tests/bridge_platforms.rs).
+        let request = approver
             .endpoint
-            .bridge_attach_asks(space)
+            .bridge_attach_request(self.space, attachment)
             .await
-            .unwrap()
-            .into_iter()
-            .find(|ask| ask.attachment == *attachment)
             .unwrap();
         let expiry = approver
             .endpoint
@@ -359,7 +349,7 @@ impl Base {
             .saturating_add(DurationMs::from_mins(10));
         let rtk_sdk::SdkError::CeremonyRequired(proposal) = approver
             .endpoint
-            .approve(ask.request, rtk_proto::ApprovalDecision::Approve, expiry)
+            .approve(request, rtk_proto::ApprovalDecision::Approve, expiry)
             .await
             .unwrap_err()
         else {
@@ -445,13 +435,21 @@ impl Base {
     }
     /// The world for a bridge serving `platform`.
     pub async fn build_for(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
+        Self::build_as(clock, platform, PrincipalKind::Human).await
+    }
+    /// The same, where Alice is a principal of `kind`.
+    pub async fn build_as(
+        clock: Arc<dyn rtk_env::Clock>,
+        platform: Platform,
+        kind: PrincipalKind,
+    ) -> Box<Self> {
         let world = deployment::Deployment::start_on(clock.clone()).await;
         let pki = &world.pki;
         let alice = {
             let member = enrollment::enroll_with(
                 pki,
                 9201,
-                PrincipalKind::Human,
+                kind,
                 KeyCustody::PrincipalHeld,
                 vec![opt_in_for(platform)],
             )
@@ -1161,7 +1159,15 @@ pub fn confirmation(
     proposal: &Proposal,
     channel: CeremonyChannel,
 ) -> Signed<CeremonyConfirmation> {
-    let key = rtk_crypto::KeyStore::signing_key(&*s.bob.keystore, rtk_sdk::DEVICE_KEY)
+    confirmation_of(&s.bob, proposal, channel)
+}
+/// What `member`'s enrolled device signs after the proposal is rendered to them.
+pub fn confirmation_of(
+    member: &sdk::Member,
+    proposal: &Proposal,
+    channel: CeremonyChannel,
+) -> Signed<CeremonyConfirmation> {
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
     Signed::sign(
@@ -1171,8 +1177,8 @@ pub fn confirmation(
             decision: CeremonyDecision::Confirm,
             rendered: rtk_proto::rendered_digest(proposal, &render(proposal).unwrap()).unwrap(),
             channel,
-            device: s.bob.device,
-            confirmed_at: s.bob.endpoint.now(),
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
         },
         &key,
     )

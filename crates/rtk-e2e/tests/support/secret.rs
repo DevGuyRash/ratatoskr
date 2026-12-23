@@ -510,6 +510,36 @@ impl Fixture {
             )
             .await
     }
+    /// `rtk secret put --webhook-secret` (§17.3): the CLI makes the secret, hands it to the custodian
+    /// under the fixture's policy adjusted by `adjust`, and shows it once for the other side.
+    pub async fn webhook_secret(
+        &self,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, rtk_proto::Proposal, String) {
+        let metadata = self.metadata(0, |metadata| {
+            metadata["kind"] = "mac-key".into();
+            adjust(metadata);
+        });
+        let (status, response) = self
+            .daemon
+            .cli(
+                &[
+                    "secret",
+                    "put",
+                    "--webhook-secret",
+                    "--metadata",
+                    &metadata.to_string(),
+                ],
+                None,
+            )
+            .await;
+        let shown = response["reply"]["result"]["webhook_secret"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the secret is shown once"))
+            .to_owned();
+        let (handle, proposal) = self.pending(status, response).await;
+        (handle, proposal, shown)
+    }
     /// Have the custodian generate `generate` (§7.11 "generate") under the fixture's policy,
     /// adjusted by `adjust`: nothing is uploaded. The put creates the secret at once, or, when
     /// the policy carries pass-through uses whose controller grants need the ceremony, asks for
@@ -841,6 +871,7 @@ impl Fixture {
         let burned = completed(
             self.daemon
                 .call::<ops::Burn>(&BurnRequest {
+                    preserve_for_report: None,
                     message: sent.message,
                 })
                 .await,

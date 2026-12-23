@@ -336,9 +336,6 @@ pub struct LinkRequest {
     /// The `Authorization` header, if any: a drop-box deposit's descriptor credential travels
     /// there and never in the URL (§13.4).
     pub authorization: Option<String>,
-    /// The `x-rtk-request-id` header, if any: a poster names its deposit so that a retry of an
-    /// ambiguous `POST` is the same deposit.
-    pub idempotency_key: Option<String>,
     /// The coarse class of the caller's address, which is all the broker records of it.
     pub client: AddressClass,
     /// The authority journal: whether the link was revoked or expired, and ending it.
@@ -367,15 +364,31 @@ pub struct LinkResponse {
     pub body: Bytes,
 }
 
-/// The link service (`rtk-links`): the answer to a fetch, or `None` for the uniform not-found,
-/// so that an unknown, expired, revoked and already redeemed link are indistinguishable
-/// (§13.4).
+/// What a link service answers.
+pub enum LinkAnswer {
+    /// What the link serves.
+    Served(LinkResponse),
+    /// The uniform not-found: an unknown, expired, revoked and already redeemed link are
+    /// indistinguishable (§13.4).
+    NotFound,
+    /// The link takes no more for now. Only a caller that proved it holds the link's credential
+    /// is told.
+    Busy,
+    /// The answer depends on somebody else, who may take a while. The caller waits for it
+    /// without holding a place among the workers that serve links.
+    Later(Pin<Box<dyn Future<Output = LinkAnswer> + Send>>),
+}
+
+impl From<Option<LinkResponse>> for LinkAnswer {
+    fn from(answer: Option<LinkResponse>) -> Self {
+        answer.map_or(LinkAnswer::NotFound, LinkAnswer::Served)
+    }
+}
+
+/// The link service (`rtk-links`).
 pub trait LinkService: Send + Sync {
     /// Answer `request`.
-    fn serve(
-        &self,
-        request: LinkRequest,
-    ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>>;
+    fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>>;
 }
 
 /// Where a socketless member's frames go: the frames a WSS session would carry (ciphertext,

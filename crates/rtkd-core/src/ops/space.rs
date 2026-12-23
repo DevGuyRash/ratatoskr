@@ -124,6 +124,7 @@ pub(super) async fn dispatch(
                 kt_max_staleness: input.kt_max_staleness,
                 verified_within: input.verified_within.map(verified_within),
                 witness_k,
+                register_writers: input.register_writers.map(register_writers),
                 ..Default::default()
             };
             commit_policy(
@@ -611,7 +612,7 @@ async fn auto_admit(
                 Outcome::PolicyDenied,
                 None,
                 Some(&format!(
-                    "PRD §13.2: with this admission rule the space is {label}. {meaning} To choose it, repeat the change with \"label\": \"{label}\"."
+                    "PRD §13.2: with this admission rule the space is {label}. {meaning} A member that is removed can come straight back while the rule covers it. To choose it, repeat the change with \"label\": \"{label}\"."
                 )),
             );
         }
@@ -638,6 +639,23 @@ async fn auto_admit(
     )
     .await
 }
+fn register_writers(
+    table: std::collections::BTreeMap<String, rtk_api::dto::RegisterWriters>,
+) -> std::collections::BTreeMap<String, rtk_sdk::RegisterWriters> {
+    table
+        .into_iter()
+        .map(|(register, writers)| {
+            (
+                register,
+                rtk_sdk::RegisterWriters {
+                    roles: writers.roles.into_iter().collect(),
+                    principals: writers.principals.into_iter().collect(),
+                },
+            )
+        })
+        .collect()
+}
+
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,

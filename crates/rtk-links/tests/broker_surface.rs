@@ -27,7 +27,6 @@ async fn broker_hides_every_l3_route_without_authenticating_a_reader_bearer() {
         lease,
         restore: &RestoreDecision::Serve,
         clock: &clock,
-        pending_deposits: &Default::default(),
         apply: apply_authority,
     };
     let key = SigningKey::generate(&mut SeededRng::from_u64(3), KeyClass::Broker);

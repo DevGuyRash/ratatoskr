@@ -140,6 +140,22 @@ pub enum Command {
         #[command(subcommand)]
         command: SubscriptionCommand,
     },
+    Mention {
+        #[command(subcommand)]
+        command: MentionCommand,
+    },
+    Quorum {
+        #[command(subcommand)]
+        command: QuorumCommand,
+    },
+    Locator {
+        #[command(subcommand)]
+        command: LocatorCommand,
+    },
+    Wake {
+        #[command(subcommand)]
+        command: WakeCommand,
+    },
     Handling {
         #[command(subcommand)]
         command: HandlingCommand,
@@ -301,6 +317,10 @@ pub enum Command {
         #[command(subcommand)]
         command: BridgeCommand,
     },
+    Contact {
+        #[command(subcommand)]
+        command: ContactCommand,
+    },
     Notify {
         #[command(subcommand)]
         command: NotifyCommand,
@@ -349,7 +369,13 @@ pub enum Command {
         command: OrgRootCommand,
     },
     Recover(JsonArgs),
-    Report(JsonArgs),
+    #[command(args_conflicts_with_subcommands = true)]
+    Report {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<ReportCommand>,
+    },
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
@@ -537,6 +563,13 @@ pub struct InstallArgs {
     /// `--kt-trust`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
+    /// Install the executable only, and register no service that starts at login.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust"])]
+    pub no_service: bool,
+    /// Stop and remove this user's service and installed executables. The state directory keeps
+    /// the identity, its keys and its messages.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "no_service"])]
+    pub remove: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
     #[arg(
@@ -560,10 +593,23 @@ pub struct SendArgs {
     pub idempotency_key: Option<String>,
     #[arg(long)]
     pub reply_to: Option<String>,
+    /// The reply is the agent's own, with no person behind it. Such replies stop at the depth
+    /// cap; an agent's reply to anyone but a human counts as one unless `--directed` is given.
+    #[arg(long, requires = "reply_to", conflicts_with = "directed")]
+    pub automatic: bool,
+    /// A person asked for this reply.
+    #[arg(long, requires = "reply_to")]
+    pub directed: bool,
     #[arg(long)]
     pub quote: Option<String>,
     #[arg(long = "mention")]
     pub mentions: Vec<String>,
+    /// Mention the members that hold a role; the text has to name it as `@ROLE`.
+    #[arg(long = "mention-role", value_name = "ROLE")]
+    pub mention_roles: Vec<String>,
+    /// Mention everybody in the space; the text has to say `@all`. Needs `mention:all`.
+    #[arg(long)]
+    pub mention_all: bool,
     #[arg(long = "ref")]
     pub refs: Vec<String>,
     #[arg(long = "args")]
@@ -711,7 +757,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, Recovery => SpaceRecovery, Recover => SpaceRecover });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -724,6 +770,9 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Refuse somebody from now on: introductions, invitations, requests, secrets and wakes.
+    /// Messages in a space you share still arrive.
+    Block { principal: rtk_types::PrincipalId },
     #[command(flatten)]
     Operation(ConsentOperation),
 }
@@ -731,20 +780,26 @@ impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Operation(command) => command.request().0,
         }
     }
 }
 simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
-simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
+simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
-simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
+simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Proposals => BridgeProposals, Confirm => BridgeConfirm });
+simple_group!(ContactCommand { Set => ContactSet, List => ContactList });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
 simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
-simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
+simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List => NoticeList });
+simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
+simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
+simple_group!(LocatorCommand { Rotate => LocatorRotate });
+simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
 simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
@@ -752,6 +807,7 @@ simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
 simple_group!(InboxCommand { Watch => InboxWatch });
 simple_group!(JoinCommand { List => JoinList, Get => JoinGet, Approve => JoinApprove });
+simple_group!(ReportCommand { Offer => ReportOffer, Declare => ReportDeclare, Recipients => ReportRecipients, Preserve => ReportPreserve, List => ReportList, Read => ReportRead });
 simple_group!(InterruptCommand { Reports => InterruptReports });
 simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cancel => RequestCancel, Dispute => RequestDispute, Resolve => RequestResolve, ForceClose => RequestForceClose, ForceCloseGet => RequestForceCloseGet, ConstraintsAdd => RequestConstraintsAdd, ConstraintsGet => RequestConstraintsGet, Redrive => RequestRedrive });
 simple_group!(DirectoryCommand { Search => DirectorySearch, Card => DirectoryCard, List => DirectoryList, Edit => DirectoryEdit, Unlist => DirectoryUnlist });
@@ -759,9 +815,9 @@ simple_group!(AvailabilityCommand { Declare => AvailabilityDeclare, List => Avai
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
-simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
+simple_group!(SubscriptionCommand { Request => SubscriptionRequest, List => SubscriptionList });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
 simple_group!(SafetyCommand { Apply => SafetyApply, Get => SafetyGet });
 simple_group!(CoordinationCommand { Apply => CoordinationApply, Get => CoordinationGet });
@@ -1043,6 +1099,13 @@ fn generated_request_id() -> RequestId {
     RequestId::from_bytes(bytes)
 }
 
+/// A step of the caller's person about its consent, which the daemon takes in its own shell path.
+fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invocation {
+    let mut invocation = Invocation::new(operation, Vec::new());
+    invocation.decision = Some(crate::session::Decision::Consent(step));
+    invocation
+}
+
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
@@ -1129,8 +1192,12 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
             || args.text.is_some()
             || args.idempotency_key.is_some()
             || args.reply_to.is_some()
+            || args.automatic
+            || args.directed
             || args.quote.is_some()
             || !args.mentions.is_empty()
+            || !args.mention_roles.is_empty()
+            || args.mention_all
             || !args.refs.is_empty()
         {
             return Err(SurfaceError::Malformed);
@@ -1154,6 +1221,14 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         .iter()
         .map(|value| parse_value(value))
         .collect::<Result<Vec<rtk_proto::Mention>, _>>()?;
+    let mut role_mentions = args
+        .mention_roles
+        .iter()
+        .map(|role| role_mention(&text, role, &format!("@{role}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if args.mention_all {
+        role_mentions.push(role_mention(&text, "@all", "@all")?);
+    }
     let refs = args
         .refs
         .iter()
@@ -1173,8 +1248,10 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         text,
         idempotency_key,
         reply_to,
+        automatic: (args.automatic || args.directed).then_some(args.automatic),
         quote,
         mentions,
+        role_mentions,
         refs,
         attachments: Vec::new(),
         wake: WakeLevel::default(),
@@ -1189,6 +1266,17 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
     );
     invocation.generated_idempotency_key = generated_idempotency_key;
     Ok(invocation)
+}
+
+/// The mention of `role` where `text` names it, so that what is mentioned is what is read.
+fn role_mention(text: &str, role: &str, named: &str) -> Result<RoleMention, SurfaceError> {
+    let start = text.find(named).ok_or(SurfaceError::Malformed)?;
+    let position = |at: usize| u32::try_from(at).map_err(|_| SurfaceError::Malformed);
+    Ok(RoleMention {
+        role: role.to_owned(),
+        start: position(start)?,
+        end: position(start + named.len())?,
+    })
 }
 
 fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
@@ -1493,6 +1581,42 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<rtk_sdk::KtTrust, Ou
         .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
         .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
     read_trust_bundle(&path)
+}
+
+/// The user install's service in `state` (PRD §17.5): registered and started once the daemon has
+/// put the verified executable in place, or removed with it.
+async fn install_service(state: &Path, remove: bool) -> Value {
+    let done = async {
+        let service = rtkd_core::user_service::UserService::new(state)?;
+        if remove {
+            service.remove().await
+        } else {
+            service.register()?;
+            service.start().await
+        }
+    };
+    match done.await {
+        Ok(()) => ops::Install::response(Reply::Completed { result: Empty {} })
+            .ok()
+            .and_then(|response| serde_json::to_value(response).ok())
+            .unwrap_or_else(|| {
+                reported(
+                    OperationId::Install,
+                    Outcome::Failed,
+                    Some("installation response"),
+                )
+            }),
+        Err(error) => {
+            // The error's own text begins with its outcome.
+            let text = error.to_string();
+            let outcome = error.outcome();
+            let reason = text
+                .strip_prefix(&format!("{outcome}: "))
+                .unwrap_or(&text)
+                .to_owned();
+            reported(OperationId::Install, outcome, Some(&reason))
+        }
+    }
 }
 
 /// How this account operates a service of the Linux system install (§17.5).
@@ -2030,6 +2154,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Approval { command } => generic(operation, command.request().1).map(Some),
         Command::Proposal { command } => generic(operation, command.request().1).map(Some),
         Command::Subscription { command } => generic(operation, command.request().1).map(Some),
+        Command::Mention { command } => generic(operation, command.request().1).map(Some),
+        Command::Quorum { command } => generic(operation, command.request().1).map(Some),
+        Command::Locator { command } => generic(operation, command.request().1).map(Some),
+        Command::Wake { command } => generic(operation, command.request().1).map(Some),
         Command::Handling { command } => generic(operation, command.request().1).map(Some),
         Command::Safety { command } => generic(operation, command.request().1).map(Some),
         Command::Coordination { command } => generic(operation, command.request().1).map(Some),
@@ -2084,11 +2212,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Authority { command } => generic(operation, command.request().1).map(Some),
         Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
-            ConsentCommand::Review { code } => {
-                let mut invocation = Invocation::new(operation, Vec::new());
-                invocation.decision = Some(crate::session::Decision::Consent { code });
-                Ok(Some(invocation))
-            }
+            ConsentCommand::Review { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Review { code },
+            ))),
+            ConsentCommand::Block { principal } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Block { principal },
+            ))),
             ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
         },
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
@@ -2147,6 +2278,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         .map(Some),
         Command::Webhook { command } => generic(operation, command.request().1).map(Some),
         Command::Bridge { command } => generic(operation, command.request().1).map(Some),
+        Command::Contact { command } => generic(operation, command.request().1).map(Some),
         Command::Notify { command } => generic(operation, command.request().1).map(Some),
         Command::Gateway { command } => generic(operation, command.request().1).map(Some),
         Command::Call { command } => generic(operation, command.request().1).map(Some),
@@ -2162,7 +2294,9 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::OrgRoot { command } => generic(operation, command.request().1).map(Some),
         Command::Custodian { command } => generic(operation, command.request().1).map(Some),
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
-        Command::Report(args) => generic(OperationId::Report, &args).map(Some),
+        Command::Report { args, command } => {
+            generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
+        }
         Command::Daemon { command } => match command {
             DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
@@ -2201,6 +2335,10 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Approval { command } => command.request().0,
         Command::Proposal { command } => command.request().0,
         Command::Subscription { command } => command.request().0,
+        Command::Mention { command } => command.request().0,
+        Command::Quorum { command } => command.request().0,
+        Command::Locator { command } => command.request().0,
+        Command::Wake { command } => command.request().0,
         Command::Handling { command } => command.request().0,
         Command::Safety { command } => command.request().0,
         Command::Coordination { command } => command.request().0,
@@ -2291,6 +2429,7 @@ fn operation_hint(command: &Command) -> OperationId {
         },
         Command::Webhook { command } => command.request().0,
         Command::Bridge { command } => command.request().0,
+        Command::Contact { command } => command.request().0,
         Command::Notify { command } => command.request().0,
         Command::Gateway { command } => command.request().0,
         Command::Call { command } => command.request().0,
@@ -2309,7 +2448,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::OrgRoot { command } => command.request().0,
         Command::Custodian { command } => command.request().0,
         Command::Recover(_) => OperationId::Recover,
-        Command::Report(_) => OperationId::Report,
+        Command::Report { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Report, |c| c.request().0),
         Command::Daemon { command } => match command {
             DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,
@@ -2985,6 +3126,20 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    let mut registers_service = false;
+    if let Command::Install(args) = &cli.command {
+        if args.remove {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = install_service(&state, true).await;
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        registers_service = cli.service.is_none()
+            && !args.system
+            && !args.no_service
+            && args.args.is_none()
+            && args.kt_trust.is_none();
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -3164,6 +3319,7 @@ where
     } else {
         authorization_from_environment()
     };
+    let service_socket = socket.clone();
     let mut lease = None;
     let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
@@ -3442,6 +3598,21 @@ where
             // The device is enrolled; only the workspace's reference to it could not be kept.
             value = reported(operation, outcome, Some("workspace identity"));
         }
+        if registers_service && value["reply"]["status"] == "completed" {
+            // The service takes the state over from the daemon this command started.
+            if let Some(lease) = lease.take() {
+                lease.shutdown().await;
+            }
+            let state = daemon_state_for_socket(&service_socket, cli.state_dir.as_deref(), false);
+            value = match state {
+                Ok(state) => install_service(&state, false).await,
+                Err(error) => reported(
+                    operation,
+                    error.outcome(),
+                    Some("the service's state directory"),
+                ),
+            };
+        }
         if !shown {
             emit_line(render(&value, cli.json));
         }
@@ -3589,6 +3760,8 @@ mod tests {
         let invocation = install_invocation(&InstallArgs {
             kt_trust: None,
             system: false,
+            no_service: false,
+            remove: false,
             args: None,
             installer: Vec::new(),
         })
@@ -3605,8 +3778,12 @@ mod tests {
             text: Some("hello".to_owned()),
             idempotency_key: None,
             reply_to: None,
+            automatic: false,
+            directed: false,
             quote: None,
             mentions: Vec::new(),
+            mention_roles: Vec::new(),
+            mention_all: false,
             refs: Vec::new(),
             args: None,
         })

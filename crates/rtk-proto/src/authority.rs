@@ -276,6 +276,15 @@ pub enum AuthorityEvent {
         #[serde(with = "serde_bytes")]
         filter: Vec<u8>,
     },
+    /// A change of the quiet hours the broker applies to a principal's wakes (§11.2).
+    QuietHoursChange {
+        /// The principal.
+        principal: PrincipalId,
+        /// When the principal chose them. The latest choice is in force.
+        at: Timestamp,
+        /// The hours, or none.
+        hours: Option<rtk_types::QuietHours>,
+    },
 }
 
 impl AuthorityEvent {
@@ -301,7 +310,9 @@ impl AuthorityEvent {
             AuthorityEvent::LinkEnded { .. } => AuthorityCategory::LinkEnd,
             AuthorityEvent::RegistrationDeclared { .. }
             | AuthorityEvent::RegistrationRemoved { .. } => AuthorityCategory::RegistrationRemoval,
-            AuthorityEvent::ConsentFilterChange { .. } => AuthorityCategory::ConsentFilter,
+            // Both are what a recipient chose to have the broker enforce.
+            AuthorityEvent::ConsentFilterChange { .. }
+            | AuthorityEvent::QuietHoursChange { .. } => AuthorityCategory::ConsentFilter,
         }
     }
 
@@ -324,6 +335,7 @@ impl AuthorityEvent {
             AuthorityEvent::DeviceRemoval { principal, .. }
             | AuthorityEvent::CustodianKeyRevocation { principal, .. }
             | AuthorityEvent::ConsentFilterChange { principal, .. }
+            | AuthorityEvent::QuietHoursChange { principal, .. }
             | AuthorityEvent::IdentityRecord { principal, .. } => Scope::Principal(*principal),
             AuthorityEvent::RoleDowngrade { space, .. }
             | AuthorityEvent::PolicyGeneration { space, .. }

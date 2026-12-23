@@ -52,6 +52,7 @@ use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::Liveness;
 use crate::limits::Subject;
+use crate::router::LinkAnswer;
 use crate::router::Router;
 use crate::session::{
     ChannelBinding, Session, Sessions, close_frame, decode_body, decode_frame, dispatch,
@@ -1493,11 +1494,6 @@ where
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let idempotency_key = request
-        .headers()
-        .get("x-rtk-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
     let client = if relayed {
         crate::router::AddressClass::Oblivious
     } else if is_private_address(ip) {
@@ -1519,21 +1515,27 @@ where
         accept,
         body,
         authorization,
-        idempotency_key,
         client,
         authority: crate::context::authority(&shared),
     };
-    let served = shared
-        .pools
-        .get(crate::pool::PoolClass::Links)
-        .run(id.as_bytes(), service.serve(fetch));
+    let served = async {
+        let mut answer = shared
+            .pools
+            .get(crate::pool::PoolClass::Links)
+            .run(id.as_bytes(), service.serve(fetch))
+            .await?;
+        while let LinkAnswer::Later(later) = answer {
+            answer = later.await;
+        }
+        Ok::<_, BrokerError>(answer)
+    };
     // A stalled link service never holds the request past shutdown.
     let answer = tokio::select! {
         answer = served => answer,
         () = shared.cancel.cancelled() => return closing(not_found()),
     };
     match answer {
-        Ok(Some(answer)) => {
+        Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
                 return not_found();
             };
@@ -1553,11 +1555,14 @@ where
             );
             response
         }
-        Ok(None) => not_found(),
+        Ok(LinkAnswer::Busy) => overloaded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+        ),
         Err(BrokerError::Overloaded { retry_after }) => {
             overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
         }
-        Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later(_)) | Err(_) => not_found(),
     }
 }
 

@@ -466,7 +466,6 @@ impl CustodianKeys {
         &self.state
     }
 
-    /// The keyed fingerprint fp(v) = HMAC(K_fp, v) (CI-3′). K_fp never leaves the custodian.
     /// The receiver identity of one secret drop box.
     pub(crate) fn drop_box(
         &self,
@@ -477,6 +476,7 @@ impl CustodianKeys {
             .map_err(|_| Error::new(Outcome::Failed, "drop box identity"))
     }
 
+    /// The keyed fingerprint fp(v) = HMAC(K_fp, v) (CI-3′). K_fp never leaves the custodian.
     pub(crate) fn fingerprint(&self, value: &[u8]) -> [u8; 32] {
         rtk_crypto::hmac_sha256(self.fingerprint.as_ref(), value)
     }

@@ -114,6 +114,10 @@ pub enum SurfaceError {
     NoDaemon,
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
+    #[error(
+        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+    )]
+    NotFounder,
 }
 
 impl HasOutcome for SurfaceError {
@@ -127,6 +131,7 @@ impl HasOutcome for SurfaceError {
             Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
+            Self::NotFounder => Outcome::NotAdmitted,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -1123,7 +1128,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
                 author: rtk_types::PrincipalId::from_bytes([2; 16]),
-                value: b"ready".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "ready".into(),
+                },
             },
         })
         .unwrap();
@@ -1181,7 +1188,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),
                 author: rtk_types::PrincipalId::from_bytes([4; 16]),
-                value: b"live".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "live".into(),
+                },
             },
         })
         .unwrap();

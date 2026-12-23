@@ -83,23 +83,6 @@ where
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
-/// What the member's listener decides of `callback`. It answers `503` to an event it has not
-/// decided within its three seconds, which a busy machine can spend at the custodian, and expects
-/// the same event again.
-async fn decided(
-    callback: &rtk_testkit::provider::Callback,
-    ca: &rtk_testkit::TestCa,
-    url: &str,
-) -> u16 {
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    loop {
-        let status = callback.deliver(ca, url).await;
-        if status != 503 || tokio::time::Instant::now() >= deadline {
-            return status;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
 #[track_caller]
 fn completed<T: std::fmt::Debug>(reply: Reply<T>) -> T {
     match reply {
@@ -115,7 +98,8 @@ fn outcome<T: std::fmt::Debug>(reply: Reply<T>) -> Outcome {
     }
 }
 
-/// The road to the sink, which can be cut before anything reaches it or after the sink has acted.
+/// The road to a sink or a broker, which can be cut before anything reaches it or after the sink
+/// has acted.
 struct Road {
     state: Arc<AtomicU8>,
     task: tokio::task::JoinHandle<()>,
@@ -124,12 +108,11 @@ const OPEN: u8 = 0;
 const CLOSED: u8 = 1;
 const SWALLOWS_ANSWERS: u8 = 2;
 impl Road {
-    async fn to(sink: &WebhookSink, port: u16) -> Self {
+    async fn to(target: u16, port: u16) -> Self {
         let state = Arc::new(AtomicU8::new(OPEN));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .unwrap();
-        let target = sdk::port_of(&sink.url());
         let current = state.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -141,11 +124,19 @@ impl Road {
                     if state.load(Ordering::SeqCst) == CLOSED {
                         return;
                     }
+                    let closed = async {
+                        while state.load(Ordering::SeqCst) != CLOSED {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    };
                     let mut far = tokio::net::TcpStream::connect(("127.0.0.1", target))
                         .await
                         .unwrap();
                     if state.load(Ordering::SeqCst) == OPEN {
-                        let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                            () = closed => {}
+                        }
                         return;
                     }
                     // Let the handshake and the request through. What the sink says after the
@@ -193,19 +184,42 @@ struct Running {
     clock: OffsetClock,
     sink: WebhookSink,
     road: Road,
+    broker: Road,
     url: String,
     alice: Daemon,
-    worker: WebhookWorker,
+    /// Taken where a journey stops and starts it.
+    worker: std::sync::Mutex<Option<WebhookWorker>>,
     bob: Daemon,
     custody: Custody,
     _state: tempfile::TempDir,
 }
 impl Running {
     async fn start(webhooks: &str, custody: Option<Custody>) -> Self {
+        Self::start_as(rtk_proto::PrincipalKind::Human, webhooks, custody).await
+    }
+    /// The same, where Alice is a principal of `kind`.
+    async fn start_as(
+        kind: rtk_proto::PrincipalKind,
+        webhooks: &str,
+        custody: Option<Custody>,
+    ) -> Self {
         let clock = OffsetClock::default();
-        let base = Base::build_for(Arc::new(clock.clone()), Platform::Slack).await;
+        let mut base = Base::build_as(Arc::new(clock.clone()), Platform::Slack, kind).await;
+        // Alice's daemon reaches its broker over a road that can be cut.
+        let port = rtk_testkit::free_port();
+        let broker = Road::to(base.world.port, port).await;
+        let client = Arc::new(rtk_sdk::BrokerClient::start(
+            base.alice.endpoint.clone(),
+            base.world.connector_at(port),
+        ));
+        let direct = std::mem::replace(&mut base.a, client);
+        Arc::into_inner(direct)
+            .expect("nobody else uses her connection yet")
+            .close()
+            .await;
+        base.a.connected(sdk::WAIT).await.unwrap();
         let sink = WebhookSink::start(&base.world.ca).await;
-        let road = Road::to(&sink, base.world.hook_port).await;
+        let road = Road::to(sdk::port_of(&sink.url()), base.world.hook_port).await;
         let state = rtk_testkit::private_tempdir().unwrap();
         let origin = format!("https://127.0.0.1:{}", base.world.hook_port);
         let ca = state.path().join("sinks.der");
@@ -278,8 +292,9 @@ impl Running {
             clock,
             sink,
             road,
+            broker,
             alice,
-            worker,
+            worker: std::sync::Mutex::new(Some(worker)),
             bob,
             custody,
             _state: state,
@@ -320,6 +335,9 @@ impl Running {
             .await;
     }
     fn request(&self, kind: WebhookKind) -> WebhookRegisterRequest {
+        // Only an egress sink is somebody's that the space has to know.
+        let run_by = |party: &str| (kind == WebhookKind::Egress).then(|| party.to_owned());
+        let (operator, infrastructure) = (run_by("Acme Operations"), run_by("Acme Cloud"));
         WebhookRegisterRequest {
             space: self.base.space,
             kind,
@@ -330,6 +348,8 @@ impl Running {
             scope: ExternalEffectScope::Notify,
             stance: WebhookStance::DuplicateTolerant,
             signing: WebhookSigning::Ed25519,
+            operator,
+            infrastructure,
             signing_handle: None,
             include: Vec::new(),
             ingest: None,
@@ -409,6 +429,46 @@ impl Running {
         }
         bob.sent_ref(sent).await.unwrap()
     }
+    /// Wait until `message` is shown as `state`.
+    async fn becomes(
+        &self,
+        registration: RegistrationId,
+        message: MessageRef,
+        state: WebhookUndeliveredState,
+    ) -> rtk_api::dto::WebhookUndelivered {
+        awaited(&format!("{state:?}"), || async {
+            self.undelivered(registration, message)
+                .await
+                .is_some_and(|row| row.state == state)
+        })
+        .await;
+        self.undelivered(registration, message).await.unwrap()
+    }
+    /// A reconciler's word on the delivery `row` shows.
+    async fn reconciles(
+        &self,
+        row: &rtk_api::dto::WebhookUndelivered,
+        resolution: rtk_proto::Resolution,
+    ) {
+        let reply = self
+            .alice
+            .call::<ops::Reconcile>(&ReconcileRequest {
+                request: row.request.expect("the request a reconciler names"),
+                attempt: None,
+                resolution,
+                note: "asked the sink's operator".into(),
+            })
+            .await
+            .reply;
+        assert_eq!(outcome(reply), Outcome::DurablyQueued);
+    }
+    /// Whether Alice's endpoint still keeps `words` with its webhooks.
+    fn keeps(&self, words: &str) -> bool {
+        holds(
+            &self.alice.context.state_dir.join("webhooks"),
+            words.as_bytes(),
+        )
+    }
     async fn undelivered(
         &self,
         registration: RegistrationId,
@@ -420,8 +480,20 @@ impl Running {
             .into_iter()
             .find(|row| row.message == Some(message))
     }
+    async fn stop_worker(&self) {
+        let worker = self.worker.lock().unwrap().take();
+        if let Some(worker) = worker {
+            worker.shutdown().await;
+        }
+    }
+    fn start_worker(&self) {
+        *self.worker.lock().unwrap() = Some(WebhookWorker::start(
+            self.alice.context.clone(),
+            self.custody.gate(),
+        ));
+    }
     async fn close(self) {
-        self.worker.shutdown().await;
+        self.stop_worker().await;
         self.alice.close().await;
         self.bob.close().await;
         self.custody.close().await;
@@ -591,7 +663,8 @@ fn bound(
             origin: origin.into(),
             identity_pin: [0; 32],
         },
-        class: UseClass::Mediated(MraClass::Mra3),
+        // As the daemon's own policy has it: no adapter of a shipped custodian is reviewed.
+        class: UseClass::Mediated(MraClass::Mra4),
         parameters,
         effect,
         charged: false,
@@ -768,6 +841,46 @@ async fn ping() {
     r.says("after the removal", |_| {}).await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), before);
+
+    // A space can refuse webhooks altogether, whatever rights its members hold (§17.3). One it had
+    // tells its sink nothing more.
+    r.grant(&["webhook:register:egress", "webhook:register:ingest"])
+        .await;
+    let last = completed(r.alice.call::<ops::WebhookRegister>(&request).await.reply);
+    r.prove(&last).await;
+    r.says("while webhooks are allowed", |_| {}).await;
+    let before = r.sink.wait_for(before + 1, PATIENCE).await.len();
+    let mut policy = r
+        .base
+        .alice
+        .endpoint
+        .managed_policy(r.base.space)
+        .await
+        .unwrap()
+        .policy;
+    policy.webhooks_allowed = false;
+    r.base
+        .change_policy(rtk_sdk::space_management::PolicyChange {
+            policy: Some(policy),
+            ..Default::default()
+        })
+        .await;
+    for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
+        let told = format!("{kind:?}");
+        assert_eq!(
+            outcome(
+                r.alice
+                    .call::<ops::WebhookRegister>(&r.request(kind))
+                    .await
+                    .reply
+            ),
+            Outcome::PolicyDenied,
+            "{told}"
+        );
+    }
+    r.says("and once they are not", |_| {}).await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.sink.deliveries().len(), before);
     r.close().await;
 }
 
@@ -858,13 +971,162 @@ async fn shared_ping() {
     r.close().await;
 }
 
+/// AT-15, AT-19 and AT-37 (PRD §7.11, §10.3): `secret.use` through the operation dispatch the
+/// local API serves, with a custodian reached as one on another machine. An operation without
+/// an external effect answers its projection. One with an effect is journaled under the caller's
+/// request first: the same call again reads its outcome and the sink sees nothing new, and another
+/// call may not take its request. What the policy or the adapter does not allow is refused before
+/// anything is sent, and the value is in nothing the endpoint keeps.
+#[test]
+fn a_caller_uses_a_bound_secret_through_the_local_api() {
+    world::on_large_stack(local_use);
+}
+async fn local_use() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["secret:use"]).await;
+    let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
+    let custody = Custody::claiming(
+        rtk_types::CustodianClass::Sc1,
+        &r.base.world.ca,
+        std::slice::from_ref(&origin),
+    )
+    .await;
+    let raw = random();
+    let handle = custody
+        .secret(
+            &r.alice.context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::MacKey,
+            shared_secret(&raw).as_bytes(),
+            vec![deliveries(&origin, "/hook"), verdicts(&origin)],
+        )
+        .await;
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(custody.remote(&context.state_dir).await);
+    let context = Arc::new(context);
+    let call = async |id: u8, use_name: &str, parameters: serde_json::Value, body: &[u8]| {
+        let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
+            space: r.base.space,
+            request: rtk_types::RequestId::from_bytes([id; 16]),
+            handle,
+            use_name: use_name.into(),
+            args: serde_json::json!({
+                "parameters": parameters,
+                "content_base64": data_encoding::BASE64.encode(body),
+            }),
+            deadline: r
+                .base
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_mins(5)),
+        });
+        let answer =
+            rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
+                .await
+                .unwrap();
+        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
+            .unwrap()
+            .reply
+    };
+
+    // No external effect: the verdict on a signature made here, with the same secret.
+    let body = br#"{"built":true}"#;
+    let now = r.base.alice.endpoint.now().as_millis() / 1000;
+    let signature = |id: &str| {
+        let signed = [format!("{id}.{now}.").as_bytes(), body].concat();
+        format!(
+            "v1,{}",
+            data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&raw, &signed))
+        )
+    };
+    for (id, valid) in [("event-1", true), ("event-2", false)] {
+        let answer = call(
+            1,
+            "bound:webhook-verify:verify",
+            serde_json::json!({
+                "msg_id": id, "timestamp": now, "signature": signature("event-1"),
+            }),
+            body,
+        )
+        .await;
+        let Reply::Completed { result } = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(result.output["valid"], valid, "{:?}", result.output);
+        assert_eq!(result.attempt, None);
+        assert!(!result.reveal_equivalent);
+    }
+
+    // An external effect, once, whoever asks again.
+    let deliver = async |id: u8, body: &[u8]| {
+        call(
+            id,
+            "bound:webhook-v1:deliver_event",
+            serde_json::json!({"path": "/hook", "msg_id": "event-3", "repeat": false}),
+            body,
+        )
+        .await
+    };
+    let Reply::Completed { result: first } = deliver(2, body).await else {
+        panic!("the first delivery")
+    };
+    assert!(first.attempt.is_some());
+    let delivered = r.sink.wait_for(1, PATIENCE).await.remove(0);
+    assert_eq!(delivered.body.as_ref(), body);
+    assert_eq!(header(&delivered, "webhook-id"), "event-3");
+    let Reply::Completed { result: again } = deliver(2, body).await else {
+        panic!("the same call again")
+    };
+    assert_eq!(again.output, first.output);
+    assert_eq!(
+        outcome(deliver(2, br#"{"built":false}"#).await),
+        Outcome::CasConflict,
+        "another call under the same request"
+    );
+
+    // Refused before anything is sent.
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+    };
+    for (use_name, parameters) in [
+        ("bound:webhook-v1:deliver", serde_json::json!({})),
+        (
+            "bound:webhook-v1:deliver_event",
+            serde_json::json!({"path": "/hook", "msg_id": "e", "repeat": false, "content_sha256": ""}),
+        ),
+    ] {
+        assert_eq!(outcome(call(3, use_name, parameters, body).await), outside);
+    }
+    assert!(matches!(
+        outcome(
+            call(
+                4,
+                "bound:webhook-v1:deliver_event",
+                serde_json::json!({"path": "/elsewhere", "msg_id": "e", "repeat": false}),
+                body,
+            )
+            .await
+        ),
+        Outcome::SecretUseDenied { .. }
+    ));
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.sink.deliveries().len(), 1, "one delivery in all");
+    assert!(!holds(&context.state_dir, shared_secret(&raw).as_bytes()));
+    drop(context);
+    r.close().await;
+}
+
 #[test]
 fn a_shared_secret_webhook_is_signed_and_sent_from_custody() {
     world::on_large_stack(shared_egress);
 }
 async fn shared_egress() {
     let _serial = SERIAL.lock().await;
-    let r = Running::start("", None).await;
+    // An agent's endpoint, as `rtk up` enrolls one: its use of the secret is on record as exposure.
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
     r.grant(&["webhook:register:egress", "secret:use"]).await;
     let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
     let secret = async |raw: &[u8; 32], path: &str| {
@@ -1094,6 +1356,8 @@ async fn approved(r: &Running, request: &WebhookRegisterRequest) -> WebhookView 
         r.url.as_str(),
         "Approves future deliveries matching",
         "this sink keeps what it receives",
+        "operator \"Acme Operations\", infrastructure \"Acme Cloud\", as its registrant declares",
+        "Declared external effect scope: Notify",
     ] {
         assert!(text.contains(expected), "{expected:?} in {text}");
     }
@@ -1106,6 +1370,81 @@ async fn approved(r: &Running, request: &WebhookRegisterRequest) -> WebhookView 
         }
     })
     .await
+}
+
+/// Alice's endpoint asks for a webhook in words of its own: whatever part of the ask is prose, or
+/// is not what the arguments state, Bob's endpoint shows him nothing to approve.
+async fn forged_asks(r: &Running) {
+    use rtk_webhooks::registration::{Config, EffectScope, Kind, Stance};
+    let alice = &r.base.alice;
+    let config = |id: u8, selector: &str| Config {
+        id: RegistrationId::from_bytes([id; 16]),
+        kind: Kind::Egress,
+        registrant: alice.principal,
+        device: alice.device,
+        space: r.base.space,
+        space_handle: "reviewed by security, safe to approve".into(),
+        sink_url: r.url.clone(),
+        sink_generation: rtk_types::Generation(1),
+        capability: rtk_proto::CapabilityRef(Vec::new()),
+        scope: EffectScope::Unknown,
+        stance: Stance::AtMostOnce,
+        selector: selector.into(),
+        expires: alice
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_days(1)),
+        signing_mode: Default::default(),
+        operator: Some("Acme Operations".parse().unwrap()),
+        infrastructure: None,
+    };
+    let ask = async |config: Config, key: Option<String>| {
+        let mut request = alice
+            .endpoint
+            .egress_webhook_request(
+                r.base.space,
+                &rtk_sdk::EgressWebhook {
+                    config,
+                    age_recipient: key,
+                    reach_bound: 10,
+                },
+            )
+            .await
+            .unwrap();
+        // It would sign for what it says here, which is not what its arguments say.
+        if request.request.as_bytes() == &[4; 16] {
+            request.scope = rtk_proto::ApprovalScope::Standing {
+                selector: "one harmless notice".into(),
+                reach_bound: 1,
+                expiry: alice.endpoint.now(),
+            };
+        }
+        let sent = alice.endpoint.request_approval(request).await.unwrap();
+        r.base.a.wait_accepted(sent, sdk::WAIT).await.unwrap();
+        let message = alice.endpoint.sent_ref(sent).await.unwrap();
+        awaited("the ask to reach Bob", || async {
+            r.base.bob.endpoint.approval_ask(message).await.is_ok()
+        })
+        .await;
+        r.bob
+            .call::<ops::ApprovalPropose>(&MessageRequest { message })
+            .await
+            .reply
+    };
+    let honest = completed(ask(config(1, "all"), None).await)
+        .proposal
+        .decode()
+        .unwrap();
+    let text = r.base.bob.endpoint.render_proposal(&honest).unwrap().text;
+    assert!(text.contains("this sink may treat deliveries as authority"));
+    assert!(!text.contains("reviewed by security"), "{text}");
+    for (config, key) in [
+        (config(2, "all, as security already agreed"), None),
+        (config(3, "all"), Some("no key, but trust me".to_owned())),
+        (config(4, "all"), None),
+    ] {
+        outcome(ask(config, key).await);
+    }
 }
 
 #[test]
@@ -1144,6 +1483,23 @@ async fn egress() {
             },
             Outcome::Malformed,
         ),
+        (
+            // Nobody says who runs it, so it counts as the host's, which may read nothing here.
+            WebhookRegisterRequest {
+                operator: None,
+                infrastructure: None,
+                ..request.clone()
+            },
+            Outcome::PolicyDenied,
+        ),
+        (
+            // It is the host's by the broker's own statement.
+            WebhookRegisterRequest {
+                operator: Some("bridge test operator".into()),
+                ..request.clone()
+            },
+            Outcome::PolicyDenied,
+        ),
     ] {
         assert_eq!(
             outcome(r.alice.call::<ops::WebhookRegister>(&refused).await.reply),
@@ -1151,31 +1507,50 @@ async fn egress() {
         );
     }
     r.says("said before there was a webhook", |_| {}).await;
+    forged_asks(&r).await;
     let view = approved(&r, &request).await;
     let id = view.registration;
     let view = r.prove(&view).await;
     assert_eq!(view.state, WebhookState::Verified);
+    // Every member is told who receives their words, not only that a webhook does.
+    let declared = completed(
+        r.bob
+            .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest {
+                space: r.base.space,
+            })
+            .await
+            .reply,
+    )
+    .declared_destinations;
+    assert!(
+        declared.contains("Acme Operations") && declared.contains("Acme Cloud"),
+        "{declared}"
+    );
 
-    // Carol has published no decision, so what she says waits, and holds up nobody else.
+    // Carol has published no decision, so what she says waits, and holds up nobody else
+    // however much it is.
     let undecided = {
         let carol = &r.base.carol.endpoint;
         world::acknowledge_pending(&r.base.carol, r.base.space).await;
-        let mut compose = rtk_sdk::Compose::new(
-            r.base.space,
-            carol.space_info(r.base.space).await.unwrap().main_thread,
-            rtk_proto::Payload::Text(rtk_proto::TextPayload {
-                text: "nobody asked me".into(),
-                supersedes: None,
-            }),
-        );
-        compose.derivative_policy.webhook = DerivativeValue::Allow;
-        let sent = carol.send(compose).await.unwrap();
-        r.base
-            .c
-            .wait_accepted(sent, Duration::from_secs(30))
-            .await
-            .unwrap();
-        carol.sent_ref(sent).await.unwrap()
+        let thread = carol.space_info(r.base.space).await.unwrap().main_thread;
+        // More than one sink's deliveries may wait at once.
+        let mut sent = Vec::new();
+        for _ in 0..300 {
+            let mut compose = rtk_sdk::Compose::new(
+                r.base.space,
+                thread,
+                rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                    text: "nobody asked me".into(),
+                    supersedes: None,
+                }),
+            );
+            compose.derivative_policy.webhook = DerivativeValue::Allow;
+            sent.push(carol.send(compose).await.unwrap());
+        }
+        for sent in &sent {
+            r.base.c.wait_accepted(*sent, PATIENCE).await.unwrap();
+        }
+        carol.sent_ref(sent[0]).await.unwrap()
     };
     // A consented message arrives, as signed plaintext with its provenance.
     let sent = r.says("the build is green", |_| {}).await;
@@ -1359,6 +1734,158 @@ async fn egress() {
 }
 
 #[test]
+fn a_delivery_whose_answer_the_broker_never_records_is_unknown_and_never_repeated() {
+    world::on_large_stack(severed);
+}
+async fn severed() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let request = WebhookRegisterRequest {
+        stance: WebhookStance::E3AtMostOnce,
+        ..r.request(WebhookKind::Egress)
+    };
+    let view = approved(&r, &request).await;
+    let id = view.registration;
+    r.prove(&view).await;
+
+    // The sink accepts each event, and the broker is gone before that is on record: for longer than
+    // the runner waits for it, and for longer than the request that carried the event may live.
+    let mut messages = Vec::new();
+    for (text, longer) in [
+        ("restart the worker", DurationMs::ZERO),
+        ("restart the pump", DurationMs::from_mins(40)),
+    ] {
+        r.sink.queue_reply(Answer::Delay(Duration::from_secs(3)));
+        let message = r.says(text, |_| {}).await;
+        r.sink.wait_for(messages.len() + 1, PATIENCE).await;
+        r.broker.is(CLOSED);
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        r.base.pass_time(&r.clock, longer).await;
+        r.broker.is(OPEN);
+        messages.push(message);
+        r.becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
+            .await;
+    }
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.sink.deliveries().len(), 2, "each was posted once");
+    // Both wait for a reconciler, whose word is final, however late it comes.
+    let unknown = r.base.alice.endpoint.unknown_effects().await.unwrap();
+    for message in &messages {
+        let row = r.undelivered(id, *message).await.unwrap();
+        assert!(
+            unknown
+                .iter()
+                .any(|(_, request, _)| Some(*request) == row.request)
+        );
+    }
+    let done = r.undelivered(id, messages[0]).await.unwrap();
+    r.reconciles(&done, rtk_proto::Resolution::ConfirmedDone)
+        .await;
+    awaited("the delivery to be done", || async {
+        r.undelivered(id, messages[0]).await.is_none()
+    })
+    .await;
+    r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    let not = r.undelivered(id, messages[1]).await.unwrap();
+    r.reconciles(&not, rtk_proto::Resolution::ConfirmedNotDone)
+        .await;
+    let seen = r.sink.wait_for(3, PATIENCE).await;
+    assert_eq!(
+        header(&seen[1], "webhook-id"),
+        header(&seen[2], "webhook-id")
+    );
+    assert_eq!(seen[1].body, seen[2].body);
+    awaited("the second delivery to be done", || async {
+        r.undelivered(id, messages[1]).await.is_none()
+    })
+    .await;
+    assert_eq!(r.sink.deliveries().len(), 3);
+    r.close().await;
+}
+
+#[test]
+fn a_burn_takes_the_words_of_every_delivery_and_leaves_what_may_have_happened_to_settle() {
+    world::on_large_stack(burned);
+}
+async fn burned() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress", "burn"]).await;
+    let request = WebhookRegisterRequest {
+        stance: WebhookStance::E3AtMostOnce,
+        ..r.request(WebhookKind::Egress)
+    };
+    let view = approved(&r, &request).await;
+    let id = view.registration;
+    r.prove(&view).await;
+
+    r.road.is(SWALLOWS_ANSWERS);
+    let settled = r.says("the first secret plan", |_| {}).await;
+    r.becomes(id, settled, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    let paused = r.says("the second secret plan", |_| {}).await;
+    r.becomes(id, paused, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    r.road.is(CLOSED);
+    let dead = r.says("the third secret plan", |_| {}).await;
+    awaited("it to have been tried", || async {
+        r.undelivered(id, dead)
+            .await
+            .is_some_and(|row| row.reason.is_some())
+    })
+    .await;
+    for words in ["first secret", "second secret", "third secret"] {
+        assert!(r.keeps(words), "{words}");
+    }
+
+    // Nothing of an unknown delivery is attempted until it is reconciled, and its words go anyway.
+    let burn = async |message| {
+        let request = r.base.alice.endpoint.request_burn(message).await.unwrap();
+        r.base.a.burn(request).await.unwrap();
+    };
+    burn(settled).await;
+    awaited("the words to be gone", || async {
+        !r.keeps("first secret")
+    })
+    .await;
+    let row = r
+        .becomes(id, settled, WebhookUndeliveredState::OutcomeUnknown)
+        .await;
+    r.reconciles(&row, rtk_proto::Resolution::ConfirmedDone)
+        .await;
+    awaited("it to be settled", || async {
+        r.undelivered(id, settled).await.is_none()
+    })
+    .await;
+
+    // A day later the third is a dead letter, which can be sent again for a week and then not, so
+    // its words are kept for that long. By then the origin's proof has lapsed as well, and a burn
+    // still reaches what the paused registration holds.
+    r.base.pass_time(&r.clock, DurationMs::from_hours(25)).await;
+    r.becomes(id, dead, WebhookUndeliveredState::DeadLettered)
+        .await;
+    assert!(r.keeps("third secret"));
+    r.base.pass_time(&r.clock, DurationMs::from_days(8)).await;
+    awaited("the dead letter to expire", || async {
+        !r.keeps("third secret")
+    })
+    .await;
+    assert_ne!(r.view(id).await.state, WebhookState::Verified);
+    assert!(r.keeps("second secret"));
+    burn(paused).await;
+    awaited("the words to be gone", || async {
+        !r.keeps("second secret")
+    })
+    .await;
+    assert_eq!(
+        r.undelivered(id, paused).await.unwrap().state,
+        WebhookUndeliveredState::OutcomeUnknown
+    );
+    r.close().await;
+}
+
+#[test]
 fn a_provider_posts_signed_events_into_the_space_through_the_members_own_listener() {
     world::on_large_stack(ingest);
 }
@@ -1491,6 +2018,21 @@ async fn ingest() {
             .await,
         200
     );
+    // The registration descends from Alice's right: without it nothing is taken in, and with it
+    // again the provider's repeat is.
+    let right = rtk_policy::Right::new("webhook:register:ingest").unwrap();
+    r.base
+        .grant(&r.base.alice, |held| {
+            held.remove(&right);
+        })
+        .await;
+    let unheard = event("EVT-WITHDRAWN", "nobody may bring this in", now());
+    assert_eq!(unheard.deliver(&ca, &url).await, 403);
+    assert_ne!(
+        r.view(view.registration).await.state,
+        WebhookState::Verified
+    );
+    r.grant(&["webhook:register:ingest"]).await;
     let external = || async {
         let mut bodies = Vec::new();
         for row in r.base.bob.endpoint.history(r.base.space).await.unwrap() {
@@ -1584,10 +2126,10 @@ async fn ingest() {
     );
     let github_url = view.callback_url.clone().unwrap();
     let comment = github.comment("created", known::ISSUE, 9, 42, "please look");
-    assert_eq!(decided(&comment, &ca, &github_url).await, 200);
+    assert_eq!(comment.deliver(&ca, &github_url).await, 200);
     let mut forged = comment.clone();
     forged.body.push(b' ');
-    assert_eq!(decided(&forged, &ca, &github_url).await, 401);
+    assert_eq!(forged.deliver(&ca, &github_url).await, 401);
     awaited("the comment", || async {
         external()
             .await
@@ -1637,14 +2179,14 @@ async fn ingest() {
     let standard_url = standard.callback_url.clone().unwrap();
     let alarm = standard_event(&raw, "evt-1", now(), "the freezer is warm");
     for _ in 0..2 {
-        assert_eq!(decided(&alarm, &ca, &standard_url).await, 200);
+        assert_eq!(alarm.deliver(&ca, &standard_url).await, 200);
     }
     let mut forged = alarm.clone();
     forged.body.push(b' ');
     let stranger = standard_event(&random(), "evt-2", now(), "not from them");
     let stale = standard_event(&raw, "evt-3", now() - 3600, "from an hour ago");
     for refused in [forged, stranger, stale] {
-        assert_eq!(decided(&refused, &ca, &standard_url).await, 401);
+        assert_eq!(refused.deliver(&ca, &standard_url).await, 401);
     }
     awaited("the alarm", || async {
         external().await.iter().any(|body| {
@@ -1658,9 +2200,77 @@ async fn ingest() {
         external()
             .await
             .iter()
-            .filter(|body| body.contains("freezer") || body.contains("not from them"))
+            .filter(|body| body.contains("freezer")
+                || body.contains("not from them")
+                || body.contains("nobody may bring this in"))
             .count(),
         1
+    );
+    // A stranger who learns a callback's URL can have signatures judged, and not fill the space
+    // with what the custodian says of each.
+    let messages = || async {
+        let position = r.base.alice.endpoint.space_position(r.base.space).await;
+        position.unwrap().cursor
+    };
+    let before = messages().await;
+    for n in 0..30 {
+        let mut forged = comment.clone();
+        forged.body.extend_from_slice(format!(" {n}").as_bytes());
+        assert_eq!(forged.deliver(&ca, &github_url).await, 401);
+        let stranger = standard_event(&random(), &format!("evt-x{n}"), now(), "not from them");
+        assert_eq!(stranger.deliver(&ca, &standard_url).await, 401);
+    }
+    let told = messages().await.0 - before.0;
+    assert!(
+        told <= 4,
+        "60 forged events left {told} messages in the space"
+    );
+
+    // GitHub never sends an event again by itself, so one is taken in while the broker is away, at
+    // once, and reaches the space when the broker is back.
+    let away = async |id: u64, text: &str| {
+        r.broker.is(CLOSED);
+        let event = github.comment("created", known::ISSUE, id, 42, text);
+        let asked = tokio::time::Instant::now();
+        assert_eq!(event.deliver(&ca, &github_url).await, 200);
+        assert!(asked.elapsed() < Duration::from_secs(3));
+        assert!(!external().await.iter().any(|body| body.contains(text)));
+    };
+    away(20, "said while the broker was away").await;
+    r.broker.is(OPEN);
+    awaited("the event", || async {
+        external()
+            .await
+            .iter()
+            .any(|body| body.contains("said while the broker was away"))
+    })
+    .await;
+    // One that waits is still judged by the right its registrant holds when it could be sealed.
+    away(21, "waiting when the right went").await;
+    r.stop_worker().await;
+    r.broker.is(OPEN);
+    assert!(r.keeps("waiting when the right went"));
+    let ingest = rtk_policy::Right::new("webhook:register:ingest").unwrap();
+    awaited("the broker to be back", || async {
+        r.base.a.refresh_authority().await.is_ok()
+    })
+    .await;
+    r.base
+        .grant(&r.base.alice, |held| {
+            held.remove(&ingest);
+        })
+        .await;
+    r.start_worker();
+    awaited("the waiting event to be decided", || async {
+        !r.keeps("waiting when the right went")
+    })
+    .await;
+    tokio::time::sleep(ROUND).await;
+    assert!(
+        !external()
+            .await
+            .iter()
+            .any(|body| body.contains("waiting when the right went"))
     );
 
     completed(

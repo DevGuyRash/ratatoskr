@@ -76,6 +76,7 @@ pub(super) async fn dispatch(
             solo: super::space_view(&info),
             embedded_broker,
             recovery_proposal: proposal,
+            consent: crate::consent::standing(&endpoint).await?,
             classes: context.current_classes().await,
         },
     )

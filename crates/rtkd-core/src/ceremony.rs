@@ -78,6 +78,14 @@ pub(crate) async fn confirm_in_shell(
         ));
     }
     let (rendered, expected) = shown(runtime, proposal).await?;
+    if let rtk_sdk::TypedDecision::RecoverySetup(_) =
+        rtk_codec::from_slice(&rendered.proposal.decision).map_err(crate::ops::domain)?
+    {
+        return Err(crate::Error::refused(
+            Outcome::SeparationRequired,
+            "whoever holds the recovery code is this principal: save it from a device of your own that runs no agent",
+        ));
+    }
     if !code.trim().eq_ignore_ascii_case(&expected) {
         return Err(crate::Error::denied(
             "the code does not belong to this decision",

@@ -307,6 +307,18 @@ impl Endpoint {
         .await
     }
 
+    /// Whether `principal` has an enrolled device that is still active, on which they can decide.
+    pub async fn has_enrolled_device(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(false);
+            };
+            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            Ok(devices.active_devices().next().is_some())
+        })
+        .await
+    }
+
     /// Domain control messages named `name` in one space after `after`, in sequence order.
     /// Only messages this endpoint validated or sent are returned.
     pub async fn control_records(
@@ -418,6 +430,37 @@ impl Endpoint {
                     .tx
                     .put("ingest-route", route.registration.as_bytes(), &route),
             }
+        })
+        .await
+    }
+
+    /// Whether the space's policy allows webhooks (PRD §17.3 "Who can register").
+    pub async fn webhooks_allowed(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(crate::space::load(ctx.tx, space)?
+                .policy
+                .policy
+                .webhooks_allowed)
+        })
+        .await
+    }
+
+    /// Whether a service placed at `placement` is the host's as far as `space` knows (PRD §3.4). A
+    /// host-run service is refused where the space lets its host read nothing, and to a member the
+    /// space does not let disclose to it (§3.5).
+    pub async fn host_disclosure(
+        &self,
+        space: SpaceId,
+        placement: rtk_labels::inventory::Placement,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+            let hosted = placement.host_operated(&host);
+            if hosted {
+                crate::space::host_export_gate(ctx, &record)?;
+            }
+            Ok(hosted)
         })
         .await
     }

@@ -68,7 +68,8 @@ impl MachineId {
         MachineId(bytes)
     }
 
-    /// Detect the systemd/D-Bus machine ID on Linux or the Windows installation GUID.
+    /// Detect the systemd/D-Bus machine ID on Linux, the hardware UUID on macOS or the Windows
+    /// installation GUID.
     pub fn detect() -> Result<Self, KeyStoreError> {
         if cfg!(target_os = "linux") {
             for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
@@ -88,6 +89,15 @@ impl MachineId {
         {
             return Ok(MachineId(id.trim().as_bytes().to_vec()));
         }
+        // The C interface to it is unsafe; Apple ships this tool with every system.
+        #[cfg(target_os = "macos")]
+        if let Ok(output) = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+            && let Some(id) = platform_uuid(&String::from_utf8_lossy(&output.stdout))
+        {
+            return Ok(MachineId(id.as_bytes().to_vec()));
+        }
         Err(KeyStoreError::MachineIdUnavailable)
     }
 
@@ -99,6 +109,16 @@ impl MachineId {
         rtk_codec::write_bytes(&mut input, &self.0);
         sha256(&input)
     }
+}
+
+/// The hardware UUID in what `ioreg` prints: `"IOPlatformUUID" = "<uuid>"`.
+#[cfg(any(target_os = "macos", test))]
+fn platform_uuid(registry: &str) -> Option<&str> {
+    registry
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"IOPlatformUUID\" = \""))
+        .and_then(|value| value.strip_suffix('"'))
+        .filter(|id| !id.is_empty())
 }
 
 /// A random machine-bound key kept outside the workspace (mode `0600`), used to wrap a key file
@@ -575,4 +595,21 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform_uuid;
+
+    /// The shape `ioreg -rd1 -c IOPlatformExpertDevice` prints.
+    #[test]
+    fn the_hardware_uuid_is_read_from_the_registry_listing() {
+        let listing = "+-o MacBookPro18,3  <class IOPlatformExpertDevice>\n    {\n      \"IOPlatformSerialNumber\" = \"SERIAL\"\n      \"IOPlatformUUID\" = \"0A1B2C3D-0000-1111-2222-333344445555\"\n      \"compatible\" = <\"x\">\n    }\n";
+        assert_eq!(
+            platform_uuid(listing),
+            Some("0A1B2C3D-0000-1111-2222-333344445555")
+        );
+        assert_eq!(platform_uuid("\"IOPlatformUUID\" = \"\""), None);
+        assert_eq!(platform_uuid(""), None);
+    }
 }

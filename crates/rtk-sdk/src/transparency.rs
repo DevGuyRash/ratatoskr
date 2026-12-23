@@ -307,7 +307,8 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        let proof = principal_lookup(source, principal).await?;
+        let (network, broker) = (&source.network, source.broker.as_str());
+        let proof = fetch_proof(network, broker, principal).await?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -596,11 +597,11 @@ impl Endpoint {
 }
 
 /// `principal`'s current lookup with the checkpoint it was answered at, neither verified yet.
-pub(crate) async fn principal_lookup(
-    source: &KtSource,
+pub(crate) async fn fetch_proof(
+    network: &rtk_net::Network,
+    broker: &str,
     principal: rtk_types::PrincipalId,
 ) -> Result<crate::KtProof> {
-    let (network, broker) = (&source.network, source.broker.as_str());
     // The log can grow between the two reads; the pair is retried once before giving up.
     for _ in 0..2 {
         let lookup = fetch(

@@ -73,8 +73,12 @@ pub(crate) mod secret_register;
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) mod secret_use;
 pub mod service;
 pub mod supervisor;
+#[cfg(any(unix, windows))]
+pub mod user_service;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod webhooks;
 pub use error::{Error, Result};

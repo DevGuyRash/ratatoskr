@@ -20,6 +20,7 @@ pub mod machine;
 pub mod notify;
 pub mod pages;
 pub mod paste;
+pub mod queue;
 pub mod serving;
 pub mod shortener;
 pub mod snapshot;

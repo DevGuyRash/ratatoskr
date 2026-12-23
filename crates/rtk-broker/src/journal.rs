@@ -898,6 +898,17 @@ where
             .await?)
     }
 
+    /// The quiet hours a principal last chose, and when.
+    pub(crate) async fn quiet_hours(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
+        self.authority_state(Scope::Principal(principal), quiet_hours_key())
+            .await?
+            .map(|bytes| crate::wire::decode(&bytes))
+            .transpose()
+    }
+
     /// Whether `device` (of `principal`) or `principal` is revoked, from the applied authority
     /// journal.
     pub(crate) async fn is_revoked(
@@ -1199,6 +1210,11 @@ pub(crate) fn consent_filter_key() -> rtk_proto::DedupKey {
     state_key("consent-filter", &[])
 }
 
+/// The state key of a principal's quiet hours.
+fn quiet_hours_key() -> rtk_proto::DedupKey {
+    state_key("quiet-hours", &[])
+}
+
 /// The state key of a principal's visibility (in the principal's scope).
 pub(crate) fn visibility_key() -> rtk_proto::DedupKey {
     state_key("visibility", &[])
@@ -1411,6 +1427,10 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 version, filter, ..
             } => {
                 tx.put(consent_filter_key(), store_encode(&(*version, filter))?)
+                    .await
+            }
+            AuthorityEvent::QuietHoursChange { at, hours, .. } => {
+                tx.put(quiet_hours_key(), store_encode(&(*at, *hours))?)
                     .await
             }
             AuthorityEvent::VisibilityChange { visibility, .. } => {

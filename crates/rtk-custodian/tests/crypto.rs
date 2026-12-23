@@ -1014,6 +1014,88 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     assert_eq!(explanation.custody, CustodianClass::Sc1);
 }
 
+/// SEC-7.11-ADAPTER-DECRYPT: the custodian computes with an OpenPGP secret only on Curve25519.
+/// Whoever holds the use can submit ciphertexts of their choice and time the answers, and the
+/// implementations of RSA (RUSTSEC-2023-0071) and of the NIST and 448-bit curves
+/// (RUSTSEC-2026-0387) can leak the key that way, so a message properly encrypted to such a key,
+/// or to an X25519 subkey stored beside one, is the same `decrypt-failed` as any other failure.
+#[tokio::test]
+async fn openpgp_decryption_uses_only_curve25519_secrets() {
+    use pgp::composed::{
+        ArmorOptions, EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder,
+        SubkeyParamsBuilder,
+    };
+    use pgp::crypto::ecc_curve::ECCCurve;
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let custodian_key = custodian.identity().custodian_key;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let message = b"the deploy credentials rotate on Friday";
+    for (primary, encryption, accepted) in [
+        (KeyType::Ed25519, KeyType::X25519, true),
+        (KeyType::Ed25519Legacy, KeyType::X25519, true),
+        (KeyType::Ed25519, KeyType::ECDH(ECCCurve::P256), false),
+        (KeyType::Ed25519, KeyType::ECDH(ECCCurve::P384), false),
+        (KeyType::Ed25519, KeyType::ECDH(ECCCurve::P521), false),
+        (KeyType::Ed25519, KeyType::X448, false),
+        (KeyType::Ed25519, KeyType::Rsa(2048), false),
+        (KeyType::ECDSA(ECCCurve::P256), KeyType::X25519, false),
+        (KeyType::Ed448, KeyType::X25519, false),
+        (KeyType::Rsa(2048), KeyType::X25519, false),
+    ] {
+        let case = format!("{primary:?} with {encryption:?}");
+        let secret = SecretKeyParamsBuilder::default()
+            .key_type(primary)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Agent <agent@example.test>".into())
+            .subkeys(vec![
+                SubkeyParamsBuilder::default()
+                    .key_type(encryption)
+                    .can_encrypt(EncryptionCaps::All)
+                    .build()
+                    .unwrap(),
+            ])
+            .build()
+            .unwrap()
+            .generate(OsRng)
+            .unwrap();
+        let mut builder = MessageBuilder::from_bytes("", message.to_vec())
+            .seipd_v1(&mut OsRng, SymmetricKeyAlgorithm::AES128);
+        builder
+            .encrypt_to_key(&mut OsRng, &secret.to_public_key().public_subkeys[0])
+            .unwrap();
+        let ciphertext = builder.to_vec(OsRng).unwrap();
+        let policy = policy(
+            &creator,
+            custodian_key,
+            SecretKind::DecryptionKey,
+            vec![decrypt_clause("openpgp-decrypt")],
+            None,
+            env.now(),
+        );
+        let armored = secret.to_armored_string(ArmorOptions::default()).unwrap();
+        import(&custodian, &creator, &policy, armored.as_bytes(), env.now()).await;
+        let result = decrypt(
+            &custodian,
+            &cell,
+            &creator,
+            &policy,
+            "openpgp-decrypt",
+            &ciphertext,
+            &env,
+        )
+        .await;
+        if accepted {
+            assert_eq!(plaintext(&result), message, "{case}");
+        } else {
+            assert_eq!(result, UseResult::Refused(Outcome::DecryptFailed), "{case}");
+        }
+    }
+}
+
 /// SEC-7.11-PASSPORT: a use passport is single-use across a custodian restart.
 #[tokio::test]
 async fn a_passport_stays_single_use_across_a_restart() {
