@@ -706,7 +706,7 @@ async fn post_scenario(env: Env) {
             if let Some(head) = heads.first() {
                 break *head;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         };
         assert_eq!(head.link, declaration.link);
         let accept = DepositAccept {
@@ -807,4 +807,78 @@ async fn post_scenario(env: Env) {
     client.close().await;
     broker.stop().await;
 }
+/// A receiver that asks for nothing any more, and a broker that restarted since the deposit was
+/// posted: what lapsed goes all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_broker_deletes_what_lapsed_unasked() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let identity = env.org.identity();
+    let l3 = ["link.l3".parse().unwrap()];
+    let mut client = Client::connect_offering(broker.addr, &env.ca, &identity, &l3).await;
+    let space = create_space(&mut client).await;
+    let stores = Stores::main(&env);
+    let primary = rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+    let (declaration, creation) = seed(
+        primary.clone(),
+        rtk_store::SqliteJournalStore::open(env.path(&stores.authority)).unwrap(),
+        rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap(),
+        space,
+        &identity,
+        &broker,
+        LinkVerb::Post,
+    )
+    .await;
+    let op = |op: &str, body: Vec<u8>| Frame {
+        cap: "link.l3".parse().unwrap(),
+        op: op.into(),
+        corr: 0,
+        body,
+    };
+    let creation = rtk_codec::to_vec(&creation).unwrap();
+    let frame = client.corr_frame(op(rtk_broker::gateway::CREATE, creation));
+    client.call_frame(frame).await;
+    let deposit = Deposit::seal_external(&declaration, b"nobody comes for it").unwrap();
+    let claim = PostRequest {
+        request: rtk_types::RequestId::from_bytes(random16()),
+        link: declaration.link,
+        space,
+        deposit_digest: deposit.digest().unwrap(),
+        expiry: declaration.expiry,
+        ip: IpClass::Public,
+    };
+    let claim = Signed::sign(claim, &identity.key).unwrap();
+    let package = Signed::sign(GatewayPost { claim, deposit }, &identity.key).unwrap();
+    let package = rtk_codec::to_vec(&package).unwrap();
+    let frame = client.corr_frame(op(rtk_broker::gateway::POST, package));
+    let answer = tokio::time::timeout(Duration::from_secs(3), client.call_frame(frame)).await;
+    assert!(answer.is_err(), "nobody took it");
+    let waits = async || {
+        rtk_links::queue::first_lapse(&primary, space)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    assert!(waits().await);
+    drop(client);
+    broker.stop().await;
+
+    let later = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    let broker = env
+        .start(Start {
+            clock: Some(Arc::new(rtk_env::ManualClock::new(later))),
+            ..Start::default()
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while waits().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the lapsed deposit is deleted");
+    broker.stop().await;
+}
+
 on_both! { l3_normal_handlers => scenario; l3_gateway_post => post_scenario; }

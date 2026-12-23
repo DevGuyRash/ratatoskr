@@ -1109,7 +1109,7 @@ where
             .collect()
             .await
     else {
-        return not_found();
+        return unanswered();
     };
     let body = body.to_bytes();
     let Ok(encoded) = shared
@@ -1117,16 +1117,23 @@ where
         .compute()
         .submit(move || response.encapsulate(status, &body))
     else {
-        return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/plain",
-            Bytes::from_static(b"overloaded"),
-        );
+        return unanswered();
     };
     match encoded.await {
         Ok(Ok(body)) => respond(StatusCode::OK, "message/ohttp-res", body.into()),
-        _ => not_found(),
+        _ => unanswered(),
     }
+}
+
+/// The relayed request was carried out and its answer cannot be sealed: neither a refusal nor a
+/// reason to believe that nothing happened.
+#[cfg(feature = "ohttp")]
+fn unanswered() -> Response<Body> {
+    respond(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "text/plain",
+        Bytes::from_static(b"outcome-unknown"),
+    )
 }
 
 fn percent_decode(text: &str) -> String {
@@ -1537,6 +1544,7 @@ where
     } else {
         Bytes::new()
     };
+    let posted = !body.is_empty();
     let fetch = crate::router::LinkRequest {
         post,
         id: id.clone(),
@@ -1547,13 +1555,16 @@ where
         authority: crate::context::authority(&shared),
     };
     // A stalled link service, or an answer that is long in coming, never holds the request past
-    // shutdown.
+    // shutdown. What a `POST` brought may have been taken by then.
     let mut answer = tokio::select! {
         answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
             .run(id.as_bytes(), service.serve(fetch)) => answer,
-        () = shared.cancel.cancelled() => return closing(not_found()),
+        () = shared.cancel.cancelled() => Ok(match posted {
+            true => service.interrupted(),
+            false => LinkAnswer::NotFound,
+        }),
     };
     while let Ok(LinkAnswer::Later {
         answer: later,

@@ -45,8 +45,10 @@ const FACTOR: &str = "link-drop-factor";
 /// How long one pass waits for the messages it sent to be sequenced, so that a poster still
 /// there is told soon. A later pass reports what took longer.
 const LANDING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long a redeemed deposit whose message the outbox gave up on waits before it is sent again.
+/// How long a redeemed deposit whose message the outbox gave up on waits before it is sent again:
+/// a minute at first, twice as long after each failure, and a day at most.
 const RESEND: DurationMs = DurationMs::from_mins(1);
+const MAX_RESEND: DurationMs = DurationMs::from_days(1);
 /// Plain deposits, and secret ones, that one endpoint takes at once.
 const MAX_TAKING: usize = 256;
 /// The most ciphertext one deposit carries.
@@ -59,8 +61,8 @@ enum Stage {
     Importing,
     /// Screened (and, if secret, held by the custodian): the broker is asked to redeem the link.
     Accepting,
-    /// Redeemed, so it has to reach the space; the space takes no message of this endpoint before
-    /// `retry`, or did not when it was last tried.
+    /// Redeemed, so it has to reach the space, which takes no message of this endpoint now, or
+    /// whose outbox gave the last one up. It is tried again from `retry` on.
     Redeemed { retry: Timestamp },
     /// Redeemed, and the message is in the outbox.
     Sending(crate::OutboxId),
@@ -77,6 +79,8 @@ struct Taking {
     secret: bool,
     digest: [u8; 32],
     acceptance: Signed<DepositAcceptance>,
+    /// How often the outbox gave its message up.
+    failures: u32,
     stage: Stage,
 }
 
@@ -87,10 +91,9 @@ pub struct SecretDeposit {
     pub certificate: DeviceCertificate,
 }
 
-/// A secret deposit that will never be the receiver's: whatever the custodian holds of it is
-/// nobody's, and is to be removed.
+/// A secret deposit by what names it: its task, its link and its digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AbandonedDeposit {
+pub struct DepositRef {
     pub id: [u8; 32],
     pub link: LinkId,
     pub digest: [u8; 32],
@@ -287,6 +290,7 @@ fn begin(ctx: &mut Ctx<'_>, task: &DepositTask, stage: Stage) -> Result<()> {
             secret,
             digest: task.deposit.digest().map_err(mapped)?,
             acceptance,
+            failures: 0,
             stage,
         },
     )
@@ -320,16 +324,29 @@ fn put(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking, stage: Stage) -> Result<()>
     ctx.tx.put(TAKING, &id, &taking)
 }
 
+/// Whether this endpoint is no member of `space` any more.
+fn departed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let record: Option<crate::space::SpaceRecord> =
+        ctx.tx.get(crate::store::kind::SPACE, space.as_bytes())?;
+    Ok(record.is_none_or(|record| record.state == crate::space::SpaceState::Removed))
+}
+
+/// Give a deposit up: there is no space of this endpoint for it to reach. What the custodian holds
+/// of a secret goes with it, because its creator is told of it nowhere.
+fn give_up(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<()> {
+    if taking.secret {
+        ctx.tx.delete(CONTENT, &id)?;
+        put(ctx, id, taking, Stage::Abandoned)
+    } else {
+        forget(ctx, &id)
+    }
+}
+
 /// The link was redeemed: send the deposit's message like any other of this endpoint. While the
 /// space takes none, the content stays, however long ago the link ended.
 fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
-    let record: Option<crate::space::SpaceRecord> = ctx
-        .tx
-        .get(crate::store::kind::SPACE, taking.space.as_bytes())?;
-    if record.is_none_or(|record| record.state == crate::space::SpaceState::Removed) {
-        // This endpoint is no member any more: there is nowhere to send it.
-        forget(ctx, &id)?;
-        return Ok(None);
+    if departed(ctx, taking.space)? {
+        return give_up(ctx, id, taking).map(|()| None);
     }
     if !deliverable(ctx, taking.space)? {
         if !matches!(taking.stage, Stage::Redeemed { .. }) {
@@ -576,9 +593,14 @@ impl BrokerClient {
     /// committed it. Nothing is asked for while the message could not be sent.
     async fn redeem(&self, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
         let (space, link) = (taking.space, taking.link);
+        let current = taking.clone();
         let hold = self
             .endpoint
             .run(move |ctx| {
+                if departed(ctx, space)? {
+                    // The broker answers no question of somebody who is not a member.
+                    return give_up(ctx, id, &current).map(|()| true);
+                }
                 let over = ctx
                     .tx
                     .get::<Saved>(RECORD, link.as_bytes())?
@@ -615,13 +637,7 @@ impl BrokerClient {
                     return Ok(None);
                 };
                 let DepositResult::Redeemed { receipt, .. } = result else {
-                    ctx.tx.delete(CONTENT, &id)?;
-                    if taking.secret {
-                        put(ctx, id, &taking, Stage::Abandoned)?;
-                    } else {
-                        forget(ctx, &id)?;
-                    }
-                    return Ok(None);
+                    return give_up(ctx, id, &taking).map(|()| None);
                 };
                 let receipt = receipt.verify(&ctx.inner.trust.broker)?;
                 if !matches!(
@@ -692,13 +708,24 @@ impl BrokerClient {
                 }
             }
             None => {}
-            Some(crate::outbox::EntryState::Failed(_)) => {
+            Some(crate::outbox::EntryState::Failed(outcome)) => {
                 let taking = taking.clone();
                 return self
                     .endpoint
                     .run(move |ctx| {
-                        let retry = ctx.now.saturating_add(RESEND);
-                        put(ctx, id, &taking, Stage::Redeemed { retry })
+                        crate::outbox::forget_body(ctx.tx, outbox.key())?;
+                        // It was for the members of a time before this endpoint was removed.
+                        if outcome == Outcome::NotAdmitted {
+                            return give_up(ctx, id, &taking);
+                        }
+                        let wait = RESEND
+                            .as_millis()
+                            .saturating_mul(1 << taking.failures.min(20))
+                            .min(MAX_RESEND.as_millis());
+                        let retry = ctx.now.saturating_add(DurationMs::from_millis(wait));
+                        let failures = taking.failures.saturating_add(1);
+                        let held = Taking { failures, ..taking };
+                        put(ctx, id, &held, Stage::Redeemed { retry })
                     })
                     .await;
             }
@@ -725,10 +752,28 @@ impl BrokerClient {
     /// The secret deposits waiting on this endpoint's live secret boxes that its custodian has
     /// yet to import. One the creator's rules refuse, or whose depositor this endpoint cannot
     /// authenticate, is refused here for good: no custodian sees it, and no place of the box
-    /// stays taken by it.
+    /// stays taken by it. No more of a box are begun than it has uses left, because an import
+    /// counts against the custodian's allowance whether or not the link is redeemed for it.
     pub async fn secret_deposits(&self) -> Result<Vec<SecretDeposit>> {
         let mut found = Vec::new();
+        let mut left: BTreeMap<LinkId, u32> = BTreeMap::new();
         for (d, head) in self.waiting(true).await? {
+            let room = match left.get(&d.link) {
+                Some(room) => *room,
+                None => match self.uses_left(&d).await {
+                    Ok(room) => room,
+                    Err(error) => {
+                        tracing::debug!(outcome = %error.outcome(), "drop box deferred");
+                        continue;
+                    }
+                },
+            };
+            let begun = self.begun(head.id).await?;
+            if !begun && room == 0 {
+                left.insert(d.link, 0);
+                continue;
+            }
+            left.insert(d.link, if begun { room } else { room - 1 });
             match self.check_secret(&d, head.id).await {
                 Ok(deposit) => found.extend(deposit),
                 Err(error) => {
@@ -737,6 +782,30 @@ impl BrokerClient {
             }
         }
         Ok(found)
+    }
+
+    /// How many more deposits of `d` may be begun: its uses, without those the broker redeemed and
+    /// those begun and not redeemed yet.
+    async fn uses_left(&self, d: &Declaration) -> Result<u32> {
+        let info = self.link_info(d.space, d.link).await?;
+        let begun = self
+            .taking()
+            .await?
+            .iter()
+            .filter(|(_, taking)| {
+                taking.link == d.link && matches!(taking.stage, Stage::Importing | Stage::Accepting)
+            })
+            .count();
+        let used = info
+            .redemptions
+            .saturating_add(u32::try_from(begun).unwrap_or(u32::MAX));
+        Ok(d.uses.unwrap_or(u32::MAX).saturating_sub(used))
+    }
+
+    async fn begun(&self, id: [u8; 32]) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| ctx.tx.exists(TAKING, &id))
+            .await
     }
 
     async fn check_secret(&self, d: &Declaration, id: [u8; 32]) -> Result<Option<SecretDeposit>> {
@@ -791,12 +860,16 @@ impl BrokerClient {
         self.advance_deposits().await
     }
 
-    /// The secret deposits whose link ended, or was used up, before it was redeemed for them.
-    pub async fn abandoned_deposits(&self) -> Result<Vec<AbandonedDeposit>> {
+    /// The secret deposits whose link ended, or was used up, before it was redeemed for them, and
+    /// those of a space this endpoint is no member of any more.
+    pub async fn abandoned_deposits(&self) -> Result<Vec<DepositRef>> {
         let mut abandoned = Vec::new();
         for (id, taking) in self.taking().await? {
+            let space = taking.space;
+            let left = self.endpoint.run(move |ctx| departed(ctx, space)).await?;
             let gone = match taking.stage {
                 Stage::Abandoned => true,
+                Stage::Importing if left => true,
                 Stage::Importing => self
                     .fetch_deposit((taking.space, taking.link, taking.level), id)
                     .await
@@ -804,7 +877,7 @@ impl BrokerClient {
                 Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_) => false,
             };
             if gone {
-                abandoned.push(AbandonedDeposit {
+                abandoned.push(DepositRef {
                     id,
                     link: taking.link,
                     digest: taking.digest,
@@ -814,8 +887,31 @@ impl BrokerClient {
         Ok(abandoned)
     }
 
+    /// The secret deposits that the custodian holds and the space was not told of yet, because the
+    /// link was not redeemed for them or the space takes no message: their activation has to be
+    /// possible when it is.
+    pub async fn unannounced_deposits(&self) -> Result<Vec<DepositRef>> {
+        Ok(self
+            .taking()
+            .await?
+            .into_iter()
+            .filter(|(_, taking)| {
+                taking.secret
+                    && matches!(
+                        taking.stage,
+                        Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_)
+                    )
+            })
+            .map(|(id, taking)| DepositRef {
+                id,
+                link: taking.link,
+                digest: taking.digest,
+            })
+            .collect())
+    }
+
     /// Nothing is left of an abandoned deposit.
-    pub async fn forget_deposit(&self, deposit: AbandonedDeposit) -> Result<()> {
+    pub async fn forget_deposit(&self, deposit: DepositRef) -> Result<()> {
         self.endpoint.run(move |ctx| forget(ctx, &deposit.id)).await
     }
 }
@@ -914,8 +1010,8 @@ impl Endpoint {
         if answer.status == http::StatusCode::NOT_FOUND {
             return Err(Outcome::NotFound.into());
         }
-        // Too many deposits wait on the box, or too many requests came from here: nothing was
-        // taken, and it may be tried again.
+        // Too many deposits wait on the box, too many requests came from here, or the broker could
+        // not look: this request did nothing, and the same ciphertext may be posted again.
         if matches!(
             answer.status,
             http::StatusCode::SERVICE_UNAVAILABLE | http::StatusCode::TOO_MANY_REQUESTS
@@ -930,19 +1026,23 @@ impl Endpoint {
         {
             return Err(Outcome::OutcomeUnknown { reason: None }.into());
         }
-        let committed: deposits::DepositCommitted = rtk_codec::from_slice(&answer.body)?;
-        self
-            .run(move |ctx| {
-                let annotation = committed.annotation.verify(&ctx.inner.trust.broker)?;
-                let receipt = committed.receipt.verify(&ctx.inner.trust.broker)?;
-                if annotation.seq.0 == 0
-                    || !matches!(receipt.subject(), rtk_proto::ReceiptSubject::Link { link: found, .. } if *found == link)
-                {
-                    return Err(Outcome::TargetMismatch.into());
-                }
-                Ok(committed.annotation)
-            })
-            .await
+        // The broker says that it is there. An answer that does not prove it is no refusal.
+        self.run(move |ctx| {
+            let committed: deposits::DepositCommitted = rtk_codec::from_slice(&answer.body)?;
+            let annotation = committed.annotation.verify(&ctx.inner.trust.broker)?;
+            let receipt = committed.receipt.verify(&ctx.inner.trust.broker)?;
+            if annotation.seq.0 == 0
+                || !matches!(
+                    receipt.subject(),
+                    rtk_proto::ReceiptSubject::Link { link: found, .. } if *found == link
+                )
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            Ok(committed.annotation)
+        })
+        .await
+        .map_err(|_| Outcome::OutcomeUnknown { reason: None }.into())
     }
 
     /// Remember a drop box's receiver and its bearer factor, privately, so that this endpoint

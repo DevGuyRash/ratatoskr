@@ -375,7 +375,8 @@ struct SecretBox {
 
 #[cfg(target_os = "linux")]
 impl SecretBox {
-    async fn create(fixture: &secret::Fixture, uses: u32) -> Self {
+    /// What `rtk link create` answers.
+    async fn request(fixture: &secret::Fixture, uses: u32) -> serde_json::Value {
         let metadata: SecretMetadataInput =
             serde_json::from_value(fixture.metadata(0, |_| {})).unwrap();
         let request = LinkCreateRequest {
@@ -396,11 +397,16 @@ impl SecretBox {
             secret_intake: Some(Box::new(metadata)),
         };
         let args = serde_json::to_string(&request).unwrap();
-        let (status, created) = fixture
+        fixture
             .daemon
             .cli(&["link", "create", "--args", &args], None)
-            .await;
-        assert!(status.success(), "{created}");
+            .await
+            .1
+    }
+
+    async fn create(fixture: &secret::Fixture, uses: u32) -> Self {
+        let created = Self::request(fixture, uses).await;
+        assert_eq!(created["reply"]["status"], "completed", "{created}");
         let url = created["reply"]["result"]["share_url"].as_str().unwrap();
         let link = serde_json::from_value(created["reply"]["result"]["link"].clone()).unwrap();
         let devices = PrincipalPageRequest {
@@ -496,6 +502,10 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     build_binaries().await;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    // Strangers may use up a part of what this custodian imports at all, and no more.
+    let greedy = SecretBox::request(&fixture, 6).await;
+    let refused = greedy["reply"]["outcome"].as_str().unwrap();
+    assert!(refused.starts_with("bound-violated"), "{greedy}");
     let boxed = SecretBox::create(&fixture, 2).await;
     let ended = SecretBox::create(&fixture, 3).await;
     fixture
