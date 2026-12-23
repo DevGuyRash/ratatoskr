@@ -9,14 +9,8 @@ mod socket;
 use fixture::Team;
 use rtk_api::{dto::*, ops as api_ops};
 use rtk_types::Outcome;
-use socket::{Socket, completed};
+use socket::{Socket, call_of, completed, hears, reported, start_request, tone};
 use std::time::Duration;
-
-fn tone() -> Vec<i16> {
-    (0..960)
-        .map(|i| (12000.0 * (std::f64::consts::TAU * 400.0 * i as f64 / 48000.0).sin()) as i16)
-        .collect()
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn joins_refuse_a_cap_above_the_receivers_measured_bandwidth() {
@@ -50,17 +44,7 @@ async fn api_delivers_real_opus_records_only_after_ledgered_consent_and_removes_
     t.rights(t.b.principal, false, true).await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
-    let started = completed(
-        a.call::<api_ops::CallStart>(&CallStartRequest {
-            space: t.space,
-            thread: t.thread,
-            hidden_speaking: true,
-        })
-        .await,
-    );
-    let request = CallRequest {
-        announcement: started.announcement,
-    };
+    let request = call_of(&a, &t, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -154,7 +138,9 @@ async fn api_delivers_real_opus_records_only_after_ledgered_consent_and_removes_
     // Every participant sees who records, from the same announcement.
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let seen = completed(b.call::<api_ops::CallMediaStatus>(&request).await).recorders;
+            let seen = completed(b.call::<api_ops::CallMediaStatus>(&request).await)
+                .call
+                .recorders;
             if seen == vec![t.a.device] {
                 break;
             }
@@ -226,44 +212,6 @@ async fn api_delivers_real_opus_records_only_after_ledgered_consent_and_removes_
     t.close().await;
 }
 
-/// Whether `listener` hears a clearly audible tone from `speaker` within the deadline,
-/// while `speaker` keeps capturing it.
-async fn hears(
-    speaker: &Socket,
-    listener: &Socket,
-    request: &CallRequest,
-    from: rtk_types::DeviceId,
-) -> bool {
-    let audible = |frames: &[CallAudioFrame]| {
-        frames.iter().any(|f| {
-            f.sender == from
-                && f.samples
-                    .iter()
-                    .map(|s| i64::from(*s) * i64::from(*s))
-                    .sum::<i64>()
-                    > 960 * 1_000_000
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            completed(
-                speaker
-                    .call::<api_ops::CallAudioWrite>(&CallAudioInput {
-                        announcement: request.announcement,
-                        samples: tone(),
-                    })
-                    .await,
-            );
-            if audible(&completed(listener.call::<api_ops::CallAudioRead>(request).await).frames) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or(false)
-}
-
 /// Wait until `socket`'s media is on the call's current epoch keys, then discard what any of
 /// `sockets` had already decoded, so that audio heard afterwards was sent under those keys.
 async fn on_current_keys(request: &CallRequest, socket: &Socket, sockets: &[&Socket]) {
@@ -284,39 +232,12 @@ async fn on_current_keys(request: &CallRequest, socket: &Socket, sockets: &[&Soc
     }
 }
 
-fn reported<T: std::fmt::Debug>(reply: &Response<T>, expected: Outcome) -> bool {
-    matches!(&reply.reply, Reply::Reported { outcome, .. } if *outcome == expected)
-}
-
-async fn call_of(a: &Socket, t: &Team, hidden: bool) -> CallRequest {
-    let call = completed(
-        a.call::<api_ops::CallStart>(&CallStartRequest {
-            space: t.space,
-            thread: t.thread,
-            hidden_speaking: hidden,
-        })
-        .await,
-    );
-    // The other member has applied the announcement before anything is asked of it.
-    common::eventually(&t.b.endpoint, || async {
-        t.b.endpoint.call_session(call.announcement).await.is_ok()
-    })
-    .await;
-    CallRequest {
-        announcement: call.announcement,
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
     let t = Team::new().await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
-    let start = CallStartRequest {
-        space: t.space,
-        thread: t.thread,
-        hidden_speaking: true,
-    };
+    let start = start_request(&t, true);
     // Membership alone grants neither right.
     assert!(reported(
         &b.call::<api_ops::CallStart>(&start).await,
@@ -505,36 +426,35 @@ async fn mute_leave_and_rejoin_follow_the_sequenced_call() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restart_withdraws_participation_that_lost_its_media() {
+async fn a_restarted_daemon_ends_the_call_it_can_no_longer_serve() {
     let t = Team::new().await;
     let first = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     let request = call_of(&first, &t, true).await;
     completed(first.call::<api_ops::CallJoin>(&request).await);
     // The daemon goes away with its children; the sequenced state still names this device
     // as a participant of a call whose forwarder it ran.
-    first.close().await;
-    common::eventually(&t.b.endpoint, || async {
+    first.crash().await;
+    let session = || async {
         t.b.endpoint
             .call_session(request.announcement)
             .await
             .unwrap()
+    };
+    assert!(
+        session()
+            .await
             .call
             .participants()
             .contains_key(&t.a.device)
+    );
+    // Its successor settles that by itself: nobody uses calls on it.
+    let second = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    common::eventually(&t.b.endpoint, || async {
+        !session().await.call.is_active()
     })
     .await;
-    let second = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let status = completed(second.call::<api_ops::CallMediaStatus>(&request).await);
-            if !status.call.active && status.call.participants.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the restarted daemon withdraws what it can no longer serve");
+    // And whoever does use calls finds the space free.
+    call_of(&second, &t, true).await;
     second.close().await;
     t.close().await;
 }
@@ -811,7 +731,7 @@ async fn a_restarted_participant_is_withdrawn_while_the_call_goes_on() {
     let request = call_of(&a, &t, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(first.call::<api_ops::CallJoin>(&request).await);
-    first.close().await;
+    first.crash().await;
     // B's media died with its daemon; the call, run by A's daemon, is unaffected.
     let second = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -839,16 +759,10 @@ async fn a_restarted_participant_is_withdrawn_while_the_call_goes_on() {
 async fn missing_components_are_unavailable_not_a_failed_start() {
     let t = Team::new().await;
     let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, |_| {
-        "[calls]\nmeasured_downlink_bps=160000\ncomponent_directory=\"/nonexistent/rtk\"\n".into()
+        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory=\"/nonexistent/rtk\"\n".into()
     })
     .await;
-    let reply = a
-        .call::<api_ops::CallStart>(&CallStartRequest {
-            space: t.space,
-            thread: t.thread,
-            hidden_speaking: true,
-        })
-        .await;
+    let reply = a.call::<api_ops::CallStart>(&start_request(&t, true)).await;
     assert!(
         matches!(&reply.reply, Reply::Reported { outcome: Outcome::TargetUnavailable, reason: Some(reason), .. } if reason.contains("not installed")),
         "{reply:?}"

@@ -29,6 +29,7 @@ struct World {
     _env: Env,
     _broker: Process,
     daemon: Daemon,
+    broker: String,
     ids: Ids,
 }
 
@@ -38,7 +39,7 @@ async fn world(measured: bool) -> World {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let config = if measured {
         format!(
-            "[calls]\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
+            "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
             media.parent().unwrap()
         )
     } else {
@@ -48,7 +49,7 @@ async fn world(measured: bool) -> World {
     let up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
-                broker: Some(remote),
+                broker: Some(remote.clone()),
                 display_name: None,
             })
             .await,
@@ -91,6 +92,7 @@ async fn world(measured: bool) -> World {
         _env: env,
         _broker: broker,
         daemon,
+        broker: remote,
         ids,
     }
 }
@@ -137,7 +139,16 @@ impl World {
             space: self.ids.space,
             thread: self.ids.thread,
             hidden_speaking: true,
+            wake: Default::default(),
+            wake_targets: vec![],
         }
+    }
+    async fn calls(&self) -> Vec<CallView> {
+        let page = PageRequest {
+            space: Some(self.ids.space),
+            ..Default::default()
+        };
+        completed(self.daemon.call::<ops::CallList>(&page).await).items
     }
 }
 
@@ -204,7 +215,8 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
     let daemon = &world.daemon;
     let ids = &world.ids;
 
-    let call = completed(daemon.call::<ops::CallStart>(&world.start()).await);
+    let call = completed(daemon.call::<ops::CallStart>(&world.start()).await).call;
+    assert_eq!(world.calls().await, vec![call.clone()]);
     assert!(call.active && call.hidden_speaking && call.participants.is_empty());
     assert_eq!(call.assurance, EvidenceStatus::Unreviewed);
     let request = CallRequest {
@@ -237,6 +249,14 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
         "{text}"
     );
     assert!(text.contains("\"assurance\": \"unreviewed\""));
+
+    let (code, listed) = daemon
+        .cli(&["call", "list", "--args", r#"{"limit":10}"#], None)
+        .await;
+    assert!(code.success());
+    let listed = &listed["reply"]["result"]["items"][0];
+    assert_eq!(listed["announcement"], arguments_json(&request));
+    assert_eq!(listed["participants"], serde_json::json!([ids.device]));
 
     // Capture is exactly one 20 ms frame; mute is a sequenced moderation state.
     assert!(matches!(
@@ -346,6 +366,52 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
             ..
         }
     ));
+}
+
+fn arguments_json(request: &CallRequest) -> serde_json::Value {
+    serde_json::to_value(request).unwrap()["announcement"].clone()
+}
+
+/// A daemon killed during its call takes the call's processes with it, and once it runs again the
+/// call it can no longer serve ends: nobody has to use calls for that, and the next one starts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_daemon_leaves_no_call_behind() {
+    let mut world = world(true).await;
+    world.confer_call_rights().await;
+    let call = completed(world.daemon.call::<ops::CallStart>(&world.start()).await).call;
+    let request = CallRequest {
+        announcement: call.announcement,
+    };
+    completed(world.daemon.call::<ops::CallJoin>(&request).await);
+    let processes = [
+        children(&world.daemon, "rtk-forwarder"),
+        children(&world.daemon, "rtk-calls-media"),
+    ]
+    .concat();
+    assert_eq!(processes.len(), 2);
+    let daemon = world.daemon.process.as_mut().unwrap();
+    daemon.signal(nix::sys::signal::Signal::SIGKILL);
+    daemon.wait().await;
+    until(|| async {
+        processes
+            .iter()
+            .all(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+    })
+    .await;
+    world.daemon.restart().await;
+    // It ends the call as soon as it is attached to its broker again.
+    completed(
+        world
+            .daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: Some(world.broker.clone()),
+                display_name: None,
+            })
+            .await,
+    );
+    until(|| async { world.calls().await.is_empty() }).await;
+    completed(world.daemon.call::<ops::CallStart>(&world.start()).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

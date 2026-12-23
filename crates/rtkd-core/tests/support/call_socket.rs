@@ -51,7 +51,7 @@ impl Socket {
     ) -> Self {
         Self::provisioned(member, broker, pki, |components| {
             format!(
-                "[calls]\nmeasured_downlink_bps={downlink}\ncomponent_directory={components:?}\n"
+                "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps={downlink}\ncomponent_directory={components:?}\n"
             )
         })
         .await
@@ -119,6 +119,7 @@ impl Socket {
             caller: None,
             lifecycle: Default::default(),
         });
+        context.resume_calls().await;
         let server = LocalApi::bind(
             &path,
             nix::unistd::geteuid().as_raw(),
@@ -152,6 +153,92 @@ impl Socket {
         self.cancel.cancel();
         self.task.await.unwrap().unwrap();
     }
+    /// The daemon dies: its children die with it, and it says nothing to anybody.
+    pub async fn crash(self) {
+        self.cancel.cancel();
+        self.task.await.unwrap().unwrap();
+        drop(self.runtime);
+    }
+}
+
+/// One 20 ms capture frame of a clearly audible 400 Hz tone.
+pub fn tone() -> Vec<i16> {
+    (0..960)
+        .map(|i| (12000.0 * (std::f64::consts::TAU * 400.0 * i as f64 / 48000.0).sin()) as i16)
+        .collect()
+}
+fn audible(frames: &[CallAudioFrame], from: rtk_types::DeviceId) -> bool {
+    frames.iter().any(|f| {
+        f.sender == from
+            && f.samples
+                .iter()
+                .map(|s| i64::from(*s) * i64::from(*s))
+                .sum::<i64>()
+                > 960 * 1_000_000
+    })
+}
+/// Whether `listener` hears a clearly audible tone from `speaker` within `limit`, while `speaker`
+/// keeps capturing it. Neither side needs to have media for the answer to be no.
+pub async fn hears_within(
+    limit: Duration,
+    speaker: &Socket,
+    listener: &Socket,
+    request: &CallRequest,
+    from: rtk_types::DeviceId,
+) -> bool {
+    use rtk_api::ops;
+    tokio::time::timeout(limit, async {
+        loop {
+            let capture = CallAudioInput {
+                announcement: request.announcement,
+                samples: tone(),
+            };
+            speaker.call::<ops::CallAudioWrite>(&capture).await;
+            let played = listener.call::<ops::CallAudioRead>(request).await.reply;
+            if let Reply::Completed { result } = played
+                && audible(&result.frames, from)
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+pub async fn hears(
+    speaker: &Socket,
+    listener: &Socket,
+    request: &CallRequest,
+    from: rtk_types::DeviceId,
+) -> bool {
+    hears_within(Duration::from_secs(20), speaker, listener, request, from).await
+}
+/// Start a call from `a`, known to B's endpoint before anything is asked of it.
+pub async fn call_of(a: &Socket, t: &crate::fixture::Team, hidden: bool) -> CallRequest {
+    let started = completed(
+        a.call::<rtk_api::ops::CallStart>(&start_request(t, hidden))
+            .await,
+    );
+    let announcement = started.call.announcement;
+    common::eventually(&t.b.endpoint, || async {
+        t.b.endpoint.call_session(announcement).await.is_ok()
+    })
+    .await;
+    CallRequest { announcement }
+}
+pub fn start_request(t: &crate::fixture::Team, hidden: bool) -> CallStartRequest {
+    CallStartRequest {
+        space: t.space,
+        thread: t.thread,
+        hidden_speaking: hidden,
+        wake: Default::default(),
+        wake_targets: vec![],
+    }
+}
+/// The outcome a reply reports instead of completing.
+pub fn reported<T: std::fmt::Debug>(reply: &Response<T>, expected: rtk_types::Outcome) -> bool {
+    matches!(&reply.reply, Reply::Reported { outcome, .. } if *outcome == expected)
 }
 pub fn completed<T: std::fmt::Debug>(reply: Response<T>) -> T {
     match reply.reply {

@@ -1253,6 +1253,18 @@
         ],
         "type": "object"
       },
+      "CallAudioQueued": {
+        "description": "What became of a capture frame: it is heard only while the voice is `sending`.",
+        "properties": {
+          "voice": {
+            "$ref": "#/components/schemas/CallVoice"
+          }
+        },
+        "required": [
+          "voice"
+        ],
+        "type": "object"
+      },
       "CallControlRequest": {
         "additionalProperties": false,
         "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -1275,13 +1287,13 @@
         "type": "object"
       },
       "CallMediaView": {
-        "description": "Call membership plus the state of this endpoint's media.",
+        "description": "The call plus the state of this endpoint's media.",
         "properties": {
           "call": {
             "$ref": "#/components/schemas/CallView"
           },
           "connected": {
-            "description": "Whether this endpoint's media process holds a connection to the forwarder.",
+            "description": "Whether this endpoint's media process has a connection to the forwarder and still hears it.",
             "type": "boolean"
           },
           "held": {
@@ -1293,7 +1305,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why this endpoint's media is not working, when it is not."
+            "description": "Why this endpoint's media, or the forwarder it runs, is not working, when it is not."
           },
           "participant_cap": {
             "description": "Joins above this many participants are refused; the speaking mode never changes.",
@@ -1301,13 +1313,6 @@
             "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
-          },
-          "recorders": {
-            "description": "Devices recording the call. A recording is announced to every participant when it\nstarts, and names a ledgered plaintext destination.",
-            "items": {
-              "$ref": "#/components/schemas/DeviceId"
-            },
-            "type": "array"
           },
           "recording_directory": {
             "description": "Where this endpoint's own recording is written, once it has started.",
@@ -1325,14 +1330,17 @@
           "speaking_policy_generation": {
             "$ref": "#/components/schemas/Generation",
             "description": "The generation `call.set_speaking_mode` compares against."
+          },
+          "voice": {
+            "$ref": "#/components/schemas/CallVoice"
           }
         },
         "required": [
           "call",
           "connected",
+          "voice",
           "participant_cap",
           "speaking_policy_generation",
-          "recorders",
           "recording_frames"
         ],
         "type": "object"
@@ -1393,6 +1401,19 @@
           },
           "thread": {
             "$ref": "#/components/schemas/ThreadId"
+          },
+          "wake": {
+            "$ref": "#/components/schemas/WakeLevel",
+            "default": "none",
+            "description": "The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's\nown policy decide what is granted."
+          },
+          "wake_targets": {
+            "default": [],
+            "description": "Whom to wake; empty asks for everyone else in the space.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -1402,8 +1423,31 @@
         ],
         "type": "object"
       },
+      "CallStarted": {
+        "description": "A started call, and the separately reported wake result.",
+        "properties": {
+          "call": {
+            "$ref": "#/components/schemas/CallView"
+          },
+          "wake_outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the wake was not granted as asked; absent when it was, or none was asked for."
+          }
+        },
+        "required": [
+          "call"
+        ],
+        "type": "object"
+      },
       "CallView": {
-        "description": "Public call state, not media keys.",
+        "description": "A call as the space's members hold it, not media keys.",
         "properties": {
           "active": {
             "type": "boolean"
@@ -1423,24 +1467,131 @@
             ],
             "type": "string"
           },
+          "awaiting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while this device has left, muted itself or stopped serving the call and the others\nhave not been told: why not yet. The device's own media has stopped or gone silent already."
+          },
           "hidden_speaking": {
             "type": "boolean"
+          },
+          "muted": {
+            "description": "Participants that muted themselves or were muted.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceId"
+            },
+            "type": "array"
           },
           "participants": {
             "items": {
               "$ref": "#/components/schemas/DeviceId"
             },
             "type": "array"
+          },
+          "recorders": {
+            "description": "Participants recording the call, each to a declared and ledgered plaintext destination.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceId"
+            },
+            "type": "array"
+          },
+          "starter": {
+            "$ref": "#/components/schemas/DeviceId",
+            "description": "The device that started the call; its daemon runs the forwarder."
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
           }
         },
         "required": [
           "announcement",
+          "thread",
+          "starter",
           "participants",
+          "muted",
+          "recorders",
           "active",
           "hidden_speaking",
           "assurance"
         ],
         "type": "object"
+      },
+      "CallVoice": {
+        "description": "Whether what this endpoint captures reaches the call.",
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "sending",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "This device muted itself or was muted: capture is discarded.",
+            "properties": {
+              "state": {
+                "const": "muted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Capture is discarded because a message from this member would be held too: the space's\naudience grew and nobody confirmed it yet (§4.3).",
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The proposal whose confirmation releases it."
+              },
+              "state": {
+                "const": "held",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "This endpoint has no media in the call.",
+            "properties": {
+              "state": {
+                "const": "absent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "CancelRequest": {
         "additionalProperties": false,
@@ -7100,6 +7251,26 @@
         ],
         "type": "object"
       },
+      "Page_CallView": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CallView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "Page_CardResult": {
         "properties": {
           "items": {
@@ -9477,6 +9648,79 @@
           }
         ]
       },
+      "Reply_CallAudioQueued": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CallAudioQueued"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CallAudioQueued"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_CallMediaView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -9521,6 +9765,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/CallMediaView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_CallStarted": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CallStarted"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CallStarted"
                   },
                   {
                     "type": "null"
@@ -11638,6 +11955,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Page_BridgeView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_Page_CallView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/Page_CallView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page_CallView"
                   },
                   {
                     "type": "null"
@@ -15073,6 +15463,26 @@
         ],
         "type": "object"
       },
+      "Response_CallAudioQueued": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CallAudioQueued"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_CallMediaView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -15081,6 +15491,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_CallMediaView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_CallStarted": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CallStarted"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -15661,6 +16091,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_Page_BridgeView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_Page_CallView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_Page_CallView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -23371,7 +23821,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Empty"
+                      "$ref": "#/components/schemas/Response_CallAudioQueued"
                     },
                     {
                       "properties": {
@@ -23466,7 +23916,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.",
+        "summary": "Queue one 20 ms PCM16 capture frame for this endpoint's media process and learn whether it is sent, muted or held; a full queue is overloaded.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.call.audio_write/1",
         "x-rtk-outcome-families": [
@@ -23594,7 +24044,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.end/5"
+                          "const": "cli.json.call.end/6"
                         }
                       }
                     }
@@ -23617,9 +24067,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "End the announced call for its participants under call policy; media assurance is unproven until reviewed.",
+        "summary": "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.end/5",
+        "x-rtk-json-capability": "cli.json.call.end/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23745,7 +24195,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.join/5"
+                          "const": "cli.json.call.join/6"
                         }
                       }
                     }
@@ -23770,7 +24220,7 @@
         },
         "summary": "Join the announced call as an authorized participant; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.join/5",
+        "x-rtk-json-capability": "cli.json.call.join/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23896,7 +24346,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.leave/5"
+                          "const": "cli.json.call.leave/6"
                         }
                       }
                     }
@@ -23919,9 +24369,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.",
+        "summary": "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.leave/5",
+        "x-rtk-json-capability": "cli.json.call.leave/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -23949,6 +24399,150 @@
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/call.list": {
+      "post": {
+        "operationId": "call.list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Page_CallView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "call.list"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.call.list/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.call.list/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
           "unsupported-for-reach-class",
           "unsupported-requirement"
         ],
@@ -24070,7 +24664,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.",
+        "summary": "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.call.media_status/1",
         "x-rtk-outcome-families": [
@@ -24191,7 +24785,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.mute/5"
+                          "const": "cli.json.call.mute/6"
                         }
                       }
                     }
@@ -24214,9 +24808,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.",
+        "summary": "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.mute/5",
+        "x-rtk-json-capability": "cli.json.call.mute/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -24569,7 +25163,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_CallView"
+                      "$ref": "#/components/schemas/Response_CallStarted"
                     },
                     {
                       "properties": {
@@ -24641,7 +25235,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.start/5"
+                          "const": "cli.json.call.start/6"
                         }
                       }
                     }
@@ -24664,9 +25258,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.",
+        "summary": "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.start/5",
+        "x-rtk-json-capability": "cli.json.call.start/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
