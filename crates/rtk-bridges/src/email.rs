@@ -131,7 +131,8 @@ pub struct MailKey {
     pub signed_at: Option<rtk_types::Timestamp>,
 }
 /// Whether a signature its member made still makes this mail that member's words here and now
-/// (PRD §3.9 `mail-signature-window`, §17.6). A signature proves who wrote a mail, not that it was
+/// (PRD §17.6 inbound flow, "inside its replay window"; the window is
+/// [`rtk_types::defaults::MAIL_SIGNATURE_WINDOW`]). A signature proves who wrote a mail, not that it was
 /// written for this bridge or recently, so whoever ever received one could send it again.
 /// Deduplication stops only a second copy.
 #[cfg(any(feature = "openpgp", feature = "smime"))]

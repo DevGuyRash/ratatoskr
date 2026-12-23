@@ -290,6 +290,12 @@ const fn fixed(v: Value) -> DefaultValue {
     DefaultValue::Value(v)
 }
 
+/// How long before a mail arrives its member may have signed it (§17.6 "inside its replay window").
+/// The PRD states no value for mail. This one is a decision of 23 December 2026, which the owner
+/// has still to confirm (docs/FOLLOWUPS.md). It is no row of §3.9, so it is not in the registry
+/// below, and nothing configures it.
+pub const MAIL_SIGNATURE_WINDOW: DurationMs = DurationMs::from_days(7);
+
 // ---- §3.9 security bounds: defaults ----
 
 /// `kt-max-staleness` default (§3.9).
@@ -308,8 +314,6 @@ pub const CONSENT_FRESHNESS: DurationMs = DurationMs::from_hours(1);
 pub const BURN_SYNC_MAX_STALENESS: DurationMs = DurationMs::from_mins(15);
 /// Dedup retention for effects, webhooks, and ingest (§3.9).
 pub const DEDUP_RETENTION: DurationMs = DurationMs::from_days(30);
-/// `mail-signature-window` (§3.9).
-pub const MAIL_SIGNATURE_WINDOW: DurationMs = DurationMs::from_days(7);
 /// Floor of the dedup-retention bound (§3.9).
 pub const DEDUP_RETENTION_FLOOR: DurationMs = DurationMs::from_days(7);
 /// Controller-set objection window (§3.9).
@@ -477,14 +481,6 @@ params! {
         default: fixed(dur(BURN_SYNC_MAX_STALENESS)),
         bound: Bound::AtMost(dur(DurationMs::from_hours(24))),
         depends: "Managed-quote convergence and the in-flight window for exports (§6.7, §8.5, §17.3)",
-        source: "§3.9",
-    },
-    /// How old a member's signature on a mail may be, by its own signed time, when the mail arrives.
-    MailSignatureWindow => "mail-signature-window" {
-        kind: Security, unit: Duration,
-        default: fixed(dur(MAIL_SIGNATURE_WINDOW)),
-        bound: Bound::AtMost(dur(MAIL_SIGNATURE_WINDOW)),
-        depends: "Signed mail as its member's own words, and never a replayed one (§17.6)",
         source: "§3.9",
     },
     /// Dedup retention for effects, webhooks, and ingest: checked by

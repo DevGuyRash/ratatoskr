@@ -443,7 +443,6 @@ Non-transitions: link expiry, link revocation, policy change — mark persists.
 | Revocation-feed freshness for a secret use | 5 minutes | ≤ 15 minutes | Secret revocation (§7.11) |
 | `consent-freshness` | 1 hour | ≤ 24 hours | Consent at the export boundary (§12.9) |
 | `burn-sync-max-staleness` | 15 minutes | ≤ 24 hours | Managed-quote convergence and the in-flight window for exports (§6.7, §8.5, §17.3) |
-| `mail-signature-window` | 7 days, by the signature's signed time | ≤ 7 days; beyond it, or undated, `bridge-asserted` | Signed mail as its member's words, never a replay (§17.6) |
 | Dedup retention for effects, webhooks, ingest | 30 days | ≥ longest declared retry and redrive horizon + max tolerated clock skew, **and** ≥ 7 days | E2 exactly-once, webhook and ingest dedup (§10.2, §17.3) |
 | Controller-set objection window | 72 hours | ≥ 24 hours | Controller-set changes (§12.9) |
 | External-key role-binding lifetime | 90 days | ≤ 1 year | External-key roles; how long an unseen external revocation can keep authority (§4.11) |
