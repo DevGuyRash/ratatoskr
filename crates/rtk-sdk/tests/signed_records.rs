@@ -416,7 +416,7 @@ async fn a_repeated_broker_notice_is_compared_with_the_signed_annotation_kept() 
     let key = damage::DamagedBody::message_key(original.annotation.statement.message_ref());
     let damage = DamagedBody::record_changed(&member, "sequenced-annotation", key, |b| {
         let mut kept: rtk_proto::SignedAnnotation = rtk_codec::from_slice(b).unwrap();
-        kept.statement.header_digest.0[0] ^= 1;
+        kept.statement.header_digest = rtk_types::HeaderDigest::from_bytes([1; 32]);
         *b = rtk_codec::to_vec(&kept).unwrap();
     });
     storage(
