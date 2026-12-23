@@ -153,12 +153,7 @@ impl Endpoint {
                 }
                 _ => Vec::new(),
             };
-            let lookup = fetch_lookup(
-                network,
-                broker,
-                &rtk_kt::LookupIdentifier::Principal(expected.principal),
-            )
-            .await?;
+            let lookup = fetch_lookup(network, broker, expected.principal).await?;
             let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
             use futures::{StreamExt, stream};
             // A member-operated log has no witness to reach: its broker dated the checkpoint.
@@ -304,8 +299,8 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        let identifier = rtk_kt::LookupIdentifier::Principal(principal);
-        let proof = fetch_proof(source, &identifier).await?;
+        let (network, broker) = (&source.network, source.broker.as_str());
+        let proof = fetch_proof(network, broker, principal).await?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -593,46 +588,80 @@ impl Endpoint {
     }
 }
 
-/// The current lookup of `identifier` with the checkpoint it was answered at. Every caller verifies
-/// it.
+/// `principal`'s current lookup with the checkpoint it was answered at, neither verified yet.
 pub(crate) async fn fetch_proof(
-    source: &KtSource,
-    identifier: &rtk_kt::LookupIdentifier,
+    network: &rtk_net::Network,
+    broker: &str,
+    principal: rtk_types::PrincipalId,
 ) -> Result<crate::KtProof> {
-    let (network, broker) = (&source.network, source.broker.as_str());
+    fetch_proof_of(network, broker, kt_lookup_request(principal)?).await
+}
+
+/// The answer to the lookup `request` with the checkpoint it was answered at, neither verified yet.
+pub(crate) async fn fetch_proof_of(
+    network: &rtk_net::Network,
+    broker: &str,
+    request: Vec<u8>,
+) -> Result<crate::KtProof> {
     // The log can grow between the two reads; the pair is retried once before giving up.
     for _ in 0..2 {
-        let lookup = fetch_lookup(network, broker, identifier).await?;
-        let checkpoint = CheckpointNote::from_note(
-            fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
-        )?;
-        if checkpoint.head() == &lookup.head {
-            return Ok(crate::KtProof { checkpoint, lookup });
+        let lookup = fetch(
+            network,
+            &format!("{broker}{KT_LOOKUP_PATH}"),
+            request.clone(),
+        )
+        .await?;
+        let checkpoint = fetch(
+            network,
+            &format!("{broker}{KT_CHECKPOINT_PATH}"),
+            Vec::new(),
+        )
+        .await?;
+        if let Some(proof) = kt_lookup_proof(&lookup, checkpoint)? {
+            return Ok(proof);
         }
     }
     Err(Outcome::PolicyInputStale.into())
 }
 
-/// An exact-match lookup as the broker answers it; every caller verifies it.
-async fn fetch_lookup(
-    network: &rtk_net::Network,
-    broker: &str,
-    identifier: &rtk_kt::LookupIdentifier,
-) -> Result<rtk_kt::LookupResponse> {
-    let lookup = fetch(
-        network,
-        &format!("{broker}/v1/kt/lookup"),
-        rtk_codec::to_vec(identifier)?,
-    )
-    .await?;
+/// Where a broker answers a KT lookup, a `POST` of [`kt_lookup_request`], and where its log's
+/// checkpoint is. Both are public reads, so they can go through an oblivious relay (§5).
+pub const KT_LOOKUP_PATH: &str = "/v1/kt/lookup";
+pub const KT_CHECKPOINT_PATH: &str = "/v1/kt/checkpoint";
+
+/// The body that asks for exactly `principal`'s entry.
+pub fn kt_lookup_request(principal: rtk_types::PrincipalId) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(
+        principal,
+    ))?)
+}
+
+/// A lookup with the checkpoint it was answered at, neither verified yet; `None` when the log
+/// grew between the two reads.
+pub fn kt_lookup_proof(lookup: &[u8], checkpoint: Vec<u8>) -> Result<Option<crate::KtProof>> {
+    let lookup: rtk_kt::LookupResponse = decode_lookup(lookup)?;
+    let checkpoint = CheckpointNote::from_note(checkpoint)?;
+    Ok((checkpoint.head() == &lookup.head).then_some(crate::KtProof { checkpoint, lookup }))
+}
+
+fn decode_lookup(bytes: &[u8]) -> Result<rtk_kt::LookupResponse> {
     Ok(rtk_codec::from_slice_with_limits(
-        &lookup,
+        bytes,
         rtk_codec::Limits {
             max_size: rtk_proto::MAX_FRAME_LEN,
             max_depth: 32,
             max_seq_len: 65536,
         },
     )?)
+}
+
+async fn fetch_lookup(
+    network: &rtk_net::Network,
+    broker: &str,
+    principal: rtk_types::PrincipalId,
+) -> Result<rtk_kt::LookupResponse> {
+    let url = format!("{broker}{KT_LOOKUP_PATH}");
+    decode_lookup(&fetch(network, &url, kt_lookup_request(principal)?).await?)
 }
 
 async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {

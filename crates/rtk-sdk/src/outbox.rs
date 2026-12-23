@@ -136,8 +136,9 @@ pub struct Compose {
     pub reply_to: Option<MessageRef>,
     /// A quote of the replied-to message.
     pub quote: Option<Quote>,
-    /// The claimed reply-chain length.
-    pub reply_depth: u32,
+    /// Whether a reply leaves without a person behind it (§6.7 rule 6). `None` lets the endpoint
+    /// decide: an agent's reply to anyone but a human is automatic.
+    pub automatic: Option<bool>,
     /// Mentions with their text ranges.
     pub mentions: Vec<Mention>,
     /// Locators carried as references.
@@ -173,7 +174,7 @@ impl Compose {
             payload,
             reply_to: None,
             quote: None,
-            reply_depth: 0,
+            automatic: None,
             mentions: Vec::new(),
             refs: Vec::new(),
             derivative_policy: DerivativePolicy::default(),
@@ -408,6 +409,22 @@ pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
     Ok(entries)
 }
 
+/// This device is about to be a member of `space` again after it left or was removed: what it had
+/// queued was for the members of that time, and fails instead of reaching those of now.
+pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for mut entry in entries(ctx.tx, space)? {
+        if matches!(
+            entry.state,
+            EntryState::Queued | EntryState::Prepared { .. }
+        ) {
+            entry.state = EntryState::Failed(Outcome::NotAdmitted);
+            store(ctx.tx, &entry)?;
+            forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
+        }
+    }
+    Ok(())
+}
+
 /// The first open outbox entry of `space` that may leave it. Unsealed content a stale
 /// verification holds (§7.7) is passed over.
 pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
@@ -519,6 +536,8 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
     }
+    let reply_depth = crate::ops::prepare_reply(ctx, &compose)?;
+    crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
@@ -597,6 +616,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     let mut request = compose.request;
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
     let kind = compose.payload.kind();
+    let default_class = default_op_class(&compose.payload);
     let mut body = SealedBody::new(compose.payload, franking);
     body.lineage = lineage;
     for prepared in compose.attachments {
@@ -607,7 +627,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     }
     body.reply_to = compose.reply_to;
     body.quote = compose.quote;
-    body.reply_depth = compose.reply_depth;
+    body.reply_depth = reply_depth;
     body.mentions = compose.mentions;
     body.refs = compose.refs;
     body.derivative_policy = compose.derivative_policy;
@@ -655,7 +675,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
                 None,
                 AncestryDigest::root(&compose.space, &request_id),
                 0,
-                default_op_class(kind.clone()),
+                default_class,
                 None,
                 None,
             )
@@ -824,13 +844,71 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     send_gate(ctx, entry.space)
 }
 
-/// The op class a non-request message carries in its header.
-fn default_op_class(kind: Kind) -> OpClass {
-    match kind {
-        Kind::Control | Kind::Interrupt => OpClass::Control,
-        Kind::Reaction | Kind::Progress | Kind::Receipt | Kind::Checkpoint => OpClass::Inform,
+/// The op class a non-request message carries in its header. A control that stops work or changes
+/// who may do what in the space says that it is one, and the sequencer orders commits against those
+/// ([`commit_rests_on`]). What members tell each other to keep the space going informs.
+fn default_op_class(payload: &Payload) -> OpClass {
+    match (payload.kind(), payload) {
+        (Kind::Control, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }))
+            if !crate::state_control::changes_authority(name)
+                && ![
+                    crate::andon::ANDON_CONTROL,
+                    crate::andon::LEGACY_ANDON_CONTROL,
+                    crate::safety::CONTROL,
+                ]
+                .contains(&name.as_str()) =>
+        {
+            OpClass::Inform
+        }
+        (Kind::Control | Kind::Interrupt, _) => OpClass::Control,
         _ => OpClass::Inform,
     }
+}
+
+/// On what a commit's right rests, by outbox ID.
+const COMMIT_BASIS: &str = "commit-basis";
+/// The commit `id` was made under `right` as this device knows it now: the sequencer refuses it if
+/// the right may be gone by the time it would be sequenced. It can wait here for long, and what
+/// this device applies meanwhile does not make it any newer.
+pub(crate) fn commit_rests_on(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    id: OutboxId,
+    right: Option<&str>,
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let basis = rtk_broker::wire::CommitBasis {
+        after: record.cursor,
+        until: right.and_then(|right| record.policy.runs_out(me, right, ctx.now)),
+    };
+    ctx.tx.put(COMMIT_BASIS, &id.0, &basis)
+}
+pub(crate) fn commit_basis(
+    tx: &Tx<'_>,
+    id: OutboxId,
+) -> Result<Option<rtk_broker::wire::CommitBasis>> {
+    tx.get(COMMIT_BASIS, &id.0)
+}
+
+/// Whether a change of this device's own that moves the policy generation of `space` is still on
+/// its way.
+pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    for (key, ()) in tx.scan::<()>(kind::OUTBOX_OPEN, space.as_bytes())? {
+        let Some(entry) = tx.get::<OutboxEntry>(kind::OUTBOX, &key)? else {
+            continue;
+        };
+        if entry.meta.op_class != OpClass::Control {
+            continue;
+        }
+        if let Some(bytes) = body(tx, &entry)?
+            && let Some((name, _)) =
+                crate::state_control::of(&crate::store::stored_body(&bytes)?.payload)
+            && [crate::authority::CONTROL, crate::space_management::CONTROL].contains(&name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Queue an already prepared commit after everything queued before it.
@@ -1412,12 +1490,6 @@ pub(crate) fn sendable(
         }
         if let Some(entry) = &next
             && crate::space_management::native_commit(ctx.tx, entry.id)?
-        {
-            continue;
-        }
-        // A screened drop-box deposit waits for the broker's receipt (§13.5).
-        if let Some(entry) = &next
-            && crate::links::holds_deposit(ctx, entry.id)?
         {
             continue;
         }

@@ -3,13 +3,15 @@
 //! for passing the facts on; they prove themselves against the pinned org root and KT log.
 
 mod common;
+#[path = "common/world.rs"]
+mod world;
 
-use common::world::*;
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Payload, PrincipalKind};
 use rtk_sdk::{BrokerClient, Compose, JoinStatus, SpaceKind};
 use rtk_types::{RequestId, SpaceId};
+use world::*;
 
 async fn says(from: &Member, client: &BrokerClient, space: SpaceId, to: &Member, text: &str) {
     // Its human took note of who joined.
@@ -62,7 +64,20 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
         .await
         .unwrap();
     join(&pki, &alice, &clients[0], &bob, space).await;
+    // Bob signed something the space's state holds: the key his own capabilities are minted
+    // under. Carol checks it before she takes the state on, and only Bob's card lets her.
+    bob.endpoint
+        .request_capability(space, "send".into(), rtk_types::DurationMs::from_mins(5))
+        .await
+        .unwrap();
+    eventually(&alice.endpoint, || async {
+        let policy = alice.endpoint.managed_policy(space).await.unwrap();
+        policy.issuers.contains_key(&bob.device)
+    })
+    .await;
     join(&pki, &alice, &clients[0], &carol, space).await;
+    let held = carol.endpoint.managed_policy(space).await.unwrap();
+    assert!(held.issuers.contains_key(&bob.device));
 
     says(&carol, &clients[2], space, &bob, "from the newcomer").await;
     says(&bob, &clients[1], space, &carol, "from a member").await;

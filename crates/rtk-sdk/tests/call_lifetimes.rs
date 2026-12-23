@@ -1,7 +1,7 @@
 //! Who may be in a call, for how long, and who hears of it (PRD §6.14, §4.3, §7.7, §11, §12.1),
 //! through the endpoint's public API: every rule that ends or changes a call is applied at its
 //! sequenced position, so every member holds the same call afterwards.
-#![cfg(feature = "calls")]
+#![cfg(all(unix, feature = "calls"))]
 mod common;
 use common::{Member, WAIT, eventually};
 #[path = "common/calls.rs"]
@@ -311,6 +311,58 @@ async fn an_unconfirmed_audience_holds_the_voice_and_not_the_leaving() {
     t.command(&t.b, &t.bc, join).await;
     assert_eq!(standing().await, CallStanding::Speaking);
     c.close().await;
+    t.close().await;
+}
+
+/// Where a space requires that it was verified recently (§7.7), a voice waits for the comparison as a
+/// message does. Leaving does not, and the voice comes back with what lifts the wait.
+#[tokio::test]
+async fn a_stale_verification_holds_the_voice_and_not_the_leaving() {
+    let t = Team::new().await;
+    let message = t.start().await;
+    let join = t.join_command(&t.a, message).await;
+    t.command(&t.a, &t.ac, join).await;
+    let standing = || async { t.a.endpoint.call_standing(message).await.unwrap() };
+    assert_eq!(standing().await, CallStanding::Speaking);
+    // B hears nothing, so nobody answers what A asks.
+    t.gate_b.hold();
+    let require = async |within| {
+        let base = t.a.endpoint.space_info(t.space).await.unwrap();
+        let change = rtk_sdk::space_management::PolicyChange {
+            verified_within: Some(within),
+            ..Default::default()
+        };
+        let endpoint = &t.a.endpoint;
+        let changed = endpoint.change_space_policy(t.space, base.policy_generation, change);
+        t.ac.wait_accepted(changed.await.unwrap().0, WAIT)
+            .await
+            .unwrap();
+    };
+    require(rtk_sdk::VerifiedWithin::Within(DurationMs::from_mins(10))).await;
+    assert_eq!(
+        standing().await,
+        CallStanding::Listening {
+            outcome: Outcome::VerificationStale,
+            proposal: None,
+        }
+    );
+    let leave = CallCommand::Leave {
+        announcement: message,
+    };
+    let id =
+        t.a.endpoint
+            .call_command(t.space, t.thread, leave)
+            .await
+            .unwrap();
+    t.ac.wait_accepted(id, WAIT).await.unwrap();
+    assert!(!in_call(&t.a.endpoint, message, &t.a).await);
+    let refused = t.a.endpoint.prepare_call_media(message).await;
+    assert_eq!(refused.err().unwrap().outcome(), Outcome::VerificationStale);
+    require(rtk_sdk::VerifiedWithin::Off).await;
+    t.gate_b.release();
+    let join = t.join_command(&t.a, message).await;
+    t.command(&t.a, &t.ac, join).await;
+    assert_eq!(standing().await, CallStanding::Speaking);
     t.close().await;
 }
 

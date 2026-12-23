@@ -210,7 +210,8 @@ fn provenance(
         certificate.admitted_by,
         rtk_proto::Admitter::OrgEnrollment(_)
     );
-    let independent = admission_policy(policy) == AdmissionPolicy::HostIndependent
+    let independent = crate::auto_admit::admission(policy, &host_parties(ctx, space, policy)?)
+        == AdmissionPolicy::HostIndependent
         && !ctx
             .tx
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
@@ -236,13 +237,6 @@ pub(crate) fn record_creator(
     certificate: &DeviceCertificate,
 ) -> Result<()> {
     record_admission(ctx, record, certificate, 0, "creator", ctx.now)
-}
-fn admission_policy(policy: &SpacePolicy) -> AdmissionPolicy {
-    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
-        AdmissionPolicy::Open
-    } else {
-        policy.labels.admission
-    }
 }
 // PRD §3.5/§7.5: per-member current assertions are replaced by authenticated
 // sequenced publications. A rejoin snapshot can add observations, never retract local ones.
@@ -377,7 +371,7 @@ pub(crate) fn inputs(
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {
         broker_readable: policy.policy.confidentiality == rtk_types::Confidentiality::Transparent,
-        admission: admission_policy(policy),
+        admission: crate::auto_admit::admission(policy, &host_parties),
         join_links,
         roster,
         plaintext_services,

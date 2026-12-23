@@ -48,6 +48,7 @@ mod error;
 mod ids;
 mod model;
 mod outcome;
+mod quiet_hours;
 mod secret_handle;
 mod time;
 
@@ -71,5 +72,6 @@ pub use model::{
 pub use outcome::{
     HasOutcome, MeterAxis, Outcome, RuleId, SecretUseDeniedReason, UnknownReason, WakeReason,
 };
+pub use quiet_hours::QuietHours;
 pub use secret_handle::{HandleUse, REVEAL_EQUIVALENT_LABEL, SecretHandle};
 pub use time::{DurationMs, Timestamp};

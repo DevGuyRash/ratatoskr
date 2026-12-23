@@ -529,7 +529,8 @@ impl Endpoint {
             Outcome::NotFound => SdkError::Outcome(Outcome::TargetUnavailable),
             _ => error,
         };
-        let proof = crate::transparency::fetch_proof(kt, &rtk_kt::LookupIdentifier::Handle(name))
+        let request = rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(name))?;
+        let proof = crate::transparency::fetch_proof_of(&kt.network, &kt.broker, request)
             .await
             .map_err(nowhere)?;
         let principal = proof.lookup.entry.principal;

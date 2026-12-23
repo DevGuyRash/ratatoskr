@@ -59,7 +59,7 @@ pub struct EndpointRuntime {
     keystore: Option<Arc<FileKeyStore>>,
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
-    #[cfg(feature = "calls")]
+    #[cfg(all(unix, feature = "calls"))]
     calls: Arc<tokio::sync::OnceCell<crate::calls::CallDriver>>,
     /// The operations of those extensions, which provisioning them allows.
     provisioned_operations: BTreeSet<String>,
@@ -429,7 +429,7 @@ impl EndpointRuntime {
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
             extensions: None,
-            #[cfg(feature = "calls")]
+            #[cfg(all(unix, feature = "calls"))]
             calls: Default::default(),
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
@@ -491,6 +491,20 @@ impl EndpointRuntime {
             .map(crate::monitoring::Monitor::kt_source)
     }
 
+    /// Where this daemon reads the KT entries of principals it never met: the provisioned
+    /// monitoring source, or else the attached broker's public surface. What either answers is
+    /// verified against the pinned log and witnesses.
+    pub(crate) async fn kt_reader(&self) -> Result<rtk_sdk::KtSource> {
+        if let Some(source) = self.kt_source().await {
+            return Ok(source);
+        }
+        let (broker, ..) = self.broker_http_parameters().await?;
+        Ok(rtk_sdk::KtSource {
+            network: self.link_network(&broker).await?,
+            broker,
+        })
+    }
+
     pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {
         self.provisioned_operations.clone()
     }
@@ -525,7 +539,7 @@ impl EndpointRuntime {
     /// which stops its processes without a word to anybody.
     ///
     /// [`resume_calls`]: crate::ops::DispatchContext::resume_calls
-    #[cfg(feature = "calls")]
+    #[cfg(all(unix, feature = "calls"))]
     pub async fn calls(
         &self,
         config: crate::config::CallConfig,
@@ -541,7 +555,7 @@ impl EndpointRuntime {
             })
             .await
     }
-    #[cfg(feature = "calls")]
+    #[cfg(all(unix, feature = "calls"))]
     pub(crate) fn state_dir(&self) -> &Path {
         &self.state_dir
     }
@@ -550,7 +564,7 @@ impl EndpointRuntime {
             let client = self.sequencer().await.ok();
             extensions.shutdown(&self.endpoint, client.as_deref()).await;
         }
-        #[cfg(feature = "calls")]
+        #[cfg(all(unix, feature = "calls"))]
         if let Some(calls) = self.calls.get() {
             calls.shutdown().await;
         }
