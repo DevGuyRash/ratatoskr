@@ -21,7 +21,7 @@ pub const RUN_LIMIT: usize = 64 * 1024;
 /// 10,000 characters with a preview, and Codex limits it to about 2,500 tokens.
 pub const HOOK_LIMIT: usize = 8 * 1024;
 /// Room kept for the titles of the parts and for the counts of what is left out.
-const FRAME: usize = 1024;
+const FRAME: usize = 768;
 
 mod sealed {
     pub trait Sealed {}
@@ -370,7 +370,7 @@ impl Briefing {
         const LIMITED: &str = ", may be read only a limited number of times, so it is not shown";
         const UNREADABLE: &str = ", could not be read; try `rtk message read`";
         // A long text leaves room for the ones after it.
-        let share = limit / 4;
+        let share = limit / 5;
         let mut page = Page {
             text: self.preamble(),
             room: limit.saturating_sub(FRAME),
@@ -383,7 +383,7 @@ impl Briefing {
             .sum();
 
         page.text.push_str("\nInherited constraints:\n");
-        let constraints = page.text.len().saturating_add(limit / 8);
+        let constraints = page.text.len().saturating_add(limit / 10);
         let omitted = self
             .inherited_constraints
             .iter()

@@ -20,6 +20,7 @@ use crate::briefing::Trust;
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_ORIGIN_BYTES: usize = 4 * 1024;
 /// JSON writes a control character in six bytes, so any text this long fits a record.
 const SAFE_TEXT_BYTES: usize = 128 * 1024;
 const MAX_FILES: usize = 256;
@@ -227,7 +228,10 @@ impl FileDrop {
             from,
             kind: message.message().header().statement.kind.clone(),
             trust: message.message().body().lineage.trust_floor.into(),
-            origin: shown.origin,
+            origin: shown.origin.map(|mut origin| {
+                origin.truncate(origin.floor_char_boundary(MAX_ORIGIN_BYTES));
+                origin
+            }),
             host_readable: shown.host_readable,
             text: shown.text,
             cut_from_bytes: None,
