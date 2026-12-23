@@ -10,7 +10,6 @@ mod daemon;
 mod governance;
 
 use daemon::{Daemon, completed};
-use governance::until;
 use rtk_api::{dto::*, ops};
 use rtk_proto::{Payload, ReceiptKind, TextPayload};
 use rtk_sdk::Compose;
@@ -23,6 +22,17 @@ use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Two retries with their growing delays take half a minute on an idle machine.
+async fn until(mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        while !check().await {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the state is reached");
+}
 
 /// A sender in this process and a real daemon whose agent it wakes.
 struct World {
