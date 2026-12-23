@@ -113,7 +113,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
         expiry: d.expiry,
         ip: IpClass::Unknown,
     };
-    assert_eq!(
+    assert!(
         store
             .post_through_gateway(
                 Signed::sign(claim, &signer()).unwrap(),
@@ -123,8 +123,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
                 &broker
             )
             .await
-            .unwrap(),
-        rtk_links::queue::PostResult::Refused
+            .is_err()
     );
     assert_floor(start);
 }

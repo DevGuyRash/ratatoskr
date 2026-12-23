@@ -284,6 +284,14 @@ fn assert_busy_for_the_holder_only([holder, stranger, nowhere]: &[Reply; 3]) {
     assert_busy(holder);
 }
 
+/// Nobody's credential was judged, so everybody is told the same.
+#[track_caller]
+fn assert_same_busy([holder, stranger, nowhere]: &[Reply; 3]) {
+    assert_eq!(holder.status, 503);
+    assert_eq!(seen(holder), seen(stranger));
+    assert_eq!(seen(holder), seen(nowhere));
+}
+
 async fn generation(env: &Env, space: SpaceId) -> i64 {
     env.query_count(
         Db::Primary,
@@ -376,12 +384,23 @@ async fn space_cannot_load(env: Env) {
     let loaded = made.posts(&https, &body).await;
     client.close().await;
     broker.stop().await;
-    // The next broker cannot even load the space.
+    // A broker that cannot repair its journals at its start serves nobody.
+    let broker = env.start(Start::default()).await;
+    let closed = made.posts(&Https::new(broker.addr, &env.ca), &body).await;
+    broker.stop().await;
+    failpoints::remove("journal.after_domain_write");
+    // One that serves, and cannot load this space, whose tables cannot be read.
     let broker = env.start(Start::default()).await;
     let https = Https::new(broker.addr, &env.ca);
+    let rename = async |from: &str, to: &str| {
+        let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+        env.execute(Db::Primary, &rename, &[]).await;
+    };
+    rename("registers", "registers_away").await;
     let unloaded = made.posts(&https, &body).await;
-    failpoints::remove("journal.after_domain_write");
+    rename("registers_away", "registers").await;
     assert_busy_for_the_holder_only(&loaded);
+    assert_same_busy(&closed);
     assert_busy_for_the_holder_only(&unloaded);
 
     let mut client = Client::connect_offering(broker.addr, &env.ca, &alice, &offers()).await;
@@ -403,11 +422,9 @@ async fn faults(env: Env) {
 
     // The look that proves the credential fails: nobody's credential is judged.
     failpoints::set("broker.deposit_credential", Action::Error);
-    let [holder, stranger, nowhere] = made.posts(&https, &body).await;
+    let unproven = made.posts(&https, &body).await;
     failpoints::remove("broker.deposit_credential");
-    assert_busy(&holder);
-    assert_eq!(seen(&holder), seen(&stranger));
-    assert_eq!(seen(&holder), seen(&nowhere));
+    assert_same_busy(&unproven);
     assert!(made.waiting(&mut client).await.is_empty());
 
     // Nobody knows whether the commit happened. The same post again is the same deposit.
@@ -529,15 +546,13 @@ async fn uploads(env: Env) {
     assert_eq!(answers[4], answers[5]);
 }
 
-/// The broker's transparency log shows `depositor`.
-fn show_in_log(broker: &TestBroker, depositor: &Identity) {
+/// The broker's transparency log shows the principal with these `devices`.
+fn show_in_log(broker: &TestBroker, devices: &[&Identity]) {
+    let certificates: Vec<_> = devices.iter().map(|device| &device.certificate).collect();
+    let principal = devices[0].principal;
     broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(depositor.principal),
-        kt_entry_of(
-            depositor.principal,
-            &depositor.credential,
-            &[&depositor.certificate],
-        ),
+        rtk_kt::LookupIdentifier::Principal(principal),
+        kt_entry_of(principal, &devices[0].credential, &certificates),
     );
 }
 
@@ -547,7 +562,7 @@ async fn unreadable_log(env: Env) {
     let alice = env.org.identity();
     let (made, mut client) = DropBox::new(&env, (broker.addr, broker.id), &alice, true).await;
     let depositor = env.org.identity();
-    show_in_log(&broker, &depositor);
+    show_in_log(&broker, &[&depositor]);
     let body = made.secret(&depositor, b"signed by somebody");
     failpoints::set("kt.lookup", Action::Error);
     let https = Https::new(broker.addr, &env.ca);
@@ -569,7 +584,7 @@ async fn revoked_depositor(env: Env) {
     let (made, mut client) = DropBox::new(&env, (broker.addr, broker.id), &alice, true).await;
     let laptop = env.org.identity();
     let phone = env.org.device_of(laptop.principal);
-    show_in_log(&broker, &phone);
+    show_in_log(&broker, &[&laptop, &phone]);
     let secret = |value: &[u8]| made.secret(&phone, value);
     let https = || Https::new(broker.addr, &env.ca);
     let (redeemed, waiting) = (secret(b"redeemed"), secret(b"waiting"));
