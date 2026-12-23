@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub enum RestoreFailure {
     Unavailable,
     HashChainGap,
+    /// This object of the journal was not written by the broker, or not for its place.
+    Forged(String),
     BehindWitness,
     LocalOnly,
 }
@@ -24,6 +26,16 @@ impl JournalHealth {
         Self {
             head: None,
             failures: vec![RestoreFailure::Unavailable],
+        }
+    }
+    /// The health of a journal whose read failed with `error`.
+    pub fn unreadable(error: &crate::StoreError) -> Self {
+        Self {
+            head: None,
+            failures: vec![match error {
+                crate::StoreError::Forged(object) => RestoreFailure::Forged(object.clone()),
+                _ => RestoreFailure::Unavailable,
+            }],
         }
     }
     pub fn complete(&self) -> bool {
@@ -133,7 +145,7 @@ pub async fn inspect_journal<J: JournalStore>(
 ) -> JournalHealth {
     let head = match journal.head(scope).await {
         Ok(h) => h,
-        Err(_) => return JournalHealth::unavailable(),
+        Err(error) => return JournalHealth::unreadable(&error),
     };
     let mut failures = Vec::new();
     if head.scope != scope || applied_through > head.position {
@@ -152,6 +164,10 @@ pub async fn inspect_journal<J: JournalStore>(
             Ok(e) => e,
             Err(crate::StoreError::Unavailable) => {
                 failures.push(RestoreFailure::Unavailable);
+                break;
+            }
+            Err(crate::StoreError::Forged(object)) => {
+                failures.push(RestoreFailure::Forged(object));
                 break;
             }
             Err(_) => {

@@ -80,6 +80,12 @@ fn main() -> ExitCode {
                 gap.request_id, gap.outcome
             );
         }
+        for (kind, scope, failure) in &broker.report.failures {
+            println!(
+                "journal-failure {} scope={scope:?} {failure:?}",
+                kind.name()
+            );
+        }
         for (kind, scope) in &broker.report.unwitnessed {
             println!("unwitnessed {} scope={scope:?}", kind.name());
         }

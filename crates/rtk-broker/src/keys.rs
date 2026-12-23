@@ -35,6 +35,7 @@ pub struct BrokerKeys {
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_journal: Zeroizing<[u8; 32]>,
+    object_journal: Zeroizing<[u8; 32]>,
     kt_log: TransparencySigningKey,
     webhook: Zeroizing<[u8; 32]>,
     kt_host: TransparencySigningKey,
@@ -73,6 +74,7 @@ impl BrokerKeys {
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
             kt_journal: derive(seed, b"kt-journal")?,
+            object_journal: derive(seed, b"object-journal")?,
             kt_log,
             webhook: derive(seed, b"webhook")?,
             kt_host,
@@ -223,6 +225,12 @@ impl BrokerKeys {
     /// journal's store does not hold it.
     pub(crate) fn kt_journal(&self) -> &[u8] {
         self.kt_journal.as_slice()
+    }
+
+    /// What the keys of this broker's object-store journals are derived from, unless its cluster
+    /// shares a key file.
+    pub(crate) fn object_journal(&self) -> &Zeroizing<[u8; 32]> {
+        &self.object_journal
     }
 
     pub(crate) fn kt_log(&self) -> &TransparencySigningKey {
