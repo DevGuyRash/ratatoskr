@@ -465,3 +465,51 @@ async fn skip_probe() {
     let _pg = cluster!(PgCluster::start());
     panic!("PostgreSQL was found although RTK_PG_BIN points nowhere");
 }
+
+/// Set for the copy of this test binary that `a_killed_test_leaves_no_server` starts and kills.
+const HOLD_ENV: &str = "RTK_TEST_HOLD_CLUSTER";
+
+#[tokio::test]
+async fn a_killed_test_leaves_no_server() {
+    use std::io::{BufRead as _, BufReader};
+    const NAME: &str = "a_killed_test_leaves_no_server";
+
+    let pg = cluster!(PgCluster::start());
+    if std::env::var_os(HOLD_ENV).is_some() {
+        println!(
+            "\nholding {} {}",
+            pg.primary().port(),
+            pg.primary().data_dir().display()
+        );
+        std::future::pending::<()>().await;
+    }
+    drop(pg);
+
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env(HOLD_ENV, "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let held = BufReader::new(holder.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("holding ").map(str::to_owned));
+    let held = held.expect("the holder starts its cluster");
+    let (port, data) = held.split_once(' ').unwrap();
+    let (port, root) = (port.parse().unwrap(), Path::new(data).parent().unwrap());
+    assert!(accepts_tcp(port) && root.is_dir());
+
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while accepts_tcp(port) || root.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the killed test's server on port {port} or its directory {} remains",
+            root.display()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
