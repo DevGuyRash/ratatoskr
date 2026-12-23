@@ -15,8 +15,8 @@
 //! The database owns the progress of both sides: [`Endpoint::drive_introductions`] takes each
 //! exchange's next steps and may be called again after any interruption.
 use crate::endpoint::Ctx;
-use crate::facts::{self, PrincipalFacts};
-use crate::posture::MemberPosture;
+use crate::facts;
+use crate::identity_card::{self, IdentityCard};
 use crate::receive::verdict;
 use crate::space::{self, InvitationDigest, PendingAdmission};
 use crate::{BrokerClient, Endpoint, Invitation, JoinDecision, JoinHandoff, Result, SdkError};
@@ -34,7 +34,7 @@ use rtk_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -47,6 +47,9 @@ const SENT: &str = "introduction-sent";
 const RECEIVED: &str = "introduction-received";
 const INFO: &[u8] = b"ratatoskr.introduction";
 const WAIT: Duration = Duration::from_secs(10);
+/// What an invitation or a Welcome may take with the cards beside it: a step of the broker's
+/// mailbox, seven eighths of a frame, holds that and its sender's own card (rtk-broker).
+const ROOM: usize = 800 * 1024;
 /// How long a join-consent must still stand for the sender to admit it.
 const CONSENT_LEFT: DurationMs = DurationMs::from_mins(10);
 /// How often an unchanged card is published again.
@@ -67,13 +70,11 @@ impl Statement for IntroductionKey {
 }
 
 /// What a stranger needs to authenticate a device and encrypt to it. Nothing in it is trusted as
-/// given: the facts replay to a pinned org root, and the key verifies under the device they
-/// certify.
+/// given: the principal's card proves itself, and the key verifies under a device it certifies.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IntroductionCard {
     key: Signed<IntroductionKey>,
-    facts: PrincipalFacts,
-    posture: Option<Signed<MemberPosture>>,
+    principal: IdentityCard,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,6 +121,8 @@ struct Sent {
     /// The invitation the recipient's answer has to be to.
     invitation: InvitationDigest,
     note: Option<String>,
+    /// Whom the invitation introduced to the recipient, beside this principal.
+    introduced: BTreeSet<PrincipalId>,
     /// The recipient is in the space; what goes on is for its other devices.
     joined: bool,
     phase: Phase,
@@ -176,6 +179,7 @@ impl Sent {
             until: statement.expires,
             invitation: space::invitation_digest(&invitation)?,
             note: statement.note.clone(),
+            introduced: BTreeSet::new(),
             joined,
             phase: Phase::Seal(Box::new(invitation)),
         })
@@ -268,28 +272,10 @@ fn own_card(ctx: &mut Ctx<'_>) -> Result<IntroductionCard> {
             signed
         }
     };
-    let mut facts =
-        facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    // A stranger needs the devices as KT holds them now, not every lookup that showed them.
-    facts.kt = newest_lookup(&facts).cloned().into_iter().collect();
     Ok(IntroductionCard {
         key,
-        facts,
-        posture: crate::posture::held(ctx, ctx.inner.device)?,
+        principal: IdentityCard::own(ctx)?,
     })
-}
-
-fn newest_lookup(facts: &PrincipalFacts) -> Option<&facts::KtProof> {
-    facts
-        .kt
-        .iter()
-        .filter(|proof| {
-            matches!(
-                proof.lookup.identifier,
-                rtk_kt::LookupIdentifier::Principal(_)
-            )
-        })
-        .max_by_key(|proof| proof.lookup.head.size)
 }
 
 /// Authenticate a card of `principal` and keep what it proves; returns the device's key.
@@ -299,16 +285,10 @@ fn accept_card(
     principal: PrincipalId,
 ) -> Result<(DeviceId, X25519Public)> {
     let key = &card.key.statement;
-    if card.facts.credential.statement.principal_id != principal || key.principal != principal {
+    if card.principal.principal() != principal || key.principal != principal {
         return Err(Outcome::NotAdmitted.into());
     }
-    let recorded = verdict(facts::record(ctx.tx, &ctx.inner.trust, ctx.now, card.facts))?;
-    // An older card than what is already known of the principal proves nothing new.
-    if let Err(outcome) = recorded
-        && (outcome != Outcome::PolicyInputStale || facts::load(ctx.tx, principal)?.is_none())
-    {
-        return Err(outcome.into());
-    }
+    card.principal.learn(ctx)?;
     card.key.verify(&facts::device_key(
         ctx.tx,
         ctx.now,
@@ -316,13 +296,6 @@ fn accept_card(
         principal,
         key.device,
     )?)?;
-    // An absent or refused declaration never grants a stronger class (§4.8).
-    if let Some(posture) = card.posture
-        && posture.statement.principal == principal
-        && let Err(outcome) = verdict(crate::posture::record(ctx, posture))?
-    {
-        tracing::debug!(%principal, %outcome, "introduced posture not recorded");
-    }
     crate::receive::retry_waiting(ctx)?;
     Ok((key.device, key.key))
 }
@@ -638,8 +611,7 @@ impl Endpoint {
         let mut failure = None;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
         // What the broker lists no more has lapsed there.
-        let kept: std::collections::BTreeSet<IntroductionId> =
-            listed.introductions.iter().map(|s| s.id).collect();
+        let kept: BTreeSet<IntroductionId> = listed.introductions.iter().map(|s| s.id).collect();
         self.run(move |ctx| {
             for (key, _) in ctx.tx.scan::<Received>(RECEIVED, &[])? {
                 let id = IntroductionId::from_bytes(crate::store::exact(&key, "introduction key")?);
@@ -904,11 +876,28 @@ impl Endpoint {
                 let keys = self.introduction_keys(client, kt, space, recipient).await?;
                 match keys {
                     Some(keys) => {
-                        let handoff = JoinHandoff::Invitation((**invitation).clone());
-                        let sealed = self
-                            .run(move |ctx| seal(ctx, id, recipient, &keys, handoff))
+                        let invitation = (**invitation).clone();
+                        let (sealed, introduced) = self
+                            .run(move |ctx| {
+                                let statement = &invitation.statement;
+                                // The two parties of a direct space introduce themselves.
+                                let cards = match statement.group.membership {
+                                    rtk_mls::MembershipLock::Pair(..) => Vec::new(),
+                                    _ => identity_card::for_invitation(ctx, statement, ROOM)?,
+                                };
+                                let introduced =
+                                    cards.iter().map(IdentityCard::principal).collect();
+                                let handoff = JoinHandoff::Invitation(invitation, cards);
+                                Ok((seal(ctx, id, recipient, &keys, handoff)?, introduced))
+                            })
                             .await?;
-                        Phase::Submit(sealed)
+                        return self
+                            .settle_introduction(Sent {
+                                introduced,
+                                phase: Phase::Submit(sealed),
+                                ..sent
+                            })
+                            .await;
                     }
                     // Every device it has here is in.
                     None if sent.joined => Phase::Done(IntroductionStatus::Accepted),
@@ -962,9 +951,11 @@ impl Endpoint {
                     }
                     crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
                     _ => {
-                        let welcome = self.welcome(pending).await?;
+                        let mut welcome = self.welcome(pending).await?;
+                        let introduced = sent.introduced.clone();
                         let sealed = self
                             .run(move |ctx| {
+                                space::introduce(ctx, &mut welcome, &introduced, ROOM)?;
                                 let to = [(device, key)].into();
                                 seal(ctx, id, recipient, &to, JoinHandoff::Welcome(welcome))
                             })
@@ -1303,9 +1294,12 @@ fn decide(
     bytes: &[u8],
 ) -> Result<Decided> {
     let (device, key, handoff) = open(ctx, id, sender, bytes)?;
-    let JoinHandoff::Invitation(invitation) = handoff else {
+    let JoinHandoff::Invitation(invitation, cards) = handoff else {
         return Err(Outcome::Malformed.into());
     };
+    for card in cards {
+        card.take(ctx)?;
+    }
     let statement = &invitation.statement;
     if statement.inviter != sender
         || statement.inviter_device != device
