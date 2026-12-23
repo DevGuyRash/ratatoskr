@@ -2829,10 +2829,21 @@ fn verify_stored_attempt(ctx: &Ctx<'_>, record: &Signed<AttemptRecord>) -> Resul
     Ok(())
 }
 
+fn disclosure_key(space: SpaceId, ledger: rtk_proto::LedgerId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), ledger.as_bytes()].concat()
+}
+/// Whether this device's ledger for `space` holds the disclosure `ledger`.
+pub(crate) fn disclosed(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    ledger: rtk_proto::LedgerId,
+) -> Result<bool> {
+    tx.exists("disclosure-intent", &disclosure_key(space, ledger))
+}
 pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>) -> Result<()> {
     let tx = ctx.tx;
     let d = &signed.statement;
-    let key = [d.space.as_bytes().to_vec(), d.ledger_id.as_bytes().to_vec()].concat();
+    let key = disclosure_key(d.space, d.ledger_id);
     if let Some(old) = ctx
         .tx
         .get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?

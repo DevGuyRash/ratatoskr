@@ -139,6 +139,7 @@ pub fn exchange(
         Request::GrantRevoke(args) => Box::pin(unary::<ops::GrantRevoke>(client, args)),
         Request::GrantList(args) => Box::pin(unary::<ops::GrantList>(client, args)),
         Request::AuthorityGet(args) => Box::pin(unary::<ops::AuthorityGet>(client, args)),
+        Request::AuthoritySet(args) => Box::pin(unary::<ops::AuthoritySet>(client, args)),
         Request::ConsentBrokerFilter(args) => {
             Box::pin(unary::<ops::ConsentBrokerFilter>(client, args))
         }
@@ -248,6 +249,10 @@ pub fn exchange(
         Request::Recover(args) => Box::pin(unary::<ops::Recover>(client, args)),
         Request::Report(args) => Box::pin(unary::<ops::Report>(client, args)),
         Request::IntroductionSend(args) => Box::pin(unary::<ops::IntroductionSend>(client, args)),
+        Request::DirectoryCard(args) => Box::pin(unary::<ops::DirectoryCard>(client, args)),
+        Request::DirectoryList(args) => Box::pin(unary::<ops::DirectoryList>(client, args)),
+        Request::DirectoryEdit(args) => Box::pin(unary::<ops::DirectoryEdit>(client, args)),
+        Request::DirectoryUnlist(args) => Box::pin(unary::<ops::DirectoryUnlist>(client, args)),
         Request::AirlockList(args) => Box::pin(unary::<ops::AirlockList>(client, args)),
         Request::AirlockDecline(args) => Box::pin(unary::<ops::AirlockDecline>(client, args)),
         Request::ArchiveRead(args) => Box::pin(unary::<ops::ArchiveRead>(client, args)),
