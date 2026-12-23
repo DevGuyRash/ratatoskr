@@ -364,8 +364,7 @@ pub async fn answer(
     let mut changes = Vec::new();
     let mut made = Vec::new();
     if let Some((set, replaced)) = &shown.controllers {
-        let mut version = set.version();
-        for (old, new) in replaced.iter().zip(&keys) {
+        for ((old, new), version) in replaced.iter().zip(&keys).zip(set.version()..) {
             let now = endpoint.now();
             changes.push(
                 SignedControllerStatement::sign_ed25519(
@@ -385,7 +384,6 @@ pub async fn answer(
                 )
                 .map_err(domain)?,
             );
-            version += 1;
             made.push(new);
         }
     }

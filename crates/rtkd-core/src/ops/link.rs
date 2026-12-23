@@ -500,10 +500,10 @@ async fn create(
                 ));
             }
             let org_ticket = match &enroll.org_ticket {
-                Some(input) => Some(hold_org_ticket(input, &endpoint, context).await?),
+                Some(input) => Some(hold_org_ticket(input, endpoint, context).await?),
                 None => {
                     // Only who keeps the org's identity authority can enroll whoever redeems it.
-                    crate::identity::org_authority(&endpoint).await?;
+                    crate::identity::org_authority(endpoint).await?;
                     None
                 }
             };
