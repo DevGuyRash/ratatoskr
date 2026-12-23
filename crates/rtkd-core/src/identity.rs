@@ -117,6 +117,11 @@ async fn publish_with(
     // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
     // round tries again.
     let _ = endpoint.announce_recovery(client).await;
+    // Its own renewed credential goes there as well (§4.1). One that is refused now, because the
+    // principal was revoked, stays unjournaled and changes nothing else.
+    if let Err(error) = endpoint.journal_renewal(client).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "a renewed credential was not journaled");
+    }
     // The device-set changes this device made go to the principal's journal, where every other
     // device of the principal and the org's identity authority read them.
     endpoint
@@ -379,12 +384,20 @@ pub async fn run_maintenance(
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
         // The agents journal first: the owner, as their org's authority, publishes what they said.
         for agent in agents.endpoints().await {
-            let _ = maintain(&agent).await;
-            let _ = crate::consent::renew(&agent).await;
+            let _ = maintenance_round(&agent).await;
         }
-        let _ = maintain(&runtime).await;
-        let _ = crate::consent::renew(&runtime).await;
+        let _ = maintenance_round(&runtime).await;
     }
+}
+
+/// One round of [`run_maintenance`] for one principal: what certifies it is renewed first, so the
+/// rest of the round and the broker session after it rest on that.
+pub async fn maintenance_round(runtime: &EndpointRuntime) -> Result<()> {
+    if let Err(error) = crate::renewal::renew_own(runtime).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "this installation's own credential was not renewed");
+    }
+    let maintained = maintain(runtime).await.map(drop);
+    crate::consent::renew(runtime).await.and(maintained)
 }
 
 /// Complete a confirmed identity proposal and publish what it changed.
@@ -555,13 +568,39 @@ async fn publish_principal(
     // A principal the log does not name yet has no device that could have journaled anything.
     let journal = match &current.entry {
         None => 0,
-        Some(_) => endpoint
-            .authority_sync(
-                client,
-                authority_access(endpoint, authority, principal).await?,
-            )
-            .await
-            .map_err(domain)?,
+        Some(_) => {
+            let access = authority_access(endpoint, authority, principal).await?;
+            let through = endpoint
+                .authority_sync(client, access.clone())
+                .await
+                .map_err(domain)?;
+            match endpoint
+                .renewal_for(principal, authority.clone())
+                .await
+                .map_err(domain)?
+            {
+                None => through,
+                // Its credential is due (§4.1): the renewal goes to its journal, where its
+                // devices read it, and then into the entry published here.
+                Some(renewal) => {
+                    match endpoint
+                        .authority_submit(client, access.clone(), renewal)
+                        .await
+                    {
+                        Ok(_) => endpoint
+                            .authority_sync(client, access)
+                            .await
+                            .map_err(domain)?,
+                        // The broker journals none for a revoked principal. What else its
+                        // journal says is still published.
+                        Err(error) => {
+                            tracing::warn!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a credential was not renewed");
+                            through
+                        }
+                    }
+                }
+            }
+        }
     };
     let previous = current
         .entry

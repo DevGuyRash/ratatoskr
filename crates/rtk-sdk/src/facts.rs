@@ -519,8 +519,30 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
+    // A snapshot taken before a renewal never takes the principal back to the earlier credential
+    // (§4.1).
+    let old = load(tx, facts.principal())?;
+    if let Some(old) = &old
+        && rtk_identity::renews(&facts.credential.statement, &old.credential.statement)
+    {
+        facts.credential = old.credential.clone();
+        facts.authority = old.authority.clone();
+    }
+    // A credential held already was checked when it was taken on. That it has lapsed since is no
+    // reason to refuse what the principal's devices say, a removal least of all.
+    let at = match &old {
+        Some(old) if old.credential == facts.credential && old.authority == facts.authority => {
+            let last = facts
+                .credential
+                .statement
+                .expiry
+                .min(facts.authority.expiry);
+            now.min(Timestamp::from_millis(last.as_millis().saturating_sub(1)))
+        }
+        _ => now,
+    };
     let credential =
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, at)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -560,7 +582,7 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
-    if let Some(old) = load(tx, credential.principal_id)? {
+    if let Some(old) = old {
         let last_change = old
             .removals
             .iter()

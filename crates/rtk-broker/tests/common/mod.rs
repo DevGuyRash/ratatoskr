@@ -1536,6 +1536,7 @@ impl Client {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
+            authority: None,
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
         let ready: SessionReady = session_reply(&mut ws).await?;
@@ -2546,6 +2547,7 @@ impl Https {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
+            authority: None,
         };
         let reply = send(
             &mut sender,

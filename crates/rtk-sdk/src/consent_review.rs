@@ -25,6 +25,9 @@ const ALLOWANCE: DurationMs = DurationMs::from_days(30);
 /// How long before an allowance lapses it is issued again.
 const RENEW_AHEAD: DurationMs = DurationMs::from_days(10);
 
+/// How long before a review is needed a person is told.
+const REVIEW_NOTICE: DurationMs = DurationMs::from_days(14);
+
 /// The controller-signed version whose allowances this endpoint may have issued again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsentReview {
@@ -155,6 +158,37 @@ impl Endpoint {
     /// The controller-signed consent version in force and when it was reviewed.
     pub async fn consent_review(&self) -> Result<Option<ConsentReview>> {
         self.run(|ctx| review(ctx)).await
+    }
+
+    /// When the allowances of the manifest in force end for want of a person's review, once that
+    /// is near: from [`REVIEW_NOTICE`] before the review stops being current, or before the
+    /// allowances end that no controller signed.
+    pub async fn consent_review_needed(&self) -> Result<Option<Timestamp>> {
+        self.run(|ctx| {
+            let (Some(manifest), _) = crate::ops::consent_config(ctx.tx)? else {
+                return Ok(None);
+            };
+            let first = |rules: &[ConsentRule]| {
+                rules
+                    .iter()
+                    .filter(|rule| rule.decision() == ConsentDecision::Allow)
+                    .filter_map(ConsentRule::expiry)
+                    .min()
+            };
+            let (ends, notice) = match review(ctx)? {
+                Some(review) => {
+                    let due = review.due();
+                    (first(&review.issued).map(|ends| ends.max(due)), Some(due))
+                }
+                None => {
+                    let ends = first(&manifest.rules);
+                    (ends, ends)
+                }
+            };
+            Ok(ends
+                .filter(|_| notice.is_some_and(|at| at <= ctx.now.saturating_add(REVIEW_NOTICE))))
+        })
+        .await
     }
 
     /// Start from the reference manifest this release ships for the principal's own org (F3),

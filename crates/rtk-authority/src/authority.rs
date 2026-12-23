@@ -1129,6 +1129,34 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             )));
         self.commit_kt(tx).await
     }
+    /// Take on a credential this authority's key renewed for a principal it holds (§4.1). A
+    /// revoked principal keeps the one it had, which lapses.
+    pub async fn record_renewal(&self, renewal: rtk_identity::CredentialRenewal) -> Result<()> {
+        let mut tx = self.begin_kt().await?;
+        let next = &renewal.credential.statement;
+        let pk = key("principal", &next.principal_id)?;
+        let mut record: PrincipalRecord = self.db.read(pk).await?.ok_or_else(missing)?;
+        let held = &record.enrollment.credential.statement;
+        if record.revoked
+            || renewal.authority.key != self.config.authority.key
+            || next.handle != held.handle
+        {
+            return Err(denied());
+        }
+        renewal.verify(held, &self.root, self.clock.now())?;
+        let mut entry = self.kt_entry(&record).await?;
+        entry.credentials = vec![next.clone()];
+        let principal = next.principal_id;
+        record.enrollment.credential = renewal.credential;
+        record.authority_certificate = renewal.authority;
+        tx.changes.push(self.db.change(pk, &record).await?);
+        self.stage_kt(
+            &mut tx,
+            vec![(rtk_kt::LookupIdentifier::Principal(principal), entry)],
+        )
+        .await?;
+        self.commit_kt(tx).await
+    }
     pub(crate) async fn device_set(
         &self,
         record: &PrincipalRecord,

@@ -1229,7 +1229,7 @@ where
     if let Some((authority, device, entry)) = reply.admission {
         let org = authority.org;
         if !shared.anchor(org).is_some_and(|anchor| {
-            anchor.authorities.contains(&authority)
+            shared.authorities(org).contains(&authority)
                 && authority
                     .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
                     .is_ok()

@@ -101,6 +101,7 @@ mod conformance;
 mod consent;
 mod consent_review;
 mod coordination;
+mod credential_renewal;
 mod delegate;
 mod derivation;
 mod device_rotation;

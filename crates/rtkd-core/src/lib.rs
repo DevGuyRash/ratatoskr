@@ -44,6 +44,8 @@ pub mod process;
 #[cfg(any(unix, windows))]
 pub mod release;
 #[cfg(any(unix, windows))]
+pub mod renewal;
+#[cfg(any(unix, windows))]
 pub mod roles;
 pub mod sandbox;
 #[cfg(any(unix, windows))]

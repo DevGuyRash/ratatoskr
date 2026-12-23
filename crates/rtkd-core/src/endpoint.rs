@@ -35,8 +35,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-const ROOT_KEY: &str = "daemon-org-root";
-const AUTHORITY_KEY: &str = "daemon-identity-authority";
+pub(crate) const ROOT_KEY: &str = "daemon-org-root";
+pub(crate) const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
 const CONTROLLER_KEY: &str = "daemon-working-controller";
 const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
@@ -63,10 +63,12 @@ pub struct EndpointRuntime {
     provisioned_operations: BTreeSet<String>,
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     pub(crate) identity_authority: Arc<
-        tokio::sync::OnceCell<(
-            Arc<crate::identity_authority::LocalAuthority>,
-            Arc<SigningKey>,
-        )>,
+        Mutex<
+            Option<(
+                Arc<crate::identity_authority::LocalAuthority>,
+                Arc<SigningKey>,
+            )>,
+        >,
     >,
 }
 
@@ -180,9 +182,15 @@ impl EndpointRuntime {
         Self::open_as(state_dir, &EnrollAs::Agent).await
     }
 
-    /// As [`Self::open`], enrolling as `identity` on first use. An identity that already exists
-    /// is never changed by a later call.
+    /// As [`Self::open_at`], by the clock of this machine.
     pub async fn open_as(state_dir: &Path, who: &EnrollAs) -> Result<Self> {
+        Self::open_at(state_dir, who, Arc::new(rtk_env::SystemClock)).await
+    }
+
+    /// As [`Self::open`], enrolling as `identity` on first use. An identity that already exists
+    /// is never changed by a later call, except that what certifies it is renewed when that is
+    /// due. `clock` tells the time to everything this endpoint decides.
+    pub async fn open_at(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
@@ -204,7 +212,7 @@ impl EndpointRuntime {
             KeyClass::Controller,
         )?;
         let org = load_org(&state_dir.join(ORG_FILE))?;
-        let now = rtk_env::SystemClock.now();
+        let now = clock.now();
         let authority_certificate = IdentityAuthorityKeyCertificate::sign(
             org,
             authority.verifying_key(),
@@ -212,7 +220,7 @@ impl EndpointRuntime {
                 now.as_millis()
                     .saturating_sub(DurationMs::from_hours(1).as_millis()),
             ),
-            now.saturating_add(DurationMs::from_days(30)),
+            now.saturating_add(rtk_identity::CREDENTIAL_LIFETIME),
             &root,
         )
         .map_err(domain)?;
@@ -257,8 +265,15 @@ impl EndpointRuntime {
         if let Some(catalog) = &catalog {
             catalog.register_operations(&mut operations)?;
         }
-        let endpoint =
-            open_endpoint(state_dir, &keystore, &release, trust.clone(), operations).await?;
+        let endpoint = open_endpoint(
+            state_dir,
+            &keystore,
+            &release,
+            trust.clone(),
+            operations,
+            clock,
+        )
+        .await?;
         // A device provisioned for a remote org holds that org's public trust, not its keys: it
         // waits to be enrolled there (a ticket, a link, a recovery) instead of enrolling itself.
         let own_org = remote
@@ -322,7 +337,7 @@ impl EndpointRuntime {
                         now.as_millis()
                             .saturating_sub(DurationMs::from_secs(1).as_millis()),
                     ),
-                    expiry: now.saturating_add(DurationMs::from_days(30)),
+                    expiry: now.saturating_add(rtk_identity::CREDENTIAL_LIFETIME),
                 },
                 &authority,
             )
@@ -350,6 +365,10 @@ impl EndpointRuntime {
         .await?;
         runtime.keystore = Some(keystore);
         runtime.trust = Some(trust);
+        // What cannot be renewed leaves the daemon able to open and say so.
+        if let Err(error) = crate::renewal::renew_own(&runtime).await {
+            tracing::warn!(outcome = %error.outcome(), "this installation's own credential was not renewed");
+        }
         if let Some(catalog) = catalog {
             // Provisioning a module is the operator's decision that this endpoint executes
             // its operations and accepts the grants of its capabilities.
@@ -688,7 +707,7 @@ impl EndpointRuntime {
             }
             _ => rtk_net::tls::TrustRoots::Public,
         };
-        let tls = rtk_net::tls::ClientTls::new(roots, None, None, Arc::new(rtk_env::SystemClock))
+        let tls = rtk_net::tls::ClientTls::new(roots, None, None, self.endpoint.clock())
             .map_err(domain)?;
         Ok(rtk_net::Network::new(
             policy,
@@ -817,9 +836,8 @@ impl EndpointRuntime {
         rtk_sdk::local_broker::provision_endpoint(&directory, &self.endpoint)
             .await
             .map_err(|error| assembly(error, "embedded broker identity"))?;
-        let connector =
-            rtk_sdk::local_broker::connector(&directory, port, Arc::new(rtk_env::SystemClock))
-                .map_err(|error| assembly(error, "embedded broker connector"))?;
+        let connector = rtk_sdk::local_broker::connector(&directory, port, self.endpoint.clock())
+            .map_err(|error| assembly(error, "embedded broker connector"))?;
         drop(listener);
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.arg("broker");
@@ -851,11 +869,15 @@ impl EndpointRuntime {
             Some(LocalBroker { directory, port }),
             None,
         );
-        session
+        if let Err(error) = session
             .client
             .connected(std::time::Duration::from_secs(15))
             .await
-            .map_err(|error| assembly(error, "embedded broker session"))?;
+        {
+            return Err(
+                crate::renewal::session_refusal(self, error, "embedded broker session").await,
+            );
+        }
         if session
             .child
             .as_mut()
@@ -930,6 +952,7 @@ impl EndpointRuntime {
             &owner.release,
             trust.clone(),
             builtin_operations()?,
+            owner.endpoint.clock(),
         )
         .await?;
         if endpoint.identity().await.is_err() {
@@ -977,12 +1000,8 @@ impl EndpointRuntime {
         // The org's identity authority names this agent in KT before anyone looks it up.
         crate::identity::publish_agent(owner, self.principal).await?;
         let connector = if let Some(local) = &local {
-            rtk_sdk::local_broker::connector(
-                &local.directory,
-                local.port,
-                Arc::new(rtk_env::SystemClock),
-            )
-            .map_err(domain)?
+            rtk_sdk::local_broker::connector(&local.directory, local.port, self.endpoint.clock())
+                .map_err(domain)?
         } else {
             let provision = load_remote_provision(&owner.state_dir)?
                 .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
@@ -992,10 +1011,10 @@ impl EndpointRuntime {
             self.endpoint.clone(),
             connector,
         ));
-        client
-            .connected(std::time::Duration::from_secs(15))
-            .await
-            .map_err(|error| assembly(error, "agent broker session"))?;
+        if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            return Err(crate::renewal::session_refusal(self, error, "agent broker session").await);
+        }
+        crate::renewal::catch_up(self, &client).await?;
         self.endpoint
             .record_member_embedded_sequencer(local.is_some())
             .await
@@ -1052,10 +1071,12 @@ impl EndpointRuntime {
             self.endpoint.clone(),
             connector,
         ));
-        client
-            .connected(std::time::Duration::from_secs(15))
-            .await
-            .map_err(|error| assembly(error, "remote broker session"))?;
+        if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            return Err(
+                crate::renewal::session_refusal(self, error, "remote broker session").await,
+            );
+        }
+        crate::renewal::catch_up(self, &client).await?;
         self.endpoint
             .record_member_embedded_sequencer(false)
             .await
@@ -1391,6 +1412,7 @@ async fn open_endpoint(
     release: &SigningKey,
     trust: TrustAnchors,
     operations: OperationRegistry,
+    clock: Arc<dyn Clock>,
 ) -> Result<Endpoint> {
     let pool = ComputePool::new(
         NonZeroUsize::new(2).ok_or_else(|| Error::malformed("compute workers"))?,
@@ -1401,7 +1423,7 @@ async fn open_endpoint(
         EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
         EndpointConfig {
             keystore: keystore.clone(),
-            clock: Arc::new(rtk_env::SystemClock),
+            clock,
             rng: Box::new(OsRng),
             pool: Arc::new(pool),
             profiles: approved_profiles(release)?,

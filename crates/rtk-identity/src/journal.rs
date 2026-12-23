@@ -297,6 +297,9 @@ pub enum IdentityRecord {
     /// so every device of the principal and its identity authority apply the same changes in
     /// journal order.
     DeviceSet(DeviceSetChange),
+    /// The identity authority renewed the principal's credential (§4.1). It changes nothing but
+    /// how long the principal stays certified, so it bears on no statement and no window.
+    Renewal(crate::renewal::CredentialRenewal),
 }
 
 /// A change of a principal's device set: each is signed by a device already in the set or by
@@ -383,6 +386,7 @@ impl IdentityRecord {
             Self::BindingEvidence { principal, .. } => *principal,
             Self::BindingRevocation { revocation, .. } => revocation.principal,
             Self::DeviceSet(change) => change.principal(),
+            Self::Renewal(renewal) => renewal.credential.statement.principal_id,
         }
     }
 
@@ -395,7 +399,8 @@ impl IdentityRecord {
             Self::Recovery { .. }
             | Self::BindingEvidence { .. }
             | Self::BindingRevocation { .. }
-            | Self::DeviceSet(_) => None,
+            | Self::DeviceSet(_)
+            | Self::Renewal(_) => None,
         }
     }
 
@@ -1426,7 +1431,8 @@ fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
                 IdentityRecord::Recovery { .. }
                 | IdentityRecord::BindingEvidence { .. }
                 | IdentityRecord::BindingRevocation { .. }
-                | IdentityRecord::DeviceSet(_),
+                | IdentityRecord::DeviceSet(_)
+                | IdentityRecord::Renewal(_),
             ) => {}
         }
     }

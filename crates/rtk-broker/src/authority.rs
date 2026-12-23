@@ -81,7 +81,7 @@ where
         .anchor(status.org)
         .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
     let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-    let authorities = anchor.authorities.clone();
+    let authorities = shared.authorities(status.org);
     let checked = submit.status.clone();
     crate::space::run_compute(shared, move || {
         if authorities.iter().any(|authority| {

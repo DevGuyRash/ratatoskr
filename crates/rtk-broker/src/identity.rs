@@ -151,8 +151,8 @@ where
 }
 
 /// Whether `event` is one of the records the identity authority of `access` journals for
-/// `principal` (§4.6, §12.9): its veto of a one-key set's change, or a re-issuance or a
-/// re-establishment it announced, each about `principal` and signed by the access's authority
+/// `principal` (§4.1, §4.6, §12.9): its veto of a one-key set's change, a re-issuance or a
+/// re-establishment it announced, or a renewed credential, each about `principal` and signed by the access's authority
 /// key. Anything a device or the recovery signer signs goes in only through the principal's
 /// own sessions.
 fn authority_record(
@@ -186,8 +186,22 @@ fn authority_record(
                 && authority == access.authority
                 && announcement.verify(&authority.key).is_ok()
         }
+        Ok(IdentityRecord::Renewal(renewal)) => {
+            renewal.credential.statement.principal_id == principal
+                && renewal.authority == access.authority
+                && renewal.credential.verify(&access.authority.key).is_ok()
+        }
         _ => false,
     }
+}
+
+/// Whether `event` renews a principal credential.
+fn renews_credential(event: &AuthorityEvent) -> bool {
+    matches!(event, AuthorityEvent::IdentityRecord { record, .. }
+    if matches!(
+        rtk_identity::IdentityRecord::decode(record),
+        Ok(rtk_identity::IdentityRecord::Renewal(_))
+    ))
 }
 
 /// Journal one identity event of the caller's own principal, or a record of the identity
@@ -227,6 +241,16 @@ where
     let scope = Scope::Principal(principal);
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
+    // A revoked principal stays revoked: its credential is left to lapse (§4.1, §4.7).
+    if renews_credential(&submit.event)
+        && shared
+            .journals
+            .authority_state(scope, crate::journal::revoked_principal_key())
+            .await?
+            .is_some()
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
     let lease = crate::authority::scope_lease(shared, scope).await?;
     let now = shared.now();
     let outcome = shared
@@ -556,10 +580,11 @@ where
         .anchor(publication.org)
         .cloned()
         .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let authorities = shared.authorities(publication.org);
     let signed = publish.publication.clone();
     crate::space::run_compute(shared, move || {
         let root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-        if anchor.authorities.iter().any(|authority| {
+        if authorities.iter().any(|authority| {
             authority.verify(&root, now).is_ok() && signed.verify(&authority.key).is_ok()
         }) {
             Ok(())

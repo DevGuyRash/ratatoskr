@@ -206,7 +206,11 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
 }
 
 /// The journal notices this endpoint holds for `principal`, in position order.
-fn entries_of(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<IdentityNotice>> {
+pub(crate) fn entries_of(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<IdentityNotice>> {
     let store = if own {
         kind::IDENTITY_JOURNAL
     } else {
@@ -653,12 +657,15 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
 
 /// Learn what a newly recorded journal entry says about its principal's device set: the
 /// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
-fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
+fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     crate::identity_recovery::learn(ctx, event)?;
     if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
         IdentityEvent::from_authority(event)
     {
         apply_device_set(ctx, &change)?;
+    }
+    if let AuthorityEvent::IdentityRecord { principal, .. } = event {
+        crate::credential_renewal::settle_due(ctx, *principal)?;
     }
     Ok(())
 }
@@ -824,6 +831,7 @@ fn record_read(
     }
     ctx.tx
         .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+    crate::credential_renewal::settle_due(ctx, principal)?;
     Ok(through)
 }
 
@@ -1196,6 +1204,7 @@ impl Endpoint {
             }
         }
         self.run_changed(|ctx| {
+            crate::credential_renewal::settle_due(ctx, ctx.principal()?)?;
             let state = settle(ctx)?;
             relay_open(ctx, &state)?;
             Ok(state)

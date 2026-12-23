@@ -243,6 +243,19 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             _ => None,
         };
     }
+    let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
+    for agent in context
+        .endpoint
+        .iter()
+        .cloned()
+        .chain(context.agents.endpoints().await)
+    {
+        for overdue in crate::renewal::overdue(&agent).await {
+            if !expiring.contains(&overdue) {
+                expiring.push(overdue);
+            }
+        }
+    }
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
@@ -254,6 +267,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running,
             classes: context.classes.clone(),
             held,
+            expiring,
         },
     )
 }
