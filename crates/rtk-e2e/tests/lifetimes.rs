@@ -10,8 +10,9 @@
 mod moved_clock;
 
 use moved_clock::MovedClock;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Longer than one maintenance round of a daemon that keeps running, on a loaded machine.
@@ -19,16 +20,21 @@ const WAIT: Duration = Duration::from_secs(240);
 
 struct Machine {
     state: tempfile::TempDir,
-    clock: MovedClock,
+    clock: Rc<MovedClock>,
     daemon: Option<Child>,
     sent: u32,
 }
 
 impl Machine {
     fn new() -> Self {
+        Self::at(Rc::new(MovedClock::new()))
+    }
+
+    /// A machine that shares `clock` with another one.
+    fn at(clock: Rc<MovedClock>) -> Self {
         Self {
             state: rtk_testkit::private_tempdir().unwrap(),
-            clock: MovedClock::new(),
+            clock,
             daemon: None,
             sent: 0,
         }
@@ -67,6 +73,44 @@ impl Machine {
         let (mut reply, said) = self.rtk(agent, args);
         assert_eq!(reply["status"], "completed", "{args:?}: {reply} {said}");
         reply["result"].take()
+    }
+
+    /// Ask for a change of a space until the daemon took it, at once or for the next connection.
+    fn change(&self, agent: Option<&str>, command: &[&str], arguments: &Value) -> Value {
+        let arguments = arguments.to_string();
+        let args = [command, &["--args", &arguments]].concat();
+        self.eventually(&format!("{command:?}"), || {
+            let (mut reply, _) = self.rtk(agent, &args);
+            let taken = reply["status"] == "completed" || reply["outcome"] == "durably-queued";
+            taken.then(|| reply["result"].take())
+        })
+    }
+
+    /// What this member says the space is: what its members have to agree on.
+    fn space(&self, agent: Option<&str>, space: &str) -> Value {
+        let named = json!({"space": space}).to_string();
+        let listed = json!({"cursor": null, "limit": 50, "space": space}).to_string();
+        let view = self.done(agent, &["space", "get", "--args", &named]);
+        json!({
+            "name": view["name"], "label": view["label"],
+            "policy_generation": view["policy_generation"],
+            "roles": self.done(agent, &["role", "list", "--args", &listed]),
+        })
+    }
+
+    fn texts(&self, agent: Option<&str>) -> Vec<String> {
+        let inbox = self.done(agent, &["inbox"]);
+        let messages = inbox["messages"].as_array().unwrap();
+        messages
+            .iter()
+            .filter_map(|message| message["text"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn belongs(&self, agent: Option<&str>, space: &str) -> bool {
+        let page = json!({"cursor": null, "limit": 50, "space": null}).to_string();
+        let (reply, _) = self.rtk(agent, &["space", "list", "--args", &page]);
+        reply["result"].to_string().contains(space)
     }
 
     fn eventually<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
@@ -180,4 +224,159 @@ fn two_agents_left_alone_still_work_after_more_than_a_year() {
     assert!(said.contains("rtk consent review"), "{said}");
     assert!(!said.contains("credential"), "{said}");
     machine.stop();
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// One member's machine is off while everything happens in a space that can: somebody is added,
+/// removed and added again, a role and the policy change, messages expire and are deleted, a file
+/// is sent, and credentials are renewed. When it is back it reads and writes there, and says of the
+/// space what the others say (PRD §4.3, §5, §6.13).
+#[test]
+fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
+    let mut home = Machine::new();
+    home.done(None, &["up"]);
+    let bob = home.done(Some("bob"), &["up"]);
+    let carol = home.done(Some("carol"), &["up"]);
+    let (bob, carol) = (text(&bob, "principal"), text(&carol, "principal"));
+    home.start();
+
+    // Another machine, of the same organization.
+    let mut away = Machine::at(home.clock.clone());
+    let ticket = home.done(None, &["enroll", "--issue-ticket"]);
+    let ticket = text(&ticket, "handoff");
+    let claim = away.done(None, &["--start-daemon", "enroll", "--ticket", ticket]);
+    let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+    let redeem = step(json!({"step": "redeem-ticket", "claim": claim["claim"]}));
+    let approval = home.done(None, &["enroll", "--args", &redeem]);
+    let install = step(json!({"step": "install", "approval": approval["approval"]}));
+    away.done(None, &["--start-daemon", "enroll", "--args", &install]);
+    away.start();
+    let mia = away.done(None, &["up"]);
+    let mia = text(&mia, "principal");
+
+    let created = json!({
+        "name": "team", "template": "template.team", "confidentiality": "sealed",
+        "discoverability": "unlisted", "required_capabilities": [], "retention": null,
+        "policy": null, "profile": "standard", "history_policy": "none",
+        "archive_custodians": [], "witnesses": null, "kt_max_staleness": null,
+        "verified_within": null,
+    });
+    let space = home.change(None, &["space", "create"], &created);
+    let space = text(&space, "space").to_owned();
+    let member = |principal: &str| json!({"space": space, "principal": principal});
+    home.change(None, &["space", "invite"], &member(bob));
+    home.change(None, &["space", "invite"], &member(mia));
+    home.eventually("Bob is a member", || {
+        home.belongs(Some("bob"), &space).then_some(())
+    });
+    away.eventually("Mia is a member", || {
+        away.belongs(None, &space).then_some(())
+    });
+    let send = |machine: &Machine, words: &str, more: Value| {
+        let mut message = json!({
+            "space": space, "thread": null, "text": words, "reply_to": null, "quote": null,
+            "idempotency_key": rtk_types::RequestId::from_bytes(key_of(words)),
+            "retention": null, "burn": null, "derivative_policy": null,
+        });
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        machine.change(None, &["send"], &message)
+    };
+
+    for (round, absence) in [2 * HOUR, 48 * HOUR, 31 * 24 * HOUR]
+        .into_iter()
+        .enumerate()
+    {
+        away.stop();
+        home.change(None, &["space", "invite"], &member(carol));
+        home.eventually("Carol is a member", || {
+            home.belongs(Some("carol"), &space).then_some(())
+        });
+        send(
+            &home,
+            &format!("a file, round {round}"),
+            json!({"attachments": [{
+                "name": "notes.txt", "media_type": "text/plain",
+                "source": {"kind": "inline", "data": "bm90ZXM="},
+            }]}),
+        );
+        send(
+            &home,
+            &format!("gone in a minute, round {round}"),
+            json!({
+                "burn": [{"after-duration": {"after": 60_000}}],
+            }),
+        );
+        let taken_back = format!("taken back, round {round}");
+        let sent = send(&home, &taken_back, json!({}));
+        home.change(
+            None,
+            &["burn"],
+            &json!({
+                "message": sent["message"], "preserve_for_report": false,
+            }),
+        );
+        home.change(None, &["space", "remove"], &member(carol));
+        home.eventually("Carol is out", || {
+            (!home.belongs(Some("carol"), &space)).then_some(())
+        });
+        home.change(
+            None,
+            &["role", "create"],
+            &json!({
+                "space": space, "role": format!("helper-{round}"), "if_generation": 0,
+                "rights": ["post"], "constraints": [], "holders": [bob], "parents": [],
+                "expires": null, "reason": "somebody helps",
+            }),
+        );
+        home.clock.pass(absence / 2);
+        let generation = home.space(None, &space)["policy_generation"].clone();
+        home.change(
+            None,
+            &["space", "update"],
+            &json!({
+                "space": space, "if_generation": generation,
+                "kt_max_staleness": 3_600_000 + 60_000 * (round + 1),
+                "archive_custodians": null, "confidentiality": null, "discoverability": null,
+                "history_policy": null, "policy": null, "profile": null,
+                "required_capabilities": null, "retention": null, "verified_within": null,
+                "witnesses": null, "register_writers": null,
+            }),
+        );
+        home.change(None, &["space", "invite"], &member(carol));
+        home.eventually("Carol is back", || {
+            home.belongs(Some("carol"), &space).then_some(())
+        });
+        let words = format!("welcome back, round {round}");
+        send(&home, &words, json!({}));
+        home.clock.pass(absence / 2);
+
+        away.start();
+        away.eventually(&words, || away.texts(None).contains(&words).then_some(()));
+        assert!(!away.texts(None).contains(&taken_back));
+        let answer = format!("thank you, round {round}");
+        send(&away, &answer, json!({}));
+        for agent in [None, Some("bob"), Some("carol")] {
+            home.eventually(&answer, || {
+                home.texts(agent).contains(&answer).then_some(())
+            });
+        }
+        let held = home.space(None, &space);
+        assert_eq!(home.space(Some("bob"), &space), held);
+        assert_eq!(away.space(None, &space), held);
+        // Carol is out again, for the next time.
+        home.change(None, &["space", "remove"], &member(carol));
+        home.eventually("Carol is out", || {
+            (!home.belongs(Some("carol"), &space)).then_some(())
+        });
+    }
+}
+
+/// The idempotency key of `words`: asking twice sends them once.
+fn key_of(words: &str) -> [u8; 16] {
+    let digest = rtk_crypto::sha256(words.as_bytes());
+    std::array::from_fn(|index| digest[index])
 }

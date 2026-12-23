@@ -2,6 +2,7 @@
 //! and everything that program starts, reads a wall clock moved by what the test says, also while
 //! it runs. The programs are unchanged. A small library, loaded by the dynamic linker in a mount
 //! namespace of its own, answers their clock calls (`moved_clock.c`).
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 pub struct MovedClock {
     directory: tempfile::TempDir,
-    moved: Duration,
+    moved: Cell<Duration>,
 }
 
 impl MovedClock {
@@ -19,7 +20,7 @@ impl MovedClock {
         let directory = rtk_testkit::private_tempdir().unwrap();
         let clock = Self {
             directory,
-            moved: Duration::ZERO,
+            moved: Cell::new(Duration::ZERO),
         };
         clock.write();
         let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/moved_clock.c");
@@ -50,19 +51,23 @@ impl MovedClock {
     fn write(&self) {
         // Replaced as a whole: a program may read it at any moment.
         let next = self.directory.path().join("next");
-        std::fs::write(&next, self.moved.as_secs().to_string()).unwrap();
+        std::fs::write(&next, self.moved.get().as_secs().to_string()).unwrap();
         std::fs::rename(next, self.file()).unwrap();
     }
 
     /// Let `days` pass for every program that reads this clock.
-    pub fn pass_days(&mut self, days: u64) {
-        self.moved += Duration::from_secs(days * 24 * 3600);
+    pub fn pass_days(&self, days: u64) {
+        self.pass(Duration::from_secs(days * 24 * 3600));
+    }
+
+    pub fn pass(&self, time: Duration) {
+        self.moved.set(self.moved.get() + time);
         self.write();
     }
 
     /// How far the clock is ahead.
     pub fn moved(&self) -> Duration {
-        self.moved
+        self.moved.get()
     }
 
     /// A command that runs `program` under this clock.
