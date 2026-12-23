@@ -5,6 +5,7 @@
 #[path = "support/ops_l_api.rs"]
 mod api;
 #[path = "support/identity.rs"]
+#[allow(unused_imports)]
 mod identity;
 #[path = "support/governance.rs"]
 mod support;

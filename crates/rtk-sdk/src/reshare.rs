@@ -20,7 +20,9 @@
 use std::collections::BTreeSet;
 
 use rtk_delivery::{RESHARE_SOURCE, Reshared};
-use rtk_proto::{Audience, DerivativeValue, ExternalPayload, Payload, SealedBody, SignedHeader};
+use rtk_proto::{
+    Audience, DerivativeValue, ExternalPayload, Payload, SealedBody, SignedAnnotation, SignedHeader,
+};
 use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 
 use crate::endpoint::{Ctx, Endpoint};
