@@ -1246,7 +1246,8 @@ impl<E> Drop for LocalApi<E> {
 }
 
 /// Serve the listener inside a confined delegate's sandbox until that delegate ends. Nothing
-/// outside the sandbox can connect to it, and the kernel names the user behind each connection.
+/// outside the sandbox can connect to it, and the kernel names the user behind each connection:
+/// this daemon's own, which the sandbox runs as.
 async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
     let Door {
         live,
@@ -1265,7 +1266,7 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
             () = shared.shutdown.cancelled() => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept(), if tasks.len() < MAX_DOOR_CONNECTIONS => match accepted {
-                Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(shared.uid) => {
+                Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(rtk_ipc::current_user_id()) => {
                     let mut state = Connection::new(shared.clone(), None);
                     state.door = Some(live.clone());
                     tasks.spawn(connection(socket, state));
