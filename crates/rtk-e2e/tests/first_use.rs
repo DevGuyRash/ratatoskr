@@ -1523,6 +1523,14 @@ fn strangers_ask_to_join(age: Duration) {
             (reply["status"] == "completed").then(|| reply["result"].take())
         });
         let request = text(&asked, "request");
+        let listed = machine.eventually("the person reads who asks", || {
+            let page = json!({"space": id, "cursor": null, "limit": 10}).to_string();
+            let list = machine.done(None, &["join", "list", "--args", &page]);
+            let mut asking = list["items"].as_array().unwrap().iter();
+            asking.find(|asking| asking["request"] == request).cloned()
+        });
+        let who = format!("your own agent `{}` (", name.unwrap());
+        assert!(text(&listed, "who").starts_with(&who), "{listed}");
         let approve = json!({"request": request, "approve": true, "proposal": null}).to_string();
         machine.eventually("the request reaches the approver", || {
             let reply = machine.rtk(None, &["join", "approve", "--args", &approve]);

@@ -1223,7 +1223,23 @@ impl crate::ops::DispatchContext {
         let operation = rtk_api::OperationId::Confirm;
         let Some(code) = decision.code else {
             let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
-            let text = format!("{}Code: {code}", rendered.text);
+            // What is signed about an admission is what every member checks, and names an ID only.
+            let who =
+                match rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)? {
+                    rtk_sdk::TypedDecision::Admission(
+                        rtk_links::admission::AdmissionContext::Request { requester: who, .. }
+                        | rtk_links::admission::AdmissionContext::Ticket {
+                            verb: rtk_links::LinkVerb::JoinGuest,
+                            principal: who,
+                            ..
+                        },
+                    ) => {
+                        let who = runtime.endpoint().who(who).await;
+                        format!("Who asks: {}.\n", who.map_err(crate::ops::domain)?)
+                    }
+                    _ => String::new(),
+                };
+            let text = format!("{who}{}Code: {code}", rendered.text);
             return reported(
                 operation,
                 Outcome::CeremonyRequired,

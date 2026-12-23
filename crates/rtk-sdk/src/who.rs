@@ -129,6 +129,11 @@ impl std::fmt::Display for Who {
 }
 
 impl Endpoint {
+    /// Who `principal` is, for the person who decides about it.
+    pub async fn who(&self, principal: PrincipalId) -> Result<Who> {
+        self.run(move |ctx| Who::of(ctx, principal)).await
+    }
+
     /// Remember what the reader calls an agent of its own on this device.
     pub async fn name_own_agent(&self, agent: PrincipalId, name: String) -> Result<()> {
         self.run(move |ctx| ctx.tx.put(OWN_AGENTS, agent.as_bytes(), &name))

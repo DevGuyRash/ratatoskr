@@ -29,7 +29,7 @@ pub struct JoinProgress {
     pub request: RequestId,
     pub expires: Timestamp,
     pub status: JoinStatus,
-    /// What the next step waits for, in words for the person who waits.
+    /// What the next step waits for, or a new request would have to, in words for the person.
     pub waiting: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,6 +289,7 @@ pub(crate) fn end_requests(
 }
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
+    flow.progress.waiting.take_if(|what| what != DEVICE_GONE);
     flow.phase = Phase::Done;
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
@@ -709,7 +710,9 @@ impl Endpoint {
                 }),
                 _ => None,
             };
-            if waiting != waited {
+            // A step that ends the exchange says itself what there is to say.
+            let ended = result.is_err() && waiting.is_none();
+            if waiting != waited && !ended {
                 self.run(move |ctx| {
                     if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
                         flow.progress.waiting = waiting;
@@ -939,7 +942,13 @@ impl Endpoint {
                     (Phase::Welcome, JoinHandoff::Welcome(welcome))
                         if welcome.invitation.statement.space == space =>
                     {
-                        self.meet_members(welcome, client, kt).await?;
+                        if let Err(error) = self.meet_members(welcome, client, kt).await {
+                            if error.outcome() == Outcome::NotAdmitted {
+                                flow.progress.waiting = Some(DEVICE_GONE.into());
+                                self.run(move |ctx| store(ctx, &flow)).await?;
+                            }
+                            return Err(error);
+                        }
                     }
                     _ => {}
                 }
@@ -1099,6 +1108,9 @@ impl Endpoint {
         .await
     }
 }
+
+/// What somebody reads whose join ended because the space holds a device the log no longer lists.
+const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; ask to join again once it did";
 
 /// What a step of a join exchange lacks when an input of it is out of date.
 fn waits_for(phase: &Phase) -> &'static str {

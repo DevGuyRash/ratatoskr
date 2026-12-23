@@ -135,6 +135,8 @@ pub struct JoinRequestInfo {
     pub request: RequestId,
     pub space: SpaceId,
     pub requester: PrincipalId,
+    /// Who that is, for the person who decides.
+    pub who: crate::Who,
     /// The org that vouches for the requester.
     pub org: rtk_types::OrgId,
     pub device: DeviceId,
@@ -171,6 +173,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         None => Default::default(),
     };
     Ok(JoinRequestInfo {
+        who: crate::Who::of(ctx, pending.requester)?,
         org: credential.org,
         kind: credential.kind,
         key_custody: device.certificate.statement.key_custody.clone(),

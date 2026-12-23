@@ -1103,6 +1103,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
         request: request.request,
         space: request.space,
         requester: request.requester,
+        who: request.who.to_string(),
         org: request.org,
         device: request.device,
         client_class: request.client_class,
