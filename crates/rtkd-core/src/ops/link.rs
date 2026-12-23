@@ -318,6 +318,7 @@ fn link_view(
             guests: Vec::new(),
         }),
         enrolling: None,
+        enroll_problem: None,
     }
 }
 
@@ -343,6 +344,10 @@ async fn add_redeemers(
             .await
             .map_err(domain)?
             .map(redeemer_view);
+        view.enroll_problem = endpoint
+            .enrollment_link_problem(view.link)
+            .await
+            .map_err(domain)?;
     }
     Ok(())
 }

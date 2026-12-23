@@ -8,11 +8,10 @@ use crate::dialogue::{Dialogue, find, only_bridge, read_all, send};
 use crate::error::mapped;
 use crate::identity::{Account, ConfirmedOperation, EnrolledDevice, Operation, confirm};
 use crate::outbound::{CopyFiles, CopyState};
-use crate::registration::{ATTACHMENT, Attachment, attachment_of};
 use crate::store::{BridgeStore, key};
 use crate::{Error, Result};
 use rtk_proto::{CeremonyConfirmation, Proposal, Signed};
-use rtk_sdk::{BrokerClient, ControlRecord, Endpoint};
+use rtk_sdk::{BridgeAttachment, BrokerClient, ControlRecord, Endpoint};
 use rtk_types::{
     DeviceId, MessageRef, Outcome, PrincipalId, ProposalId, RegistrationId, Seq, SpaceId, Timestamp,
 };
@@ -349,88 +348,24 @@ fn key_of(proposal: ProposalId) -> Result<Vec<u8>> {
     key("operation-consumed", &proposal)
 }
 
-/// The attachments `endpoint` can see in `space`: the announcement and the state the authority
-/// journal holds for it, so a detached attachment is not listed as live.
+/// The attachments that stand in `space`, as its members agree on them, without those the authority
+/// journal has ended before the space was told.
 pub async fn attachments(
     endpoint: &Endpoint,
     client: &BrokerClient,
     space: SpaceId,
-) -> Result<Vec<(Attachment, bool)>> {
+) -> Result<Vec<BridgeAttachment>> {
     let mut out = Vec::new();
-    let mut after = Seq(0);
-    loop {
-        let page = endpoint
-            .control_records(space, ATTACHMENT.into(), after, 64)
-            .await
-            .map_err(mapped)?;
-        let Some(last) = page.last() else {
-            return Ok(out);
-        };
-        after = last.message.seq;
-        let full = page.len() == 64;
-        for record in page {
-            announced(endpoint, client, space, &record, &mut out).await?;
-        }
-        if !full {
-            return Ok(out);
+    for held in endpoint.bridge_attachments(space).await.map_err(mapped)? {
+        let attachment = held.attachment;
+        let attacher = (attachment.attacher, held.device);
+        match crate::bridge::journal_ended(client, space, attachment.registration, attacher).await {
+            Ok(false) => out.push(attachment),
+            Ok(true) | Err(Error(Outcome::NotFound)) => {}
+            Err(error) => return Err(error),
         }
     }
-}
-
-/// One announcement, listed if the journal agrees with it.
-async fn announced(
-    endpoint: &Endpoint,
-    client: &BrokerClient,
-    space: SpaceId,
-    record: &rtk_sdk::ControlRecord,
-    out: &mut Vec<(Attachment, bool)>,
-) -> Result<()> {
-    let Ok(attachment) = rtk_codec::from_slice::<Attachment>(&record.body) else {
-        return Ok(());
-    };
-    // Only the registrant the journal names announces an attachment.
-    let status: rtk_broker::wire::BridgeStatus = match client
-        .request(
-            &rtk_broker::wire::BridgeGet {
-                space,
-                registration: attachment.declaration.registration,
-            },
-            std::time::Duration::from_secs(30),
-        )
-        .await
-    {
-        Ok(status) => status,
-        Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => return Ok(()),
-        Err(error) => return Err(mapped(error)),
-    };
-    if status.registrant != record.sender
-        || attachment.declaration.registrant != record.sender
-        || attachment.declaration.space != space
-    {
-        return Ok(());
-    }
-    // An attachment the space did not approve is not one an author can opt in to.
-    let Some(approved) = &attachment.approved else {
-        return Ok(());
-    };
-    let typed = match attachment_of(
-        &attachment.declaration,
-        attachment.bridge,
-        approved.reach_bound,
-    ) {
-        Ok(typed) => typed,
-        Err(_) => return Ok(()),
-    };
-    match endpoint
-        .verify_bridge_approval(space, &typed, &approved.approval, record.delivered_at)
-        .await
-    {
-        Ok(()) => out.push((attachment, !status.removed)),
-        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::PolicyDenied => {}
-        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CeremonyRequired => {}
-        Err(error) => return Err(mapped(error)),
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// Invitations into a bridged pair that `bridge` made for this principal and this endpoint has

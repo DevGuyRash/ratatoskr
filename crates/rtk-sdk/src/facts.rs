@@ -225,9 +225,91 @@ impl PrincipalFacts {
             .max_by_key(|proof| proof.lookup.head.size)
     }
 
-    /// These facts as a stranger needs them: with the principal's devices as the log shows them
-    /// now, and not every older lookup that showed them.
-    pub(crate) fn for_stranger(mut self) -> Self {
+    /// These facts as a stranger needs them: as far as the log shows them now, and without every
+    /// older lookup that did. `None` when the log shows no state of them that has all of `devices`.
+    ///
+    /// A device nobody published yet is left out: whoever announced it, or an authority that is
+    /// away, would otherwise keep everybody from being introduced to the others.
+    pub(crate) fn for_stranger(self, devices: &[DeviceCertificate]) -> Option<Self> {
+        let (certificates, changed_at) = self.longest_shown(devices)?;
+        let mut facts = self;
+        let kept = |after: usize, at: Timestamp| (after, Some(at)) <= (certificates, changed_at);
+        facts.chain.truncate(certificates);
+        facts.removals.retain(|change| {
+            kept(
+                change.after_certificates,
+                change.removal.statement.removed_at,
+            )
+        });
+        facts
+            .rotations
+            .retain(|change| kept(change.after_certificates, change.rotation.rotated_at));
+        facts.recovery_changes.retain(|change| {
+            kept(
+                change.after_certificates,
+                change.rotation.statement.rotated_at,
+            )
+        });
+        Some(facts.with_newest_lookup())
+    }
+
+    /// The last state of this history, as its number of certificates and the time of its last
+    /// change after them, whose active devices the newest lookup lists and include `devices`. The
+    /// signatures were checked when the facts were recorded.
+    fn longest_shown(&self, devices: &[DeviceCertificate]) -> Option<(usize, Option<Timestamp>)> {
+        let listed = &self.newest_lookup()?.lookup.entry.devices;
+        let removals = self.removals.iter().map(|change| {
+            let removal = &change.removal.statement;
+            let at = (change.after_certificates, removal.removed_at);
+            (at, removal.device, None)
+        });
+        let rotations = self.rotations.iter().map(|change| {
+            let rotation = &change.rotation;
+            let at = (change.after_certificates, rotation.rotated_at);
+            (at, rotation.device, Some(rotation.new_key))
+        });
+        let mut changes: Vec<_> = removals.chain(rotations).collect();
+        changes.sort_by_key(|(at, ..)| *at);
+        let mut changes = changes.into_iter().peekable();
+        let mut active: std::collections::BTreeMap<DeviceId, DeviceCertificate> =
+            std::collections::BTreeMap::new();
+        let shown = |active: &std::collections::BTreeMap<DeviceId, DeviceCertificate>| {
+            active.values().all(|device| listed.contains(device))
+                && devices
+                    .iter()
+                    .all(|device| active.get(&device.device) == Some(device))
+        };
+        let mut last = None;
+        for (index, entry) in self.chain.iter().enumerate() {
+            let certificate = &entry.certificate.statement;
+            active.insert(certificate.device, certificate.clone());
+            if shown(&active) {
+                last = Some((index + 1, None));
+            }
+            while let Some(((_, at), device, key)) =
+                changes.next_if(|((after, _), ..)| *after == index + 1)
+            {
+                match key {
+                    None => {
+                        active.remove(&device);
+                    }
+                    Some(key) => {
+                        if let Some(certificate) = active.get_mut(&device) {
+                            certificate.device_key = key;
+                            certificate.admitted_by = rtk_proto::Admitter::Device(device);
+                        }
+                    }
+                }
+                if shown(&active) {
+                    last = Some((index + 1, Some(at)));
+                }
+            }
+        }
+        last
+    }
+
+    /// These facts without every lookup the newest one replaces.
+    pub(crate) fn with_newest_lookup(mut self) -> Self {
         let mut kt: Vec<KtProof> = self.newest_lookup().cloned().into_iter().collect();
         if let Some(sponsoring) = self.sponsoring_lookup()
             && !kt.contains(sponsoring)
@@ -303,9 +385,10 @@ impl PrincipalFacts {
     /// What a card adds to what is held of its principal: of two histories, one of which extends
     /// the other, the longer one, with the credential issued last and the lookups of the card. Two
     /// histories that part are left for [`record`] to refuse.
-    pub(crate) fn joined(self, held: &Self) -> Self {
+    pub(crate) fn joined(self, held: &Self, now: Timestamp) -> Self {
         let (own, other) = (&self.credential.statement, &held.credential.statement);
-        let latest = if own.issued_at > other.issued_at || rtk_identity::renews(other, own) {
+        let later = own.issued_at > other.issued_at && own.issued_at <= now;
+        let latest = if later || rtk_identity::replaces(other, own, now) {
             &self
         } else {
             held
@@ -332,9 +415,9 @@ impl PrincipalFacts {
 
     /// These facts with the credential `held` has, where that renews the one here: what somebody
     /// recorded before a renewal never takes the principal back to the earlier one (§4.1).
-    fn with_latest_credential(mut self, held: Option<&Self>) -> Self {
+    fn with_latest_credential(mut self, held: Option<&Self>, now: Timestamp) -> Self {
         if let Some(held) = held
-            && rtk_identity::renews(&self.credential.statement, &held.credential.statement)
+            && rtk_identity::replaces(&self.credential.statement, &held.credential.statement, now)
         {
             self.credential = held.credential.clone();
             self.authority = held.authority.clone();
@@ -501,8 +584,11 @@ impl PrincipalFacts {
     ) -> Result<DeviceSet> {
         // A catch-up statement can precede later admissions or removals already recorded here.
         // Replay the prefix through the identity crate, which owns device-set verification.
-        self.chain
-            .retain(|entry| entry.certificate.statement.issued_at <= now);
+        // The first certificate stays: there was no time at which the principal had no device.
+        let mut first = true;
+        self.chain.retain(|entry| {
+            std::mem::take(&mut first) || entry.certificate.statement.issued_at <= now
+        });
         self.removals
             .retain(|entry| entry.removal.statement.removed_at <= now);
         self.recovery_changes
@@ -864,7 +950,7 @@ pub(crate) fn record_at(
     facts: PrincipalFacts,
 ) -> Result<()> {
     let held = load(tx, facts.principal())?;
-    let facts = facts.with_latest_credential(held.as_ref());
+    let facts = facts.with_latest_credential(held.as_ref(), now);
     let mut judged = judged_at(&facts, now, at);
     // A credential held already was checked when it was taken on. That it has lapsed since is no
     // reason to refuse what the principal's devices say, a removal least of all.
@@ -890,7 +976,7 @@ pub(crate) fn record_signer(
     facts: PrincipalFacts,
 ) -> Result<()> {
     let held = load(tx, facts.principal())?;
-    let facts = facts.with_latest_credential(held.as_ref());
+    let facts = facts.with_latest_credential(held.as_ref(), now);
     let credential =
         crate::trust::verify_departed(tx, trust, &facts.credential, &facts.authority, now)?;
     record_verified(tx, trust, now, &credential, held, facts)
@@ -1342,13 +1428,15 @@ fn apply_heads(
         .unwrap_or_default();
     // Version 2 blinds private journal digests. Rebind each hash namespace once, while
     // retaining the existing position and timestamp checks for old endpoint stores (§8.5).
+    // A held time that has not come was the broker's while its clock ran ahead. It orders nothing;
+    // the position and the hash still do.
     let check_head =
         |old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp), private: bool| {
             let old = old.map(|(mut head, at)| {
                 if !private {
                     head.hash = new.0.hash;
                 }
-                (head, at)
+                (head, if at > ctx.now { new.1 } else { at })
             });
             advance(old, new)
         };
@@ -1376,7 +1464,7 @@ fn apply_heads(
         }
         marks.kt = Some(kt);
         // A replay proves only the original observation; receiving it again adds no freshness.
-        if marks.kt_at > feeds.kt_at {
+        if marks.kt_at.filter(|at| *at <= ctx.now) > feeds.kt_at {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         marks.kt_at = feeds.kt_at;
@@ -1995,15 +2083,10 @@ fn generation_key(tombstone: &Signed<Tombstone>) -> Result<[u8; 32]> {
     )?)
 }
 
-/// Judge a burn again by what the log says now, without what its first verification settled.
-pub(crate) fn verify_tombstone_again(
-    ctx: &Ctx<'_>,
-    tombstone: &Signed<Tombstone>,
-    annotation: Option<&rtk_proto::SignedAnnotation>,
-) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
-    ctx.tx
-        .delete("burn-policy-generation", &generation_key(tombstone)?)?;
-    verify_tombstone_with(ctx, tombstone, annotation)
+/// Whether no copy of a message may show or travel: it burned, or a burn that arrived ahead of the
+/// log hides it until the log gets there.
+pub(crate) fn withdrawn(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
+    Ok(burn_notice(ctx.tx, space, seq)?.is_some() || crate::burn_sync::hidden(ctx, space, seq)?)
 }
 
 /// Keep an authenticated notice without using it as deletion authority (PRD §8.5–§8.6).

@@ -582,7 +582,8 @@ pub(crate) fn check_join_declaration(
     let verified =
         SequencedDeclaration::verify(declaration.clone(), &certificate.device_key, Seq(0), None)
             .map_err(error)?;
-    if verified.freshness(policy.generation, now)
+    // The newcomer dated it by its own clock, which may be a little ahead.
+    if verified.freshness(policy.generation, now.max(d.issued_at))
         != rtk_labels::inventory::DeclarationFreshness::Current
     {
         return Err(Outcome::PolicyInputStale.into());

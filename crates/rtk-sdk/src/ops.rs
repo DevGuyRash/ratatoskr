@@ -430,6 +430,7 @@ pub(crate) fn apply_sequenced(
     if own && !history_only {
         crate::derivation::tell_members(ctx, message, body)?;
     }
+    crate::reshare::record(ctx, annotation, header, body)?;
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
@@ -528,33 +529,6 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 )?;
-            }
-            crate::bridge_approval::ATTACHMENT => {
-                if let Ok(announcement) = rtk_codec::from_slice(bytes) {
-                    crate::bridge_approval::record_announcement(
-                        ctx,
-                        record,
-                        sender,
-                        at,
-                        announcement,
-                    )?;
-                }
-            }
-            crate::bridge_approval::REPEATED => {
-                if let Ok((announcement, first)) =
-                    rtk_codec::from_slice::<(_, rtk_types::Timestamp)>(bytes)
-                {
-                    crate::bridge_approval::record_announcement(
-                        ctx,
-                        record,
-                        sender,
-                        first.min(at),
-                        announcement,
-                    )?;
-                }
-            }
-            crate::bridge_approval::DETACHED => {
-                crate::bridge_approval::record_detached(ctx, record, sender, at, bytes)?;
             }
             crate::external::INGEST_DECLARED => {
                 crate::external::record_ingest(ctx, record, sender, bytes)?;
@@ -1059,7 +1033,6 @@ pub(crate) fn apply_sequenced(
         }
         _ => {}
     }
-    crate::request_close::record(ctx.tx, annotation, header)?;
     Ok(None)
 }
 

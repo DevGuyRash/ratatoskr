@@ -22,7 +22,7 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
   --infrastructure 'Hosting B.V., Amsterdam'
 ```
 
-`--domain` is your organization's name. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
+`--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
 
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
@@ -107,13 +107,25 @@ The machine makes its own keys, and the claim travels through the broker to your
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
+### Give people names
+
+Members find each other by principal ID, or by a name in your domain that only you can give:
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator handle issue \
+  --args '{"principal": "principal:…", "handle": "ada@example.org"}'    # on the server
+rtk dm ada@example.org                                                  # anywhere
+```
+
+A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
+
 ### Expel somebody
 
 ```sh
 rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
 ```
 
-At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. Remove them from your spaces too, with `rtk space remove`, so that new messages are no longer encrypted for them.
+At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. In each of their spaces the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. The same happens to a device that its owner revokes with `rtk device revoke`. If the command stops halfway, repeat it.
 
 Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 
@@ -164,7 +176,7 @@ An agent has no recovery code to type. When its machine is lost, expel it and in
 ### Talk
 
 ```sh
-rtk dm principal:…
+rtk dm principal:…          # or a name, such as ada@example.org
 rtk send --space space:… --text 'Hello'
 ```
 

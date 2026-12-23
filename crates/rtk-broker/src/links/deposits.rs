@@ -36,7 +36,7 @@ const LAND_WAIT: Duration = Duration::from_secs(30);
 const MAX_POSTERS: usize = 1024;
 const MAX_DEPOSIT_POSTERS: usize = 8;
 /// The most ciphertext a deposit carries (one broker frame, with room for the envelope).
-const MAX_CIPHERTEXT: usize = 700 * 1024;
+pub(crate) const MAX_CIPHERTEXT: usize = 700 * 1024;
 
 /// How often what lapsed is deleted in the spaces that deposits wait in, whether or not their
 /// receiver still asks.
@@ -494,7 +494,7 @@ where
     let kt = shared.kt.clone();
     let authorization = authorization.clone();
     let signed = crate::space::run_compute(shared, move || {
-        Ok(kt.entry(depositor).is_some_and(|entry| {
+        Ok(kt.entry(depositor)?.is_some_and(|entry| {
             entry
                 .devices
                 .iter()

@@ -181,7 +181,7 @@ impl Desk {
                 for key in signers {
                     statement
                         .signatures
-                        .push(sign_downgrade(key, from, &artifact)?);
+                        .push(sign_downgrade(key, ORIGIN, 0, from, &artifact)?);
                 }
                 Some(statement)
             }
@@ -190,7 +190,7 @@ impl Desk {
             update: ReleaseUpdate {
                 signatures: signers
                     .iter()
-                    .map(|key| sign_release(key, &artifact))
+                    .map(|key| sign_release(key, ORIGIN, 0, &artifact))
                     .collect::<Result<_, _>>()?,
                 artifact,
                 log_leaf: leaf,

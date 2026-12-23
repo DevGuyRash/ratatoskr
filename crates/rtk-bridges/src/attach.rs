@@ -389,6 +389,7 @@ pub async fn invite(
 pub async fn admit_offers(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
     store: &BridgeStore,
     space: SpaceId,
 ) -> Result<Vec<RegistrationId>> {
@@ -407,7 +408,7 @@ pub async fn admit_offers(
         }
         // One refused or undecodable offer never blocks the offers after it; only a fault
         // that may clear (the journal or broker unavailable) stops the pass.
-        let welcome = match admit_offer(endpoint, client, &held, &bytes).await {
+        let welcome = match admit_offer(endpoint, client, kt, &held, &bytes).await {
             Ok(Some(welcome)) => welcome,
             Ok(None) => continue,
             Err(error) if !crate::bridge::transient(&error.0) => {
@@ -441,6 +442,7 @@ pub async fn admit_offers(
 async fn admit_offer(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
     held: &Registration,
     bytes: &[u8],
 ) -> Result<Option<rtk_sdk::Welcome>> {
@@ -450,23 +452,22 @@ async fn admit_offer(
     if offer.invitation.statement.invitee != bridge {
         return Ok(None);
     }
-    admit(endpoint, client, offer).await.map(Some)
+    admit(endpoint, client, kt, offer).await.map(Some)
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can
-/// read it. The bridge adopts the attachment from this message and nothing else.
-pub async fn publish(
+/// read it. The space's members judge it where it is sequenced: the attachment begins there.
+pub async fn announce(
     endpoint: &rtk_sdk::Endpoint,
-    client: &rtk_sdk::BrokerClient,
     registration: &Registration,
-) -> Result<()> {
+) -> Result<rtk_sdk::OutboxId> {
     let config = registration.config();
     let bridge = registration
         .bridge()
         .await?
         .ok_or(Error(Outcome::NotFound))?;
     let info = endpoint.space_info(config.space).await.map_err(mapped)?;
-    let outbox = endpoint
+    endpoint
         .send(rtk_sdk::Compose::new(
             config.space,
             info.main_thread,
@@ -479,13 +480,24 @@ pub async fn publish(
             )?),
         ))
         .await
-        .map_err(mapped)?;
+        .map_err(mapped)
+}
+
+/// [`announce`] the attachment and wait until it stands.
+pub async fn publish(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    registration: &Registration,
+) -> Result<()> {
+    let outbox = announce(endpoint, registration).await?;
     client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
     Ok(())
 }
 
 /// Detach: journal-first. Once this returns the authority journal records the removal; the
 /// bridge endpoint observes it before its next post, and queued work never reaches the platform.
+/// The members read what the bridge seals and none of them reads that journal, so the caller then
+/// ends the attachment in the space ([`rtk_sdk::Endpoint::announce_detached`]).
 pub async fn detach(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
@@ -498,12 +510,17 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
-    // The bridge is still a member: whoever reads it is told that it speaks for the platform no
-    // more. Detaching again says so again, should this not have been queued.
-    endpoint
-        .announce_detached(registration.config().space, registration.config().id)
-        .await
-        .map_err(mapped)?;
+    // Nothing the bridge still answers lets it in. Should it be coming in right now, it becomes the
+    // member an attached bridge stays after this.
+    if let Some(bridge) = registration.bridge().await? {
+        match endpoint
+            .end_invitations(registration.config().space, bridge)
+            .await
+        {
+            Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CasConflict => {}
+            ended => ended.map_err(mapped)?,
+        }
+    }
     journal.removal().ok_or(Error(Outcome::JournalUnavailable))
 }
 
@@ -513,6 +530,7 @@ pub async fn detach(
 pub async fn admit(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
     offer: rtk_sdk::JoinOffer,
 ) -> Result<rtk_sdk::Welcome> {
     let (space, bridge) = (
@@ -520,7 +538,7 @@ pub async fn admit(
         offer.certificate.statement.principal,
     );
     endpoint
-        .prepare_introductions(client, None, space, bridge)
+        .prepare_introductions(client, kt, space, bridge)
         .await
         .map_err(mapped)?;
     let pending = endpoint.admit(offer).await.map_err(mapped)?;

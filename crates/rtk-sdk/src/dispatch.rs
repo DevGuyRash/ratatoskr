@@ -642,6 +642,9 @@ pub(crate) fn retention_gate(
         receive::burn_copy(ctx, message.space, message.seq)?;
         return Ok(Err(Outcome::TargetBurned));
     }
+    if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
+        return Ok(Err(Outcome::NotVisible));
+    }
     let Some(record) = space::find(ctx.tx, message.space)? else {
         return Ok(Err(Outcome::NotVisible));
     };
@@ -843,6 +846,9 @@ fn gate(
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
         receive::burn_copy(ctx, message.space, message.seq)?;
         return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
+    }
+    if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
+        return Ok(Gate::Settled(InboxState::Pending));
     }
     let mut copy: RecipientCopy = ctx
         .tx
@@ -1467,8 +1473,10 @@ impl Endpoint {
     /// Report that a dispatched message was injected into the context of the agent this SDK runs
     /// in: the `injected-into-context` claim (§9.2), through tier A (§17.1).
     pub async fn injected(&self, message: MessageRef) -> Result<()> {
-        self.run(move |ctx| crate::activation::injected(ctx, message, rtk_types::WakeTier::A))
-            .await
+        self.run_changed(move |ctx| {
+            crate::activation::injected(ctx, message, rtk_types::WakeTier::A)
+        })
+        .await
     }
 
     /// The agent acknowledged a dispatched message. For a per-principal trigger this closes the

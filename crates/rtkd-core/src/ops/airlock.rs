@@ -159,7 +159,7 @@ impl DispatchContext {
             let Ok(client) = runtime.sequencer().await else {
                 return;
             };
-            let kt = runtime.kt_source().await;
+            let kt = runtime.kt_reader().await.ok();
             if let Err(error) = runtime
                 .endpoint()
                 .drive_introductions(&client, kt.as_ref())

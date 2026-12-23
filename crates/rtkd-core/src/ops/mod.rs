@@ -728,5 +728,6 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             by: closed.closer,
             at: closed.at,
         }),
+        leaving: Vec::new(),
     }
 }

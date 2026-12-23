@@ -1950,3 +1950,57 @@ fn a_binding_counts_only_for_what_the_journal_holds_after_its_grant() {
         StatementState::Pending(_)
     ));
 }
+
+/// An expulsion takes a member out of every space, so only an identity authority that the org's
+/// root certified at that time makes one (§4.7).
+#[test]
+fn only_a_certified_authority_of_the_org_expels() {
+    let p = Principal::new();
+    let statement = Expulsion {
+        principal: p.id,
+        org: p.org,
+        at: at(5 * HOUR),
+    };
+    let expulsion = Signed::sign(statement.clone(), &p.authority).unwrap();
+    let verify = |expulsion: &Signed<Expulsion>, certificate: &IdentityAuthorityKeyCertificate| {
+        Expulsion::verify(expulsion, certificate, &p.root, at(5 * HOUR))
+    };
+    assert_eq!(verify(&expulsion, &p.certificate), Ok(()));
+
+    let mut rng = SeededRng::from_u64(4700);
+    let thief = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let forged = Signed::sign(statement.clone(), &thief).unwrap();
+    assert_eq!(
+        verify(&forged, &p.certificate),
+        Err(IdentityError::SignatureInvalid)
+    );
+    // A root of the thief's own certifies the thief for the same org.
+    let own_root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let certificate = |org, until| {
+        IdentityAuthorityKeyCertificate::sign(org, thief.verifying_key(), at(1), until, &own_root)
+            .unwrap()
+    };
+    assert_eq!(
+        verify(&forged, &certificate(p.org, at(10_000 * HOUR))),
+        Err(IdentityError::SignatureInvalid)
+    );
+    // Another org's authority says it about somebody of this one.
+    let other = OrgId::from_bytes([44; 16]);
+    let foreign = Signed::sign(
+        Expulsion {
+            org: other,
+            ..statement
+        },
+        &thief,
+    )
+    .unwrap();
+    assert_eq!(
+        verify(&foreign, &certificate(other, at(10_000 * HOUR))),
+        Err(IdentityError::PolicyDenied)
+    );
+    // The certificate had run out when the expulsion was journaled.
+    assert_eq!(
+        Expulsion::verify(&expulsion, &p.certificate, &p.root, at(10_000 * HOUR)),
+        Err(IdentityError::NotAdmitted)
+    );
+}

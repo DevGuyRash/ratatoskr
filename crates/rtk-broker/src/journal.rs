@@ -16,9 +16,10 @@
 //!   dispatch, admission, claims, links, webhooks, bridge posts, notices, E2/E3 attempts or
 //!   authority events; cursor reads only. An incomplete evidence journal also marks every E2/E3
 //!   request since the last witnessed head `outcome-unknown: evidence-gap` (step 4). A restore
-//!   from a backup (`restored = true`) over a `LocalOnly` journal, which can never prove its
-//!   completeness, keeps E2/E3 work and authority changes fail-closed while messages flow
-//!   (§5.1). Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
+//!   from a backup (`restored = true`) over a `LocalOnly` authority journal, which can never prove
+//!   its completeness, is fail-closed too. Over a complete authority journal and a `LocalOnly`
+//!   evidence journal, E2/E3 work and authority changes stay closed while messages flow.
+//!   Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
 //!   heads, completeness is judged against the primary's applied positions, and the gap window
 //!   starts at the epoch (over-marking, never under-marking).
 //!
@@ -193,13 +194,13 @@ mod vectors;
 pub enum ServingMode {
     /// Both journals are complete.
     Serving,
-    /// Embedded in a member's own daemon and restored from a backup over a journal with no
-    /// independent store, which can never prove its completeness (§5.1): the evidence-gap requests are `outcome-unknown: evidence-gap`,
+    /// Restored from a backup with a complete authority journal, over an execution-evidence
+    /// journal that nothing shows to be complete (§19 step 4): the evidence-gap requests are `outcome-unknown: evidence-gap`,
     /// and new E2/E3 attempts and authority events are refused; messages flow.
     EvidenceGap,
     /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
-    /// head, or a broker of its own was restored over a journal with no independent store (§19
-    /// step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
+    /// head, or a backup was restored over an authority journal with no independent store, which
+    /// can never show that it is complete (§19 step 3): no dispatch, admission, claims, links, webhooks, bridge posts,
     /// notices, E2/E3 attempts or authority events; cursor reads only.
     FailClosed,
 }
@@ -950,13 +951,10 @@ where
     }
 
     /// Startup: repair every scope, inspect both journals against their last witnessed heads
-    /// (when given), and decide the serving mode. Only a broker `embedded` in a member's own daemon
-    /// may let messages flow over journals that cannot prove what a backup lacks (§5.1): on any
-    /// other, a member removed after the backup would be back.
+    /// (when given), and decide the serving mode.
     pub(crate) async fn restore(
         &self,
         restored: bool,
-        embedded: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> RestoreReport {
@@ -994,9 +992,12 @@ where
                 .collect();
             match journal.scopes().await {
                 Ok(listed) => scopes.extend(listed),
-                Err(_) => {
-                    failures.push((kind, Scope::Deployment, RestoreFailure::Unavailable));
-                    healths.push((kind, JournalHealth::unavailable()));
+                Err(error) => {
+                    let health = JournalHealth::unreadable(&error);
+                    for failure in health.failures() {
+                        failures.push((kind, Scope::Deployment, failure.clone()));
+                    }
+                    healths.push((kind, health));
                     continue;
                 }
             }
@@ -1076,7 +1077,7 @@ where
                 ));
             }
         }
-        let mode = if embedded && decision.local_only() {
+        let mode = if decision.evidence_gap_only() {
             ServingMode::EvidenceGap
         } else if matches!(decision, RestoreDecision::Serve) {
             ServingMode::Serving
@@ -1189,7 +1190,7 @@ where
 
 fn journal_error(error: StoreError) -> BrokerError {
     match error {
-        StoreError::Invalid(_) | StoreError::Backend(_) => {
+        StoreError::Invalid(_) | StoreError::Forged(_) | StoreError::Backend(_) => {
             BrokerError::refused(Outcome::JournalUnavailable)
         }
         other => BrokerError::from(other),
@@ -1199,6 +1200,12 @@ fn journal_error(error: StoreError) -> BrokerError {
 /// The state key a device revocation is recorded under (in the principal's scope).
 pub(crate) fn revoked_device_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("revoked-device", device.as_bytes())
+}
+
+/// The state key the removal of a device from its principal is recorded under (in the principal's
+/// scope).
+pub(crate) fn removed_device_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("device-removed", device.as_bytes())
 }
 
 /// The state key a principal revocation is recorded under (in the principal's scope).
@@ -1588,8 +1595,20 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::org_root::apply(tx, *org, statement).await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
-                tx.put(state_key("device-removed", device.as_bytes()), Vec::new())
-                    .await
+                tx.put(removed_device_key(*device), Vec::new()).await
+            }
+            // What a principal's own device journals of a removal (§4.6). Who may sign one is for
+            // the readers of the journal to judge; a principal can only shut out its own device.
+            AuthorityEvent::IdentityRecord { record, .. } => {
+                match rtk_identity::IdentityRecord::decode(record) {
+                    Ok(rtk_identity::IdentityRecord::DeviceSet(
+                        rtk_identity::DeviceSetChange::Removed { removal, signer },
+                    )) if removal.verify(&signer).is_ok() => {
+                        tx.put(removed_device_key(removal.statement.device), Vec::new())
+                            .await
+                    }
+                    _ => Ok(()),
+                }
             }
             // Hosted services replay every event through Authority::committed. The journal
             // retains independent objects and their ordering; a latest-per-category row

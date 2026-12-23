@@ -87,8 +87,20 @@ async fn restore_reports_truncation_forks_behind_witness_and_both_failures() {
         vec![],
     );
     assert!(
-        matches!(local,RestoreDecision::FailClosed {failures,..} if failures==vec![(JournalKind::Authority,RestoreFailure::LocalOnly),(JournalKind::Evidence,RestoreFailure::LocalOnly)])
+        matches!(&local,RestoreDecision::FailClosed {failures,..} if *failures==vec![(JournalKind::Authority,RestoreFailure::LocalOnly),(JournalKind::Evidence,RestoreFailure::LocalOnly)])
     );
+    // Messages flow only where the authority journal is complete and nothing contradicts the
+    // evidence journal (§19 steps 3 and 4).
+    let gap = |authority, evidence, kept| {
+        decide_restore(authority, evidence, kept, Qualification::LocalOnly, vec![])
+            .evidence_gap_only()
+    };
+    assert!(gap(&healthy, &healthy, independent));
+    assert!(!local.evidence_gap_only());
+    assert!(!gap(&healthy, &healthy, Qualification::LocalOnly));
+    assert!(!gap(&behind, &healthy, independent));
+    assert!(!gap(&healthy, &behind, independent));
+    assert!(!gap(&healthy, &JournalHealth::unavailable(), independent));
 }
 
 #[path = "common/mod.rs"]

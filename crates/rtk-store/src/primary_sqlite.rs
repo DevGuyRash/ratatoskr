@@ -1036,7 +1036,7 @@ fn check_restore(db: &Connection, effect_or_authority: bool) -> StoreResult<()> 
 impl crate::RestoreStore for SqlitePrimaryStore {
     async fn set_restore_decision(&self, decision: &crate::RestoreDecision) -> StoreResult<()> {
         let value = decision.refusal().map(|o| o.to_string());
-        let local_only = decision.local_only();
+        let local_only = decision.evidence_gap_only();
         self.database
             .write(Scope::Deployment, move |db| {
                 db.execute(

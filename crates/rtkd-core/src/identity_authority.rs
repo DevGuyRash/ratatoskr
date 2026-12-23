@@ -222,10 +222,7 @@ async fn open_local(
     };
     // The root renewed the certificate of the key this authority signs with (§4.1).
     let named = &config.statement.authority;
-    let config = if named != &identity.authority
-        && named.key == identity.authority.key
-        && named.issued_at == identity.authority.issued_at
-    {
+    let config = if named != &identity.authority && named.key == identity.authority.key {
         let renewed = Signed::sign(
             OrgConfiguration {
                 version: config.statement.version.saturating_add(1),
@@ -281,9 +278,7 @@ async fn open_local(
         Ok(record) => {
             let held = &record.enrollment.credential.statement;
             let now = runtime.endpoint().now();
-            if rtk_identity::replaces(held, &identity.credential.statement, now)
-                && held.expiry != identity.credential.statement.expiry
-            {
+            if rtk_identity::replaces(held, &identity.credential.statement, now) {
                 // The handle lives here alone, so the renewal is said again with it.
                 let mut next = identity.credential.statement.clone();
                 next.handle.clone_from(&held.handle);
@@ -574,16 +569,19 @@ pub(crate) async fn revoke(
         .map_err(domain)?;
     let mut seq = rtk_types::Seq(position);
     for space in spaces {
-        let outbox = runtime
-            .endpoint()
-            .queue_native_removal(space, device)
-            .await
-            .map_err(domain)?;
-        seq = runtime
-            .endpoint()
-            .commit_native_change(&client, outbox)
-            .await
-            .map_err(domain)?;
+        let removed = async {
+            let endpoint = runtime.endpoint();
+            let outbox = endpoint.queue_native_removal(space, device).await?;
+            endpoint.commit_native_change(&client, outbox).await
+        };
+        match removed.await {
+            Ok(at) => seq = at,
+            // The revocation stands. Another member knows of it by now and may have committed
+            // first, and what is left is removed by the next round of maintenance (§4.7).
+            Err(error) => {
+                tracing::info!(target: "rtk_service", %space, %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a revoked device was not removed now");
+            }
+        }
     }
     Ok(rtk_api::dto::Committed {
         generation: Generation(1),
