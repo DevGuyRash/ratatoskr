@@ -2959,6 +2959,7 @@ fn disclosure_key(space: SpaceId, ledger: rtk_proto::LedgerId) -> Vec<u8> {
     [space.as_bytes().as_slice(), ledger.as_bytes()].concat()
 }
 /// Whether this device's ledger for `space` holds the disclosure `ledger`.
+#[cfg(feature = "calls")]
 pub(crate) fn disclosed(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
