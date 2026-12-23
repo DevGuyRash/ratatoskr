@@ -535,6 +535,13 @@ impl SpaceMinimums {
             .or_insert(class);
     }
 
+    /// Each right with a minimum, and that class.
+    pub fn requirements(&self) -> impl Iterator<Item = (&Right, EnforcementClass)> {
+        self.requirements
+            .iter()
+            .map(|(right, class)| (right, *class))
+    }
+
     /// Check a declaration against all requirements it tries to exercise.
     pub fn permits(&self, rights: &BTreeSet<Right>, member: &MemberDeclaration) -> bool {
         rights.iter().all(|right| {

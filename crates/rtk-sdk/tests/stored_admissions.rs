@@ -124,6 +124,7 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
             inviter_principal: alice.principal,
             key_package_ref: rtk_proto::KeyPackageRef([8; 32]),
             expiry: pki.now(),
+            redemption: None,
         },
         &bob.keystore
             .signing_key(rtk_sdk::DEVICE_KEY)

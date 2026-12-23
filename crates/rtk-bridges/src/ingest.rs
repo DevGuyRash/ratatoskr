@@ -37,18 +37,8 @@ pub enum Verifier {
     Teams(TeamsKeys),
     Unavailable,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Trust {
-    BridgeAsserted,
-    Linked {
-        principal: PrincipalId,
-        via: String,
-        on_behalf_of: PrincipalId,
-    },
-    MemberVerified {
-        principal: PrincipalId,
-    },
-}
+// Every member's endpoint reads these, so they are the SDK's.
+pub use rtk_sdk::external::{SignatureRefusal, Trust};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InboundMessage {
     pub account: Account,
@@ -70,6 +60,12 @@ pub struct InboundMessage {
     /// decides where the message goes and is not part of what is sealed.
     #[serde(skip)]
     pub direct: bool,
+    /// Why a member's valid signature on a mail did not make it that member's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_signature: Option<SignatureRefusal>,
+    /// The member's signature on a mail names no recipient.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipients_unsigned: bool,
     /// Linked Slack accounts only; offsets refer to this message's text.
     #[serde(default)]
     pub mentions: Vec<rtk_proto::Mention>,
@@ -1068,6 +1064,8 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         text,
         operation,
         trust: Trust::BridgeAsserted,
+        refused_signature: None,
+        recipients_unsigned: false,
         attachment_urls,
         attachment_refusals: vec![],
         direct,
@@ -1284,9 +1282,11 @@ impl Ingest {
         signer: crate::email::BoundEmailSigner,
         pool: &ComputePool,
     ) -> Result<rtk_sdk::OutboxId> {
-        let mime = event.mime.clone();
+        let (mime, bridge) = (event.mime.clone(), event.namespace.clone());
         let mail = pool
-            .submit(move || crate::email::ReceivedMail::parse(&mime)?.verify(&mime, &signer, now))
+            .submit(move || {
+                crate::email::ReceivedMail::parse(&mime)?.verify(&mime, &signer, &bridge, now)
+            })
             .map_err(mapped)?
             .await
             .map_err(mapped)??;
@@ -1322,9 +1322,11 @@ impl Ingest {
             .store
             .receive_time(event.source, event_id.clone(), digest, now)
             .await?;
-        // A command is a proposal only of the principal whose signature carries it.
+        // A command is a proposal only of the principal whose signature carries it, and only where
+        // that signature addresses it to this bridge: anyone who received the mail could have sent
+        // it here.
         let command = match (&mail.trust, &mail.operation) {
-            (Trust::MemberVerified { principal }, Some(operation)) => {
+            (Trust::MemberVerified { principal }, Some(operation)) if !mail.recipients_unsigned => {
                 Some((*principal, operation.clone()))
             }
             _ => None,
@@ -1352,6 +1354,8 @@ impl Ingest {
             text: mail.text,
             operation: mail.operation,
             trust: mail.trust,
+            refused_signature: mail.refused_signature,
+            recipients_unsigned: mail.recipients_unsigned,
             attachment_urls: vec![],
             attachment_refusals: vec![],
             direct: true,

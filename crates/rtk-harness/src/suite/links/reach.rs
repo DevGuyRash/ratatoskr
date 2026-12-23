@@ -1,10 +1,13 @@
 //! §§13, 17.4 and 21.2. Scripted URL-only, header-capable and local-decryption clients.
 use super::*;
 use rtk_links::{
-    GatewayDeclaration, dropbox,
+    GatewayDeclaration,
+    deposits::DepositResult,
+    dropbox,
     gateway::GatewayStore,
     machine::{DropReceiver, GatewayCredential, NamedGateway},
     pages,
+    queue::{Admission, Posting, Standing},
     serving::GatewayRead,
 };
 use rtk_proto::{Admitter, DeviceCertificate, EvidenceEvent};
@@ -99,62 +102,39 @@ fn attempt(n: u8, now: Timestamp) -> AttemptRecord {
         args_commitment: ArgsCommitment([0; 32]),
     }
 }
-fn screen(
-    declaration: &rtk_links::machine::Declaration,
-    deposit: &dropbox::Deposit,
+/// What the receiving endpoint does with a deposit that waits for it: open it, and accept it.
+async fn take(
+    store: &Store<'_>,
+    broker: &BrokerSigner<'_>,
+    id: [u8; 32],
     receiver: &age::x25519::Identity,
-    now: Timestamp,
-    rng: &mut SeededRng,
-) -> Result<(dropbox::ScreenedDeposit, DeviceCertificate), Error> {
-    use rtk_mls::{DeviceSigner, Group, MemoryKv, Provider, RustCrypto, Validation};
-    let prepared = dropbox::PreparedDeposit::external(
-        declaration,
-        deposit,
-        receiver,
-        rtk_crypto::FrankingKey::generate(rng),
-        now,
-        |bytes| {
-            if bytes.is_empty() {
-                Err(rtk_links::Error::new(Outcome::Malformed, "empty deposit"))
-            } else {
-                Ok(())
-            }
-        },
+    facts: &ActionFacts,
+    signer: &SigningKey,
+) -> Result<u32, Error> {
+    let certificate = certificate(signer, store.clock.now());
+    let head = store
+        .waiting_deposits(certificate.principal)
+        .await?
+        .into_iter()
+        .find(|head| head.id == id)
+        .ok_or(Error::Malformed)?;
+    let task = store
+        .waiting_deposit(certificate.principal, head.link, id)
+        .await?;
+    task.deposit.open_external(&task.declaration, receiver)?;
+    let acceptance = Signed::sign(
+        dropbox::DepositAcceptance::of(&task.deposit, &certificate)?,
+        signer,
     )?;
-    let signer = DeviceSigner::generate(rng)?;
-    let cert = DeviceCertificate {
-        principal: p(1),
-        device: d(1),
-        device_key: signer.verifying_key()?,
-        client_class: ClientClass::Native,
-        key_custody: KeyCustody::PrincipalHeld,
-        admitted_by: Admitter::Device(d(1)),
-        issued_at: now,
-    };
-    let v = Validation {
-        now,
-        supported: &rtk_types::capabilities::all()
-            .filter(|c| !c.is_withdrawn())
-            .map(|c| c.capability_id())
-            .collect(),
-        profiles: &super::super::mls::profiles(rng)?,
-        verify_certificate: &|c| {
-            if c == &cert {
-                Ok(())
-            } else {
-                Err(rtk_mls::Error::Credential)
-            }
-        },
-    };
-    let header = super::super::retention::request_header(rng, now)?;
-    let db = MemoryKv::default();
-    let crypto = RustCrypto::default();
-    let provider = Provider::new(&crypto, rng, &db);
-    let group = Group::create(&provider, space(), &signer, &cert, Default::default(), &v)?;
-    Ok((
-        prepared.seal(header, &cert, &group, &provider, &signer, &v)?,
-        cert,
-    ))
+    match store
+        .accept_deposit(id, acceptance, certificate, facts, broker)
+        .await?
+    {
+        DepositResult::Redeemed { redemption, .. } => Ok(redemption),
+        DepositResult::Refused(outcome) => {
+            Err(rtk_links::Error::new(outcome, "deposit refused").into())
+        }
+    }
 }
 
 /// Exercise §13.6 creation through both the advisory and the live preparation
@@ -485,22 +465,25 @@ pub(super) async fn run(
             let opened =
                 dropbox::open_box(get.body(), &fragment, None, &certificate(signer, now), link)?;
             let deposit = opened.seal_external(b"drop from R2")?;
-            let screened = screen(&decl, &deposit, &receiver, now, rng)?;
-            let redemption = store
-                .deposit(
-                    serve(Method::Post, None),
-                    &deposit,
-                    |_, _| ready(Ok(screened)),
-                    Some(&opened.credential),
-                    ready(Ok(facts.clone())),
+            let (id, _) = store
+                .post_deposit(
+                    Posting {
+                        deposit: deposit.clone(),
+                        authorization: None,
+                        introduction: None,
+                    },
+                    Admission::Bearer(&opened.credential),
+                    IpClass::Public,
+                    &facts,
                     broker,
                 )
                 .await?;
+            let redemption = take(store, broker, id, &receiver, &facts, signer).await?;
             checks.push(check(
                 "R2 verifies drop-box provenance and deposits a sealed message",
                 redemption == 1
                     && deposit.open_external(&decl, &receiver)?.as_slice() == b"drop from R2"
-                    && store.deposit_outbox(link, 1).await?.is_some(),
+                    && store.inspect(link).await?.redemptions() == 1,
             ));
             continue;
         }
@@ -695,7 +678,7 @@ pub(super) async fn run(
             {
                 let deposit = dropbox::Deposit::seal_external(&decl, content)?;
                 let request_id = RequestId::from_bytes([40 + i as u8; 16]);
-                let submit = async |screened| {
+                let submit = async || {
                     gateway
                         .deposit(
                             serve(Method::Post, Some(header.as_str())),
@@ -705,27 +688,39 @@ pub(super) async fn run(
                             store.clock,
                             &broker.compute,
                             |claim| async {
-                                store
-                                    .deposit_gateway(
-                                        Signed::sign(claim, signer)?,
+                                let (id, standing) = store
+                                    .post_through_gateway(
+                                        Signed::sign(claim.clone(), signer)?,
                                         gateway_cert.clone(),
-                                        &deposit,
-                                        |_, _| ready(Ok(screened)),
-                                        ready(Ok(facts.clone())),
+                                        deposit.clone(),
+                                        &facts,
                                         broker,
                                     )
-                                    .await
+                                    .await?;
+                                let redemption = match standing {
+                                    Standing::Redeemed { redemption, .. } => redemption,
+                                    Standing::Waiting => {
+                                        take(store, broker, id, &receiver, &facts, signer)
+                                            .await
+                                            .map_err(|_| {
+                                                rtk_links::Error::new(
+                                                    Outcome::NotFound,
+                                                    "deposit not taken",
+                                                )
+                                            })?
+                                    }
+                                };
+                                store.post_permit(claim, redemption, broker).await
                             },
                         )
                         .await
                 };
-                let first = submit(screen(&decl, &deposit, &receiver, now, rng)?).await?;
-                let second = submit(screen(&decl, &deposit, &receiver, now, rng)?).await;
+                let first = submit().await?;
+                let second = submit().await?;
                 checks.push(check(
                     "R1 post and reply retry preserve one outbox item per request",
                     first == i as u32 + 1
-                        && refused(second, Outcome::NotFound)
-                        && store.deposit_outbox(link, first).await?.is_some()
+                        && second == first
                         && store.inspect(link).await?.redemptions() == first,
                 ));
             }

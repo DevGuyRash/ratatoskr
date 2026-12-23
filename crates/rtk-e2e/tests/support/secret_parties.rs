@@ -349,8 +349,10 @@ pub fn credential(
     recipients: &[(PrincipalId, u64)],
     relay_to: &[PrincipalId],
 ) -> Value {
-    let golden: Value =
-        serde_json::from_slice(include_bytes!("../../../rtk-api/tests/golden/requests.json")).unwrap();
+    let golden: Value = serde_json::from_slice(include_bytes!(
+        "../../../rtk-api/tests/golden/requests.json"
+    ))
+    .unwrap();
     let mut metadata = golden["secret.put"]["metadata"].clone();
     metadata["space"] = json!(space);
     metadata["display_name"] = "deploy token".into();

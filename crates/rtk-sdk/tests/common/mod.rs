@@ -166,10 +166,17 @@ impl Pki {
         self.clock.now()
     }
 
+    /// Who has to agree before this org's root changes hands.
+    pub fn signers(&self) -> rtk_identity::OrgSigners {
+        rtk_identity::OrgSigners::new(vec![self.authority.verifying_key()], 1).unwrap()
+    }
+
     pub fn trust(&self) -> TrustAnchors {
         // The org's domain is pinned under its root, so a handle `name@test.example` resolves to
         // a principal of this org and of no other (F4).
-        let mut org = OrgRoot::new(self.org, self.root.verifying_key());
+        let mut org = OrgRoot::new(self.org, self.root.verifying_key())
+            .pinned(0, Some(self.signers()))
+            .unwrap();
         org.pin_namespace(
             &Signed::sign(
                 rtk_identity::OrgNamespace {
@@ -224,6 +231,14 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
+    /// The log's proof of exactly `entry`, whatever it recorded of the principal before.
+    pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().record_entry(entry, self.now())
+    }
+    /// What the log says of `principal` now, freshly witnessed. Nothing is written to it.
+    pub fn kt_current(&self, principal: PrincipalId) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().current(principal, self.now())
+    }
     pub fn kt_with_attributes(
         &self,
         certificate: rtk_proto::DeviceCertificate,
@@ -233,11 +248,6 @@ impl Pki {
             .lock()
             .unwrap()
             .record_with_attributes(certificate, attributes, self.now())
-    }
-
-    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
-    pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
-        self.kt_log.lock().unwrap().record_entry(entry, self.now())
     }
 
     /// KT inclusion evidence that `handle` names `certificate`'s principal, at a head witnessed
@@ -892,6 +902,114 @@ fn rand16(rng: &mut SeededRng) -> [u8; 16] {
     bytes
 }
 
+/// Turn `agent`, just enrolled, into one that `human`'s device admitted (§4.2), and whose first
+/// device certified the returned one and was then removed by it.
+pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -> Member {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{Admitter, DeviceCertificate};
+    let key = human.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap();
+    let first = Signed::sign(
+        DeviceCertificate {
+            admitted_by: Admitter::Device(human.device),
+            ..agent.facts.chain[0].certificate.statement.clone()
+        },
+        &key.unwrap(),
+    )
+    .unwrap();
+    let signer = human.endpoint.device_key();
+    let confirmed = Signed::sign(
+        rtk_proto::SponsoredAdmission::new(
+            pki.org,
+            PrincipalKind::Agent,
+            signer,
+            pki.now(),
+            &first,
+        )
+        .unwrap(),
+        &pki.authority,
+    )
+    .unwrap();
+    let entry = |device: &DeviceCertificate| rtk_kt::KtEntry {
+        principal: device.principal,
+        devices: vec![device.clone()],
+        custodian_keys: Vec::new(),
+        credentials: Vec::new(),
+        controller_set: None,
+        attributes: vec![rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+            confirmed.clone(),
+        ))],
+    };
+    agent.facts.kt = vec![pki.kt_entry(entry(&first.statement))];
+    agent.facts.chain = vec![ChainEntry {
+        certificate: first,
+        signer,
+    }];
+
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(MemoryKeyStore::new());
+    let db = dir.path().join("endpoint.db");
+    let store = EndpointStore::open(&db).unwrap();
+    let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
+        .await
+        .unwrap();
+    let device = endpoint.device();
+    let second = agent
+        .endpoint
+        .certify_device(DeviceCertificate {
+            device,
+            device_key: endpoint.device_key(),
+            admitted_by: Admitter::Device(agent.device),
+            issued_at: pki.now(),
+            ..agent.facts.chain[0].certificate.statement.clone()
+        })
+        .await
+        .unwrap();
+    let certificate_signer = agent.endpoint.device_key();
+    let mut facts = agent.facts.clone();
+    facts.chain.push(ChainEntry {
+        certificate: second.clone(),
+        signer: certificate_signer,
+    });
+    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
+    facts.removals = vec![rtk_sdk::DeviceRemoval {
+        after_certificates: 2,
+        removal: Signed::sign(
+            rtk_identity::DeviceSetRemoval {
+                principal: agent.principal,
+                device: agent.device,
+                removed_at: pki.now(),
+            },
+            &device_key,
+        )
+        .unwrap(),
+        signer: device_key.verifying_key(),
+    }];
+    facts.kt.push(pki.kt_entry(entry(&second.statement)));
+    endpoint.record_principal(facts.clone()).await.unwrap();
+    endpoint
+        .install_identity(Identity {
+            certificate: second,
+            certificate_signer,
+            credential: facts.credential.clone(),
+            authority: pki.authority_cert.clone(),
+        })
+        .await
+        .unwrap();
+    pki.install_posture(&endpoint).await;
+    configure_default_consent(pki, &endpoint, agent.principal).await;
+    endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    Member {
+        endpoint,
+        principal: agent.principal,
+        device,
+        facts,
+        keystore,
+        dir,
+        db,
+        seed,
+    }
+}
+
 /// Each member records the other's authenticated identity facts.
 pub async fn introduce(a: &Member, b: &Member) {
     a.endpoint.record_principal(b.facts.clone()).await.unwrap();
@@ -906,21 +1024,22 @@ pub async fn introduce(a: &Member, b: &Member) {
         .unwrap();
 }
 
-/// The working controller key of the set [`controllers`] gives `principal`.
-pub fn controller_key(principal: PrincipalId) -> SigningKey {
+/// The keys of the set [`controllers`] gives `principal`.
+pub fn controller_keys(principal: PrincipalId) -> [SigningKey; 2] {
     let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
-    SigningKey::generate(&mut rng, KeyClass::Controller)
+    [(); 2].map(|()| SigningKey::generate(&mut rng, KeyClass::Controller))
+}
+
+/// The working one of [`controller_keys`].
+pub fn controller_key(principal: PrincipalId) -> SigningKey {
+    let [working, _] = controller_keys(principal);
+    working
 }
 
 pub fn controllers(principal: PrincipalId) -> rtk_proto::ControllerSet {
-    let mut rng = SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
-    let keys = (0..2)
-        .map(|_| {
-            rtk_proto::KeyMaterial::Ed25519(
-                SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key(),
-            )
-        })
-        .collect();
+    let keys = controller_keys(principal)
+        .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+        .to_vec();
     rtk_proto::ControllerSet::new(1, keys, 1, 2).unwrap()
 }
 
@@ -950,6 +1069,10 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
         JoinDecision::Held { .. } => accept_from_airlock(b, space).await,
         JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
     };
+    a.endpoint
+        .prepare_introductions(a_client, None, space, b.principal)
+        .await
+        .unwrap();
     let pending = a.endpoint.admit(offer).await.unwrap();
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = a.endpoint.welcome(pending).await.unwrap();
@@ -990,6 +1113,31 @@ pub async fn confirm_growth(member: &Member, space: SpaceId) {
         .acknowledge_membership(space, Some(confirmation))
         .await
         .unwrap();
+}
+
+/// The member's human confirms a pending proposal of theirs, exactly as it is rendered, on a
+/// separate device.
+pub async fn confirmed(
+    member: &Member,
+    proposal: rtk_types::ProposalId,
+) -> Signed<rtk_proto::CeremonyConfirmation> {
+    let rendered = member.endpoint.proposal(proposal).await.unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: rendered.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap()
 }
 
 /// The member's controller accepts what waits in its airlock for `space`, in a ceremony

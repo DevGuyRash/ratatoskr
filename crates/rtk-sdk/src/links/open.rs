@@ -1,8 +1,8 @@
 //! The holder's side (PRD §13.4, §13.5): fetch a box with only the public URL, decrypt it
-//! locally with the fragment (and passphrase), and accept it only once its provenance verifies
-//! against a creator device this endpoint already knows from an authenticated chain. A creator
-//! the endpoint has never met cannot be proven here: that is the native `rtk open` path, which
-//! carries its own key-transparency evidence.
+//! locally with the fragment (and passphrase), and accept it only once its provenance verifies:
+//! against a creator device this endpoint already knows from an authenticated chain, or, for a
+//! creator it never met, against the device the pinned key-transparency log shows, as the native
+//! `rtk open` does.
 use super::mapped;
 use crate::{Endpoint, Result, SdkError};
 use rtk_links::{
@@ -49,7 +49,7 @@ pub struct DropBoxInfo {
     pub origin: String,
 }
 
-fn certificate_of(
+pub(crate) fn certificate_of(
     ctx: &crate::endpoint::Ctx<'_>,
     principal: PrincipalId,
     device: DeviceId,
@@ -95,13 +95,45 @@ impl Endpoint {
             .map_err(mapped)?;
         let fragment = open.fragment;
         let id = public.id();
-        let opened = self
+        let (unverified, known) = self
             .run(move |ctx| {
                 let unverified =
                     linkbox::decrypt(&boxed, &fragment, passphrase.as_ref()).map_err(mapped)?;
                 let (principal, device) = unverified.creator_hint();
-                let certificate = certificate_of(ctx, principal, device)?;
-                unverified.verify(&certificate, id).map_err(mapped)
+                let known = match crate::facts::load(ctx.tx, principal)? {
+                    Some(_) => Some(certificate_of(ctx, principal, device)?),
+                    None => None,
+                };
+                Ok((unverified, known))
+            })
+            .await?;
+        let proof = match &known {
+            Some(_) => None,
+            None => Some(
+                crate::transparency::fetch_proof(network, &origin, unverified.creator_hint().0)
+                    .await?,
+            ),
+        };
+        let opened = self
+            .run(move |ctx| {
+                if let Some(certificate) = known {
+                    return unverified.verify(&certificate, id).map_err(mapped);
+                }
+                let proof = proof.ok_or(Outcome::PolicyInputStale)?;
+                let trust = &ctx.inner.trust.kt;
+                let freshness = rtk_kt::evaluate_freshness(
+                    &proof.checkpoint,
+                    None,
+                    &[],
+                    &trust.witnesses,
+                    ctx.now,
+                    rtk_types::defaults::KT_MAX_STALENESS,
+                    &trust.origin,
+                    &trust.log_key,
+                )?;
+                unverified
+                    .verify_online(&freshness, &proof.lookup, trust.vrf, id, ctx.now)
+                    .map_err(mapped)
             })
             .await?;
         Ok(OpenedLink {

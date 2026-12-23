@@ -162,9 +162,10 @@ enum Body {
     Post {
         text: String,
         files: Vec<File>,
-        /// Always encoded: the sealed plan is positional (RCE), so a skipped field cannot be
-        /// decoded back when a delivery is restored.
-        mail_fallback: Option<String>,
+        /// What the text says when a file had to be left out after all. Always encoded: the sealed
+        /// plan is positional (RCE), so a skipped field cannot be decoded back when a delivery is
+        /// restored.
+        file_fallback: Option<String>,
     },
     Delete {
         post: String,
@@ -196,13 +197,20 @@ pub struct Delivery {
     carrier: Option<SpaceId>,
 }
 impl Delivery {
-    /// Supply the URL results of separately journaled uploads to an operator-declared
-    /// media host for a URL-only MMS provider (Twilio). The files were already filtered
-    /// by `mirror`; withheld/secret/decision deliveries cannot acquire attachments here.
+    /// The files this delivery carries, already filtered by [`Self::mirror`].
+    pub fn files(&self) -> &[File] {
+        match &self.body {
+            Body::Post { files, .. } => files,
+            _ => &[],
+        }
+    }
+    /// Name an address for each file instead of carrying it, for a provider that fetches files
+    /// (Twilio). A file with no address is left out, and the text says so. Withheld, secret and
+    /// decision deliveries cannot acquire attachments here.
     pub fn with_mms_media(
         mut self,
         registration: &Registration,
-        urls: Vec<String>,
+        addresses: Vec<Option<String>>,
     ) -> Result<Self> {
         if registration.config.platform != Platform::Sms
             || self.registration != registration.config.id
@@ -210,12 +218,23 @@ impl Delivery {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let Body::Post { text, files, .. } = &self.body else {
+        let Body::Post {
+            text,
+            files,
+            file_fallback,
+        } = &self.body
+        else {
             return Err(Outcome::PolicyDenied.into());
         };
-        if files.is_empty() || files.len() != urls.len() {
+        if files.is_empty() || files.len() != addresses.len() {
             return Err(Outcome::Malformed.into());
         }
+        let mut text = text.clone();
+        if addresses.contains(&None) {
+            let marker = file_fallback.as_deref().ok_or(Error(Outcome::Malformed))?;
+            mark_omission(&mut text, marker, Platform::Sms);
+        }
+        let urls: Vec<String> = addresses.into_iter().flatten().collect();
         for url in &urls {
             if url.len() > 4096
                 || rtk_net::Destination::parse(url).map_err(mapped)?.protocol()
@@ -224,9 +243,14 @@ impl Delivery {
                 return Err(Outcome::PolicyDenied.into());
             }
         }
-        self.body = Body::Mms {
-            text: text.clone(),
-            urls,
+        self.body = if urls.is_empty() {
+            Body::Post {
+                text,
+                files: vec![],
+                file_fallback: None,
+            }
+        } else {
+            Body::Mms { text, urls }
         };
         Ok(self)
     }
@@ -420,7 +444,7 @@ impl Delivery {
             Body::Post {
                 text,
                 files,
-                mail_fallback: _fallback,
+                file_fallback: _fallback,
             } => {
                 if matches!(registration.config.mode, Mode::RelaySealed) {
                     return Err(Outcome::CapabilityAbsent.into());
@@ -530,7 +554,7 @@ impl Delivery {
                     input.locator.as_str()
                 ),
                 files: vec![],
-                mail_fallback: None,
+                file_fallback: None,
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
@@ -540,19 +564,21 @@ impl Delivery {
                         files,
                         &input.locator,
                     )?;
-                    let mail_fallback = (registration.config.platform == Platform::Email
-                        && !files.is_empty())
+                    let file_fallback = (matches!(
+                        registration.config.platform,
+                        Platform::Email | Platform::Sms
+                    ) && !files.is_empty())
                     .then(|| locator_placeholder(&input.locator));
                     Body::Post {
                         text,
                         files,
-                        mail_fallback,
+                        file_fallback,
                     }
                 }
                 Content::Decision | Content::LocatorOnly => Body::Post {
                     text: input.locator.as_str().into(),
                     files: vec![],
-                    mail_fallback: None,
+                    file_fallback: None,
                 },
                 Content::Secret => return Err(Outcome::PolicyDenied.into()),
             },
@@ -585,12 +611,12 @@ impl Delivery {
         let Body::Post {
             text,
             files,
-            mail_fallback,
+            file_fallback,
         } = &self.body
         else {
             return Err(Outcome::PolicyDenied.into());
         };
-        let (bytes, thread) = fit_mail(text, files, mail_fallback.as_deref(), |text, files| {
+        let (bytes, thread) = fit_mail(text, files, file_fallback.as_deref(), |text, files| {
             crate::email::protect(
                 from,
                 &registration.config.target,
@@ -919,6 +945,9 @@ const fn platform_text_limit(platform: Platform) -> usize {
     match platform {
         Platform::Discord => 2_000,
         Platform::Telegram => 4_096,
+        // Ten parts of a text message, which is as many as a carrier joins up again. Twilio
+        // refuses a longer one.
+        Platform::Sms => 1_530,
         _ => 32 * 1024,
     }
 }

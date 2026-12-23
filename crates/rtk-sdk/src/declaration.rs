@@ -11,14 +11,16 @@ use crate::Result;
 use crate::endpoint::{Ctx, Endpoint};
 use crate::posture::{ControllerLocation, MemberPosture, current, held, record};
 use crate::store::Tx;
+use crate::trust::SignedBy;
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_identity::{
     CustodyBasis, DeviceClasses, IdentityAuthorityKeyCertificate, IdentityRecord, OrgRoot,
 };
 use rtk_policy::MemberDeclaration;
-use rtk_proto::{ControllerSet, Signed};
+use rtk_proto::{ControllerSet, CustodianKeyCertificate, Signed};
 use rtk_types::{
-    ControllerSeparation, DeviceId, DurationMs, Generation, Outcome, PrincipalId, Timestamp,
+    ControllerSeparation, CustodianClass, DeviceId, DurationMs, Generation, Outcome, PrincipalId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -49,6 +51,9 @@ pub struct IssuedPosture {
     /// The classes the device publishes itself (§12.6), under its own signature. The authority
     /// cannot know them: its `declaration` names the weakest of each, and readers take these.
     pub stated: Option<Signed<DeviceClasses>>,
+    /// The device's certificate of its custodian, whose class `declaration` repeats (§25 F2). It is
+    /// the device's word: the authority read it and proved nothing about it.
+    pub custodian: Option<Signed<CustodianKeyCertificate>>,
 }
 /// `declaration` with the classes its device published, where they verify with `key`, the
 /// device's key now. Without them it keeps the weakest.
@@ -66,6 +71,14 @@ pub(crate) fn with_stated(
         declaration.unmediated_paths = classes.unmediated_paths.clone();
         declaration.wake_tier = classes.wake_tier;
     }
+    declaration.custodian = issued
+        .custodian
+        .as_ref()
+        .and_then(|certificate| certificate.verify(key).ok())
+        .filter(|certificate| certificate.device == device)
+        .map_or(CustodianClass::Sc3, |certificate| {
+            certificate.custodian_class
+        });
     declaration
 }
 impl MemberPosture {
@@ -87,15 +100,14 @@ impl MemberPosture {
             .iter()
             .map(rtk_identity::KeyCustodyClass::info)
             .collect();
+        let custodian = records
+            .custodians
+            .get(&device)
+            .map(|custodian| custodian.certificate.clone());
         let declaration = MemberDeclaration {
             controller_separation: rtk_identity::controller_set_class(&infos, set.use_threshold())
                 .unwrap_or(ControllerSeparation::Cc3),
-            custodian: records
-                .custodians
-                .get(&device)
-                .map_or(rtk_types::CustodianClass::Sc3, |custodian| {
-                    custodian.certificate.statement.custodian_class
-                }),
+            custodian: custodian_class(custodian.as_ref()),
             ..Default::default()
         };
         let issued = IssuedPosture {
@@ -105,6 +117,7 @@ impl MemberPosture {
             stated: records
                 .latest(device)
                 .and_then(|standing| standing.classes.clone()),
+            custodian,
         };
         let controllers: Vec<_> = infos
             .into_iter()
@@ -118,9 +131,11 @@ impl MemberPosture {
             held.declaration == declaration
                 && held.controllers == controllers
                 && held.issued.as_ref().is_some_and(|held| {
-                    held.controller_set == issued.controller_set
+                    held.authority.key == issued.authority.key
+                        && held.controller_set == issued.controller_set
                         && held.basis == issued.basis
                         && held.stated == issued.stated
+                        && held.custodian == issued.custodian
                 })
                 && now < held.at.saturating_add(RENEWAL)
         }) {
@@ -149,11 +164,28 @@ pub(crate) fn verify(signed: &Signed<MemberPosture>, root: &OrgRoot) -> Result<(
             if issued.authority.org != root.org() {
                 return Err(Outcome::PolicyDenied.into());
             }
-            issued.authority.verify(root, signed.statement.at)?;
+            root.certified(&issued.authority)
+                .verify(root, signed.statement.at)?;
             signed.verify(&issued.authority.key)?
         }
     };
     Ok(())
+}
+/// Which root of `org` stands behind a declaration: the one that signed it, or the one that
+/// certifies the identity authority that did.
+pub(crate) fn behind(
+    tx: &Tx<'_>,
+    trust: &crate::TrustAnchors,
+    org: rtk_types::OrgId,
+    signed: &Signed<MemberPosture>,
+) -> Result<SignedBy> {
+    let Some(issued) = &signed.statement.issued else {
+        return crate::trust::signed_by(tx, trust, org, signed);
+    };
+    if issued.authority.org != org || signed.verify(&issued.authority.key).is_err() {
+        return Ok(SignedBy::Unknown);
+    }
+    crate::trust::certified_by(tx, trust, &issued.authority, signed.statement.at)
 }
 /// The controller set a declaration of `facts`' principal is held to: the one its identity journal
 /// put in force, where that was read here; before that, the one the authority signed the
@@ -171,10 +203,16 @@ pub(crate) fn set_of(
         None => facts.credential.statement.controller_set.clone(),
     })
 }
+fn custodian_class(certificate: Option<&Signed<CustodianKeyCertificate>>) -> CustodianClass {
+    certificate.map_or(CustodianClass::Sc3, |certificate| {
+        certificate.statement.custodian_class
+    })
+}
 /// Whether each class an authority declared is the one its stated basis gives.
 pub(crate) fn bases_match(posture: &MemberPosture) -> bool {
     posture.issued.as_ref().is_none_or(|issued| {
-        issued.basis.len() == posture.controllers.len()
+        posture.declaration.custodian == custodian_class(issued.custodian.as_ref())
+            && issued.basis.len() == posture.controllers.len()
             && issued
                 .basis
                 .iter()
@@ -199,6 +237,16 @@ pub(crate) fn may_replace(ctx: &Ctx<'_>, posture: &MemberPosture) -> Result<()> 
 fn root_declared(ctx: &Ctx<'_>, held: &Signed<MemberPosture>) -> Result<bool> {
     let posture = &held.statement;
     if posture.issued.is_some() || ctx.now >= posture.expires {
+        return Ok(false);
+    }
+    if let Some(facts) = crate::facts::load(ctx.tx, posture.principal)?
+        && behind(
+            ctx.tx,
+            &ctx.inner.trust,
+            facts.credential.statement.org,
+            held,
+        )? == SignedBy::Replaced
+    {
         return Ok(false);
     }
     let Some(set) = crate::identity_journal::set_in_force(ctx.tx, posture.principal)? else {
@@ -268,7 +316,7 @@ pub(crate) fn has_separate_device(ctx: &Ctx<'_>, principal: PrincipalId) -> Resu
         return Ok(false);
     };
     for device in facts
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
         .active_devices()
     {
         if current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_some_and(|posture| {

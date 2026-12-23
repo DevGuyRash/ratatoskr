@@ -574,8 +574,41 @@ impl Custodian {
         // A worker must not own Inner (and therefore its own ComputePool); that would make
         // final cancellation drop/join the pool from one of the pool's worker threads.
         let keys = self.inner.keys.clone();
+        let envelope = self.current_envelope(envelope, &policy).await?;
         self.compute(move || envelope::open(&keys, &envelope, &policy))
             .await?
+    }
+
+    /// `envelope`, or the one held here in its place for the same policy: a rotation of this
+    /// custodian's key sealed the value again, while a caller may still have the envelope as it
+    /// was delivered (§4.5).
+    pub(crate) async fn current_envelope(
+        &self,
+        envelope: rtk_proto::SecretEnvelope,
+        policy: &rtk_secrets::policy::UsePolicy,
+    ) -> Result<rtk_proto::SecretEnvelope> {
+        if !self
+            .inner
+            .keys
+            .earlier_keys()
+            .contains(&envelope.custodian_key)
+        {
+            return Ok(envelope);
+        }
+        self.read(|state, _| {
+            Ok(state
+                .handles
+                .get(&policy.handle)
+                .filter(|held| held.bundle.policy == *policy)
+                .and_then(|held| held.envelope.clone()))
+        })
+        .await?
+        .ok_or_else(|| {
+            Error::new(
+                Outcome::DecryptFailed,
+                "sealed to a key this custodian rotated away from",
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -589,7 +622,6 @@ impl Custodian {
         now: Timestamp,
         reserve_only: bool,
     ) -> Result<Admitted> {
-        let me = self.inner.keys.custodian_id();
         let default_custody = self.custody();
         let withheld = self.conformance_withheld();
         let veiled_available = self.inner.cells.veiled_available();
@@ -734,6 +766,7 @@ impl Custodian {
             {
                 return Err(Outcome::CeremonyRequired.into());
             }
+            let me = keys.named_in(policy);
             let count_slice = policy
                 .budget
                 .slices
@@ -773,6 +806,7 @@ impl Custodian {
                 custody,
                 enforcement: call.facts.enforcement,
                 custodian: me,
+                ledger_owner: keys.ledger_owner(),
                 destination: &prepared.clause.destination,
                 network_policy_allowed: prepared.network_allowed,
                 adapter: adapter_admission.as_ref(),
@@ -1582,7 +1616,7 @@ impl Custodian {
         provenance: rtk_secrets::release::Provenance,
     ) -> Result<()> {
         let lineage = record.lineage;
-        let me = self.inner.keys.custodian_id();
+        let me = self.inner.keys.ledger_owner();
         // A delivery during a cell's open release transaction waits for its commit (CI-4′:
         // nothing enters the cell between reserve and commit).
         for _ in 0..100 {
@@ -2343,7 +2377,6 @@ impl Custodian {
     ) -> Result<Signed<rtk_secrets::sealed_register::SpendProposal>> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let me = self.inner.keys.custodian_id();
         let proposal = self
             .read(|state, _| {
                 let record = state
@@ -2362,6 +2395,7 @@ impl Custodian {
                     state.meta.count_epoch,
                     now,
                 )?;
+                let me = self.inner.keys.named_in(&record.bundle.policy);
                 Ok(record.register()?.proposal(me, command, 1)?)
             })
             .await?;
@@ -2380,7 +2414,6 @@ impl Custodian {
     ) -> Result<ReserveProgress> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let me = self.inner.keys.custodian_id();
         let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn
@@ -2397,6 +2430,7 @@ impl Custodian {
                 txn.meta().count_epoch,
                 now,
             )?;
+            let me = self.inner.keys.named_in(&record.bundle.policy);
             if record.advance_register(me, own, terminal, items)? {
                 txn.put_handle(passport.statement.handle, record.clone());
             }

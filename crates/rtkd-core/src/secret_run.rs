@@ -2,41 +2,9 @@
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
 use crate::{Result, ops::DispatchContext};
 use rtk_api::{OperationId, dto::RunRequest};
-use rtk_types::{CustodianClass, EnforcementClass, Outcome};
+use rtk_types::Outcome;
 use serde_json::Value;
 use std::sync::Arc;
-
-/// `secret.use` through the local API. S2 needs SC-1 or SC-2 and X1 or X2 on the path of use
-/// (§7.11, §12.6), and every caller this build can classify is SC-3: an agent running
-/// unconfined as the user gets SC-3 on a Linux user install (§17.5), and the confined tool of
-/// `rtk run` cannot reach this API (its seccomp filter denies AF_UNIX) and uses its mount
-/// through the sidecar instead. The PRD's refusal is `unsupported-for-recipient`. On a system
-/// install at SC-2 the operation itself is `capability-absent`: this build carries an agent's
-/// uses through `rtk run`, and a notify or bridge credential's through its worker.
-pub(crate) async fn use_secret(context: Arc<DispatchContext>) -> Result<Value> {
-    context.endpoint()?;
-    let classes = context.current_classes().await;
-    if classes.custodian == CustodianClass::Sc3 || classes.enforcement == EnforcementClass::X0 {
-        return crate::api::reported(
-            OperationId::SecretUse,
-            Outcome::UnsupportedForRecipient,
-            None,
-            Some(
-                context
-                    .custodian
-                    .as_ref()
-                    .and_then(crate::custody::CustodianPeer::withheld)
-                    .unwrap_or("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
-            ),
-        );
-    }
-    crate::api::reported(
-        OperationId::SecretUse,
-        Outcome::CapabilityAbsent,
-        None,
-        Some("a secret is used through rtk run or its registered worker, not by a local API call"),
-    )
-}
 
 pub(crate) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
@@ -83,10 +51,9 @@ mod implementation {
         ExternalSystem, LookupAnswer, RequestSpec,
     };
     use rtk_secrets::policy::{Destination, Parameter, UseClause, UseForm};
-    use rtk_types::{DurationMs, HasOutcome, MraClass, RequestId, UseClass};
+    use rtk_types::{DurationMs, EnforcementClass, HasOutcome, MraClass, RequestId, UseClass};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        io::Write,
         path::{Path, PathBuf},
         sync::{
             Mutex, PoisonError,
@@ -755,7 +722,7 @@ mod implementation {
         let decided = AtomicBool::new(false);
         let result = async {
             client
-                .refresh_authority()
+                .refresh_use_authority()
                 .await
                 .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
             let call = binding
@@ -813,7 +780,7 @@ mod implementation {
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
         client
-            .refresh_authority()
+            .refresh_use_authority()
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority refresh"))?;
         binding
@@ -1136,9 +1103,7 @@ mod implementation {
                 None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
             };
             let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
-            let bootstrap = serde_json::to_vec(&ToolBootstrap { environment, ca_pem: ca }).map_err(|_| Error::malformed("tool bootstrap"))?;
-            gate.write_all(&(bootstrap.len() as u32).to_be_bytes())?;
-            gate.write_all(&bootstrap)?;
+            ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }.send(&mut gate)?;
             drop(gate);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let mut pending = next_event(proxy.clone());

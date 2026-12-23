@@ -18,6 +18,7 @@ on_both! {
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
     a_restore_over_local_journals_keeps_e2_e3_and_authority_closed => local_restore;
+    a_server_restored_over_local_journals_only_lets_members_read => standalone_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
 }
@@ -33,12 +34,11 @@ impl rtk_broker::LinkService for Everything {
     fn serve(
         &self,
         _: rtk_broker::LinkRequest,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<rtk_broker::LinkResponse>> + Send + '_>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = rtk_broker::LinkAnswer> + Send + '_>>
+    {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
-            Some(rtk_broker::LinkResponse {
+            rtk_broker::LinkAnswer::Served(rtk_broker::LinkResponse {
                 content_type: "text/plain".into(),
                 body: bytes::Bytes::from_static(b"served"),
             })
@@ -485,6 +485,52 @@ async fn evidence_gap(env: Env) {
     );
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// A server of its own cannot prove what a backup lacks either, and serves others (§19 step 3): a
+/// member removed after the backup would be back, so nothing is written there any more.
+async fn standalone_restore(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start(Start {
+            restored: true,
+            standalone: true,
+            ..Start::default()
+        })
+        .await;
+    assert_eq!(broker.mode, ServingMode::FailClosed);
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let reply = alice
+        .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }
+    );
+    let read = alice
+        .call(&CursorRead {
+            space,
+            after: Seq(added),
+            max: 16,
+        })
+        .await;
+    assert!(
+        Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
+        "cursor reads are served"
+    );
+    alice.close().await;
     broker.stop().await;
 }
 

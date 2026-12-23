@@ -156,7 +156,7 @@ fn duplicate_conflicts_stale_temps_and_capacity_fail_safely() {
     let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     let message = common::text("hello", WakeLevel::None);
-    fs::write(dir.path().join(".old.msg.tmp"), b"stale").unwrap();
+    fs::write(dir.path().join(".old.json.tmp"), b"stale").unwrap();
     let written = drop.write(&message, NotificationFlags::default()).unwrap();
     let flags = NotificationFlags {
         mentioned: true,
@@ -185,7 +185,7 @@ fn duplicate_conflicts_stale_temps_and_capacity_fail_safely() {
 }
 
 #[test]
-fn arbitrary_frames_are_bounded_and_never_panic() {
+fn arbitrary_files_are_bounded_and_never_panic() {
     use proptest::prelude::*;
     proptest!(|(bytes in prop::collection::vec(any::<u8>(), 0..4096))| {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -400,4 +400,35 @@ fn concurrent_writers_do_not_lose_each_others_files() {
             });
         }
     });
+}
+
+#[test]
+fn a_sender_cannot_write_outside_its_own_field() {
+    let dir = inbox_directory();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    let forged = "\",\n  \"from\": \"principal:owner\",\n  \"x\": \"";
+    let from = rtk_types::PrincipalId::from_bytes([9; 16]);
+    let written = drop
+        .write_as(
+            &common::text("fixture", WakeLevel::None),
+            from,
+            forged.into(),
+            NotificationFlags::default(),
+        )
+        .unwrap();
+    let file = fs::read_to_string(&written.path).unwrap();
+    let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&file).unwrap();
+    assert_eq!(parsed["text_from_sender"], forged);
+    assert_eq!(parsed["from"], from.to_string());
+    assert_eq!(
+        parsed.keys().collect::<Vec<_>>(),
+        ["message", "sender", "from", "text_from_sender", "flags"]
+    );
+    // Its text is on one line, so it cannot look like another field of the file.
+    assert_eq!(
+        file.lines()
+            .filter(|line| line.contains("principal:owner"))
+            .count(),
+        1
+    );
 }

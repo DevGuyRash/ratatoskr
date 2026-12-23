@@ -21,6 +21,17 @@ fn a_mail_signature_names_the_key_that_made_it_and_covers_exactly_these_bytes() 
             assert!(verify_smime_detached(changed, &signature, now()).is_err());
         }
     }
+    // When it was made is the signer's word, under the signature. Without it there is none.
+    let at = |seconds: Option<i64>| {
+        verify_smime_detached(MAIL, &key.sign_streaming_at(MAIL, seconds), now())
+            .unwrap()
+            .signed_at
+    };
+    assert_eq!(
+        at(Some(1_700_000_000)),
+        Some(Timestamp::from_millis(1_700_000_000_000))
+    );
+    assert_eq!(at(None), None);
     // Another key's signature names that key: who is meant is the binding's to say.
     let other = MailKey::new("member@example.test");
     let signer = verify_smime_detached(MAIL, &other.sign(MAIL), now()).unwrap();

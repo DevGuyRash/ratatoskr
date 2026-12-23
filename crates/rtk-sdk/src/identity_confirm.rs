@@ -41,6 +41,8 @@ pub enum IdentityOutcome {
     /// in the principal's identity journal; the device takes the new key into use once KT
     /// lists the certificate naming it.
     Rotated,
+    /// The approved key-transparency entries are expected from now on.
+    AlertsAccepted,
 }
 
 /// A confirmed decision whose remaining steps need the sequencer.
@@ -121,7 +123,7 @@ impl Endpoint {
                 }
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 crate::ceremony::complete(
                     &pending,
                     &confirmation,
@@ -165,6 +167,10 @@ impl Endpoint {
                         Confirmed::Pending(Action::Rotate)
                     }
                     IdentityDecision::RotateDevice { .. } => Confirmed::Pending(Action::Rotate),
+                    IdentityDecision::AcceptAlerts { alerts } => {
+                        crate::transparency::accept(ctx, &alerts)?;
+                        Confirmed::Done(IdentityOutcome::AlertsAccepted)
+                    }
                 };
                 match confirmed {
                     Confirmed::Done(_) => {
@@ -325,7 +331,7 @@ fn replacement(ctx: &crate::endpoint::Ctx<'_>, lost: &[DeviceId]) -> Result<Devi
     let principal = ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     if lost.is_empty()
         || lost.contains(&ctx.inner.device)
         || lost.iter().any(|device| set.device(*device).is_none())

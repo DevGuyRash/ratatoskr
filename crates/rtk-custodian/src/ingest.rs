@@ -55,7 +55,7 @@ pub fn version_id(handle: SecretHandleId, generation: rtk_types::Generation) -> 
 }
 
 /// The staging binding a pending import's value is sealed under, to this custodian only.
-fn staging(policy: &rtk_secrets::policy::UsePolicy) -> rtk_secrets::policy::UsePolicy {
+pub(crate) fn staging(policy: &rtk_secrets::policy::UsePolicy) -> rtk_secrets::policy::UsePolicy {
     let mut staged = policy.clone();
     staged.uses.clear();
     staged
@@ -645,6 +645,10 @@ impl Custodian {
     /// the box's declared policy, with creation path `import` and `depositor` recorded as the
     /// importer (§13.5, §7.11). Like every import it is usable only after the creator's
     /// activation. The same deposit imported again is the same pending secret.
+    ///
+    /// `Refused` is a verdict on the deposit, which no later attempt changes. Everything that
+    /// keeps this custodian from deciding (it is halted, fenced or busy, a write failed, its
+    /// import allowance is used up) is the error, and says nothing about the deposit.
     pub async fn import_deposit(
         &self,
         creator: &CreatorContext,
@@ -652,72 +656,66 @@ impl Custodian {
         drop_box: &[u8; 32],
         depositor: rtk_types::PrincipalId,
         ciphertext: &[u8],
-    ) -> IngestAnswer {
-        let imported: Result<IngestAnswer> = async {
-            if request.origin != IngestOrigin::Import {
-                return Err(Error::policy("a deposit is an import"));
-            }
-            let value = self
-                .inner
-                .keys
-                .drop_box(drop_box)?
-                .open_sealed(ciphertext)
-                .map_err(|_| Error::new(Outcome::DecryptFailed, "deposit does not open"))?;
-            if value.is_empty() || value.len() as u64 > crate::serve::MAX_VALUE_BYTES {
-                return Err(Error::malformed("deposited value size"));
-            }
-            let bundle = PolicyBundle::decode(&request.policy)?;
-            let handle = bundle.policy.handle;
-            if self
-                .read(move |state, _| Ok(state.pending.contains_key(&handle)))
-                .await?
-            {
-                return Ok(IngestAnswer::PendingActivation {
-                    exposure: Vec::new(),
-                });
-            }
-            request.value_len = value.len() as u64;
-            let estimated =
-                crate::entropy::estimate_for_policy(&value, request.kind, &bundle.policy);
-            self.create_from(
-                creator,
-                depositor,
-                request,
-                SecretValue::new(value),
-                Some(estimated),
-                false,
-                None,
-                vec!["the depositor, and whatever it ran before sealing the value".to_owned()],
-            )
-            .await
+    ) -> Result<IngestAnswer> {
+        let receiver = self.inner.keys.drop_box(drop_box)?;
+        let bundle = PolicyBundle::decode(&request.policy)?;
+        let handle = bundle.policy.handle;
+        let version = version_id(handle, bundle.policy.generation);
+        let (pending, registered) = self
+            .read(move |state, _| {
+                Ok((
+                    state.pending.contains_key(&handle),
+                    state.registry.version(version).is_some(),
+                ))
+            })
+            .await?;
+        if pending {
+            return Ok(IngestAnswer::PendingActivation {
+                exposure: Vec::new(),
+            });
         }
-        .await;
-        imported.unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
+        if registered {
+            // Its creator activated or withdrew it since.
+            return Ok(IngestAnswer::Refused(Outcome::PolicyDenied));
+        }
+        let Ok(value) = receiver.open_sealed(ciphertext) else {
+            return Ok(IngestAnswer::Refused(Outcome::DecryptFailed));
+        };
+        if value.is_empty() || value.len() as u64 > crate::serve::MAX_VALUE_BYTES {
+            return Ok(IngestAnswer::Refused(Outcome::Malformed));
+        }
+        request.value_len = value.len() as u64;
+        let estimated = crate::entropy::estimate_for_policy(&value, request.kind, &bundle.policy);
+        let value = SecretValue::new(value);
+        if request.origin != IngestOrigin::Import {
+            return Ok(IngestAnswer::Refused(Outcome::PolicyDenied));
+        }
+        if let Err(error) = self.check_creation(creator, &request, &bundle, &value) {
+            return Ok(IngestAnswer::Refused(error.outcome));
+        }
+        self.create_from(
+            creator,
+            depositor,
+            request,
+            value,
+            Some(estimated),
+            false,
+            None,
+            vec!["the depositor, and whatever it ran before sealing the value".to_owned()],
+        )
+        .await
     }
 
-    /// Validate, register and seal one value (all creation paths).
-    #[allow(clippy::too_many_arguments)]
-    async fn create_from(
+    /// What a creation's request, policy and value have to agree on, whatever this custodian holds.
+    fn check_creation(
         &self,
         creator: &CreatorContext,
-        importer: rtk_types::PrincipalId,
-        request: IngestRequest,
-        value: SecretValue,
-        estimated: Option<u32>,
-        independent: bool,
-        issuer_expires: Option<Timestamp>,
-        exposure: Vec<String>,
-    ) -> Result<IngestAnswer> {
-        let now = self.now();
-        let bundle = PolicyBundle::decode(&request.policy)?;
+        request: &IngestRequest,
+        bundle: &PolicyBundle,
+        value: &SecretValue,
+    ) -> Result<()> {
         let policy = &bundle.policy;
-        let entropy = if request.origin == IngestOrigin::Generate {
-            estimated.unwrap_or(0)
-        } else {
-            rtk_secrets::ledger::import_entropy(request.declared_entropy_bits, estimated)
-        };
-        let value = value.with_entropy(entropy);
-        policy.validate(now)?;
+        policy.validate(self.now())?;
         if policy.creator != creator.principal || policy.evidence.kind != request.kind {
             return Err(Error::policy(
                 "policy creator or kind differs from the request",
@@ -748,8 +746,36 @@ impl Custodian {
                 "recipients differ from the policy's custodians",
             ));
         }
-        let own = self.inner.keys.custodian_key();
-        if request.recipients.iter().any(|r| r.custodian_key != own) {
+        Ok(())
+    }
+
+    /// Validate, register and seal one value (all creation paths).
+    #[allow(clippy::too_many_arguments)]
+    async fn create_from(
+        &self,
+        creator: &CreatorContext,
+        importer: rtk_types::PrincipalId,
+        request: IngestRequest,
+        value: SecretValue,
+        estimated: Option<u32>,
+        independent: bool,
+        issuer_expires: Option<Timestamp>,
+        exposure: Vec<String>,
+    ) -> Result<IngestAnswer> {
+        let now = self.now();
+        let bundle = PolicyBundle::decode(&request.policy)?;
+        let policy = &bundle.policy;
+        let entropy = if request.origin == IngestOrigin::Generate {
+            estimated.unwrap_or(0)
+        } else {
+            rtk_secrets::ledger::import_entropy(request.declared_entropy_bits, estimated)
+        };
+        let value = value.with_entropy(entropy);
+        self.check_creation(creator, &request, &bundle, &value)?;
+        // A policy may name this custodian by a key it has rotated since.
+        let mut own = self.inner.keys.earlier_keys();
+        own.push(self.inner.keys.custodian_key());
+        if (request.recipients.iter()).any(|r| !own.contains(&r.custodian_key)) {
             self.releases_to_named_keys()?;
         }
         let version = version_id(policy.handle, policy.generation);
@@ -896,7 +922,17 @@ impl Custodian {
         let now = self.now();
         let mut envelopes = Vec::with_capacity(recipients.len());
         for recipient in recipients {
-            envelopes.push(envelope::seal(value, &bundle.policy, recipient)?);
+            // The policy may have been signed for a key this custodian has rotated since.
+            let mut recipient = recipient.clone();
+            if self
+                .inner
+                .keys
+                .earlier_keys()
+                .contains(&recipient.custodian_key)
+            {
+                recipient.custodian_key = self.inner.keys.custodian_key();
+            }
+            envelopes.push(envelope::seal(value, &bundle.policy, &recipient)?);
         }
         let state = UseState::new(&bundle.policy, now)?;
         let handle = creation_handle(&bundle.policy, &state, display_name, origin, importer);

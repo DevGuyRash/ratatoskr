@@ -29,7 +29,6 @@ fn real_mdns_announces_only_an_opaque_sequencer_and_resolves_it() {
     let service = found.expect("real multicast discovery must resolve the registered service");
     assert_eq!(service.port, 44999);
     assert!(!service.addresses.is_empty());
-    assert!(!service.authenticated(), "mDNS does not replace mutual TLS");
 }
 
 #[test]

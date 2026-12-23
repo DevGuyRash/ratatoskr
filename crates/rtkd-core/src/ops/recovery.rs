@@ -1,0 +1,337 @@
+//! What stops work in a space and how its members go on (PRD §4.6, §7.7, §19, §20.1).
+use super::*;
+use rtk_api::dto::{
+    BrokerRegressionView, ContradictionView, EvidenceGapView, ForkFault, RecoveredFromView,
+    RecoveryHandover, RegressionScope, SpaceRecoverRequest, SpaceRecoverResult, SpaceRecoveryView,
+};
+use rtk_sdk::{Acknowledge, RecoveryAnswer, RecoveryInvitation, Welcome};
+use serde::{Serialize, de::DeserializeOwned};
+
+/// The longest text one member hands another. An invitation carries the new space's policy and
+/// who goes on; a welcome carries the group's whole roster.
+const MAX_TEXT: usize = 768 * 1024;
+
+fn text<T: Serialize>(value: &T) -> Result<String> {
+    let text = data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?);
+    if text.len() > MAX_TEXT {
+        return Err(Error::refused(Outcome::Overloaded, "recovery text size"));
+    }
+    Ok(text)
+}
+fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
+    if text.len() > MAX_TEXT * 2 {
+        return Err(Error::malformed(what));
+    }
+    // A person may have wrapped or indented it.
+    let text: String = text.split_whitespace().collect();
+    let bytes = data_encoding::BASE64
+        .decode(text.as_bytes())
+        .map_err(|_| Error::malformed(what))?;
+    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+}
+
+pub(super) async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    match (operation, request) {
+        (OperationId::SpaceRecovery, Request::SpaceRecovery(input)) => {
+            crate::api::completed(operation, status(endpoint.endpoint(), input.space).await?)
+        }
+        (OperationId::SpaceRecover, Request::SpaceRecover(input)) => {
+            let answer = recover(operation, &endpoint, input).await;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            answer
+        }
+        _ => Err(Error::malformed("recovery operation mismatch")),
+    }
+}
+
+async fn status(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+) -> Result<SpaceRecoveryView> {
+    let trouble = endpoint.trouble(space).await.map_err(domain)?;
+    let recovered_from = match endpoint
+        .managed_policy(space)
+        .await
+        .map_err(domain)?
+        .recovery
+    {
+        Some(recovery) => Some(RecoveredFromView {
+            source: recovery.source,
+            excluded: recovery.excluded,
+            agreed: recovery.checkpoint,
+            carried: endpoint
+                .recovered_history(space)
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .map(|(message, _)| message)
+                .collect(),
+        }),
+        None => None,
+    };
+    Ok(SpaceRecoveryView {
+        space,
+        contradiction: trouble.contradiction.map(|(fork, acknowledged_at)| {
+            let (fault, guidance) = respond(fork.response);
+            ContradictionView {
+                evidence: fork.kind,
+                evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
+                fault,
+                guidance: guidance.into(),
+                acknowledged_at,
+            }
+        }),
+        broker_regressions: trouble
+            .regressions
+            .into_iter()
+            .map(|(of, acknowledged_at)| BrokerRegressionView {
+                guidance: match (of.space, acknowledged_at) {
+                    (_, None) => "PRD §4.6, §19: the broker's record is older than what this device holds. Nothing goes out through it and no work with outside effects starts until the broker has its record again, or a person confirms the step `acknowledge-regression`.",
+                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the broker has its record again. Other spaces go on. To go on without it, start a new space with its members.",
+                    (None, Some(_)) => "PRD §4.6: the broker is told of this device's present state when it is attached again.",
+                }
+                .into(),
+                scope: match of.space {
+                    Some(_) => RegressionScope::Space,
+                    None => RegressionScope::Device,
+                },
+                held: of.held,
+                broker: of.broker,
+                acknowledged_at,
+            })
+            .collect(),
+        evidence_gaps: trouble
+            .evidence_gaps
+            .into_iter()
+            .map(|(request, acknowledged_at)| EvidenceGapView {
+                request,
+                acknowledged_at,
+            })
+            .collect(),
+        recovered_from,
+    })
+}
+
+fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str) {
+    match response {
+        Some(rtk_sdk::ForkResponse::MemberReinitialize { member, checkpoint }) => (
+            ForkFault::Member {
+                principal: member,
+                last_before: checkpoint,
+            },
+            "PRD §7.7: this member's own signature shows the conflict. The other members can go on in a new space without it: one of them runs `rtk space recover` with the step `propose`. Nothing after the last position before the fork carries over.",
+        ),
+        Some(rtk_sdk::ForkResponse::BrokerSuccession {
+            generation,
+            checkpoint,
+            ..
+        }) => (
+            ForkFault::Broker {
+                generation,
+                last_before: checkpoint,
+            },
+            "PRD §7.7, §18.4: the broker signed two different items for one position. The space needs a new sequencer, appointed by its administrators, before its members can go on; a new space on this broker would rest on the same broker.",
+        ),
+        None => (
+            ForkFault::Unattributed,
+            "PRD §7.7: the evidence does not show who conflicted, so nobody can be excluded for it. Compare what the other members see over another channel; to go on, start a new space with the members you agree with.",
+        ),
+    }
+}
+
+async fn recover(
+    operation: OperationId,
+    runtime: &EndpointRuntime,
+    step: SpaceRecoverRequest,
+) -> Result<Value> {
+    let endpoint = runtime.endpoint();
+    let acknowledge = async |what| {
+        let proposal = endpoint
+            .propose_acknowledgment(what)
+            .await
+            .map_err(domain)?;
+        crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some("PRD §20.1: a human acknowledges this on a separate device"),
+        )
+    };
+    match step {
+        SpaceRecoverRequest::AcknowledgeContradiction { space } => {
+            acknowledge(Acknowledge::Contradiction(space)).await
+        }
+        SpaceRecoverRequest::AcknowledgeEvidenceGap { space, request } => {
+            acknowledge(Acknowledge::EvidenceGap(space, request)).await
+        }
+        SpaceRecoverRequest::AcknowledgeRegression { space } => {
+            acknowledge(Acknowledge::Regression(space)).await
+        }
+        SpaceRecoverRequest::Propose {
+            space,
+            members,
+            carry,
+        } => {
+            let me = runtime.principal();
+            let source = endpoint.space_info(space).await.map_err(domain)?;
+            let members: Option<std::collections::BTreeSet<_>> =
+                members.map(|members| members.into_iter().chain([me]).collect());
+            // Whoever is left alone goes on alone: no other template describes that.
+            let alone = match &members {
+                Some(members) => members.len() == 1,
+                None => source.members.len() <= 2,
+            };
+            let template = runtime.release_template(if alone {
+                rtk_policy::SpaceTemplate::Solo
+            } else {
+                source.template
+            })?;
+            let proposed = match endpoint
+                .propose_reinitialization(space, members, carry, template)
+                .await
+            {
+                Ok(proposed) => proposed,
+                Err(error) if error.outcome() == Outcome::Fenced => {
+                    return crate::api::reported(
+                        operation,
+                        Outcome::Fenced,
+                        None,
+                        Some(respond(endpoint.fork_response(space).await.ok()).1),
+                    );
+                }
+                Err(error) => return Err(domain(error)),
+            };
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space: proposed.plan.destination,
+                    proposal: Some(proposed.proposal),
+                    handovers: handovers(proposed.invitations)?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Answer { invitation } => {
+            let invited: RecoveryInvitation = parse(&invitation, "recovery invitation")?;
+            let (space, to) = (
+                invited.plan.destination,
+                invited.invitation.statement.inviter,
+            );
+            let answer = endpoint
+                .answer_reinitialization(invited)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(to, answer)])?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Complete { space, answers } => {
+            let answers = answers
+                .iter()
+                .map(|answer| parse::<RecoveryAnswer>(answer, "recovery answer"))
+                .collect::<Result<Vec<_>>>()?;
+            let client = runtime.sequencer().await?;
+            let welcomes = endpoint
+                .complete_reinitialization(&client, space, answers)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(welcomes)?,
+                },
+            )
+        }
+        SpaceRecoverRequest::Join { welcome } => {
+            let welcome: Welcome = parse(&welcome, "recovery welcome")?;
+            let space = endpoint.join_reinitialized(welcome).await.map_err(domain)?;
+            if let Ok(client) = runtime.sequencer().await {
+                client.flush();
+            }
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: Vec::new(),
+                },
+            )
+        }
+    }
+}
+
+fn handovers<T: Serialize>(
+    items: Vec<(rtk_types::PrincipalId, T)>,
+) -> Result<Vec<RecoveryHandover>> {
+    items
+        .iter()
+        .map(|(to, item)| {
+            Ok(RecoveryHandover {
+                to: *to,
+                text: text(item)?,
+            })
+        })
+        .collect()
+}
+
+/// Complete a ceremony about recovering a space; nothing when the proposal is about another
+/// matter.
+pub(super) async fn confirm(
+    operation: OperationId,
+    runtime: &EndpointRuntime,
+    proposal: &rtk_proto::Proposal,
+    confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+) -> Result<Option<Value>> {
+    use rtk_sdk::TypedDecision;
+    let endpoint = runtime.endpoint();
+    let space = match rtk_codec::from_slice(&proposal.decision).map_err(domain)? {
+        TypedDecision::AcknowledgeContradiction(decision) => Some(decision.space),
+        TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
+        TypedDecision::AcknowledgeRegression(decision) => decision.space,
+        TypedDecision::Reinitialize(decision) => Some(decision.plan.source),
+        _ => return Ok(None),
+    };
+    let held = endpoint.broker_regressed();
+    endpoint
+        .confirm_recovery(proposal.id, confirmation.clone())
+        .await
+        .map_err(domain)?;
+    // What was held for the broker's lost record goes out in a new session.
+    if held
+        && !endpoint.broker_regressed()
+        && let Ok(client) = runtime.sequencer().await
+    {
+        client.reconnect();
+    }
+    let Some(space) = space else {
+        return crate::api::reported(
+            operation,
+            Outcome::DurablyQueued,
+            None,
+            Some("the broker is told of this device's present state when it is attached again"),
+        )
+        .map(Some);
+    };
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: info.policy_generation,
+            seq: info.cursor,
+        },
+    )
+    .map(Some)
+}

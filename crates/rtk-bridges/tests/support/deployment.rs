@@ -73,6 +73,7 @@ impl Deployment {
                 transparency_report_cadence: "test fixture only".into(),
                 roles: Vec::new(),
                 inclusion: None,
+                moderators: Vec::new(),
             }),
             Arc::new(ProviderPush::new(None, None)),
             dir.path().join("state"),
@@ -83,6 +84,8 @@ impl Deployment {
             authorities: vec![pki.authority_cert.clone()],
             namespace: None,
             probationary: false,
+            generation: 0,
+            signers: None,
         }])
         .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
         .start()
@@ -123,9 +126,13 @@ impl Deployment {
             .unwrap();
     }
     pub fn connector(&self) -> WssConnector {
+        self.connector_at(self.port)
+    }
+    /// A connector to the broker where `port` leads to it.
+    pub fn connector_at(&self, port: u16) -> WssConnector {
         WssConnector::new(
-            sdk::loopback_network(&self.ca, self.pki.clock.clone(), &[self.port]),
-            rtk_net::Destination::parse(&format!("wss://127.0.0.1:{}/v1/ws", self.port)).unwrap(),
+            sdk::loopback_network(&self.ca, self.pki.clock.clone(), &[port]),
+            rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
             rtk_net::Limits {
                 request_bytes: rtk_proto::MAX_FRAME_LEN,
                 response_bytes: rtk_proto::MAX_FRAME_LEN,

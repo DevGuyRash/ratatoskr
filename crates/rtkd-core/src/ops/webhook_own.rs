@@ -109,12 +109,32 @@ pub(super) async fn fill(
                     ProviderKeyKind::Secret(_) | ProviderKeyKind::Host => None,
                 })
                 .collect();
+            entry.view.undelivered = ingest
+                .dropped
+                .iter()
+                .map(|(event, reason, at)| WebhookUndelivered {
+                    event: event.clone(),
+                    message: None,
+                    state: WebhookUndeliveredState::Skipped,
+                    reason: Some(reason.clone()),
+                    request: None,
+                    at: *at,
+                })
+                .collect();
             if !entry.revoked {
                 // Nothing proves an ingest URL but the provider's own signature on each event.
-                entry.view.state = if now < ingest.expires {
+                let right = [rtk_webhooks::registration::Kind::Ingest.right()];
+                entry.view.state = if now >= ingest.expires {
+                    WebhookState::Removed
+                } else if webhooks::authorized(runtime, ingest.space, right)
+                    .await
+                    .is_ok()
+                {
                     WebhookState::Verified
                 } else {
-                    WebhookState::Removed
+                    // Its registrant's right is gone, or cannot be shown to hold now, and nothing
+                    // is taken in meanwhile.
+                    WebhookState::Lapsed
                 };
             }
         }
@@ -174,8 +194,22 @@ pub(super) async fn register(
     if !input.include.is_empty() && input.kind != WebhookKind::Ping
         || input.signing_handle.is_some() && input.kind != WebhookKind::Egress
         || input.signing != WebhookSigning::Ed25519 && input.kind == WebhookKind::Ingest
+        || (input.operator.is_some() || input.infrastructure.is_some())
+            && input.kind != WebhookKind::Egress
     {
         return Err(Error::malformed("webhook kind and options"));
+    }
+    // Asked before anything of a registration exists, whatever its kind (§17.3).
+    if !runtime
+        .endpoint()
+        .webhooks_allowed(input.space)
+        .await
+        .map_err(domain)?
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the space's policy allows no webhooks",
+        ));
     }
     match input.kind {
         WebhookKind::Ping => register_ping(operation, context, runtime, input).await,
@@ -236,7 +270,17 @@ fn config(
     sink_url: String,
     now: Timestamp,
 ) -> Result<Config> {
+    let party = |name: &Option<String>| -> Result<Option<rtk_types::OperatingParty>> {
+        name.as_deref()
+            .map(|name| {
+                name.parse()
+                    .map_err(|_| Error::malformed("the operator or infrastructure of a sink"))
+            })
+            .transpose()
+    };
     Ok(Config {
+        operator: party(&input.operator)?,
+        infrastructure: party(&input.infrastructure)?,
         id,
         kind,
         registrant: runtime.principal(),
@@ -409,11 +453,18 @@ async fn register_egress(
         let now = endpoint.now();
         let id = fresh();
         let config = config(runtime, &input, id, Kind::Egress, sink(&input)?, now)?;
-        let _: webhooks::Selector = config.selector.parse()?;
+        let _: rtk_webhooks::selector::Selector = config.selector.parse().map_err(domain)?;
+        // The host may be the one that runs it, by what its own statement says it operates, and
+        // then the space's rules decide (§3.4, §3.5).
+        runtime.refresh_operator_labels(config.space).await?;
+        endpoint
+            .host_disclosure(config.space, config.placement())
+            .await
+            .map_err(domain)?;
         match (config.signing_mode, input.signing_handle) {
             (SigningMode::Ed25519, None) => {}
             (SigningMode::CompatHmac, Some(handle)) => {
-                webhooks::shared_secret(context, &config, handle)?;
+                webhooks::shared_secret(context, &config, handle).await?;
             }
             _ => {
                 return Err(Error::malformed(
@@ -438,6 +489,7 @@ async fn register_egress(
             config,
             RegistrationChecks {
                 right: Ok(()),
+                // Asked above.
                 space_allows: Ok(()),
                 standing_approval: Ok(()),
                 scope_right_and_approval: scoped.then_some(()).ok_or(Outcome::PolicyDenied),
@@ -448,17 +500,10 @@ async fn register_egress(
         )
         .await
         .map_err(domain)?;
-        let config = registration.config();
         let approval = rtk_sdk::EgressWebhook {
-            registration: id,
-            registrant: config.registrant,
-            selector: config.selector.clone(),
-            statement: registration.approval_text().map_err(domain)?,
-            digest: rtk_crypto::sha256(
-                &rtk_codec::to_vec(&(config, &input.age_recipient)).map_err(domain)?,
-            ),
+            config: registration.config().clone(),
+            age_recipient: input.age_recipient.clone(),
             reach_bound: webhooks::REACH,
-            expires: config.expires,
         };
         let request = endpoint
             .egress_webhook_request(input.space, &approval)
@@ -502,6 +547,8 @@ async fn register_egress(
                 cursor: rtk_types::Seq(0),
                 spent: 0,
                 jobs: Vec::new(),
+                authored: Vec::new(),
+                told: Default::default(),
             },
         )?;
         return crate::api::reported(
@@ -537,6 +584,8 @@ async fn register_egress(
         || (asked.stance != held.stance && held.stance != Stance::AtMostOnce)
         || input.age_recipient != hook.age_recipient
         || asked.signing_mode != held.signing_mode
+        || asked.operator != held.operator
+        || asked.infrastructure != held.infrastructure
         || input.signing_handle != hook.signing_handle
     {
         return Err(Error::refused(
@@ -586,6 +635,8 @@ async fn register_egress(
             client: &client,
             space: input.space,
         };
+        // Read first: whoever joins while it goes out is told again.
+        hook.told = endpoint.member_devices(input.space).await.map_err(domain)?;
         hook.registration
             .publish(&publisher, endpoint.now())
             .await
@@ -594,7 +645,7 @@ async fn register_egress(
         let destination = endpoint
             .publish_bridge_destination(
                 input.space,
-                webhooks::destination(&hook.registration)?,
+                hook.registration.inventory_destination().map_err(domain)?,
                 false,
             )
             .await
@@ -683,7 +734,7 @@ async fn register_ingest(
             Some("no reviewed record of this sender (PRD §25 E4)"),
         );
     };
-    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    let broker = runtime.broker_origin().await?;
     let broker = rtk_net::Destination::parse(&broker).map_err(domain)?;
     if profile.placement == IngestPlacement::I2 {
         return register_host_ingest(
@@ -713,7 +764,7 @@ async fn register_ingest(
             "I-1 needs a name that is not the broker's",
         ));
     }
-    let key = provider_key(context, provider, profile.key, profile.verification_handle)?;
+    let key = provider_key(context, provider, profile.key, profile.verification_handle).await?;
     let now = endpoint.now();
     let id = fresh();
     let ingest = Ingest {
@@ -728,6 +779,9 @@ async fn register_ingest(
         keys: vec![ProviderKey { key, retired: None }],
         expires: expiry(&input, now)?,
         removed: false,
+        declared: None,
+        told: Default::default(),
+        dropped: Vec::new(),
     };
     ingest.registration(now)?;
     let client = runtime.sequencer().await?;
@@ -806,6 +860,9 @@ async fn register_host_ingest(
         keys: host_keys(&status),
         expires,
         removed: false,
+        declared: None,
+        told: Default::default(),
+        dropped: Vec::new(),
     };
     // Nothing is taken in for a space that has not been told the host sees it.
     if let Err(error) = announce_ingest(context, runtime, &client, &input, ingest).await {
@@ -878,7 +935,7 @@ async fn announce_ingest(
     runtime: &EndpointRuntime,
     client: &BrokerClient,
     input: &WebhookRegisterRequest,
-    ingest: Ingest,
+    mut ingest: Ingest,
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
     let now = endpoint.now();
@@ -887,22 +944,26 @@ async fn announce_ingest(
     let mut declared = config(runtime, input, id, Kind::Ingest, verifier.url(), now)?;
     declared.scope = EffectScope::Notify;
     declared.stance = Stance::AtMostOnce;
+    let declared = Declared {
+        registration: declared,
+        approval_text: verifier.declaration_text(),
+        internal_exception: None,
+    };
+    // Read first: whoever joins while it goes out is told again.
+    ingest.told = endpoint.member_devices(input.space).await.map_err(domain)?;
     Publisher {
         runtime,
         client,
         space: input.space,
     }
-    .announce(control(&Declared {
-        registration: declared,
-        approval_text: verifier.declaration_text(),
-        internal_exception: None,
-    })?)
+    .announce(control(&declared)?)
     .await?;
+    ingest.declared = Some(declared);
     webhooks::save(&context.state_dir, id, &Hook::Ingest(Box::new(ingest)))
 }
 /// What the provider's signature is judged with: its public key, or a handle whose secret only
 /// the custodian sees.
-fn provider_key(
+async fn provider_key(
     context: &DispatchContext,
     provider: Sender,
     key: Option<WebhookPublicKey>,
@@ -922,6 +983,7 @@ fn provider_key(
             } else {
                 crate::notify_worker::profile(&record, "verify")?;
             }
+            webhooks::usable_custody(context).await?;
             Ok(ProviderKeyKind::Secret(handle))
         }
         (false, ..) => Err(Error::malformed("this provider signs with a public key")),
@@ -1063,7 +1125,8 @@ pub(super) async fn rotate(
                 view.secret = status.secret;
                 return Ok(view);
             }
-            let key = provider_key(context, ingest.provider, input.key, input.signing_handle)?;
+            let key =
+                provider_key(context, ingest.provider, input.key, input.signing_handle).await?;
             if ingest.keys.iter().any(|held| held.key == key) {
                 return Err(Error::refused(Outcome::CasConflict, "provider key"));
             }

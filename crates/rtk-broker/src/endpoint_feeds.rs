@@ -242,7 +242,9 @@ where
                     position: entry.position(),
                     hash: shared.keys.member_journal_hash(scope, entry.hash())?,
                 };
-                let (event, data) = crate::journal::authority_record(entry.body())?;
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+                    continue;
+                };
                 match event {
                     AuthorityEvent::Revocation {
                         target: rtk_proto::RevocationTarget::Secret { space, handle },

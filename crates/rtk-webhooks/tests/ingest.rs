@@ -991,13 +991,16 @@ async fn a_symmetric_sender_verifies_and_is_labeled_forgeable_by_the_member() {
     assert_eq!(event.forgeability(), Forgeability::SourceAndMember);
     assert!(verify(b"{}".to_vec()).await.is_err());
     // What is sealed says so, and only an ingest registration's content is read that way.
-    assert!(Sender::records(&source) && !Sender::records("github/owner/repository"));
+    assert!(
+        Sender::registration(&source).is_some()
+            && Sender::registration("github/owner/repository").is_none()
+    );
     let rtk_proto::Payload::External(sealed) = event.into_payload().unwrap() else {
         panic!("an external message");
     };
     let sealed = Sealed::open(&sealed.content).unwrap();
     assert_eq!(sealed.body, body());
-    assert!(sealed.statement().starts_with("verified by a member"));
+    assert_eq!(sealed.provenance, Provenance::MemberVerified);
     // An asymmetric key is no key of this sender's.
     assert!(
         IngestRegistration::new(
@@ -1026,10 +1029,9 @@ fn a_host_asserted_event_never_reads_as_verified() {
     let rtk_proto::Payload::External(sealed) = event.into_payload().unwrap() else {
         panic!("an external message");
     };
-    assert_eq!(
-        Sealed::open(&sealed.content).unwrap().statement(),
-        "verified by the host, not by a member; forgeable by the host"
-    );
+    let sealed = Sealed::open(&sealed.content).unwrap();
+    assert_eq!(sealed.provenance, Provenance::HostAsserted);
+    assert_eq!(sealed.forgeability.statement(), "forgeable by the host");
     assert!(
         registration(profile(), member(), key)
             .host_asserted("event_1".into(), Zeroizing::new(body()), common::now())

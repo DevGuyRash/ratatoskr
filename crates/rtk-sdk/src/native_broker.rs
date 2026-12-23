@@ -35,6 +35,7 @@ pub(crate) async fn outbox_frame(
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                 return Ok(Frame::wrap(corr, &message)?);
             };
+            rtk_env::failpoint!("outbox.before_commit")?;
             let mut commit = MembershipCommit {
                 device_generation: message.device_generation,
                 header: message.header,
@@ -45,6 +46,7 @@ pub(crate) async fn outbox_frame(
                 rotation: None,
                 consents: Vec::new(),
                 permissions: Vec::new(),
+                rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
             };
             match *purpose {
                 crate::space::CommitPurpose::Add {

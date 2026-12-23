@@ -7,13 +7,11 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rtk_sdk::services::{
     api::{self, OperationId, dto},
-    crypto::VerifyingKey,
     env::Clock,
     net,
-    proto::{Payload, Signed},
-    types::{DurationMs, HasOutcome, KeyCustody, Outcome, RequestId, Seq, WakeLevel},
+    types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId, Seq, ThreadId, WakeLevel},
 };
-use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
+use rtk_sdk::{BrokerClient, Endpoint};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -23,11 +21,23 @@ pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 const MAX_CONNECTIONS: usize = 128;
 const RESPONSE_WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 2 * 1024 * 1024;
+/// What this gateway carries out for a delegate that calls tools (§17.4). Everything else answers
+/// `unsupported-for-reach-class`, so an agent is not offered it.
+const OPERATIONS: [OperationId; 6] = [
+    OperationId::MessageRead,
+    OperationId::MessageSend,
+    OperationId::Inbox,
+    OperationId::RequestSubmit,
+    OperationId::Claim,
+    OperationId::Result,
+];
 
 pub struct Gateway {
     pub(crate) endpoint: Endpoint,
     pub(crate) broker: Arc<BrokerClient>,
     pub(crate) auth: AuthStore,
+    /// The gateway's own principal, a member of every space it serves.
+    pub principal: PrincipalId,
     pub declaration: Declaration,
     pub(crate) origin: String,
     pub(crate) clock: Arc<dyn Clock>,
@@ -36,6 +46,8 @@ pub struct Gateway {
         std::collections::BTreeMap<rtk_sdk::services::types::LinkId, Arc<crate::l3::InstalledLink>>,
     >,
     pub(crate) pool: Arc<rtk_sdk::services::crypto::ComputePool>,
+    /// Where the transparency log and the host's operator statement are read.
+    pub(crate) observer: rtk_sdk::KtSource,
 }
 impl Gateway {
     #[allow(clippy::too_many_arguments)] // concrete runtime owners and verified deployment inputs
@@ -43,28 +55,14 @@ impl Gateway {
         endpoint: Endpoint,
         broker: Arc<BrokerClient>,
         auth: AuthStore,
-        declaration: Option<Signed<Declaration>>,
-        operator_key: VerifyingKey,
+        declaration: Declaration,
         origin: String,
         clock: Arc<dyn Clock>,
         custodian: crate::CustodianClient,
         pool: Arc<rtk_sdk::services::crypto::ComputePool>,
+        observer: rtk_sdk::KtSource,
     ) -> Result<Self> {
-        let identity = endpoint.identity().await?;
-        let declaration = Declaration::verify(
-            declaration.as_ref(),
-            &operator_key,
-            identity.certificate.statement.principal,
-            clock.now(),
-        )?;
-        if identity.certificate.statement.key_custody
-            != KeyCustody::OperatedBy(declaration.operator.clone())
-        {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "gateway device must declare operated-by custody",
-            ));
-        }
+        let principal = endpoint.identity().await?.certificate.statement.principal;
         let parsed: http::Uri = origin
             .parse()
             .map_err(|_| Error::from(Outcome::Malformed))?;
@@ -81,15 +79,24 @@ impl Gateway {
             endpoint,
             broker,
             auth,
+            principal,
             declaration,
             origin: origin.trim_end_matches('/').to_owned(),
             clock,
             custodian,
             pool,
+            observer,
             links: Default::default(),
         };
-        gateway.publish_inventory().await?;
         Ok(gateway)
+    }
+    /// Who receives what a delegate with these services reads, as its ledger entry names them.
+    pub(crate) async fn disclosure(
+        &self,
+        services: &[String],
+    ) -> Result<rtk_sdk::GatewayRecipients> {
+        let host = self.endpoint.broker_operating_parties().await?;
+        Ok(self.declaration.disclosure(&host, services.to_vec()))
     }
     pub fn auth(&self) -> &AuthStore {
         &self.auth
@@ -124,7 +131,7 @@ impl Gateway {
                     changed=changes.changed()=>{
                         if changed.is_err(){break;}
                         if registrar.endpoint.startup_state()==rtk_sdk::StartupState::Normal {
-                            let _=registrar.broker.register_gateway_state().await;
+                            let _=registrar.broker.register_endpoint_state().await;
                         }
                     }
                 }
@@ -334,7 +341,7 @@ impl Gateway {
                     .ok_or(Outcome::NotFound)?;
                 if entry.message != args.message
                     || entry.message.space != registration.space
-                    || entry.thread != registration.thread
+                    || !registration.threads.contains(&entry.thread)
                 {
                     return Err(Outcome::NotFound.into());
                 }
@@ -342,26 +349,26 @@ impl Gateway {
                 let read = self
                     .endpoint
                     .delegate(context)
-                    .prepare_read(
-                        args.message,
-                        self.declaration.disclosure(registration.services.clone()),
-                    )
+                    .prepare_read(args.message, self.disclosure(&registration.services).await?)
                     .await
                     .map_err(private_error)?;
-                value(message_view(read)?)
+                value(read.view)
             }
             api::Request::MessageSend(args) => {
-                if args.space != registration.space
-                    || args.thread.is_some_and(|t| t != registration.thread)
-                {
+                if args.space != registration.space {
                     return Err(Outcome::NotFound.into());
                 }
+                let thread = self
+                    .post_thread(registration, args.thread, args.reply_to)
+                    .await?;
                 if args.wake != WakeLevel::None
                     || !args.wake_targets.is_empty()
                     || args.quote.is_some()
                     || !args.attachments.is_empty()
                     || !args.refs.is_empty()
                     || !args.mentions.is_empty()
+                    || !args.role_mentions.is_empty()
+                    || (args.automatic.is_some() && args.reply_to.is_none())
                     || args.burn.is_some()
                     || args.retention.is_some()
                     || args.derivative_policy.is_some()
@@ -372,17 +379,13 @@ impl Gateway {
                 let id = match args.reply_to {
                     Some(target) => {
                         endpoint
-                            .reply(args.space, registration.thread, target, args.text)
+                            .reply(args.space, thread, target, args.text, args.automatic)
                             .await?
                     }
-                    None => {
-                        endpoint
-                            .send_text(args.space, registration.thread, args.text)
-                            .await?
-                    }
+                    None => endpoint.send_text(args.space, thread, args.text).await?,
                 };
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 value(dto::SendResult {
                     message: self.endpoint.sent_ref(id).await?,
                     requested: WakeLevel::None,
@@ -411,20 +414,20 @@ impl Gateway {
                     .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
                 let info = endpoint.request_info(args.space, args.request).await?;
-                if info.thread != registration.thread {
+                if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
                 let id = endpoint
                     .claim_for(
                         args.space,
-                        registration.thread,
+                        info.thread,
                         args.request,
                         generation,
                         args.lease,
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 let current = endpoint.request_info(args.space, args.request).await?;
                 if current.claim.is_none_or(|claim| claim.0 != generation) {
                     return Err(Outcome::Fenced.into());
@@ -437,7 +440,8 @@ impl Gateway {
                 })
             }
             api::Request::RequestSubmit(args) => {
-                if args.space != registration.space || args.thread != registration.thread {
+                if args.space != registration.space || !registration.threads.contains(&args.thread)
+                {
                     return Err(Outcome::NotFound.into());
                 }
                 if args.wake != WakeLevel::None
@@ -447,6 +451,9 @@ impl Gateway {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let endpoint = self.endpoint.delegate(auth.context(args.idempotency_key)?);
+                let arguments = self
+                    .endpoint
+                    .encode_arguments(&args.operation, &args.args)?;
                 let (id, request) = endpoint
                     .request(
                         args.request,
@@ -454,8 +461,7 @@ impl Gateway {
                             space: args.space,
                             thread: args.thread,
                             op: args.operation,
-                            args: rtk_sdk::services::codec::to_vec(&args.args)
-                                .map_err(|_| Error::from(Outcome::Malformed))?,
+                            args: arguments,
                             capability: rtk_sdk::services::proto::CapabilityRef(Vec::new()),
                             deadline: args.deadline,
                             parent: args.parent_request,
@@ -466,7 +472,7 @@ impl Gateway {
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 value(dto::RequestView {
                     space: args.space,
                     request,
@@ -493,7 +499,7 @@ impl Gateway {
                 let info = endpoint
                     .request_info(args.space, args.result.request)
                     .await?;
-                if info.thread != registration.thread {
+                if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
                 if info
@@ -502,19 +508,18 @@ impl Gateway {
                 {
                     return Err(Outcome::Fenced.into());
                 }
-                let output = serde_json::to_vec(&args.result.output)
-                    .map_err(|_| Error::from(Outcome::Malformed))?;
+                let output = rtk_sdk::encode_json(&args.result.output)?;
                 let id = endpoint
                     .result(
                         args.space,
-                        registration.thread,
+                        info.thread,
                         args.result.request,
                         args.result.status,
                         output,
                     )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
-                self.broker.register_gateway_state().await?;
+                self.broker.register_endpoint_state().await?;
                 value(dto::RequestView {
                     space: args.space,
                     request: args.result.request,
@@ -530,6 +535,38 @@ impl Gateway {
             }
             _ => Err(Outcome::UnsupportedForReachClass.into()),
         }
+    }
+    /// The thread a delegate posts to: the one it names, the one of the message it answers, or its
+    /// only one. A delegate of several threads has to say which.
+    async fn post_thread(
+        &self,
+        registration: &crate::DelegateRegistration,
+        named: Option<ThreadId>,
+        reply_to: Option<rtk_sdk::services::types::MessageRef>,
+    ) -> Result<ThreadId> {
+        let thread = match (named, reply_to) {
+            (Some(thread), _) => thread,
+            (None, Some(target)) => {
+                self.endpoint
+                    .history_entry(target)
+                    .await?
+                    .ok_or(Outcome::NotFound)?
+                    .thread
+            }
+            (None, None) => match registration.threads.first() {
+                Some(thread) if registration.threads.len() == 1 => *thread,
+                _ => {
+                    return Err(Error::new(
+                        Outcome::Malformed,
+                        "name the thread: this credential covers several",
+                    ));
+                }
+            },
+        };
+        if !registration.threads.contains(&thread) {
+            return Err(Outcome::NotFound.into());
+        }
+        Ok(thread)
     }
     async fn inbox(&self, auth: &Authenticated, args: dto::InboxRequest) -> Result<dto::InboxPage> {
         self.custodian.conformance().await?;
@@ -553,9 +590,9 @@ impl Gateway {
         loop {
             let endpoint = self.endpoint.delegate(auth.context(random_request())?);
             let (references, mut next) = endpoint
-                .read_page_filtered(
+                .read_page(
                     registration.space,
-                    registration.thread,
+                    registration.threads.clone(),
                     after,
                     args.page.limit.min(128) as usize,
                     args.mentioned,
@@ -567,16 +604,11 @@ impl Gateway {
             // Leave room for the response envelope and cursor. A bounded reference page
             // must also stay within the public API's byte bound after JSON expansion.
             let mut bytes_left = dto::MAX_JSON_BYTES - 4096;
+            let recipients = self.disclosure(&registration.services).await?;
             for reference in references {
-                match endpoint
-                    .prepare_read(
-                        reference,
-                        self.declaration.disclosure(registration.services.clone()),
-                    )
-                    .await
-                {
+                match endpoint.prepare_read(reference, recipients.clone()).await {
                     Ok(read) => {
-                        let view = message_view(read)?;
+                        let view = read.view;
                         let size = serde_json::to_vec(&view)
                             .map_err(|_| Error::from(Outcome::Malformed))?
                             .len()
@@ -689,7 +721,14 @@ impl Gateway {
             Some("notifications/initialized") => {
                 return Ok(response(202, "application/json", Vec::new()));
             }
-            Some("tools/list") => serde_json::json!({"tools":api::mcp_tools()}),
+            Some("tools/list") => {
+                let offered: Vec<_> = OPERATIONS.iter().map(|id| id.spec().mcp_name()).collect();
+                let tools: Vec<_> = api::mcp_tools()
+                    .into_iter()
+                    .filter(|tool| offered.contains(&tool.name))
+                    .collect();
+                serde_json::json!({"tools":tools})
+            }
             Some("tools/call") => {
                 let name = message["params"]["name"]
                     .as_str()
@@ -752,31 +791,6 @@ fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
 }
 
-fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
-    let kind = read.payload.kind();
-    let text = match read.payload {
-        Payload::Text(text) => Some(text.text),
-        other => serde_json::to_string(&other).ok(),
-    };
-    Ok(dto::MessageView {
-        message: read.message,
-        author: read.author,
-        thread: read.thread,
-        kind,
-        text,
-        provenance: None,
-        secret: None,
-        reply_to: read.reply_to,
-        refs: read
-            .refs
-            .iter()
-            .map(dto::Rce::new)
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| Error::from(e.outcome()))?,
-        attachments: read.attachments,
-        at: read.at,
-    })
-}
 fn private_error(error: rtk_sdk::SdkError) -> Error {
     match error.outcome() {
         Outcome::NotVisible
@@ -845,6 +859,7 @@ pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
     if bytes.len() > MAX_BODY {
         return Err(Outcome::Malformed.into());
     }
+    api::exact_numbers(bytes).map_err(|e| Error::from(e.outcome()))?;
     let message: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| Error::from(Outcome::Malformed))?;
     if !message.is_object()

@@ -349,6 +349,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let delivery = self.sealed(registration, delivery, relay, now)?;
         // One message of the approval's reach, however often this one is retried.
         registration.spend(row.message).await?;
+        let delivery = self.host_media(registration, row.message, delivery).await?;
         let request = fresh_request();
         self.set_flight(
             config.id,
@@ -743,16 +744,6 @@ impl<T: PlatformTransport> Bridge<T> {
         Ok(())
     }
 
-    pub(crate) async fn principal(&self) -> Result<PrincipalId> {
-        Ok(self
-            .endpoint
-            .identity()
-            .await
-            .map_err(mapped)?
-            .certificate
-            .statement
-            .principal)
-    }
     async fn cursor(&self, id: RegistrationId) -> Result<Seq> {
         Ok(self
             .store

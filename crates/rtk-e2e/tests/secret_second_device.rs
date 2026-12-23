@@ -132,11 +132,11 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
 
     // ---- And the space the desk keeps the credential in ----
     let space = json!(desk.up.solo.space);
-    let own = json!({"space": space, "principal": desk.up.principal}).to_string();
-    let proposed = done(&desk.daemon, &["space", "invite", "--args", &own]).await;
-    let proposal: Rce<rtk_proto::Proposal> =
-        serde_json::from_value(proposed["proposal"].clone()).unwrap();
-    confirmed(&desk, &json!(proposal.decode().unwrap().id)).await;
+    let own = json!({
+        "space": space, "target": {"kind": "id", "principal": desk.up.principal},
+    })
+    .to_string();
+    done(&desk.daemon, &["space", "invite", "--args", &own]).await;
     let ask = json!({"space": space}).to_string();
     eventually("the space on the laptop", async || {
         let reply = rtk(&laptop, &["space", "get", "--args", &ask]).await;
