@@ -264,7 +264,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     if endpoint.had_separate_device().await.map_err(domain)? {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "this principal's own device confirms new ones: link another with `rtk enroll --args` and confirm it there (PRD §20.1)",
+            "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1)",
         ));
     }
     let controllers = match endpoint.controller_set().await {
@@ -298,6 +298,13 @@ fn device_key(runtime: &EndpointRuntime) -> Result<SigningKey> {
 /// On the second device: make its keys and answer the daemon's invitation. Prints the answer to
 /// carry back and the code the person types on the daemon's machine.
 pub async fn join(state: &Path) -> Result<()> {
+    if let Some(answered) = answered(state)? {
+        eprintln!(
+            "rtkd: this device answered an invitation before, and this is that answer again; to answer another one, use a new --state-dir"
+        );
+        let (answer, code) = again(&answered)?;
+        return print(&serde_json::json!({ "handover": answer, "code": code }));
+    }
     let invitation = invitation(&read().await?)?;
     if state.join("endpoint.db").try_exists()? && !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
@@ -317,6 +324,24 @@ pub async fn join(state: &Path) -> Result<()> {
     print(&serde_json::json!({ "handover": answer, "code": code }))
 }
 
+/// The answer the second device in `state` gave, if it gave one.
+fn answered(state: &Path) -> Result<Option<Answer>> {
+    match std::fs::read(state.join(ANSWERED)) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| Error::malformed("second device answer")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The answer given before, whatever this device is asked now. It is never replaced: the daemon may
+/// have made the keys in it the controllers already, and what comes back belongs to it alone. The
+/// daemon takes it only as the answer to its own invitation, so nothing is won by asking twice.
+fn again(answered: &Answer) -> Result<(String, String)> {
+    Ok((text(answered)?, answered.code()?))
+}
+
 /// This device's answer to `invitation`, a device on the machine `host` marks, and the code that
 /// goes with it.
 pub async fn answer(
@@ -324,6 +349,9 @@ pub async fn answer(
     invitation: Signed<Invitation>,
     host: HostMark,
 ) -> Result<(String, String)> {
+    if let Some(answered) = answered(runtime.state_directory())? {
+        return again(&answered);
+    }
     let endpoint = runtime.endpoint();
     let shown = &invitation.statement;
     let principal = shown.link.principal;
@@ -373,54 +401,76 @@ pub async fn answer(
         changes,
     };
     // The hand-over is checked against what was answered here, not against what comes with it.
-    std::fs::write(
-        runtime.state_directory().join(ANSWERED),
-        rtk_codec::to_vec(&answer).map_err(domain)?,
-    )?;
+    runtime.save_public(ANSWERED, &rtk_codec::to_vec(&answer).map_err(domain)?)?;
     Ok((text(&answer)?, answer.code()?))
 }
 
-/// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that device
-/// printed comes on the input, and what to carry back is printed. This executable is root's own,
-/// where `rtk` may lie in a directory the agents write to.
+/// The local API of the installed `service`, for root alone.
 #[cfg(target_os = "linux")]
-pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
-    use rtk_api::{dto::EnrollLink, ops::Enroll};
+fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
     if !nix::unistd::geteuid().is_root() {
         return Err(Error::denied(
-            "only root admits the device of a system install",
+            "only root decides this about a system install",
         ));
     }
-    let answer = read().await?;
     let access = crate::service::Access::load(service)?;
     let mut client = rtk_api::LocalClient::new(access.socket, access.server_uid);
     client.set_token(rtk_ipc::BearerToken::from_authorization(
         access.authorization,
     )?);
-    let request = rtk_api::dto::EnrollRequest {
-        new_device: false,
-        principal: None,
-        display_name: String::new(),
-        org: None,
-        link: Some(EnrollLink::AdmitDevice { answer, code }),
-    };
-    let response = client
-        .call::<Enroll>(&request, std::time::Duration::from_secs(120))
+    Ok(client)
+}
+
+/// What the service completed, or its refusal with the reason on the error output.
+#[cfg(target_os = "linux")]
+async fn asked_as_root<O: rtk_api::Operation>(
+    service: crate::service::Service,
+    request: &O::Request,
+) -> Result<O::Result> {
+    let response = as_root(service)?
+        .call::<O>(request, std::time::Duration::from_secs(120))
         .await
         .map_err(|_| Error::refused(Outcome::TargetUnavailable, "the installed service"))?;
     match response.reply {
-        rtk_api::dto::Reply::Completed { result } => {
-            print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
-        }
+        rtk_api::dto::Reply::Completed { result } => Ok(result),
         rtk_api::dto::Reply::Reported {
             outcome, reason, ..
         } => {
             if let Some(reason) = reason {
                 eprintln!("rtkd: {reason}");
             }
-            Err(Error::refused(outcome, "second device admission"))
+            Err(Error::refused(outcome, "the installed service"))
         }
     }
+}
+
+/// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
+/// device printed comes on the input, and what to carry back is printed. This executable is root's
+/// own, where `rtk` may lie in a directory the agents write to.
+#[cfg(target_os = "linux")]
+pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
+    let answer = read().await?;
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(rtk_api::dto::EnrollLink::AdmitDevice { answer, code }),
+    };
+    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
+}
+
+/// As root, remove a device of the installed `service`'s own principal, also the one its person
+/// decides on: when that is lost, nobody else could.
+#[cfg(target_os = "linux")]
+pub async fn revoke_as_root(
+    service: crate::service::Service,
+    device: rtk_types::DeviceId,
+) -> Result<()> {
+    let request = rtk_api::dto::DeviceRequest { device };
+    asked_as_root::<rtk_api::ops::DeviceRevoke>(service, &request).await?;
+    print(&serde_json::json!({ "removed": device }))
 }
 
 /// How the admission of a second device left the principal's controllers.
@@ -486,6 +536,16 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     let (mut note, mut pending) = ("The device is linked.".to_owned(), None);
     if !answer.changes.is_empty() {
         (note, pending) = change_controllers(runtime, &client, &answer.changes).await?;
+        if pending.is_none() {
+            let set = endpoint.controller_set().await.map_err(domain)?;
+            let stayed = strangers(&set, &answer.keys().cloned().collect::<Vec<_>>())?;
+            if !stayed.is_empty() {
+                note.push_str(&format!(
+                    " These controller keys were there before and stay in force: {}. Whoever holds one decides as you do. Remove each you do not know: sign the change on your device with `rtkd device sign` and hand it to `rtk controller change`.",
+                    stayed.join(", ")
+                ));
+            }
+        }
     }
     // The class of every device is declared anew, at the next round if another device of the
     // principal is publishing now.
@@ -614,14 +674,26 @@ async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
     Ok(())
 }
 
+/// The keys of `set` that are none of `known`, as a person can compare them: an agent may have put
+/// one of its own there before the controllers moved, and it stays.
+fn strangers(set: &ControllerSet, known: &[KeyMaterial]) -> Result<Vec<String>> {
+    set.keys()
+        .iter()
+        .filter(|key| !known.contains(key))
+        .map(|key| rtk_policy::render_key(key).map_err(domain))
+        .collect()
+}
+
 /// On the second device: take on the identity the daemon's approval admits it to, and print which
-/// of its keys are controllers in force.
+/// of its keys are controllers in force, and which others are.
 pub async fn finish(state: &Path) -> Result<()> {
     let text = read().await?;
     let runtime = second_device(state).await?;
     take_on(&runtime, &text).await?;
     let set = runtime.endpoint().controller_set().await;
+    let own: Vec<_> = held(&runtime)?.iter().map(material).collect();
     print(&serde_json::json!({
+        "other_controllers": set.as_ref().map_or(Ok(Vec::new()), |set| strangers(set, &own))?,
         "principal": runtime.endpoint().identity().await.map_err(domain)?.certificate.statement.principal,
         "device": runtime.device(),
         "controllers": held(&runtime)?
@@ -636,9 +708,8 @@ pub async fn finish(state: &Path) -> Result<()> {
 /// answer. It is refused before anything changes unless the daemon that made the invitation
 /// signed it, and unless this device's keys are the controllers in force.
 pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
-    let answered: Answer =
-        rtk_codec::from_slice(&std::fs::read(runtime.state_directory().join(ANSWERED))?)
-            .map_err(|_| Error::malformed("second device answer"))?;
+    let answered = answered(runtime.state_directory())?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
     let invited = &answered.invitation.statement;
     let handover: Signed<Handover> = parse(handover, "device approval")?;
     let handover = handover
@@ -646,14 +717,14 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
         .map_err(|_| {
             Error::refused(
                 Outcome::SignatureInvalid,
-                "the daemon this device answered did not sign this",
+                "the daemon this device answered did not sign this: something changed it on its way. Repeat the admission there with the same answer and code, and carry the result again",
             )
         })?
         .clone();
     if handover.answer != answered.digest()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "this belongs to another answer than the one this device gave",
+            "this belongs to another answer than the one this device gave: repeat the admission with this device's answer and code, which `rtkd device join` prints again",
         ));
     }
     if let Some(until) = handover.pending {
@@ -667,10 +738,14 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
         ));
     }
     let endpoint = runtime.endpoint();
-    let identity = endpoint
-        .install_link(handover.approval)
-        .await
-        .map_err(domain)?;
+    // A run that was cut off after this step finds the identity installed, and goes on.
+    let identity = match endpoint.identity().await {
+        Ok(identity) if identity.certificate == handover.approval.certificate => identity,
+        _ => endpoint
+            .install_link(handover.approval)
+            .await
+            .map_err(domain)?,
+    };
     runtime.save_bootstrap(identity)?;
     endpoint
         .take_identity_notices(handover.journal)

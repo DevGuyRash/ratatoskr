@@ -685,7 +685,7 @@ async fn the_admission_handoff_belongs_to_the_registrant_and_the_named_bridge_al
     let registration = s.adopted().await;
     // Admitted once: a repeated pass finds nothing left to admit.
     assert!(
-        attach::admit_offers(&s.alice.endpoint, &s.a, &s.attacher_store, s.space)
+        attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, s.space)
             .await
             .unwrap()
             .is_empty()
@@ -1105,7 +1105,7 @@ async fn attachments_are_listed_and_adopted_past_a_page_of_older_announcements()
             ))
             .await
             .unwrap();
-        s.a.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+        s.a.wait_accepted(outbox, sdk::WAIT).await.unwrap_err();
     }
     Box::pin(s.admitted()).await;
     let listed = rtk_bridges::principal::attachments(&s.alice.endpoint, &s.a, s.space)
@@ -1114,9 +1114,9 @@ async fn attachments_are_listed_and_adopted_past_a_page_of_older_announcements()
     assert_eq!(
         listed
             .iter()
-            .map(|(attachment, live)| (attachment.declaration.registration, *live))
+            .map(|attachment| attachment.registration)
             .collect::<Vec<_>>(),
-        [(s.id, true)]
+        [s.id]
     );
     // And the bridge adopts it from behind the same crowd.
     s.adopted().await;

@@ -621,8 +621,8 @@ async fn publishing_and_sending_wait_for_a_sequencer() {
     client.close().await;
 }
 
-/// A connected client looks for something to send after every frame and every tick, over all its
-/// spaces. Where there is nothing, that must not cost a durable commit (§15.1).
+/// A connected client looks for something to send after every change and once a second, over all
+/// its spaces. Where there is nothing, that must not cost a durable commit (§15.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_over_spaces_with_nothing_to_send_writes_nothing() {
     let pki = Pki::new(Arc::new(ManualClock::new(Timestamp::from_millis(

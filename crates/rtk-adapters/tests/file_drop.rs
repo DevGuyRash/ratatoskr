@@ -199,7 +199,11 @@ fn crash_temporary_files_do_not_permanently_fill_the_queue() {
     let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     for n in 0..256 {
-        fs::write(dir.path().join(format!(".rtk-drop-crashed-{n}")), b"orphan").unwrap();
+        fs::write(
+            dir.path().join(format!(".rtk-drop-crashed{n:05}")),
+            b"orphan",
+        )
+        .unwrap();
     }
     let result = drop.write(
         &common::text("after restart", WakeLevel::None),
@@ -427,6 +431,7 @@ fn a_sender_cannot_write_outside_its_own_field() {
         parsed.keys().collect::<Vec<_>>(),
         [
             "message",
+            "to",
             "sender",
             "from",
             "kind",
@@ -490,5 +495,64 @@ fn a_text_too_long_for_a_file_is_there_in_part_and_says_so() {
         let record = FileDrop::read(&written.path).unwrap();
         assert_eq!(record.cut_from_bytes, Some(text.len()));
         assert!(text.starts_with(&record.text) && record.text.len() >= 100_000);
+    }
+}
+
+/// Whoever names a folder they already use keeps every file in it, and so does another agent.
+#[test]
+fn the_writer_touches_no_file_it_did_not_make() {
+    let dir = inbox_directory();
+    let mine = rtk_types::PrincipalId::from_bytes([5; 16]);
+    let drop = FileDrop::open(dir.path()).unwrap().for_agent(mine);
+    let own = drop
+        .write(
+            &common::text("mine", WakeLevel::None),
+            NotificationFlags::default(),
+        )
+        .unwrap();
+    let digits = "0".repeat(20);
+    let named = |letter: &str| format!("{digits}-{}.json", letter.repeat(64));
+    let foreign = [
+        ("package.json".to_owned(), "{}".to_owned()),
+        ("big.json".to_owned(), "x".repeat(2 << 20)),
+        // Close to a name the writer makes, and one it makes with something else inside.
+        (".rtk-drop-notes".to_owned(), "notes".to_owned()),
+        (named("A"), "{}".to_owned()),
+        (named("a"), "{}".to_owned()),
+        // A true record under the name of another message.
+        (named("b"), fs::read_to_string(&own.path).unwrap()),
+    ];
+    for (name, content) in &foreign {
+        fs::write(dir.path().join(name), content).unwrap();
+    }
+    for n in 0..300 {
+        fs::write(dir.path().join(format!("photo-{n}.json")), "{}").unwrap();
+    }
+    let others = FileDrop::open(dir.path())
+        .unwrap()
+        .for_agent(rtk_types::PrincipalId::from_bytes([6; 16]))
+        .write(
+            &common::dispatch_at(
+                Payload::Text(rtk_proto::TextPayload {
+                    text: "another agent's".into(),
+                    supersedes: None,
+                }),
+                WakeLevel::None,
+                77,
+            ),
+            NotificationFlags::default(),
+        )
+        .unwrap();
+
+    let recognized: Vec<_> = drop
+        .records()
+        .unwrap()
+        .into_iter()
+        .filter(|path| drop.own_record(path).unwrap().is_some())
+        .collect();
+    assert_eq!(recognized, [own.path]);
+    assert!(others.path.exists());
+    for (name, content) in &foreign {
+        assert_eq!(&fs::read_to_string(dir.path().join(name)).unwrap(), content);
     }
 }

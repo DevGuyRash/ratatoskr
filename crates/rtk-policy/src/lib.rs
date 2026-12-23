@@ -64,7 +64,7 @@ pub use roles::{
     InFlightAuthority, MAX_ROLE_REASON, ReplacementAuthority, RoleChangeEffect, RoleEditKind,
     RoleEditRecord, RoleState, apply_role_edit_verified, replace_authority, role_edit_record,
 };
-pub use statement::{files_after_burn, render_statement};
+pub use statement::{files_after_burn, render_key, render_statement};
 pub use templates::{
     ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,
     TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,

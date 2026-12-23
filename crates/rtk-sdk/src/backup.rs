@@ -519,7 +519,7 @@ fn restore_history(
         .unwrap_or(expires);
         if until <= ctx.now
             || !statement.burn_class.triggers.is_none()
-            || crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some()
+            || crate::facts::withdrawn(ctx, source.space, source.seq)?
         {
             continue;
         }

@@ -77,7 +77,8 @@ struct Written {
 async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Written> {
     let endpoint = agent.runtime.endpoint();
     let path = directory.to_owned();
-    let drop = blocking(move || FileDrop::open(&path)).await?;
+    let principal = agent.runtime.principal();
+    let drop = blocking(move || Ok(FileDrop::open(&path)?.for_agent(principal))).await?;
     let unread = endpoint
         .unacknowledged(MAX_CONSIDERED)
         .await
@@ -86,17 +87,14 @@ async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Writte
     let (mut drop, held) = blocking(move || {
         let mut held = BTreeSet::new();
         for path in drop.records()? {
-            match FileDrop::read(&path) {
-                Ok(record) if wanted.contains(&record.message) => {
-                    held.insert(record.message);
-                }
-                Ok(record) => {
-                    drop.remove(&record.message)?;
-                }
-                Err(AdapterError::InvalidInput(_) | AdapterError::RecordTooLarge) => {
-                    drop.discard(&path)?;
-                }
-                Err(error) => return Err(error),
+            // Whatever is not this agent's own record stays as it is.
+            let Some(record) = drop.own_record(&path)? else {
+                continue;
+            };
+            if wanted.contains(&record.message) {
+                held.insert(record.message);
+            } else {
+                drop.remove(&record.message)?;
             }
         }
         Ok((drop, held))
@@ -148,11 +146,22 @@ async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Writte
             origin: content.origin,
             host_readable: content.host_readable,
         };
-        drop = blocking(move || {
-            drop.write_as(&dispatched.message_value, dispatched.sender, shown, flags)?;
-            Ok(drop)
+        let (kept, wrote) = blocking(move || {
+            let wrote =
+                match drop.write_as(&dispatched.message_value, dispatched.sender, shown, flags) {
+                    Ok(_) => true,
+                    // Another file has the name of this one. It is not this writer's to replace.
+                    Err(AdapterError::InvalidInput(_)) => false,
+                    Err(error) => return Err(error),
+                };
+            Ok((drop, wrote))
         })
         .await?;
+        drop = kept;
+        if !wrote {
+            written.withheld += 1;
+            continue;
+        }
         endpoint
             .dispatch_attempted(entry.message, WakeTier::F)
             .await

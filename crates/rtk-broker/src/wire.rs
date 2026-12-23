@@ -151,6 +151,8 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    /// [`BlobExpire`](crate::blob::BlobExpire).
+    pub const BLOB_EXPIRE: &str = "blob.expire";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
@@ -1400,10 +1402,13 @@ pub struct BridgeRemove {
 pub struct BridgeGet {
     pub space: SpaceId,
     pub registration: rtk_types::RegistrationId,
+    /// The registrant's device that declared it, as the space's state names it.
+    pub device: DeviceId,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeStatus {
     pub registrant: PrincipalId,
+    /// It was removed, or its registrant or the device that declared it is revoked.
     pub removed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

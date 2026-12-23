@@ -683,6 +683,7 @@ impl Endpoint {
             }
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
+            crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
             ctx.tx.delete(FLOW, space.as_bytes())
         })

@@ -240,7 +240,6 @@ async fn separate_gateway_endpoint() {
         }
     }
     let (link, credential) = post_link();
-    let declaration = link.declaration().clone();
     let authorization = credential.authorization();
     let gateway = GatewayStore::new(
         EndpointStore::in_memory().unwrap(),
@@ -249,7 +248,6 @@ async fn separate_gateway_endpoint() {
         key.verifying_key(),
     )
     .unwrap();
-    let deposit = dropbox::Deposit::seal_external(&declaration, b"gateway-only deposit").unwrap();
     for turn in 0..2 {
         let request = ServeRequest {
             link: id(121),
@@ -262,11 +260,12 @@ async fn separate_gateway_endpoint() {
             .deposit(
                 request,
                 RequestId::from_bytes([140 + turn; 16]),
-                &deposit,
+                zeroize::Zeroizing::new(b"gateway-only deposit".to_vec()),
                 ready_facts(&facts()),
                 &clock,
                 &pool(),
-                |claim| async {
+                |claim, deposit| async {
+                    let deposit = deposit;
                     let frame = Signed::sign(claim, &signer()).unwrap();
                     let bytes = rtk_codec::to_vec(&(frame, &deposit)).unwrap();
                     assert!(
