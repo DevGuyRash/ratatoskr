@@ -13,7 +13,7 @@ use rtk_net::{Destination, Limits};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{
-    SpaceKind,
+    BrokerClient, SpaceKind,
     links::{DropSpec, LinkCreate, LinkCredential},
 };
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
