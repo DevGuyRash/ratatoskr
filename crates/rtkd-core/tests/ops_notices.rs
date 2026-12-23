@@ -14,7 +14,7 @@ use support::{Fixture, WAIT, until};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rejected_join_notices_do_not_block_valid_requests_or_later_daemon_delivery() {
-    let f = Fixture::new().await;
+    let f = Fixture::community().await;
     f.publish_card().await;
     let owner = f.members[0].endpoint();
     let requester = f.members[2].endpoint();

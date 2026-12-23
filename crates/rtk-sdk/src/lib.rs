@@ -86,6 +86,10 @@ mod andon;
 mod approval;
 mod archive;
 mod attachment;
+mod auto_admit;
+pub use auto_admit::AutoAdmitRule;
+mod availability;
+pub use availability::{MemberAvailability, QuietHours};
 mod authority;
 mod backup;
 mod bridge_approval;
@@ -114,7 +118,7 @@ pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
 pub use diagnostics::MessageTrace;
 mod directory;
-pub use directory::{CardEdit, Listing};
+pub use directory::{CardEdit, Listing, SpaceCard};
 mod dispatch;
 mod effect;
 mod egress;
@@ -126,6 +130,7 @@ pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
+pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
@@ -138,6 +143,7 @@ mod gateway_read;
 mod handling;
 mod handoff;
 mod identity_bindings;
+mod identity_card;
 mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
@@ -266,6 +272,7 @@ pub use governance::{
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
+pub use identity_card::IdentityCard;
 pub use identity_confirm::IdentityOutcome;
 pub use identity_journal::{IdentityNotice, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};
@@ -297,8 +304,8 @@ pub use reporting::{
     EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
 };
 pub use reputation::{
-    REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
-    SignalKind,
+    REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
+    ReputationView, SignalId, SignalKind,
 };
 pub use rtk_broker::quorum::QuorumTarget;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};

@@ -1746,6 +1746,7 @@ async fn delivery_service(env: Env) {
         rotation: None,
         consents: Vec::new(),
         permissions: Vec::new(),
+        rests_on: None,
     };
     assert_eq!(
         refused(&alice.call(&framed_as_app).await),
