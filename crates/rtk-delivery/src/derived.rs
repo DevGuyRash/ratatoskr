@@ -91,6 +91,12 @@ impl DerivedContent {
     /// Render copied prose for message reads and indexing without treating copied requests
     /// as executable operations (§6.6). Nested copies are traversed with explicit bounds.
     pub fn text(&self) -> Result<Option<String>> {
+        self.text_with(|outside| outside.content.clone())
+    }
+
+    /// [`text`](Self::text), with the words of a message from outside as `read` finds them in what
+    /// its carrier wrapped around them.
+    pub fn text_with(&self, read: impl Fn(&ExternalPayload) -> Vec<u8>) -> Result<Option<String>> {
         let mut pending: Vec<_> = self
             .payloads
             .iter()
@@ -125,7 +131,7 @@ impl DerivedContent {
                     }
                     None
                 }
-                Payload::External(value) => String::from_utf8(value.content).ok(),
+                Payload::External(value) => String::from_utf8(read(&value)).ok(),
                 Payload::Control(ControlPayload::Domain { name, body })
                     if name == SUMMARY_CONTROL =>
                 {
@@ -148,6 +154,32 @@ impl DerivedContent {
             }
         }
         Ok((!text.is_empty()).then(|| text.join("\n")))
+    }
+
+    /// The first message from outside its space among what was copied, however deep: a copy of
+    /// one is nobody's word either.
+    pub fn outside(&self) -> Option<ExternalPayload> {
+        let mut pending: Vec<_> = self.payloads.iter().cloned().map(|p| (0, p)).collect();
+        let mut visited = 0usize;
+        while let Some((depth, payload)) = pending.pop() {
+            visited += 1;
+            if depth > 64 || visited > 4096 {
+                return None;
+            }
+            let Payload::External(value) = payload else {
+                continue;
+            };
+            if value.source.starts_with("ratatoskr:space/") {
+                let derived = Self::decode(&value.content).ok()?;
+                pending.extend(derived.payloads.into_iter().map(|p| (depth + 1, p)));
+            } else if value.source == RESHARE_SOURCE {
+                let original = Reshared::decode(&value).and_then(|r| r.committed()).ok()?;
+                pending.push((depth + 1, original.payload));
+            } else {
+                return Some(value);
+            }
+        }
+        None
     }
 }
 

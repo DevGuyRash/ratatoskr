@@ -642,6 +642,43 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     assert!(
         validate_device_link(&request(sas.clone(), outsider.verifying_key()), &device_set).is_err()
     );
+    // PRD §20.1: a person's other device confirms a link this one proposed, with its own key. A
+    // shell counts on the proposing machine only, and nobody outside the set confirms.
+    let stranger = rtk_types::DeviceId::from_bytes([216; 16]);
+    for (device, key, channel, valid) in [
+        (new_device, &new_key, CeremonyChannel::SeparateDevice, true),
+        (new_device, &new_key, CeremonyChannel::SharedShell, false),
+        (
+            approving_device,
+            &approving_key,
+            CeremonyChannel::SharedShell,
+            true,
+        ),
+        (
+            approving_device,
+            &new_key,
+            CeremonyChannel::SeparateDevice,
+            false,
+        ),
+        (stranger, &outsider, CeremonyChannel::SeparateDevice, false),
+    ] {
+        let mut confirmed = request(sas.clone(), approving_key.verifying_key());
+        confirmed.first_separate_device = true;
+        confirmed.confirmation = Signed::sign(
+            CeremonyConfirmation {
+                device,
+                channel,
+                ..confirmation.statement.clone()
+            },
+            key,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_device_link(&confirmed, &device_set).is_ok(),
+            valid,
+            "{device} {channel:?}"
+        );
+    }
 
     let confirmation_for = |proposal: &Proposal, class: CeremonyClass, confirmed_at: u64| {
         Signed::sign(

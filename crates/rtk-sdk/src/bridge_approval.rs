@@ -281,6 +281,35 @@ impl Standing for BridgeAttachment {
     }
 }
 
+/// Whether `asked` is what its own arguments state, for a registration whose approval no request
+/// message stands behind: they name the request, the scope and who asks. `None` for any other
+/// operation.
+pub(crate) fn states_itself(
+    space: SpaceId,
+    requester: PrincipalId,
+    asked: &ApprovalRequestPayload,
+) -> Option<bool> {
+    let named = match asked.op.as_str() {
+        OP => named::<BridgeAttachment>(requester, asked),
+        EGRESS_OP => named::<EgressWebhook>(requester, asked),
+        _ => return None,
+    };
+    Some(
+        named
+            && asked.request_generation == ceremony::REQUEST_GENERATION
+            && render_standing(&asked.op, &asked.args, space, &asked.scope).is_ok(),
+    )
+}
+
+fn named<S: Standing + serde::de::DeserializeOwned>(
+    requester: PrincipalId,
+    asked: &ApprovalRequestPayload,
+) -> bool {
+    rtk_codec::from_slice::<S>(&asked.args).is_ok_and(|standing| {
+        standing.request_id() == asked.request_id && standing.excluded().contains(&requester)
+    })
+}
+
 /// A decision someone asked the space's approvers for, as one of them sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalAsk {
@@ -411,6 +440,10 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    // Only a read takes a counted view (§8.4).
+    if crate::dispatch::views_limited(&held) {
+        return Err(Outcome::NotVisible.into());
+    }
     let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let rtk_proto::Payload::ApprovalRequest(ask) =

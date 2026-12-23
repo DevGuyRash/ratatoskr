@@ -104,6 +104,12 @@ pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Notice
         if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
             continue;
         }
+        // Only a read takes a counted view (§8.4).
+        if receive::message(ctx.tx, space, notice.message.seq)?
+            .is_some_and(|held| crate::dispatch::views_limited(&held))
+        {
+            continue;
+        }
         let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
             continue;
         };
@@ -986,6 +992,8 @@ pub(crate) fn apply_sequenced(
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                        ctx.tx
+                            .put(kind::TOOK_EFFECT, &seq_key(record.space, message.seq), &())?;
                         // Cancellation is encoded by an empty payload, independent of clock skew.
                         if !notice.text.is_empty()
                             && record.policy.holds_at(sender, "notice:post", at)
@@ -2890,6 +2898,11 @@ pub(crate) struct NoticeRecord {
     scope: String,
     expiry: Timestamp,
     cancelled: bool,
+}
+
+/// Whether the alarm or the cancellation in this message was applied when it was sequenced.
+pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    tx.exists(kind::TOOK_EFFECT, &seq_key(message.space, message.seq))
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).
