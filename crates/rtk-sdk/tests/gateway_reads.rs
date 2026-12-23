@@ -311,6 +311,24 @@ where
             .len(),
         2
     );
+    // Reporting has a right of its own.
+    let mut rights = member
+        .endpoint
+        .authority_view(space, member.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(Right::new("report").unwrap());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    };
+    let id = member
+        .endpoint
+        .publish_authority(space, member.principal, rules)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
     // A report is its moderator's and an introduction its controller's, not a delegate's, whatever
     // consent the author gave (§9.4, §12.9).
     let post = async |payload: Payload, reply: Option<(rtk_types::MessageRef, &str)>| {

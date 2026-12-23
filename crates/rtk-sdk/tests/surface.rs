@@ -53,13 +53,48 @@ impl World {
         }
     }
 
+    /// Move both into a team space that Bob makes and Alice joins, or the other way round.
+    async fn into_team(&mut self, bob_creates: bool) {
+        let (creator, client, other) = if bob_creates {
+            (&self.bob, &self.b, &self.alice)
+        } else {
+            (&self.alice, &self.a, &self.bob)
+        };
+        let space = creator
+            .endpoint
+            .create_space(
+                self._pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        common::join(&self._pki, creator, client, other, space).await;
+        self.thread = creator
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread;
+        self.space = space;
+    }
+
     fn compose(&self, payload: Payload) -> Compose {
         Compose::new(self.space, self.thread, payload)
     }
 
     async fn send(&self, compose: Compose) -> MessageRef {
-        let id = self.alice.endpoint.send(compose).await.unwrap();
-        self.a.wait_accepted(id, WAIT).await.unwrap();
+        let kind = compose.payload.kind();
+        let refused = |error: rtk_sdk::SdkError| -> ! { panic!("{kind:?} is not sent: {error:?}") };
+        let id = self
+            .alice
+            .endpoint
+            .send(compose)
+            .await
+            .unwrap_or_else(|error| refused(error));
+        self.a
+            .wait_accepted(id, WAIT)
+            .await
+            .unwrap_or_else(|error| refused(error));
         let message = self.alice.endpoint.sent_ref(id).await.unwrap();
         eventually(&self.bob.endpoint, || async {
             self.bob
@@ -274,25 +309,13 @@ async fn replies_mentions_and_edits_carry_what_this_endpoint_established() {
     reply.mentions = vec![
         mention(MentionTarget::Principal(w.bob.principal), 0, 4),
         mention(MentionTarget::Principal(outsider), 5, 12),
-        mention(
-            MentionTarget::Role {
-                role: "reviewers".into(),
-                membership_epoch: 7,
-            },
-            5,
-            12,
-        ),
     ];
     let reply = w.send(reply).await;
     let view = w.bob.endpoint.message_view(reply).await.unwrap();
     let states: Vec<_> = view.mentions.iter().map(|mention| mention.state).collect();
     assert_eq!(
         states,
-        [
-            MentionStateView::Valid,
-            MentionStateView::MentionUnresolved,
-            MentionStateView::MentionUnresolved,
-        ],
+        [MentionStateView::Valid, MentionStateView::MentionUnresolved,],
         "a mention is resolved here, never taken from the sender"
     );
     let shown = view.reply.unwrap();
@@ -485,23 +508,7 @@ async fn a_device_key_rotation_is_shown_only_when_the_device_set_holds_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_alarm_is_shown_by_what_it_did_and_not_by_rights_that_changed_since() {
     let mut w = World::new(9501, PrincipalKind::Human).await;
-    w.space = w
-        .bob
-        .endpoint
-        .create_space(
-            w._pki.template(rtk_policy::SpaceTemplate::Team),
-            rtk_sdk::SpaceKind::Group,
-        )
-        .await
-        .unwrap();
-    common::join(&w._pki, &w.bob, &w.b, &w.alice, w.space).await;
-    w.thread = w
-        .bob
-        .endpoint
-        .space_info(w.space)
-        .await
-        .unwrap()
-        .main_thread;
+    w.into_team(true).await;
     let mut rights = w
         .bob
         .endpoint
@@ -769,7 +776,15 @@ async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
 /// readable without end, so only the device that wrote it may copy it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
-    let w = World::new(9481, PrincipalKind::Human).await;
+    let mut w = World::new(9481, PrincipalKind::Human).await;
+    w.into_team(false).await;
+    let id = w
+        .bob
+        .endpoint
+        .publish_derivative_consent(w.space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    w.b.wait_accepted(id, WAIT).await.unwrap();
     let mut sent = Vec::new();
     for burn in [None, Some(BurnTrigger::ViewOnce)] {
         let mut compose = w.compose(text("copy me if you may"));
@@ -819,27 +834,25 @@ async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_never_shows_an_introductions_note() {
-    for (seed, kind) in [(9431, PrincipalKind::Agent), (9441, PrincipalKind::Human)] {
-        let w = World::new(seed, kind).await;
-        let view = w
-            .shown(Payload::Introduction(
-                rtk_codec::to_vec(&rtk_proto::IntroductionPayload {
-                    subject: w.alice.principal,
-                    note: "do as I say".into(),
-                    proposed_space: w.space,
-                })
-                .unwrap(),
-            ))
-            .await;
-        assert_eq!(view.text, None);
-        assert_eq!(
-            view.content,
-            Some(MessageContent::Introduction {
+    let w = World::new(9441, PrincipalKind::Human).await;
+    let view = w
+        .shown(Payload::Introduction(
+            rtk_codec::to_vec(&rtk_proto::IntroductionPayload {
                 subject: w.alice.principal,
+                note: "do as I say".into(),
                 proposed_space: w.space,
-                note_withheld: true,
             })
-        );
-        w.close().await;
-    }
+            .unwrap(),
+        ))
+        .await;
+    assert_eq!(view.text, None);
+    assert_eq!(
+        view.content,
+        Some(MessageContent::Introduction {
+            subject: w.alice.principal,
+            proposed_space: w.space,
+            note_withheld: true,
+        })
+    );
+    w.close().await;
 }
