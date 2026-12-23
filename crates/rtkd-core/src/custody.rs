@@ -1328,6 +1328,7 @@ impl RemoteCustodian {
             .certify_custodian(
                 info.identity.custodian_key,
                 info.identity.statement_key,
+                info.identity.earlier.clone(),
                 class,
                 info.conformance.statement.digest().map_err(domain)?,
             )
