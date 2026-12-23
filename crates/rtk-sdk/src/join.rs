@@ -1,13 +1,17 @@
 //! Request-to-join admission handoffs carried over an authenticated broker session.
 
+use crate::ceremony::{AdmissionApproval, TypedDecision};
 use crate::endpoint::{Ctx, Endpoint, with_mls};
 use crate::join_flow::Decision;
 use crate::space::{Invitation, JoinDecision, JoinOffer, PendingAdmission, Welcome};
 use crate::store::kind;
 use crate::{Result, SdkError};
+use rtk_links::admission::AdmissionContext;
 use rtk_mls::KeyPackage;
 use rtk_proto::Signed;
-use rtk_types::{DeviceId, Discoverability, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, Discoverability, Outcome, PrincipalId, ProposalId, RequestId, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 /// Requester-signed admission intent. It carries no note or private consent rule.
@@ -106,6 +110,121 @@ pub(crate) fn find(
     Ok(found)
 }
 
+/// The ceremony in which this device compares a code with a requester (§13.9 step 4), by space and request.
+const COMPARISON: &str = "join-request-comparison";
+#[derive(Clone, Serialize, Deserialize)]
+struct Comparison {
+    proposal: ProposalId,
+    /// Its confirmation, once the human said that the codes are the same.
+    approval: Option<AdmissionApproval>,
+}
+fn comparison(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Comparison>> {
+    ctx.tx.get(COMPARISON, &request_key(space, request))
+}
+
+/// What the code of a request covers. Every member builds it from the Add and finds the same.
+pub(crate) fn comparison_context(
+    intent: &JoinIntent,
+    key: &rtk_crypto::VerifyingKey,
+    key_package: rtk_proto::KeyPackageRef,
+) -> AdmissionContext {
+    AdmissionContext::Request {
+        request: intent.request,
+        space: intent.space,
+        requester: intent.requester,
+        key: key.to_bytes(),
+        key_package,
+    }
+}
+fn context_of(ctx: &Ctx<'_>, asked: &PendingJoinRequest) -> Result<AdmissionContext> {
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        asked.requester,
+        asked.device,
+    )?;
+    Ok(comparison_context(
+        &asked.intent.statement,
+        &key,
+        asked.key_package,
+    ))
+}
+
+/// Ask this device's human to compare codes with whoever sent `asked`, unless that is done.
+pub(crate) fn require_comparison(
+    ctx: &Ctx<'_>,
+    asked: &PendingJoinRequest,
+) -> Result<Option<ProposalId>> {
+    if let Some(held) = comparison(ctx, asked.space, asked.request)? {
+        if held.approval.is_some() {
+            return Ok(None);
+        }
+        // The one that waits stays as it was shown.
+        if crate::link_join::answerable(ctx, held.proposal)? {
+            return Ok(Some(held.proposal));
+        }
+    }
+    let decision = TypedDecision::Admission(context_of(ctx, asked)?);
+    let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, asked.expires)?;
+    crate::ceremony::keep(ctx.tx, &proposal)?;
+    ctx.tx.put(
+        COMPARISON,
+        &request_key(asked.space, asked.request),
+        &Comparison {
+            proposal: proposal.id,
+            approval: None,
+        },
+    )?;
+    Ok(Some(proposal.id))
+}
+
+/// Keep the human's word that the codes of `asked` are the same.
+pub(crate) fn compared(
+    ctx: &Ctx<'_>,
+    asked: &PendingJoinRequest,
+    approval: AdmissionApproval,
+) -> Result<()> {
+    let id = approval.proposal.id;
+    if comparison(ctx, asked.space, asked.request)?.is_none_or(|held| held.proposal != id) {
+        return Err(Outcome::NotFound.into());
+    }
+    ctx.tx.delete(kind::PROPOSAL, id.as_bytes())?;
+    ctx.tx.put(
+        COMPARISON,
+        &request_key(asked.space, asked.request),
+        &Comparison {
+            proposal: id,
+            approval: Some(approval),
+        },
+    )
+}
+
+/// The proof that this device's human compared codes with whoever sent `request`, checked as the
+/// members will check it.
+pub(crate) fn comparison_proof(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<AdmissionApproval> {
+    let asked = pending_request(ctx, Some(space), request)?;
+    let approval = comparison(ctx, space, request)?
+        .and_then(|held| held.approval)
+        .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
+    let devices = crate::facts::load(ctx.tx, ctx.principal()?)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    approval.verify(&devices, &context_of(ctx, &asked)?, ctx.now)?;
+    Ok(approval)
+}
+
+pub(crate) fn forget_comparison(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    if let Some(held) = comparison(ctx, space, request)? {
+        ctx.tx.delete(kind::PROPOSAL, held.proposal.as_bytes())?;
+    }
+    ctx.tx.delete(COMPARISON, &request_key(space, request))
+}
+
 pub(crate) fn pending_request(
     ctx: &Ctx<'_>,
     space: Option<SpaceId>,
@@ -155,6 +274,11 @@ pub struct JoinRequestInfo {
     pub approved: bool,
     /// Whose device approved it, this one or another: only that device takes it back.
     pub approved_by: Option<(PrincipalId, DeviceId)>,
+    /// What both sides compare over a channel the host does not control, where the space is
+    /// host-confidential (§13.9 step 4). The requester sees the same one.
+    pub code: String,
+    /// The ceremony in which the approver confirms that, while it waits.
+    pub proposal: Option<ProposalId>,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
     let facts = crate::facts::load(ctx.tx, pending.requester)?
@@ -163,6 +287,8 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         .entry(pending.device)
         .ok_or_else(|| crate::store::missing("join requester's device"))?;
     let credential = &facts.credential.statement;
+    let code = rtk_links::admission::comparison_code(&context_of(ctx, &pending)?)
+        .map_err(crate::links::mapped)?;
     let approved_by = match crate::join_flow::decision(ctx, pending.space, pending.request)? {
         Decision::Approved | Decision::Admitting => Some((ctx.principal()?, ctx.inner.device)),
         Decision::Elsewhere(principal, device) => Some((principal, device)),
@@ -196,6 +322,10 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         expires: pending.expires,
         approved: approved_by.is_some(),
         approved_by,
+        code,
+        proposal: comparison(ctx, pending.space, pending.request)?
+            .filter(|held| held.approval.is_none())
+            .map(|held| held.proposal),
     })
 }
 
@@ -334,8 +464,9 @@ impl Endpoint {
                     ctx,
                     Some(pending.space),
                     pending.request,
-                ))? {
-                    requests.push(info(ctx, pending)?);
+                ))? && let Ok(info) = crate::receive::verdict(info(ctx, pending))?
+                {
+                    requests.push(info);
                 }
             }
             requests.sort_by_key(|request| (request.expires, request.request));

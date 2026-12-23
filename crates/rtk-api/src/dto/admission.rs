@@ -37,6 +37,12 @@ pub struct JoinRequestView {
     pub approved: bool,
     /// Whose device approved it.
     pub approved_by: Option<JoinApprover>,
+    /// Both sides see this code. Into a host-confidential space, the approver compares it with
+    /// the requester over a channel the host does not control before it approves.
+    pub comparison_code: String,
+    /// The ceremony that confirms the comparison and approves the request, while it waits.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

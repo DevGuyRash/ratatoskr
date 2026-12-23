@@ -3590,6 +3590,21 @@ pub(crate) fn check_admission(
         {
             return Err(Outcome::PolicyDenied.into());
         }
+        // Into a host-confidential space a person lets a requester in only after comparing codes
+        // with it (§13.9 step 4). Members judge that by the policy, which all of them share.
+        if record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            && request.committer.statement.right != AdmissionRight::AutoAdmit
+        {
+            let context = crate::join::comparison_context(
+                &intent.statement,
+                &candidate.device_key,
+                key_package_ref,
+            );
+            data.approval
+                .as_ref()
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                .verify(&request.committer_device_set, &context, at)?;
+        }
         // The rule answers requests only, so it is applied where there is one.
         if crate::auto_admit::permits(
             &record.policy,
@@ -3751,6 +3766,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if let Some(right) = right_name(admission_right) {
         outbox::require_lasting(ctx, &record, right)?;
     }
+    let mut compared = None;
     if let Some(intent) = requested {
         crate::join::verify_intent(
             ctx.tx,
@@ -3764,7 +3780,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             return Err(Outcome::PolicyDenied.into());
         }
         // The invitation may have waited for days; it carries the policy it was approved under.
-        crate::auto_admit::judge_request(
+        compared = crate::auto_admit::judge_request(
             ctx,
             &record,
             &intent.statement,
@@ -3817,7 +3833,11 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         .transpose()?;
     let (redemption, approval, until) = match link {
         Some(link) => (Some(link.redemption), link.approval, Some(link.until)),
-        None => (None, None, None),
+        // The Add has to be sequenced while the comparison stands.
+        None => {
+            let until = compared.as_ref().map(|proof| proof.proposal.expiry);
+            (None, compared, until)
+        }
     };
     let admission = AdmissionData {
         redemption,

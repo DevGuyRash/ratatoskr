@@ -84,6 +84,22 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
             .is_some_and(|rule| rule.admits(org))
 }
 
+/// Whether this device may admit a requester only after its human compared a short code with it
+/// (§13.9 step 4, §21.2): in a host-confidential space, unless it applies a rule there that the
+/// host cannot satisfy, which needs no person (§13.2).
+pub(crate) fn needs_comparison(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let host = crate::label_state::host_parties(ctx, record.space, &record.policy)?;
+    if is_agent(&record.policy, ctx.principal()?)
+        && admission(&record.policy, &host) == AdmissionPolicy::HostIndependent
+    {
+        return Ok(false);
+    }
+    Ok(
+        record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            || space::view(ctx, record.space)?.label == ConfidentialityLabel::HostConfidential,
+    )
+}
+
 /// Judge the join request of `intent` by what holds now, whoever approved it under `approved` and
 /// whatever held then: when it is approved, and again in the transaction that admits.
 ///
@@ -100,7 +116,8 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
 ///   the invitation.
 /// - A rule ends, names another agent, or no longer covers the requester's org: here.
 /// - The space becomes invite-only: here.
-/// - The space becomes host-confidential, by its least label or by the one it earned: here.
+/// - The space becomes host-confidential, by its least label or by the one it earned, and nobody
+///   compared a code with the requester: here, and by the least label at every other member.
 /// - A change of the policy or of somebody's authority by this device is on its way: here. It
 ///   counts from when it was made, so nobody slips in before it is sequenced. One by another
 ///   member counts from its sequencing: an Add made without it is refused for its generation.
@@ -112,12 +129,14 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
 /// - Time: the request, the invitation and the requester's consent each run out on their own.
 ///
 /// Taking a space out of the directory ends nothing: it stops new requests at the broker.
+///
+/// Returns the proof of the comparison where the space demands one.
 pub(crate) fn judge_request(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     intent: &crate::JoinIntent,
     approved: &SpacePolicy,
-) -> Result<()> {
+) -> Result<Option<crate::ceremony::AdmissionApproval>> {
     // The driver of the exchange asks again once the change is sequenced.
     if crate::outbox::change_unapplied(ctx.tx, record)? {
         return Err(Outcome::CasConflict.into());
@@ -136,8 +155,7 @@ pub(crate) fn judge_request(
     }
     // What was approved by a rule rests on it: once it is gone or no longer covers the requester,
     // no person ever approved the request.
-    let by_rule = is_agent(&record.policy, me);
-    if by_rule || is_agent(approved, me) {
+    if is_agent(&record.policy, me) || is_agent(approved, me) {
         let org = crate::facts::load(ctx.tx, requester)?
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
             .credential
@@ -147,19 +165,10 @@ pub(crate) fn judge_request(
             return Err(Outcome::NotAdmitted.into());
         }
     }
-    // Whoever approves a request into a host-confidential space first compares a short code with
-    // the requester, in a ceremony (§13.9, §21.2). This build has none for join requests, so it
-    // admits none there. A rule the host cannot satisfy needs no person to compare (§13.2).
-    let host = crate::label_state::host_parties(ctx, record.space, &record.policy)?;
-    let independent =
-        by_rule && admission(&record.policy, &host) == AdmissionPolicy::HostIndependent;
-    if !independent
-        && (record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
-            || space::view(ctx, record.space)?.label == ConfidentialityLabel::HostConfidential)
-    {
-        return Err(Outcome::CapabilityAbsent.into());
+    if !needs_comparison(ctx, record)? {
+        return Ok(None);
     }
-    Ok(())
+    crate::join::comparison_proof(ctx, record.space, intent.request).map(Some)
 }
 
 /// Check a policy its author is about to sequence: its rule may stand in the space it describes,

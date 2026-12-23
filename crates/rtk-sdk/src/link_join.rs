@@ -388,7 +388,8 @@ impl Endpoint {
         .await
     }
 
-    /// The creator compared codes and confirmed it on a separated channel: admit that device.
+    /// The creator of a link, or the approver of a join request, compared codes and confirmed it
+    /// on a separated channel: admit that device.
     /// A confirmation that says no refuses it.
     pub async fn confirm_redemption(
         &self,
@@ -397,10 +398,14 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?.ok_or(Outcome::NotFound)?;
-            let TypedDecision::Admission(AdmissionContext::Ticket { link, verb, .. }) =
-                crate::ceremony::decision(&pending)?
-            else {
-                return Err(Outcome::PolicyDenied.into());
+            let (link, verb) = match crate::ceremony::decision(&pending)? {
+                TypedDecision::Admission(AdmissionContext::Ticket { link, verb, .. }) => {
+                    (link, verb)
+                }
+                TypedDecision::Admission(AdmissionContext::Request { space, request, .. }) => {
+                    return join_flow::confirm(ctx, space, request, pending, confirmation);
+                }
+                _ => return Err(Outcome::PolicyDenied.into()),
             };
             if verb == LinkVerb::Enroll {
                 return crate::link_enroll::confirm(ctx, link, pending, confirmation).map(drop);
@@ -412,24 +417,9 @@ impl Endpoint {
                 .map(|(_, waiting)| waiting)
                 .find(|waiting| waiting.decision.is_none() && waiting.proposal == Some(proposal))
                 .ok_or(Outcome::NotFound)?;
-            let principal = ctx.principal()?;
-            let devices = crate::facts::load(ctx.tx, principal)?
-                .ok_or(Outcome::NotAdmitted)?
-                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            match crate::ceremony::complete(
-                &pending,
-                &confirmation,
-                &devices,
-                Separation::Required,
-                ctx.now,
-            ) {
-                Ok(_) => {}
-                Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => {
-                    return decide(ctx, waiting, Decision::Refuse).map(drop);
-                }
-                Err(error) => return Err(error),
+            if !confirmed(ctx, &pending, &confirmation)? {
+                return decide(ctx, waiting, Decision::Refuse).map(drop);
             }
-            crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
             waiting.approval = Some(AdmissionApproval {
                 proposal: pending,
                 confirmation,
@@ -469,6 +459,32 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// Whether this device's human said on a separated channel that the codes `pending` shows are the
+/// same. `false` is a clear no.
+pub(crate) fn confirmed(
+    ctx: &Ctx<'_>,
+    pending: &rtk_proto::Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+) -> Result<bool> {
+    let principal = ctx.principal()?;
+    let devices = crate::facts::load(ctx.tx, principal)?
+        .ok_or(Outcome::NotAdmitted)?
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    match crate::ceremony::complete(
+        pending,
+        confirmation,
+        &devices,
+        Separation::Required,
+        ctx.now,
+    ) {
+        Ok(_) => {}
+        Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+    Ok(true)
 }
 
 /// Start the exchange that admits or refuses `waiting`'s device.

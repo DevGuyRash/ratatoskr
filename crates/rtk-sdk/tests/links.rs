@@ -2782,7 +2782,7 @@ async fn a_held_invitation_admits_nobody_the_space_would_not_admit_now() {
         );
         // It failed for the reason it should.
         let why = match overtaken {
-            Overtaken::MadeHostConfidential => Outcome::CapabilityAbsent,
+            Overtaken::MadeHostConfidential => Outcome::CeremonyRequired,
             _ => Outcome::NotAdmitted,
         };
         common::eventually(alice, || async {

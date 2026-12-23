@@ -127,8 +127,6 @@ Source review: `.git/review1-gpt-w2-secrets.md` R4 and its blocked-claim table. 
 
 The daemon, local API and CLI create, list, inspect, open, revoke and explain L0 handles, L1 and L2 snapshots and pastes, L3 links, plain and secret drop boxes, and shortened links. What is missing or limited:
 
-- **Join requests into a host-confidential space** (PRD §13.9 step 4, §21.2; owner `rtk-sdk` `auto_admit.rs` `judge_request`). The approver has to compare a short code with the requester in a ceremony, which this build has for join links only. `join.approve` therefore returns `capability-absent` there, and an offer that comes back after the space became host-confidential is refused. The approver's own endpoint enforces both. The other members cannot check it until the admission data carries the ceremony's confirmation.
-
 - **Reputation signals** (PRD §13.3; owner `rtk-sdk` `reputation.rs`). A signal is held by the device that observed the event and by its subject. The observer's other devices do not list it, although §13.3 speaks of each org deriving its own.
 
 - **A removed member and an admission rule** (PRD §13.2; owner `rtk-sdk` `auto_admit.rs`). A rule names orgs, so a member that was removed can come back while the rule covers its org. The refusal that shows the label and the README say so where the rule is chosen.

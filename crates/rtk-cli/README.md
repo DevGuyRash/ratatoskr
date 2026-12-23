@@ -102,7 +102,9 @@ A space can name one member that holds `admit` as its admission agent. Its daemo
 rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
 ```
 
-`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until the requester's answer is being carried out, `rtk join approve` with `"approve":false` takes the approval back, on the device that gave it, which `approved_by` names; after that, or on another device, it answers `cas-conflict`. What holds when the requester comes back decides, not what held when you approved: an approval ends with the rule it rested on, when the space becomes invite-only or host-confidential, and when the requester was a member since and left or was removed.
+Into a host-confidential space the first `rtk join approve` answers `ceremony-required` with a proposal. Compare the `comparison_code` that `rtk join get` shows on both sides, over a channel the host does not control, and confirm the proposal on another device of yours. That approves the request, and every member checks the confirmation before it accepts the newcomer.
+
+`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until the requester's answer is being carried out, `rtk join approve` with `"approve":false` takes the approval back, on the device that gave it, which `approved_by` names; after that, or on another device, it answers `cas-conflict`. What holds when the requester comes back decides, not what held when you approved: an approval ends with the rule it rested on, when the space becomes invite-only, or host-confidential without a compared code, and when the requester was a member since and left or was removed.
 
 ## Reputation
 
