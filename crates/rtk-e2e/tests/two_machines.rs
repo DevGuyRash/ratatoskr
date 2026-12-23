@@ -309,6 +309,7 @@ impl Passkey {
             let rest = page.split_once(start).unwrap().1;
             rest.split_once(end).unwrap().0.to_owned()
         };
+        assert!(page.contains(&format!("<strong>{code}</strong>")), "{page}");
         let options: Value = serde_json::from_str(&after("const registration = ", ";\n")).unwrap();
         assert_eq!(options["rp"]["id"], "localhost");
         assert_eq!(
