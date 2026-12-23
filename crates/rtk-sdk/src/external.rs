@@ -25,7 +25,9 @@ pub enum Trust {
         on_behalf_of: PrincipalId,
     },
     /// The member's own signature covers the words, checked by the bridge (§4.11).
-    MemberVerified { principal: PrincipalId },
+    MemberVerified {
+        principal: PrincipalId,
+    },
 }
 /// Why a valid signature of a member's key did not make a mail that member's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +79,10 @@ pub enum Voucher {
         refused_signature: Option<SignatureRefusal>,
     },
     /// An attached bridge says so of an account linked to `principal`.
-    LinkedAccount { principal: PrincipalId, user: String },
+    LinkedAccount {
+        principal: PrincipalId,
+        user: String,
+    },
     /// An attached bridge checked `principal`'s own signature over the words.
     MemberSignature { principal: PrincipalId },
     /// The member that declared this ingest webhook, or its host.
@@ -235,7 +240,8 @@ impl Endpoint {
         author: PrincipalId,
         payload: ExternalPayload,
     ) -> Result<External> {
-        self.run(move |ctx| read(ctx, space, author, &payload)).await
+        self.run(move |ctx| read(ctx, space, author, &payload))
+            .await
     }
 }
 

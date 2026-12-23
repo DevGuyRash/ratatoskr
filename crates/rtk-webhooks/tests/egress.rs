@@ -878,9 +878,7 @@ async fn registration_rights_effect_scope_and_quotas_are_enforced() {
             .unwrap()
             .contains(registration::LOSS_OF_CONTROL)
     );
-    let destination = reg
-        .inventory_destination()
-        .unwrap();
+    let destination = reg.inventory_destination().unwrap();
     assert!(destination.name.contains("Notify"));
     assert_eq!(destination.id, destination.expected_id().unwrap());
     let original = event(&reg, 1);

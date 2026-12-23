@@ -83,23 +83,6 @@ where
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
-/// What the member's listener decides of `callback`. It answers `503` to an event it has not
-/// decided within its three seconds, which a busy machine can spend at the custodian, and expects
-/// the same event again.
-async fn decided(
-    callback: &rtk_testkit::provider::Callback,
-    ca: &rtk_testkit::TestCa,
-    url: &str,
-) -> u16 {
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    loop {
-        let status = callback.deliver(ca, url).await;
-        if status != 503 || tokio::time::Instant::now() >= deadline {
-            return status;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
 #[track_caller]
 fn completed<T: std::fmt::Debug>(reply: Reply<T>) -> T {
     match reply {
@@ -204,7 +187,8 @@ struct Running {
     broker: Road,
     url: String,
     alice: Daemon,
-    worker: WebhookWorker,
+    /// Taken where a journey stops and starts it.
+    worker: std::sync::Mutex<Option<WebhookWorker>>,
     bob: Daemon,
     custody: Custody,
     _state: tempfile::TempDir,
@@ -308,7 +292,7 @@ impl Running {
             road,
             broker,
             alice,
-            worker,
+            worker: std::sync::Mutex::new(Some(worker)),
             bob,
             custody,
             _state: state,
@@ -491,8 +475,20 @@ impl Running {
             .into_iter()
             .find(|row| row.message == Some(message))
     }
+    async fn stop_worker(&self) {
+        let worker = self.worker.lock().unwrap().take();
+        if let Some(worker) = worker {
+            worker.shutdown().await;
+        }
+    }
+    fn start_worker(&self) {
+        *self.worker.lock().unwrap() = Some(WebhookWorker::start(
+            self.alice.context.clone(),
+            self.custody.gate(),
+        ));
+    }
     async fn close(self) {
-        self.worker.shutdown().await;
+        self.stop_worker().await;
         self.alice.close().await;
         self.bob.close().await;
         self.custody.close().await;
@@ -1240,7 +1236,10 @@ async fn forged_asks(r: &Running) {
         scope: EffectScope::Unknown,
         stance: Stance::AtMostOnce,
         selector: selector.into(),
-        expires: alice.endpoint.now().saturating_add(DurationMs::from_days(1)),
+        expires: alice
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_days(1)),
         signing_mode: Default::default(),
         operator: Some("Acme Operations".parse().unwrap()),
         infrastructure: None,
@@ -1629,9 +1628,7 @@ async fn severed() {
         r.undelivered(id, messages[0]).await.is_none()
     })
     .await;
-    r.base
-        .pass_time(&r.clock, DurationMs::from_mins(40))
-        .await;
+    r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
     let not = r.undelivered(id, messages[1]).await.unwrap();
     r.reconciles(&not, rtk_proto::Resolution::ConfirmedNotDone)
         .await;
@@ -1690,7 +1687,10 @@ async fn burned() {
         r.base.a.burn(request).await.unwrap();
     };
     burn(settled).await;
-    awaited("the words to be gone", || async { !r.keeps("first secret") }).await;
+    awaited("the words to be gone", || async {
+        !r.keeps("first secret")
+    })
+    .await;
     let row = r
         .becomes(id, settled, WebhookUndeliveredState::OutcomeUnknown)
         .await;
@@ -1869,7 +1869,7 @@ async fn ingest() {
         })
         .await;
     let unheard = event("EVT-WITHDRAWN", "nobody may bring this in", now());
-    assert_eq!(decided(&unheard, &ca, &url).await, 403);
+    assert_eq!(unheard.deliver(&ca, &url).await, 403);
     assert_ne!(
         r.view(view.registration).await.state,
         WebhookState::Verified
@@ -1968,10 +1968,10 @@ async fn ingest() {
     );
     let github_url = view.callback_url.clone().unwrap();
     let comment = github.comment("created", known::ISSUE, 9, 42, "please look");
-    assert_eq!(decided(&comment, &ca, &github_url).await, 200);
+    assert_eq!(comment.deliver(&ca, &github_url).await, 200);
     let mut forged = comment.clone();
     forged.body.push(b' ');
-    assert_eq!(decided(&forged, &ca, &github_url).await, 401);
+    assert_eq!(forged.deliver(&ca, &github_url).await, 401);
     awaited("the comment", || async {
         external()
             .await
@@ -2021,14 +2021,14 @@ async fn ingest() {
     let standard_url = standard.callback_url.clone().unwrap();
     let alarm = standard_event(&raw, "evt-1", now(), "the freezer is warm");
     for _ in 0..2 {
-        assert_eq!(decided(&alarm, &ca, &standard_url).await, 200);
+        assert_eq!(alarm.deliver(&ca, &standard_url).await, 200);
     }
     let mut forged = alarm.clone();
     forged.body.push(b' ');
     let stranger = standard_event(&random(), "evt-2", now(), "not from them");
     let stale = standard_event(&raw, "evt-3", now() - 3600, "from an hour ago");
     for refused in [forged, stranger, stale] {
-        assert_eq!(decided(&refused, &ca, &standard_url).await, 401);
+        assert_eq!(refused.deliver(&ca, &standard_url).await, 401);
     }
     awaited("the alarm", || async {
         external().await.iter().any(|body| {
@@ -2058,12 +2058,62 @@ async fn ingest() {
     for n in 0..30 {
         let mut forged = comment.clone();
         forged.body.extend_from_slice(format!(" {n}").as_bytes());
-        assert_eq!(decided(&forged, &ca, &github_url).await, 401);
+        assert_eq!(forged.deliver(&ca, &github_url).await, 401);
         let stranger = standard_event(&random(), &format!("evt-x{n}"), now(), "not from them");
-        assert_eq!(decided(&stranger, &ca, &standard_url).await, 401);
+        assert_eq!(stranger.deliver(&ca, &standard_url).await, 401);
     }
     let told = messages().await.0 - before.0;
-    assert!(told <= 4, "60 forged events left {told} messages in the space");
+    assert!(
+        told <= 4,
+        "60 forged events left {told} messages in the space"
+    );
+
+    // GitHub never sends an event again by itself, so one is taken in while the broker is away, at
+    // once, and reaches the space when the broker is back.
+    let away = async |id: u64, text: &str| {
+        r.broker.is(CLOSED);
+        let event = github.comment("created", known::ISSUE, id, 42, text);
+        let asked = tokio::time::Instant::now();
+        assert_eq!(event.deliver(&ca, &github_url).await, 200);
+        assert!(asked.elapsed() < Duration::from_secs(3));
+        assert!(!external().await.iter().any(|body| body.contains(text)));
+    };
+    away(20, "said while the broker was away").await;
+    r.broker.is(OPEN);
+    awaited("the event", || async {
+        external()
+            .await
+            .iter()
+            .any(|body| body.contains("said while the broker was away"))
+    })
+    .await;
+    // One that waits is still judged by the right its registrant holds when it could be sealed.
+    away(21, "waiting when the right went").await;
+    r.stop_worker().await;
+    r.broker.is(OPEN);
+    assert!(r.keeps("waiting when the right went"));
+    let ingest = rtk_policy::Right::new("webhook:register:ingest").unwrap();
+    awaited("the broker to be back", || async {
+        r.base.a.refresh_authority().await.is_ok()
+    })
+    .await;
+    r.base
+        .grant(&r.base.alice, |held| {
+            held.remove(&ingest);
+        })
+        .await;
+    r.start_worker();
+    awaited("the waiting event to be decided", || async {
+        !r.keeps("waiting when the right went")
+    })
+    .await;
+    tokio::time::sleep(ROUND).await;
+    assert!(
+        !external()
+            .await
+            .iter()
+            .any(|body| body.contains("waiting when the right went"))
+    );
 
     completed(
         r.alice

@@ -991,7 +991,10 @@ async fn a_symmetric_sender_verifies_and_is_labeled_forgeable_by_the_member() {
     assert_eq!(event.forgeability(), Forgeability::SourceAndMember);
     assert!(verify(b"{}".to_vec()).await.is_err());
     // What is sealed says so, and only an ingest registration's content is read that way.
-    assert!(Sender::registration(&source).is_some() && Sender::registration("github/owner/repository").is_none());
+    assert!(
+        Sender::registration(&source).is_some()
+            && Sender::registration("github/owner/repository").is_none()
+    );
     let rtk_proto::Payload::External(sealed) = event.into_payload().unwrap() else {
         panic!("an external message");
     };

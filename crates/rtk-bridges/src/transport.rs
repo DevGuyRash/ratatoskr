@@ -169,7 +169,9 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                     // The use happened or was refused on the record; if that record cannot be
                     // published the caller cannot know what the space was told.
                     let rejected = request.operation() == "verify"
-                        && !result.as_ref().is_ok_and(|(_, body)| valid(body) == Some(true));
+                        && !result
+                            .as_ref()
+                            .is_ok_and(|(_, body)| valid(body) == Some(true));
                     let recorded = if rejected {
                         self.authorizer.record_rejection(ledger).await
                     } else {

@@ -567,7 +567,10 @@ pub(crate) fn verify_local_permit(
         .as_ref()
         .is_some_and(|d| d.statement.host_operated)
     {
-        let source = disclosed_space(log.disclosure.as_ref().map(|d| &d.statement.object), permit.space);
+        let source = disclosed_space(
+            log.disclosure.as_ref().map(|d| &d.statement.object),
+            permit.space,
+        );
         crate::space::host_export_gate(ctx, &space::load(ctx.tx, source)?)?;
     }
     crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
@@ -2591,7 +2594,11 @@ fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectS
     let Some(log) = read_log(ctx, &key)? else {
         return Ok(EffectStanding::NotDone);
     };
-    let Some(attempt) = log.record.as_ref().map(|record| record.statement.attempt_id) else {
+    let Some(attempt) = log
+        .record
+        .as_ref()
+        .map(|record| record.statement.attempt_id)
+    else {
         return Ok(if log.evidence_gap {
             EffectStanding::AwaitsReconciler
         } else {

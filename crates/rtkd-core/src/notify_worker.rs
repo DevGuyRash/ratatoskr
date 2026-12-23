@@ -27,7 +27,12 @@ use rtk_proto::{Signed, UseEffect};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause};
 use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, UseClass};
 use rtk_webhooks::workers::{WorkerLimits, Workers};
-use std::{collections::{BTreeMap, BTreeSet}, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// How often registrations are visited. A due digest or an interrupted notice waits at most
@@ -281,7 +286,9 @@ impl<G: Gate> SecretUse<G> {
                     !held.waiting.is_empty()
                         && (all
                             || held.waiting.len() >= REJECTIONS_HELD
-                            || held.told.is_none_or(|told| told.elapsed() >= REJECTIONS_TOLD))
+                            || held
+                                .told
+                                .is_none_or(|told| told.elapsed() >= REJECTIONS_TOLD))
                 })
                 .map(|(handle, held)| {
                     held.told = Some(tokio::time::Instant::now());
@@ -294,14 +301,7 @@ impl<G: Gate> SecretUse<G> {
             let told = async {
                 let runtime = self.context.endpoint()?;
                 let record = secret_state::load(&self.context.state_dir, handle)?;
-                let client = runtime.sequencer().await?;
-                crate::ops::secret::post_ledgers(
-                    runtime.endpoint(),
-                    &client,
-                    record.space,
-                    &ledgers,
-                )
-                .await
+                crate::ops::secret::queue_ledgers(runtime.endpoint(), record.space, &ledgers).await
             };
             if let Err(error) = told.await {
                 // They are told of with the next ones.
@@ -387,7 +387,7 @@ impl<G: Gate> SecretUse<G> {
             .await
             .map_err(|error| Error::refused(error.outcome(), "controller grant"))?
         {
-            GateAnswer::Grant(ledger) => self.publish(&ledger).await?,
+            GateAnswer::Grant(ledger) => self.publish(&ledger, verifies(&wanted.name)).await?,
             GateAnswer::Refused(outcome) => {
                 return Err(Error::refused(outcome, "controller grant"));
             }
@@ -400,9 +400,21 @@ impl<G: Gate> SecretUse<G> {
         Ok(())
     }
 
-    async fn publish(&self, ledger: &Signed<rtk_custodian::UseLedgerEntry>) -> Result<()> {
+    /// Tell the secret's space of a use. A `verdict` on a signature acts on nothing outside, so its
+    /// record only has to be durable here: whoever waits for the verdict does not wait for the
+    /// broker. For every other use the space has it before the caller goes on.
+    async fn publish(
+        &self,
+        ledger: &Signed<rtk_custodian::UseLedgerEntry>,
+        verdict: bool,
+    ) -> Result<()> {
         let runtime = self.context.endpoint()?;
         let record = secret_state::load(&self.context.state_dir, ledger.statement.handle)?;
+        if verdict {
+            return crate::ops::secret::queue_ledger(runtime.endpoint(), record.space, ledger)
+                .await
+                .map(drop);
+        }
         let client = runtime.sequencer().await?;
         crate::ops::secret::post_ledger(runtime.endpoint(), &client, record.space, ledger)
             .await
@@ -436,6 +448,10 @@ impl BoundUse {
             content,
         }
     }
+}
+/// Whether the use `name` only judges a signature someone presented.
+fn verifies(name: &str) -> bool {
+    name.ends_with(":verify")
 }
 /// The clause of `record` that permits `operation` of `adapter`.
 pub(crate) fn permitted<'a>(
@@ -476,7 +492,7 @@ impl<G: Gate> Custody for SecretUse<G> {
         permit: Option<&'a rtk_sdk::EffectPermit>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>> {
         Box::pin(async move {
-            let verifies = wanted.name.ends_with(":verify");
+            let verdict = verifies(&wanted.name);
             let call = match self.authorize(handle, &wanted, permit).await {
                 Ok(call) => call,
                 Err(error) => return Used::Refused(error.outcome()),
@@ -501,11 +517,11 @@ impl<G: Gate> Custody for SecretUse<G> {
             let Some(ledger) = answer.ledger else {
                 return used;
             };
-            if verifies
+            if verdict
                 && !matches!(&used, Used::Done(answer) if answer["valid"] == serde_json::json!(true))
             {
                 self.reject(ledger).await;
-            } else if self.publish(&ledger).await.is_err() {
+            } else if self.publish(&ledger, verdict).await.is_err() {
                 // The use is on the custodian's record; unpublished, the space was not told of it.
                 return Used::Unknown;
             }
@@ -557,7 +573,7 @@ impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {
         &self,
         ledger: Signed<rtk_custodian::UseLedgerEntry>,
     ) -> rtk_bridges::Result<()> {
-        self.publish(&ledger)
+        self.publish(&ledger, verifies(&ledger.statement.use_name))
             .await
             .map_err(|error| rtk_bridges::Error(error.outcome()))
     }

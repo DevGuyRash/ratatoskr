@@ -970,6 +970,8 @@ frame_body!(WebhookDeclare, AUTHORITY_CAP, ops::WEBHOOK_DECLARE);
 pub struct WebhookGet {
     pub space: SpaceId,
     pub registration: rtk_types::RegistrationId,
+    /// What its owner has read of the space.
+    pub after: rtk_types::Seq,
 }
 frame_body!(WebhookGet, AUTHORITY_CAP, ops::WEBHOOK_GET);
 
@@ -1008,6 +1010,9 @@ pub struct NotifyGet {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyStatus {
     pub removed: bool,
+    /// The last thing this space sequenced, for a webhook's owner: whoever decides by what the
+    /// space says now has to have read that far.
+    pub through: rtk_types::Seq,
 }
 frame_body!(NotifyGet, AUTHORITY_CAP, ops::NOTIFY_GET);
 frame_body!(NotifyStatus, AUTHORITY_CAP, ops::NOTIFY_STATUS);

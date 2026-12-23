@@ -117,12 +117,12 @@ mod diagnostics;
 pub use diagnostics::MessageTrace;
 mod dispatch;
 mod effect;
-pub mod external;
 mod egress;
 mod endpoint;
 mod error;
 mod evidence;
 mod extension;
+pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
@@ -239,8 +239,8 @@ pub use derivation::{
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
-    EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem,
-    LookupAnswer,
+    EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,
+    ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};

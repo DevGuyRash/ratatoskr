@@ -91,12 +91,7 @@ impl MailKey {
             .map(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).expect("a time"));
         self.signed(content, true, at)
     }
-    fn signed(
-        &self,
-        content: &[u8],
-        streaming: bool,
-        at: Option<time::OffsetDateTime>,
-    ) -> Vec<u8> {
+    fn signed(&self, content: &[u8], streaming: bool, at: Option<time::OffsetDateTime>) -> Vec<u8> {
         // The certificate names its issuer and serial number for the signer's reference to it.
         let mut certificate = self.certificate.as_slice();
         let mut fields = element(&mut certificate).1;

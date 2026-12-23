@@ -408,7 +408,12 @@ where
 }
 
 /// The end of what there is to ping about after `after`.
-async fn tail<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId, after: Seq) -> BrokerResult<Seq>
+/// The last sequence number of `space`, looked for from `after` on.
+pub(crate) async fn tail<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    after: Seq,
+) -> BrokerResult<Seq>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,

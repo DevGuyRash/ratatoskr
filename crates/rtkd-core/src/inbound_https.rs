@@ -74,7 +74,10 @@ impl Callers {
         }
     }
     pub(crate) fn judged(&self, caller: Caller) -> bool {
-        let known = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         caller.0.is_loopback()
             || known.get(&Self::network(caller.0)).is_none_or(|known| {
                 known.authentic
@@ -83,7 +86,10 @@ impl Callers {
             })
     }
     pub(crate) fn found(&self, caller: Caller, authentic: bool) {
-        let mut known = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut known = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let address = Self::network(caller.0);
         if known.len() >= Self::REMEMBERED && !known.contains_key(&address) {
             // Whoever has gone quiet is forgotten first, and never one that proved itself.

@@ -1280,7 +1280,9 @@ impl Ingest {
     ) -> Result<rtk_sdk::OutboxId> {
         let (mime, bridge) = (event.mime.clone(), event.namespace.clone());
         let mail = pool
-            .submit(move || crate::email::ReceivedMail::parse(&mime)?.verify(&mime, &signer, &bridge, now))
+            .submit(move || {
+                crate::email::ReceivedMail::parse(&mime)?.verify(&mime, &signer, &bridge, now)
+            })
             .map_err(mapped)?
             .await
             .map_err(mapped)??;

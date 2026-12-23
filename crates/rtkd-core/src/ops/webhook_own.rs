@@ -114,7 +114,10 @@ pub(super) async fn fill(
                 let right = [rtk_webhooks::registration::Kind::Ingest.right()];
                 entry.view.state = if now >= ingest.expires {
                     WebhookState::Removed
-                } else if webhooks::authorized(runtime, ingest.space, right).await.is_ok() {
+                } else if webhooks::authorized(runtime, ingest.space, right)
+                    .await
+                    .is_ok()
+                {
                     WebhookState::Verified
                 } else {
                     // Its registrant's right is gone, or cannot be shown to hold now, and nothing
@@ -532,6 +535,7 @@ async fn register_egress(
                 cursor: rtk_types::Seq(0),
                 spent: 0,
                 jobs: Vec::new(),
+                authored: Vec::new(),
             },
         )?;
         return crate::api::reported(

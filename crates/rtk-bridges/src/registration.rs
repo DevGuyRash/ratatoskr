@@ -23,7 +23,7 @@ pub const DECLARATION: &str = "rtk-bridges.registration";
 pub use rtk_sdk::{
     BRIDGE_ATTACHMENT_CONTROL as ATTACHMENT, BridgeAnnouncement as Attachment,
     BridgeApproved as Approved, BridgeDeclaration as Declaration, MIRROR_APPROVAL, RELAY_LABEL,
-    UNPROTECTED_FIELDS, attachment_of,
+    UNPROTECTED_FIELDS,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cadence {
@@ -92,6 +92,14 @@ pub struct Config {
     pub target: String,
     pub placement: Placement,
     pub expires: Timestamp,
+}
+/// The typed arguments the space's approvers sign for `declaration`, as every endpoint derives them.
+pub fn attachment_of(
+    declaration: &Declaration,
+    bridge: PrincipalId,
+    reach_bound: u64,
+) -> Result<rtk_sdk::BridgeAttachment> {
+    rtk_sdk::attachment_of(declaration, bridge, reach_bound).map_err(mapped)
 }
 impl Config {
     pub fn approval_text(&self) -> String {

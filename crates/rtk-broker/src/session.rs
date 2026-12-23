@@ -2323,10 +2323,11 @@ where
         }
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
             use rtk_proto::RegistrationKind;
-            let (input, kind) = if op == wire::ops::WEBHOOK_GET {
+            let (input, kind, after) = if op == wire::ops::WEBHOOK_GET {
                 let wire::WebhookGet {
                     space,
                     registration,
+                    after,
                 } = frame.open()?;
                 (
                     wire::NotifyGet {
@@ -2334,9 +2335,10 @@ where
                         registration,
                     },
                     RegistrationKind::Webhook,
+                    Some(after),
                 )
             } else {
-                (frame.open()?, RegistrationKind::Notify)
+                (frame.open()?, RegistrationKind::Notify, None)
             };
             member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
@@ -2354,6 +2356,10 @@ where
                         .registration_removed(input.space, input.registration)
                         .await?
                         .is_some(),
+                    through: match after {
+                        Some(after) => crate::ping_hook::tail(shared, input.space, after).await?,
+                        None => rtk_types::Seq(0),
+                    },
                 },
             )?])
         }

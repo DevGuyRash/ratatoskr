@@ -2455,27 +2455,38 @@ pub(crate) async fn post_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_types::Seq> {
-    let body = rtk_codec::to_vec(ledger).map_err(domain)?;
-    post_record(endpoint, client, space, "rtk.secret.use-ledger/1", body).await
+    let outbox = queue_ledger(endpoint, space, ledger).await?;
+    client
+        .wait_accepted(outbox, std::time::Duration::from_secs(30))
+        .await
+        .map_err(domain)
 }
-/// Post several use-ledger records as one message.
-#[cfg(all(any(unix, windows), feature = "notify"))]
-pub(crate) async fn post_ledgers(
+/// Leave a use-ledger record in the endpoint's durable outbox, for a use that decides nothing
+/// outside: it reaches the space when the broker can be reached.
+pub(crate) async fn queue_ledger(
     endpoint: &rtk_sdk::Endpoint,
-    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+) -> Result<rtk_sdk::OutboxId> {
+    let body = rtk_codec::to_vec(ledger).map_err(domain)?;
+    queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
+}
+/// The same for several records, as one message.
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub(crate) async fn queue_ledgers(
+    endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     ledgers: &[rtk_proto::Signed<rtk_custodian::UseLedgerEntry>],
-) -> Result<rtk_types::Seq> {
+) -> Result<rtk_sdk::OutboxId> {
     let body = rtk_codec::to_vec(ledgers).map_err(domain)?;
-    post_record(endpoint, client, space, "rtk.secret.use-ledger-batch/1", body).await
+    queue_record(endpoint, space, "rtk.secret.use-ledger-batch/1", body).await
 }
-async fn post_record(
+async fn queue_record(
     endpoint: &rtk_sdk::Endpoint,
-    client: &rtk_sdk::BrokerClient,
     space: rtk_types::SpaceId,
     name: &str,
     body: Vec<u8>,
-) -> Result<rtk_types::Seq> {
+) -> Result<rtk_sdk::OutboxId> {
     let position = endpoint.space_position(space).await.map_err(domain)?;
     let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
         .map_err(domain)?;
@@ -2484,7 +2495,7 @@ async fn post_record(
             .try_into()
             .map_err(|_| Error::malformed("use-ledger post key"))?,
     );
-    let outbox = endpoint
+    endpoint
         .send_idempotent(
             rtk_sdk::Compose::new(
                 space,
@@ -2497,10 +2508,6 @@ async fn post_record(
             key,
             intent,
         )
-        .await
-        .map_err(domain)?;
-    client
-        .wait_accepted(outbox, std::time::Duration::from_secs(30))
         .await
         .map_err(domain)
 }

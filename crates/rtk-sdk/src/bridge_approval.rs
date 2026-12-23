@@ -430,9 +430,8 @@ impl EgressWebhook {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let refused = |error: rtk_webhooks::Error| {
-            SdkError::Outcome(rtk_types::HasOutcome::outcome(&error))
-        };
+        let refused =
+            |error: rtk_webhooks::Error| SdkError::Outcome(rtk_types::HasOutcome::outcome(&error));
         let encryption = match &self.age_recipient {
             Some(recipient) => {
                 // A key is a key: anything else in its place is not shown.
