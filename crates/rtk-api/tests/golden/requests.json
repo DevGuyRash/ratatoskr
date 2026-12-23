@@ -329,6 +329,31 @@
   "device.rotate": {
     "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "directory.card": {
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.edit": {
+    "card": {
+      "description": "Reviews Rust",
+      "gateway": ""
+    },
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "directory.list": {
+    "card": {
+      "accepted_operations": [
+        "review"
+      ],
+      "accepts_introductions": true,
+      "capabilities": [
+        "template.team"
+      ],
+      "gateway": "https://gw.example",
+      "handle": "ada@org.example",
+      "name": "Ada",
+      "wake_tier": "D"
+    }
+  },
   "directory.search": {
     "page": {
       "cursor": null,
@@ -337,6 +362,7 @@
     },
     "query": ""
   },
+  "directory.unlist": {},
   "disclosure.detail": {
     "ledger": "00000000000000000000000000000000",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
