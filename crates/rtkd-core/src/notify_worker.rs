@@ -268,11 +268,20 @@ impl<G: Gate> UseGate for BridgeGate<'_, G> {
 }
 
 impl<G: Gate> SecretUse<G> {
+    /// A worker's uses, in an execution cell of their own.
     pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
+        Self::within(context, gate, Default::default())
+    }
+    /// Uses in the cell of `uses`, which one use's release can hold up for the others in it.
+    pub(crate) fn within(
+        context: Arc<DispatchContext>,
+        gate: Arc<G>,
+        uses: Arc<BoundUses>,
+    ) -> Self {
         Self {
-            uses: context.lifecycle.bound_uses.clone(),
             context,
             gate,
+            uses,
             rejected: Default::default(),
         }
     }
