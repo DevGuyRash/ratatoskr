@@ -129,6 +129,27 @@ async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks()
         "the burn feed was replayed before the hold ended"
     );
     bob.endpoint().require_fresh_authority().await.unwrap();
+    // Bob's note-to-self space had no other device: nobody is left to readmit him there, and it
+    // held up neither the hold's end nor his other spaces. He can leave it.
+    let mut stranded = Vec::new();
+    for space in bob.endpoint().spaces().await.unwrap() {
+        let info = bob.endpoint().space_info(space).await.unwrap();
+        if info.state == SpaceState::Rejoining {
+            assert_eq!(info.kind, rtk_sdk::SpaceKind::Solo);
+            stranded.push(space);
+        }
+    }
+    assert!(!stranded.is_empty());
+    for space in stranded {
+        let left = restored
+            .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceRequest { space })
+            .await;
+        api::completed(left);
+        assert_eq!(
+            bob.endpoint().space_info(space).await.unwrap().state,
+            SpaceState::Removed
+        );
+    }
     // Its new leaf replaced the old one: Alice's roster holds Bob's device once.
     let info = alice.endpoint().space_info(space).await.unwrap();
     assert_eq!(

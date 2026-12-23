@@ -348,7 +348,7 @@ pub(crate) async fn refresh_authority(
             .run(|ctx| {
                 let spaces: Vec<SpaceId> = crate::space::all(ctx.tx)?
                     .into_iter()
-                    .filter(|space| space.state == crate::SpaceState::Active)
+                    .filter(|space| crate::rejoin::reads_feeds(ctx, space))
                     .map(|space| space.space)
                     .collect();
                 let cursors = ctx
@@ -391,14 +391,11 @@ pub(crate) async fn refresh_authority(
     if !complete {
         return Err(Outcome::PolicyInputStale.into());
     }
-    // The query above covers active spaces only: a space still waiting for its readmission has
-    // had none of its feeds replayed, so the hold on E2/E3 work stays until the refresh after
+    // The query above leaves out a space still waiting for its readmission: it has had none of
+    // its feeds replayed, so the hold on E2/E3 work stays until the refresh after
     // its fresh leaf (§4.6 step 5).
-    if endpoint
-        .run(|ctx| crate::rejoin::resync_due(ctx.tx))
-        .await?
-    {
-        for space in endpoint.spaces().await? {
+    if endpoint.run(|ctx| crate::rejoin::resync_due(ctx)).await? {
+        for space in endpoint.run(|ctx| crate::rejoin::resynced(ctx.tx)).await? {
             client.synchronize_evidence(space).await?;
         }
         endpoint.complete_resync().await?;

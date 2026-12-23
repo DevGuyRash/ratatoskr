@@ -1073,7 +1073,13 @@ impl EndpointRuntime {
                 .space_info(space)
                 .await
                 .map_err(|error| assembly(error, "solo space read"))?;
-            if info.kind == SpaceKind::Solo {
+            // One this restored device can no longer write to, or left, is replaced (§4.6).
+            if info.kind == SpaceKind::Solo
+                && !matches!(
+                    info.state,
+                    rtk_sdk::SpaceState::Rejoining | rtk_sdk::SpaceState::Removed
+                )
+            {
                 return Ok((space, info));
             }
         }

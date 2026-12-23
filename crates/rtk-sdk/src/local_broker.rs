@@ -285,6 +285,15 @@ pub(crate) fn initial_policy(
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
     }
+    // Both principals of a direct space hold `invite` and `admit`, for each other's devices and
+    // their readmission (§4.6, §6.11).
+    if matches!(record.policy.kind, crate::SpaceKind::Direct { .. }) {
+        policy
+            .roles
+            .get_mut("member")
+            .ok_or(Outcome::PolicyDenied)?
+            .extend(crate::space::rights(&["invite", "admit"]));
+    }
     // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
     // intersects these broker rights with the stricter MLS policy.
     policy

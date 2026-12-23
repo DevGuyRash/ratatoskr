@@ -25,17 +25,24 @@ pub async fn release(runtime: Arc<EndpointRuntime>, dir: &Path) {
 }
 
 /// The value `probe` yields once it yields one, within 90 seconds.
-pub async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            if let Some(value) = probe().await {
-                return value;
+#[track_caller]
+pub fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> impl Future<Output = T> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let found = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if let Some(value) = probe().await {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .await;
+        match found {
+            Ok(value) => value,
+            Err(_) => panic!("the condition at {caller} did not hold within 90 seconds"),
         }
-    })
-    .await
-    .expect("condition reached")
+    }
 }
 
 /// Snapshot the database of the member daemon in `dir` (released from `runtime`), reopen it and

@@ -154,17 +154,47 @@ pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId, now: Timestamp) -> Result<
     tx.put(kind::SINGLETON, READMITTED, &now)
 }
 
+/// Whether a rejoining space held no device but this one, as far as the restored state knows (a
+/// note-to-self space of a principal with one device). Nobody is left to commit its fresh leaf,
+/// so it stays readable and sends nothing until the user leaves it; its feeds and execution
+/// evidence need no leaf, and are resynchronized without one (§4.6 step 5).
+fn stranded(record: &space::SpaceRecord, me: rtk_types::DeviceId) -> bool {
+    record.state == SpaceState::Rejoining
+        && record.membership_generation <= record.acknowledged_generation
+        && record
+            .acknowledged_devices
+            .iter()
+            .all(|device| *device == me)
+}
+
 /// Whether any space still waits for its readmission with a fresh leaf.
-pub(crate) fn rejoining(tx: &Tx<'_>) -> Result<bool> {
-    Ok(space::all(tx)?
+pub(crate) fn rejoining(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
+    let me = ctx.inner.device;
+    Ok(space::all(ctx.tx)?
         .iter()
-        .any(|record| record.state == SpaceState::Rejoining))
+        .any(|record| record.state == SpaceState::Rejoining && !stranded(record, me)))
+}
+
+/// Whether this endpoint reads `record`'s authority feeds: a space it is an active member of, or
+/// one it can no longer rejoin but whose burns it still owes its own copies.
+pub(crate) fn reads_feeds(ctx: &crate::endpoint::Ctx<'_>, record: &space::SpaceRecord) -> bool {
+    record.state == SpaceState::Active || stranded(record, ctx.inner.device)
+}
+
+/// The spaces whose execution evidence a resynchronization needs: all this device still belongs
+/// to. A space it was removed from, or gave up rejoining, answers it nothing.
+pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
+    Ok(space::all(tx)?
+        .into_iter()
+        .filter(|record| record.state != SpaceState::Removed)
+        .map(|record| record.space)
+        .collect())
 }
 
 /// Whether the hold on E2/E3 work may end now: it is held, and no space still waits for its
 /// fresh leaf (none of a rejoining space's feeds has been replayed yet).
-pub(crate) fn resync_due(tx: &Tx<'_>) -> Result<bool> {
-    Ok(rejoin_state(tx)?.resync_pending && !rejoining(tx)?)
+pub(crate) fn resync_due(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
+    Ok(rejoin_state(ctx.tx)?.resync_pending && !rejoining(ctx)?)
 }
 
 /// The startup check (spec 02 §4.5).
@@ -384,7 +414,7 @@ impl Endpoint {
     pub async fn complete_resync(&self) -> Result<()> {
         self.run(|ctx| {
             let mut state = rejoin_state(ctx.tx)?;
-            if rejoining(ctx.tx)? {
+            if rejoining(ctx)? {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             let marks = facts::marks(ctx.tx)?;
@@ -407,12 +437,14 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             for space in space::all(ctx.tx)? {
-                if space.state == crate::SpaceState::Active
+                if reads_feeds(ctx, &space)
                     && ctx.tx.exists("burn-sync-error", space.space.as_bytes())?
                 {
                     return Err(SdkError::Outcome(Outcome::PolicyInputStale));
                 }
-                if !crate::evidence::complete(ctx, space.space, since)? {
+            }
+            for space in resynced(ctx.tx)? {
+                if !crate::evidence::complete(ctx, space, since)? {
                     return Err(SdkError::Outcome(Outcome::OutcomeUnknown {
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
                     }));
@@ -722,9 +754,7 @@ impl Endpoint {
         }
         // Resynchronizing the feeds and the execution evidence ends the hold (step 5), once no
         // space still waits for its readmission.
-        if self.startup_state() == StartupState::Restored
-            && self.run(|ctx| resync_due(ctx.tx)).await?
-        {
+        if self.run(|ctx| resync_due(ctx)).await? {
             client.refresh_authority().await?;
         }
         failure.map_or(Ok(()), Err)
