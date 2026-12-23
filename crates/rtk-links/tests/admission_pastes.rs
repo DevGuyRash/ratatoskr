@@ -1048,7 +1048,9 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             store.waiting_tickets(device(), None).await.unwrap()[0].redemption,
             other
         );
-        let refuse = tickets::TicketRefuse {
+        // One nobody decided about is let go: the use is free, and the device may come again.
+        let mut refuse = tickets::TicketRefuse {
+            bar: false,
             space: space(),
             redemption: other.statement.clone(),
         };
@@ -1058,6 +1060,12 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 .await
                 .is_err()
         );
+        store.refuse_ticket(&refuse, device()).await.unwrap();
+        assert_eq!(
+            reserve(&credential, &other, &claim).await.unwrap(),
+            tickets::TicketAnswer::Reserved
+        );
+        refuse.bar = true;
         store.refuse_ticket(&refuse, device()).await.unwrap();
         store.refuse_ticket(&refuse, device()).await.unwrap();
         assert!(reserve(&credential, &other, &claim).await.is_err());
@@ -1260,7 +1268,15 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
             async move {
                 let held = primary.read_register(space(), package).await.unwrap();
                 let held: tickets::PackageUse = rtk_codec::from_slice(&held.unwrap()).unwrap();
-                held.admits(principal, device).map(Option::<&_>::cloned)
+                let row = primary.read_register(space(), held.link_row());
+                let link: LinkRecord = rtk_codec::from_slice(&row.await.unwrap().unwrap()).unwrap();
+                // The same Add after the link expired is one the members void.
+                assert!(
+                    held.admits(principal, device, &link, link.declaration().expiry)
+                        .map_or(true, |guest| guest.is_none())
+                );
+                held.admits(principal, device, &link, NOW)
+                    .map(Option::<&_>::cloned)
             }
         };
         if verb == LinkVerb::JoinGuest {

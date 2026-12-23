@@ -3548,6 +3548,8 @@ struct Staged {
     record: SpaceRecord,
     committer: DeviceCertificate,
     admission: AdmissionData,
+    /// When the link or the approval behind it runs out.
+    until: Option<Timestamp>,
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
     // Admitting a device is never done on stale authority (§5.1).
@@ -3682,10 +3684,13 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         .link
         .map(|link| crate::link_join::redeemed(ctx, link, offer.certificate.statement.device))
         .transpose()?;
-    let (redemption, approval) = link.unzip();
+    let (redemption, approval, until) = match link {
+        Some(link) => (Some(link.redemption), link.approval, Some(link.until)),
+        None => (None, None, None),
+    };
     let admission = AdmissionData {
         redemption,
-        approval: approval.flatten(),
+        approval,
         candidate: IdentityCard::candidate(ctx, offer.certificate.statement.principal)?,
         egress: offer.egress.clone(),
         consent: offer.consent.clone(),
@@ -3717,6 +3722,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         record,
         committer: me,
         admission,
+        until,
     })
 }
 
@@ -3769,6 +3775,7 @@ fn admit_device(
         mut record,
         committer: me,
         admission,
+        until,
     } = stage(ctx, &offer, readmission)?;
     let replaces = readmission.then_some(offer.certificate.statement.device);
     let space = record.space;
@@ -3848,7 +3855,7 @@ fn admit_device(
         },
     )?;
     let right = right_name(admission.committer.statement.right);
-    outbox::commit_rests_on(ctx, &record, commit, right)?;
+    outbox::commit_rests_on(ctx, &record, commit, right, until)?;
     record.pending_commit = Some(commit);
     store(ctx.tx, &record)?;
     Ok(PendingAdmission {
@@ -3900,7 +3907,7 @@ pub(crate) fn remove_device(
     })?;
     let id = outbox::queue_commit(ctx, space, header, commit, CommitPurpose::Remove { device })?;
     if right.is_some() {
-        outbox::commit_rests_on(ctx, &record, id, right)?;
+        outbox::commit_rests_on(ctx, &record, id, right, None)?;
     }
     record.pending_commit = Some(id);
     store(ctx.tx, &record)?;

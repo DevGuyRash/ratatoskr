@@ -2960,7 +2960,7 @@ where
             // (there is no header claim for it to mismatch).
             crate::mls::check_welcome(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-            guests = self.guests(&mut txn, &commit).await?;
+            guests = self.guests(&mut txn, &commit, now).await?;
         } else if !commit.welcome.is_empty() {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
@@ -3848,12 +3848,13 @@ where
     }
 
     /// Which devices `commit` adds are guests: those whose KeyPackage redeemed a join ticket,
-    /// which its creator must have consumed, and further devices of a guest already here. A
+    /// which its creator must have consumed and whose link still stands, and further devices of a guest already here. A
     /// member never becomes a guest.
     async fn guests(
         &self,
         txn: &mut P::Txn,
         commit: &MembershipCommit,
+        now: Timestamp,
     ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
         #[cfg(feature = "gateway-links")]
         let packages = crate::mls::welcome_references(&commit.welcome)
@@ -3881,8 +3882,13 @@ where
                     continue;
                 };
                 let held: rtk_links::tickets::PackageUse = decode(&held)?;
+                let row = txn
+                    .get(StateTable::Registers, held.link_row())
+                    .await?
+                    .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+                let link: rtk_links::machine::LinkRecord = decode(&row)?;
                 let Some(guest) = held
-                    .admits(principal, device)
+                    .admits(principal, device, &link, now)
                     .map_err(|e| BrokerError::from_outcome(&e))?
                 else {
                     continue;

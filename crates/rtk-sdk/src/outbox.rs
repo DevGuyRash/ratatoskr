@@ -875,17 +875,20 @@ fn default_op_class(payload: &Payload) -> OpClass {
 const COMMIT_BASIS: &str = "commit-basis";
 /// The commit `id` was made under `right` as this device knows it now: the sequencer refuses it if
 /// the right may be gone by the time it would be sequenced. It can wait here for long, and what
-/// this device applies meanwhile does not make it any newer.
+/// this device applies meanwhile does not make it any newer. `until` is when anything else it needs
+/// runs out: members judge the commit at its sequenced time.
 pub(crate) fn commit_rests_on(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     id: OutboxId,
     right: Option<&str>,
+    until: Option<Timestamp>,
 ) -> Result<()> {
     let me = ctx.principal()?;
+    let runs_out = right.and_then(|right| record.policy.runs_out(me, right, ctx.now));
     let basis = rtk_broker::wire::CommitBasis {
         after: record.cursor,
-        until: right.and_then(|right| record.policy.runs_out(me, right, ctx.now)),
+        until: runs_out.into_iter().chain(until).min(),
     };
     ctx.tx.put(COMMIT_BASIS, &id.0, &basis)
 }

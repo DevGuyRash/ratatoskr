@@ -181,6 +181,24 @@ pub(crate) fn invite(
     start(ctx, exchange, redeemer, phase, introduced)
 }
 /// Start it on the creator's side to refuse the redeemer.
+/// This device's yes in the exchange `request` is taken back. Once it made the Add, only removing
+/// the guest helps.
+pub(crate) fn withdraw(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+    let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
+        return Ok(());
+    };
+    match &flow.phase {
+        Phase::Done if flow.progress.status != JoinStatus::Admitted => Ok(()),
+        Phase::Done
+        | Phase::Commit { .. }
+        | Phase::Send {
+            next: AfterSend::Complete,
+            ..
+        } => Err(Outcome::CasConflict.into()),
+        Phase::Refuse { .. } => Ok(()),
+        _ => give_up(ctx, &mut flow),
+    }
+}
 pub(crate) fn refuse(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -512,11 +530,11 @@ impl Endpoint {
             }
             Phase::Refuse { redemption, next } => {
                 let link = redemption.link;
-                let (_, source, level) = self
+                let (_, source, level, lapsed) = self
                     .run(move |ctx| crate::link_join::waiting(ctx, link, request))
                     .await?;
                 match client
-                    .refuse_ticket(source, level, redemption.clone())
+                    .refuse_ticket(source, level, redemption.clone(), !lapsed)
                     .await
                 {
                     // The link ended, or its ticket was used up: there is nothing to free.

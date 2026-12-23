@@ -265,8 +265,15 @@ fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy)
         ctx.tx.delete(SECRET, link.as_bytes())?;
         ctx.tx.delete(PASSPHRASE, link.as_bytes())?;
     }
+    crate::link_enroll::ended(ctx, link)?;
     note_ended(ctx, space, link)?;
     crate::egress::end_link_path(ctx, space, link)
+}
+
+/// Whether this device knows that its link `link` was revoked or had to end.
+pub(crate) fn has_ended(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
+    let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
+    Ok(saved.is_none_or(|saved| saved.ended.is_some()))
 }
 
 /// The space's state says a join link was revoked.

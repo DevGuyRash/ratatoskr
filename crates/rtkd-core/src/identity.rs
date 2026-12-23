@@ -627,12 +627,12 @@ pub(crate) fn kind_of(principal: &TicketPrincipal) -> rtk_proto::PrincipalKind {
 /// claim as if it had been carried back by hand, publish the principal, and answer its device.
 pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result<()> {
     let endpoint = runtime.endpoint();
-    let approved = endpoint.approved_enrollments().await.map_err(domain)?;
+    let client = runtime.sequencer().await?;
+    let approved = client.approved_enrollments().await.map_err(domain)?;
     if approved.is_empty() {
         return Ok(());
     }
     let authority = org_authority(runtime).await?;
-    let client = runtime.sequencer().await?;
     for enrollment in approved {
         let settled = async {
             let approval = endpoint
