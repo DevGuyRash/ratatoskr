@@ -283,6 +283,20 @@ pub struct BridgeCandidate {
     pub platform: String,
     pub operator: String,
 }
+impl BridgeCandidate {
+    /// A bridge whose attacher named no operator counts as the host's (PRD §17.6).
+    pub fn new(registration: rtk_types::RegistrationId, platform: String, operator: &str) -> Self {
+        Self {
+            registration,
+            platform,
+            operator: if operator.is_empty() {
+                "host-operated".into()
+            } else {
+                operator.into()
+            },
+        }
+    }
+}
 
 impl Endpoint {
     /// The verifying key of the device `principal` confirmed a decision on and how long the
@@ -627,20 +641,8 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            let manifest = ctx.tx.get::<rtk_proto::ConsentManifest>(
-                crate::store::kind::SINGLETON,
-                b"consent-manifest",
-            )?;
-            let named: BTreeSet<rtk_types::RegistrationId> = candidates
-                .iter()
-                .filter(|candidate| {
-                    manifest.as_ref().is_some_and(|manifest| {
-                        manifest
-                            .rules
-                            .iter()
-                            .any(|rule| names_bridge(rule, space, ctx.now, candidate))
-                    })
-                })
+            let named: BTreeSet<rtk_types::RegistrationId> = opted_in(ctx, space, candidates)?
+                .into_iter()
                 .map(|candidate| candidate.registration)
                 .collect();
             let old = crate::derivation::latest_own_projection(ctx, space, me)?;
@@ -673,6 +675,106 @@ impl Endpoint {
         })
         .await
     }
+
+    /// What a message of this principal in `space` says about derivatives when they say nothing
+    /// (PRD §8.8: the consent manifest sets the default): the general default, and the platforms of
+    /// the attached bridges their manifest opts in to now. Their projection is brought up to date
+    /// first, so that the bridge reads of a new opt-in before it reads the message.
+    pub async fn default_derivative_policy(
+        &self,
+        space: SpaceId,
+    ) -> Result<rtk_proto::DerivativePolicy> {
+        let candidates = self
+            .run(move |ctx| {
+                Ok(crate::bridge_approval::held(ctx.tx, space)?
+                    .into_values()
+                    .filter(|row| row.ended.is_none() && ctx.now < row.attachment.expires)
+                    .map(|row| {
+                        let attachment = row.attachment;
+                        BridgeCandidate::new(
+                            attachment.registration,
+                            attachment.platform,
+                            &attachment.operator,
+                        )
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let mut policy = rtk_proto::DerivativePolicy::default();
+        if candidates.is_empty() {
+            return Ok(policy);
+        }
+        // A message is sent whether or not the projection can be; without it the bridge withholds.
+        if let Err(error) = self.sync_bridge_consent(space, candidates.clone()).await {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "bridge consent not published before a message");
+        }
+        policy.bridge_platforms = self
+            .run(move |ctx| opted_in(ctx, space, candidates))
+            .await?
+            .into_iter()
+            .map(|candidate| candidate.platform)
+            .collect();
+        Ok(policy)
+    }
+}
+
+/// Those of `candidates` this principal's manifest opts in to: a live rule names the bridge, and
+/// none withholds it. A withdrawal stands beside the opt-in it takes back, and it wins (PRD §12.9
+/// "deny over ask over allow").
+fn opted_in(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    candidates: Vec<BridgeCandidate>,
+) -> Result<Vec<BridgeCandidate>> {
+    let Some(manifest) = ctx
+        .tx
+        .get::<rtk_proto::ConsentManifest>(crate::store::kind::SINGLETON, b"consent-manifest")?
+    else {
+        return Ok(Vec::new());
+    };
+    let any = |judge: fn(&rtk_proto::ConsentRule, SpaceId, Timestamp, &BridgeCandidate) -> bool,
+               candidate: &BridgeCandidate| {
+        manifest
+            .rules
+            .iter()
+            .any(|rule| judge(rule, space, ctx.now, candidate))
+    };
+    Ok(candidates
+        .into_iter()
+        .filter(|candidate| any(names_bridge, candidate) && !any(withholds_bridge, candidate))
+        .collect())
+}
+
+/// Whether a live manifest rule keeps this author's words from the candidate bridge: a `deny` or
+/// `ask` of derivatives to `via-bridge` contact that reaches into this space and names the bridge,
+/// or no bridge in particular.
+fn withholds_bridge(
+    rule: &rtk_proto::ConsentRule,
+    space: SpaceId,
+    now: Timestamp,
+    candidate: &BridgeCandidate,
+) -> bool {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
+    *rule.subject() == ConsentSubject::ViaBridge
+        && rule.action() == ConsentAction::Derivatives
+        && rule.decision() != ConsentDecision::Allow
+        && rule.expiry().is_none_or(|expiry| now < expiry)
+        && match rule.scope() {
+            ConsentScope::Global => true,
+            ConsentScope::Space(scoped) | ConsentScope::Thread(scoped, _) => scoped == space,
+        }
+        && rule
+            .bridge()
+            .is_none_or(|target| names_candidate(target, candidate))
+}
+
+fn names_candidate(target: &rtk_proto::BridgeTarget, candidate: &BridgeCandidate) -> bool {
+    match target {
+        rtk_proto::BridgeTarget::Attachment(id) => *id == candidate.registration,
+        rtk_proto::BridgeTarget::Platform { platform, operator } => {
+            *platform == candidate.platform && *operator == candidate.operator
+        }
+    }
 }
 
 /// Whether a live manifest rule is this author's opt-in for the candidate bridge (PRD §12.9):
@@ -685,7 +787,7 @@ fn names_bridge(
     now: Timestamp,
     candidate: &BridgeCandidate,
 ) -> bool {
-    use rtk_proto::{BridgeTarget, ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
     *rule.subject() == ConsentSubject::ViaBridge
         && rule.action() == ConsentAction::Derivatives
         && rule.decision() == ConsentDecision::Allow
@@ -695,11 +797,7 @@ fn names_bridge(
             ConsentScope::Space(scoped) => scoped == space,
             ConsentScope::Thread(..) => false,
         }
-        && match rule.bridge() {
-            Some(BridgeTarget::Attachment(id)) => *id == candidate.registration,
-            Some(BridgeTarget::Platform { platform, operator }) => {
-                *platform == candidate.platform && *operator == candidate.operator
-            }
-            None => false,
-        }
+        && rule
+            .bridge()
+            .is_some_and(|target| names_candidate(target, candidate))
 }

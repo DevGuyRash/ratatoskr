@@ -2189,6 +2189,47 @@ mod person {
             )
         }
 
+        /// The person signs `statement` with the controller keys on their second device: what they
+        /// read, and a file with the signed statement.
+        fn signs(&self, statement: &rtk_proto::ControllerStatementBody) -> (String, String) {
+            let line = serde_json::to_string(statement).unwrap();
+            let (shown, answer) = self.second.confirm(&self.rtkd, "sign", &line);
+            let file = self.directory.path().join("statement.json");
+            std::fs::write(&file, answer).unwrap();
+            (
+                shown["rendered"].as_str().unwrap().to_owned(),
+                format!("@{}", file.display()),
+            )
+        }
+        /// `rtk send` of nothing but words, or of the whole request where `policy` states one.
+        async fn writes(&self, r: &Running, text: &str, policy: Option<Value>) {
+            let space = r.base.space.to_string();
+            let sent = match policy {
+                None => {
+                    self.rtk(&r.bob, &["send", "--space", &space, "--text", text])
+                        .await
+                }
+                Some(policy) => {
+                    let golden: Value = serde_json::from_str(include_str!(
+                        "../../rtk-api/tests/golden/requests.json"
+                    ))
+                    .unwrap();
+                    let mut request = golden["message.send"].clone();
+                    request["space"] = space.into();
+                    request["text"] = text.into();
+                    request["idempotency_key"] = json!(rtk_types::RequestId::from_bytes([61; 16]));
+                    request["derivative_policy"] = policy;
+                    self.rtk(&r.bob, &["send", "--args", &request.to_string()])
+                        .await
+                }
+            }
+            .0;
+            assert!(
+                sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+                "{sent}"
+            );
+        }
+
         async fn links_a_second_device(&self, base: &Base, member: &sdk::Member, daemon: &Daemon) {
             let (invitation, _) = self.done(daemon, &["enroll", "--add-device"]).await;
             let admit = self.second.join(&self.rtkd, &invitation);
@@ -2433,6 +2474,86 @@ mod person {
         r.shows("deployed").await;
         assert_eq!(r.requests().await, ran);
         carols.close().await;
+        r.close().await;
+    }
+
+    /// Whether a plain `rtk send` stands on the platform follows from what its author decided for that
+    /// bridge, and from nothing they would have to know of (PRD §8.8, §12.9). Opted in, it does. Opted
+    /// out again, or sent with a restriction, the platform learns only that there is something.
+    #[test]
+    fn a_plain_message_crosses_while_its_author_opted_in() {
+        world::on_large_stack(plain_messages);
+    }
+    async fn plain_messages() {
+        let _serial = SERIAL.lock().await;
+        let r = Running::start_for(&DISCORD, true).await;
+        let bob = r.person.as_ref().unwrap();
+        awaited("the bridge to identify at the gateway", || async {
+            r.fake.sessions().0 == 1
+        })
+        .await;
+        let target = rtk_proto::BridgeTarget::Platform {
+            platform: r.base.platform.name().into(),
+            operator: OPERATOR.into(),
+        };
+        // Each message in turn: what of it stands on the platform.
+        r.bob_says("the bridge is open").await;
+        r.shows("the bridge is open").await;
+        let mut posts = r.fake.posts().len();
+        let mut stands = async |text: &str, policy: Option<Value>| {
+            bob.writes(&r, text, policy).await;
+            posts += 1;
+            awaited("the bridge to post", || async {
+                r.fake.posts().len() >= posts
+            })
+            .await;
+            let posted = r.fake.posts().last().unwrap().text.clone();
+            assert_eq!(r.fake.posts().len(), posts, "one post for {text:?}");
+            let withheld = posted.starts_with(rtk_bridges::outbound::WITHHELD_PLACEHOLDER);
+            assert_eq!(posted.contains(text), !withheld, "{posted}");
+            !withheld
+        };
+        // Bob opted in before the bridge came.
+        assert!(stands("opted in", None).await);
+        // His own word on one message is stricter than his default.
+        let restricted = json!({
+            "quote": "within-space", "cross_post": "within-space", "snapshot": "within-space",
+            "webhook": "within-space", "project": "within-space", "bridge_platforms": [],
+        });
+        assert!(!stands("for the space alone", Some(restricted)).await);
+
+        let (consent, _) = bob.done(&r.bob, &["consent", "list"]).await;
+        let withdraw = json!({
+            "base_version": consent["version"],
+            "changes": [{"kind": "withdraw-bridge", "target": target, "scope": "global"}],
+        })
+        .to_string();
+        let (withdrawn, _) = bob
+            .rtk(&r.bob, &["consent", "withdraw", "--args", &withdraw])
+            .await;
+        assert_eq!(withdrawn["outcome"], "durably-queued", "{withdrawn}");
+        assert!(!stands("opted out again", None).await);
+        // It stays so once his daemon has published what his manifest says anew.
+        tokio::time::sleep(ROUND).await;
+        assert!(!stands("still opted out", None).await);
+
+        // The first message after a new opt-in crosses, however soon it is written.
+        let (shown, signed) = bob.signs(&rtk_proto::ControllerStatementBody::BridgeOptIn {
+            target,
+            space: None,
+            expiry: r
+                .base
+                .bob
+                .endpoint
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_days(7)),
+        });
+        assert!(shown.contains(OPERATOR), "{shown}");
+        let (opted, _) = bob
+            .rtk(&r.bob, &["consent", "bridge-opt-in", "--args", &signed])
+            .await;
+        assert_eq!(opted["outcome"], "durably-queued", "{opted}");
+        assert!(stands("opted in once more", None).await);
         r.close().await;
     }
 }
