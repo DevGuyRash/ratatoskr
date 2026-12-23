@@ -121,7 +121,6 @@ impl Creator {
             relays: vec![],
             token: self.token(policy, &holder, now),
             grant: None,
-            authority: None,
             activation: None,
             grants: vec![],
         }

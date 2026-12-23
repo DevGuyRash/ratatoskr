@@ -522,6 +522,7 @@ impl Custodian {
                             }
                             old.state = state;
                             old.bundle = bundle.clone();
+                            old.authority = payload.authority.clone();
                             old.envelope = Some(envelope.clone());
                             old.version = version;
                             old.lineage = policy.lineage;
@@ -564,6 +565,7 @@ impl Custodian {
                             creator_root: facts.creator_root,
                             recipient_root: facts.recipient_root,
                             bundle: bundle.clone(),
+                            authority: payload.authority.clone(),
                             envelope: Some(envelope.clone()),
                             version,
                             lineage: policy.lineage,

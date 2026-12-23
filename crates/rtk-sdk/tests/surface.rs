@@ -265,6 +265,7 @@ async fn each_kind_is_shown_with_its_typed_content() {
             handle: handle.clone(),
             envelopes: Vec::new(),
             policy: policy.clone(),
+            authority: None,
         }))
         .await;
     assert_eq!(view.content, Some(MessageContent::Secret));

@@ -270,10 +270,17 @@ pub(super) async fn dispatch(
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            remove(operation, input.space, input.principal, &endpoint).await
+            remove(operation, input.space, input.principal, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
-            remove(operation, input.space, endpoint.principal(), &endpoint).await
+            remove(
+                operation,
+                input.space,
+                endpoint.principal(),
+                &context,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::SpaceClose, Request::SpaceClose(input)) => {
             close(operation, input.space, &endpoint).await
@@ -858,6 +865,7 @@ async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
     principal: rtk_types::PrincipalId,
+    context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
     // Counted before anything is taken away here.
@@ -883,22 +891,33 @@ async fn remove(
             );
         }
         if info.state == rtk_sdk::SpaceState::Rejoining {
-            // Nothing can be signed into the space without a fresh leaf (PRD §4.6).
+            // Nothing can be signed into the space without a fresh leaf (PRD §4.6), and what this
+            // device gave there after the backup it was restored from is not known here. Its
+            // readmission ends all of that, so only where nobody is left to readmit it does it
+            // give up.
             endpoint
                 .endpoint()
                 .abandon_rejoin(space)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error.outcome() {
+                    outcome @ Outcome::NotAdmitted => Error::refused(
+                        outcome,
+                        "this device was restored and waits for a member to admit it to the space again; leave once it is back",
+                    ),
+                    _ => domain(error),
+                })?;
             return crate::api::completed(
                 operation,
                 rtk_api::dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
-                    // Its old leaf stays in the group, so to everybody else it is still there.
+                    // Nobody else was there.
                     ended_secrets: 0,
                 },
             );
         }
+        // While this principal is still in the space, its journal takes the ends of what it gave.
+        crate::secret_ends::end_all_in(context, endpoint, space).await?;
         if info.state != rtk_sdk::SpaceState::Leaving {
             let outbox = endpoint
                 .endpoint()
@@ -922,7 +941,7 @@ async fn remove(
             Outcome::LeavePending,
             None,
             Some(&format!(
-                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space then end for everybody, since nobody else can revoke them"
+                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them"
             )),
         );
     }

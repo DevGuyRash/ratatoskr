@@ -252,6 +252,7 @@ pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
+mod secret_standing;
 mod space;
 mod space_close;
 pub use space_close::SpaceClosure;
@@ -369,12 +370,13 @@ pub use reputation::{
     ReputationView, SignalId, SignalKind,
 };
 pub use rtk_broker::quorum::QuorumTarget;
-pub use rtk_broker::wire::PostOrder;
+pub use rtk_broker::wire::{PostOrder, SecretRevocationAck};
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
-pub use secret_consent::{OfferedSecret, SecretConsent, SecretNotice, SecretRecipient};
-pub use secret_gate::SecretStanding;
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_gate::SecretGateState;
+pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use space::{
     AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,

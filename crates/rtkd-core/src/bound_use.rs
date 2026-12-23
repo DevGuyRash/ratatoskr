@@ -55,8 +55,8 @@ struct Cell {
 #[derive(Default)]
 pub(crate) struct BoundUses {
     cell: tokio::sync::Mutex<Option<Cell>>,
-    /// Handles the custodian was handed in this process; it keeps them across restarts.
-    held: tokio::sync::Mutex<BTreeSet<SecretHandleId>>,
+    /// The generations the custodian was handed in this process; it keeps them across restarts.
+    held: tokio::sync::Mutex<BTreeSet<(SecretHandleId, rtk_types::Generation)>>,
     /// The uses whose controller's grant is on the custodian's record (PRD §7.11 D4).
     #[cfg(feature = "notify")]
     granted: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
@@ -89,7 +89,8 @@ impl BoundUses {
         record: &secret_state::Usable,
     ) -> Result<()> {
         let mut held = self.held.lock().await;
-        if held.contains(&handle) {
+        let generation = (handle, record.policy.generation);
+        if held.contains(&generation) {
             return Ok(());
         }
         let payload = record
@@ -110,7 +111,7 @@ impl BoundUses {
             }
             _ => return Err(Error::malformed("credential acceptance reply")),
         }
-        held.insert(handle);
+        held.insert(generation);
         Ok(())
     }
 
@@ -173,19 +174,16 @@ impl BoundUses {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
         let record = usable(context, handle)?;
-        self.hold(gate, handle, &record).await?;
         let clause: &UseClause = record
             .policy
             .uses
             .iter()
             .find(|clause| clause.name == name)
             .ok_or_else(|| Error::denied("credential has no such use"))?;
-        endpoint
-            .require_secret_standing(record.space, handle, record.policy.creator)
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "credential revocation"))?;
+        crate::secret_ends::require_standing(&runtime, record.gift).await?;
+        self.hold(gate, handle, &record).await?;
         let state = endpoint
-            .secret_gate_state(record.space, "secret:use".into())
+            .secret_use_state(record.gift)
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential gate facts"))?;
         let now = endpoint.now();

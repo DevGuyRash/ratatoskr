@@ -33,7 +33,6 @@ impl HandleRecord {
         let is_revoked = |id: &[u8]| revoked.iter().any(|revoked| revoked.as_slice() == id);
         let policy = &self.bundle.policy;
         let device = self
-            .bundle
             .authority
             .as_ref()
             .map(|authority| authority.statement.device);

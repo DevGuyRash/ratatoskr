@@ -138,10 +138,6 @@ pub(super) async fn create(
         policy: crate::secret_state::policy_bundle(
             &record.policy,
             &crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), record)?,
-            record
-                .authority
-                .clone()
-                .ok_or_else(|| Error::malformed("secret policy authority"))?,
             endpoint.endpoint().now(),
         )?,
         recipients: record.recipients.clone(),
