@@ -49,7 +49,7 @@ pub struct DropBoxInfo {
     pub origin: String,
 }
 
-fn certificate_of(
+pub(crate) fn certificate_of(
     ctx: &crate::endpoint::Ctx<'_>,
     principal: PrincipalId,
     device: DeviceId,

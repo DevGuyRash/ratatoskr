@@ -68,6 +68,11 @@ fn recovery(
         device_signature: key
             .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
             .unwrap(),
+        announcement: Signed::sign(
+            rtk_identity::RecoveryAnnouncement::recovered(&certificate),
+            &key,
+        )
+        .unwrap(),
         certificate: Signed {
             signature: code.sign(&certificate).unwrap(),
             statement: certificate,
@@ -408,6 +413,22 @@ async fn a_used_recovery_code_is_spent_and_its_successor_admits_the_next_device(
             &code,
             DeviceId::from_bytes([100 + n; 16]),
         );
+        if n == 0 {
+            // Without the announcement that opens the objection window the code is not spent, nor
+            // with one from the future, which would never open it (§4.6).
+            let mut silent = admission.clone();
+            silent.announcement.signature = silent.device_signature;
+            a.recover_device(silent).await.unwrap_err();
+            let later = f.clock.now();
+            f.clock.advance(DurationMs::from_millis(1));
+            let (mut late, _, late_key) =
+                recovery(&mut f, principal, &code, DeviceId::from_bytes([99; 16]));
+            late.announcement.statement.proposed_at =
+                later.saturating_add(DurationMs::from_days(1));
+            late.announcement =
+                Signed::sign(late.announcement.statement.clone(), &late_key).unwrap();
+            a.recover_device(late).await.unwrap_err();
+        }
         let result = a.recover_device(admission.clone()).await;
         if n == 5 {
             let error = result.unwrap_err();

@@ -7,7 +7,7 @@ use rtk_types::{HasOutcome, Outcome};
 
 #[tokio::test]
 async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
-    use rtk_broker::{BrokerResult, DeviceCodeReply, DeviceCodeService, Pending};
+    use rtk_broker::{BrokerResult, DeviceCodeReply, DeviceCodeService, Listing, Pending};
 
     struct Unused;
     impl DeviceCodeService for Unused {
@@ -17,6 +17,13 @@ async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
             _: rtk_types::DeviceId,
         ) -> Pending<'_, BrokerResult<bool>> {
             panic!("a rejected listener must never check a session")
+        }
+        fn listing(
+            &self,
+            _: rtk_types::PrincipalId,
+            _: rtk_types::DeviceId,
+        ) -> Pending<'_, BrokerResult<Option<Listing>>> {
+            panic!("a rejected listener must never list a device")
         }
         fn exchange(
             &self,

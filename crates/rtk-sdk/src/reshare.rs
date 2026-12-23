@@ -17,11 +17,9 @@
 //!   quotes a message, the copy burns with that one too.
 use std::collections::BTreeSet;
 
-use rtk_proto::{
-    Audience, DerivativeValue, ExternalPayload, Payload, SealedBody, SignedAnnotation, SignedHeader,
-};
+use rtk_delivery::{RESHARE_SOURCE, Reshared};
+use rtk_proto::{Audience, DerivativeValue, ExternalPayload, Payload, SealedBody, SignedHeader};
 use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
-use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, Endpoint};
 use crate::outbox::{self, Compose, OutboxId};
@@ -30,20 +28,7 @@ use crate::space;
 use crate::store::Tx;
 use crate::{PreparedAttachment, Result, SdkError};
 
-/// The `source` of a managed copy that a member shared inside its own space.
-const SOURCE: &str = "ratatoskr:re-share";
 const MAX_SHARED: usize = 64;
-
-/// One message as its author sent it.
-#[derive(Serialize, Deserialize)]
-struct Original {
-    author: PrincipalId,
-    header: SignedHeader,
-    annotation: SignedAnnotation,
-    /// The canonical body encoding the header's commitment covers.
-    #[serde(with = "serde_bytes")]
-    body: Vec<u8>,
-}
 
 /// Where a shared message came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +57,7 @@ fn shareable(
     policy
         .check_reshare(header)
         .map_err(|error| SdkError::Outcome(rtk_types::HasOutcome::outcome(&error)))?;
-    let copy = matches!(&body.payload, Payload::External(value) if value.source == SOURCE);
+    let copy = matches!(&body.payload, Payload::External(value) if value.source == RESHARE_SOURCE);
     if header.burn_class.is_per_principal()
         || copy
         || !matches!(
@@ -112,24 +97,6 @@ fn author_allows(ctx: &Ctx<'_>, held: &MessageRecord, body: &SealedBody) -> Resu
     Ok(())
 }
 
-/// The body the header commits to, or a refusal.
-fn committed(header: &SignedHeader, bytes: &[u8]) -> Result<SealedBody> {
-    let mut framed = Vec::with_capacity(bytes.len() + 10);
-    rtk_codec::write_bytes(&mut framed, bytes);
-    let body = SealedBody::from_plaintext(&framed)?;
-    let commitment = rtk_crypto::commit(
-        &body.franking_key,
-        &header.statement.commitment_input()?,
-        bytes,
-    );
-    if commitment != header.statement.content_commitment
-        || body.payload.kind() != header.statement.kind
-    {
-        return Err(Outcome::HeaderMismatch.into());
-    }
-    Ok(body)
-}
-
 fn compose(ctx: &mut Ctx<'_>, source: MessageRef, to: &BTreeSet<PrincipalId>) -> Result<Compose> {
     crate::dispatch::retention_gate(ctx, source)?.map_err(SdkError::Outcome)?;
     let held = receive::held(ctx.tx, source)?;
@@ -142,22 +109,22 @@ fn compose(ctx: &mut Ctx<'_>, source: MessageRef, to: &BTreeSet<PrincipalId>) ->
     author_allows(ctx, &held, &body)?;
     // The stored body lost its quote when the quoted message burned: what is left is not what the
     // author signed, and what is missing must not travel.
-    let bytes = body.encode()?.to_vec();
-    if committed(&held.header, &bytes).is_err() {
+    let original = Reshared {
+        author: held.sender,
+        header: held.header.clone(),
+        annotation: held.annotation.clone(),
+        body: body.encode()?.to_vec(),
+    };
+    if original.committed().is_err() {
         return Err(Outcome::TargetBurned.into());
     }
     let mut compose = Compose::new(
         source.space,
         held.header.statement.thread,
         Payload::External(ExternalPayload {
-            source: SOURCE.into(),
+            source: RESHARE_SOURCE.into(),
             event_id: source.seq.0.to_string(),
-            content: rtk_codec::to_vec(&Original {
-                author: held.sender,
-                header: held.header.clone(),
-                annotation: held.annotation.clone(),
-                body: bytes,
-            })?,
+            content: rtk_codec::to_vec(&original)?,
             received_at: ctx.now,
         }),
     );
@@ -178,9 +145,9 @@ fn compose(ctx: &mut Ctx<'_>, source: MessageRef, to: &BTreeSet<PrincipalId>) ->
     Ok(compose)
 }
 
-fn original(body: &SealedBody) -> Result<Option<Original>> {
+fn original(body: &SealedBody) -> Result<Option<Reshared>> {
     match &body.payload {
-        Payload::External(value) if value.source == SOURCE => {
+        Payload::External(value) if value.source == RESHARE_SOURCE => {
             Ok(Some(rtk_codec::from_slice(&value.content)?))
         }
         _ => Ok(None),
@@ -202,7 +169,7 @@ pub(crate) fn record(ctx: &Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Resu
     {
         return Err(Outcome::TargetMismatch.into());
     }
-    let inner = committed(&original.header, &original.body)?;
+    let inner = original.committed()?;
     let record = space::load(ctx.tx, copy.space)?;
     shareable(&record.group.history, &original.header, &inner)?;
     author(ctx.tx, &original)?;
@@ -217,7 +184,7 @@ pub(crate) fn record(ctx: &Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Resu
 
 /// Whether this endpoint knows the author's device and the header is that device's. A device it
 /// knows as somebody else's, or a signature that fails, refuses the copy.
-fn author(tx: &Tx<'_>, original: &Original) -> Result<bool> {
+fn author(tx: &Tx<'_>, original: &Reshared) -> Result<bool> {
     let device = original.header.statement.sender_device;
     match crate::facts::principal_of(tx, device)? {
         None => Ok(false),
@@ -234,14 +201,6 @@ pub(crate) fn decides(body: &SealedBody, sender: PrincipalId) -> Result<Principa
     Ok(original(body)?.map_or(sender, |original| original.author))
 }
 
-/// What the author of a shared copy wrote, for a further managed copy that renders it.
-pub(crate) fn payload(value: &ExternalPayload) -> Option<Payload> {
-    let original: Original = (value.source == SOURCE)
-        .then(|| rtk_codec::from_slice(&value.content).ok())
-        .flatten()?;
-    Some(committed(&original.header, &original.body).ok()?.payload)
-}
-
 /// The original behind a shared copy, for the surfaces that show it.
 pub(crate) fn open(tx: &Tx<'_>, body: &SealedBody) -> Result<Option<(SealedBody, Provenance)>> {
     let Some(original) = original(body)? else {
@@ -254,10 +213,7 @@ pub(crate) fn open(tx: &Tx<'_>, body: &SealedBody) -> Result<Option<(SealedBody,
         sent_at: annotated.delivered_at,
         author_verified: author(tx, &original)?,
     };
-    Ok(Some((
-        committed(&original.header, &original.body)?,
-        provenance,
-    )))
+    Ok(Some((original.committed()?, provenance)))
 }
 
 impl Endpoint {

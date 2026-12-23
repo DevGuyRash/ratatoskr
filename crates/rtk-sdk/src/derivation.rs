@@ -7,15 +7,12 @@ use crate::{
     CallResult, Compose, Disclosure, EffectPermit, Endpoint, ExternalDeclaration, ExternalResponse,
     ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
 };
-use rtk_crypto::{KeyClass, StatementClass};
+pub use rtk_delivery::{DerivedContent, ExportSelection, ProjectionManifest};
 use rtk_proto::{
     ControlPayload, DerivativeValue, DisclosedObject, DisclosurePath, ExternalPayload,
-    HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed, Statement,
+    HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
 };
-use rtk_types::{
-    DurationMs, Generation, MessageRef, Outcome, PrincipalId, RetentionClass, SpaceId, ThreadId,
-    Timestamp,
-};
+use rtk_types::{DurationMs, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -34,33 +31,6 @@ pub(crate) fn fork_attachment_key(space: SpaceId, id: OutboxId) -> Vec<u8> {
     [space.as_bytes().as_slice(), id.0.as_slice()].concat()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExportSelection {
-    /// All sources belong to one source space; each is authenticated and currently readable.
-    pub sources: Vec<MessageRef>,
-    pub destination: SpaceId,
-    pub thread: ThreadId,
-    /// The explicit selection is authoritative. This explanatory rule executes no code.
-    pub selection_rule: String,
-    pub audience: BTreeSet<PrincipalId>,
-    pub projection: bool,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectionManifest {
-    pub selection: ExportSelection,
-    pub projector: rtk_types::DeviceId,
-    pub source_policy: Generation,
-    pub destination_policy: Generation,
-    pub retention: RetentionClass,
-    pub burn: HeaderBurnClass,
-    pub at: Timestamp,
-    pub content_digest: [u8; 32],
-    pub attachments: Vec<crate::AttachmentInfo>,
-    pub declassified: bool,
-    pub host_operated: bool,
-    /// A projector is a declassification authority; recipients cannot detect omitted leaks.
-    pub limitation: String,
-}
 /// Retained source and destination references. Content-derived provenance is deliberately
 /// absent; it is available through `projection_manifest` only while the copy is readable.
 /// References survive burn so
@@ -70,76 +40,6 @@ pub struct ProjectionManifest {
 pub struct ProjectionCopy {
     pub message: MessageRef,
     pub sources: Vec<MessageRef>,
-}
-
-impl Statement for ProjectionManifest {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.projection-manifest", KeyClass::Device)
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DerivedContent {
-    pub manifest: Signed<ProjectionManifest>,
-    pub payloads: Vec<Payload>,
-}
-
-impl DerivedContent {
-    /// Render copied prose for message reads and indexing without treating copied requests
-    /// as executable operations (§6.6). Nested copies are traversed with explicit bounds.
-    pub fn text(&self) -> Result<Option<String>> {
-        let mut pending: Vec<_> = self
-            .payloads
-            .iter()
-            .rev()
-            .cloned()
-            .map(|p| (0, p))
-            .collect();
-        let mut text = Vec::new();
-        let mut bytes = 0usize;
-        let mut visited = 0usize;
-        while let Some((depth, payload)) = pending.pop() {
-            visited += 1;
-            if depth > 64 || visited > 4096 {
-                return Err(Outcome::Overloaded.into());
-            }
-            let value = match payload {
-                Payload::Text(value) => Some(value.text),
-                Payload::Notice(value) => Some(value.text),
-                Payload::Progress(value) => Some(value.note),
-                Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
-                    let derived: Self = rtk_codec::from_slice(&value.content)?;
-                    if derived.payloads.len().saturating_add(pending.len()) > 4096 {
-                        return Err(Outcome::Overloaded.into());
-                    }
-                    pending.extend(derived.payloads.into_iter().rev().map(|p| (depth + 1, p)));
-                    None
-                }
-                Payload::External(value) => match crate::reshare::payload(&value) {
-                    Some(original) => {
-                        pending.push((depth + 1, original));
-                        None
-                    }
-                    None => String::from_utf8(value.content).ok(),
-                },
-                Payload::Control(ControlPayload::Domain { name, body })
-                    if name == crate::SUMMARY_CONTROL =>
-                {
-                    Some(rtk_codec::from_slice::<crate::SummaryContent>(&body)?.text)
-                }
-                _ => None,
-            };
-            if let Some(value) = value {
-                bytes = bytes
-                    .checked_add(value.len())
-                    .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
-                if bytes > 4 * 1024 * 1024 {
-                    return Err(Outcome::Overloaded.into());
-                }
-                text.push(value);
-            }
-        }
-        Ok((!text.is_empty()).then(|| text.join("\n")))
-    }
 }
 
 /// The latest projection of `me` in `space` this endpoint knows: the one it last queued when
@@ -343,29 +243,32 @@ impl Endpoint {
         &self,
         message: MessageRef,
     ) -> Result<Signed<ProjectionManifest>> {
-        self.run_changed(move |ctx| {
-            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                return Ok(Err(outcome));
-            }
-            let manifest: Signed<ProjectionManifest> = ctx
-                .tx
-                .get(MANIFEST, &seq_key(message.space, message.seq))?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            manifest
-                .verify(
-                    &crate::receive::verdict(crate::evidence::historical_signer(
-                        ctx,
-                        manifest.statement.projector,
-                        &manifest,
-                    ))?
-                    .map_err(|_| crate::store::corrupt("projection manifest signer"))?,
-                )
-                .map_err(|_| crate::store::corrupt("projection manifest"))?;
-            Ok(Ok(manifest))
+        self.run_changed(move |ctx| match held_manifest(ctx, message) {
+            Err(SdkError::Outcome(outcome)) => Ok(Err(outcome)),
+            manifest => manifest.map(Ok),
         })
         .await?
         .map_err(SdkError::Outcome)
     }
+}
+
+/// The authenticated manifest of a managed derivative this endpoint holds and may still read.
+pub(crate) fn held_manifest(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<Signed<ProjectionManifest>> {
+    crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
+    let manifest: Signed<ProjectionManifest> = ctx
+        .tx
+        .get(MANIFEST, &seq_key(message.space, message.seq))?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let signer = crate::evidence::historical_signer(ctx, manifest.statement.projector, &manifest);
+    let signer = crate::receive::verdict(signer)?
+        .map_err(|_| crate::store::corrupt("projection manifest signer"))?;
+    manifest
+        .verify(&signer)
+        .map_err(|_| crate::store::corrupt("projection manifest"))?;
+    Ok(manifest)
 }
 
 fn check_selection(plan: &ExportSelection) -> Result<()> {
@@ -680,6 +583,11 @@ fn prepare(
         let held = crate::receive::message(ctx.tx, source, reference.seq)?
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+        // A copy would be this device's own message, readable without end: a message whose views
+        // are counted is copied only by the device that wrote it (§8.4).
+        if crate::dispatch::views_limited(&held) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let permits = |right: &str| {
             if record.policy.rules(me).is_some_and(|rules| {
                 rules

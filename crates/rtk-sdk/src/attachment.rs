@@ -70,24 +70,8 @@ impl PreparedAttachment {
         AttachmentInfo::of(&self.attachment)
     }
 }
-/// Attachment metadata, without its key.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AttachmentInfo {
-    pub name: String,
-    pub media_type: String,
-    pub size: u64,
-    pub ciphertext_hash: [u8; 32],
-}
-impl AttachmentInfo {
-    pub(crate) fn of(value: &Attachment) -> Self {
-        Self {
-            name: value.name.clone(),
-            media_type: value.media_type.clone(),
-            size: value.size,
-            ciphertext_hash: value.sealed.ciphertext_hash,
-        }
-    }
-}
+pub use rtk_delivery::AttachmentInfo;
+
 fn validate_metadata(name: &str, media_type: &str) -> Result<()> {
     if name.len() > 255
         || media_type.len() > 255
@@ -625,15 +609,30 @@ impl Endpoint {
             self.dispatch_part(message, (index as u64).saturating_add(1))
                 .await?;
         }
-        let count = attachment.size.max(1).div_ceil(CHUNK_SIZE as u64);
-        let mut opener =
-            AttachmentOpener::new(&attachment.sealed.key, attachment.sealed.ciphertext_hash);
+        let plaintext = self
+            .fetch_sealed(message.space, &attachment.sealed, attachment.size, blobs)
+            .await?;
+        let visible = self.run_changed(move |ctx| read_gate(ctx, message)).await?;
+        visible.map_err(SdkError::Outcome)?;
+        Ok(plaintext)
+    }
+
+    /// Fetch what was sealed as one blob of `space`, with its complete STREAM authenticated.
+    pub(crate) async fn fetch_sealed<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        sealed: &rtk_crypto::SealedAttachment,
+        size: u64,
+        blobs: &B,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let count = size.max(1).div_ceil(CHUNK_SIZE as u64);
+        let mut opener = AttachmentOpener::new(&sealed.key, sealed.ciphertext_hash);
         let mut plaintext = Zeroizing::new(Vec::new());
         for index in 0..count {
             let bytes = blobs
                 .get(
-                    message.space,
-                    attachment.sealed.ciphertext_hash,
+                    space,
+                    sealed.ciphertext_hash,
                     u32::try_from(index).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
                 )
                 .await?;
@@ -658,11 +657,9 @@ impl Endpoint {
             opener = returned;
             plaintext.extend_from_slice(&bytes);
         }
-        if plaintext.len() as u64 != attachment.size {
+        if plaintext.len() as u64 != size {
             return Err(Outcome::HeaderMismatch.into());
         }
-        let visible = self.run_changed(move |ctx| read_gate(ctx, message)).await?;
-        visible.map_err(SdkError::Outcome)?;
         Ok(plaintext)
     }
 

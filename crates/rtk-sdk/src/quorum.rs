@@ -51,7 +51,8 @@ pub enum QuorumProgress {
     Pending,
     /// Met: the message was queued.
     Fired(OutboxId),
-    /// Met, and this endpoint may no longer send its message.
+    /// Over without a message: it was met and this endpoint may no longer send, or the sequencer
+    /// no longer evaluates it for this member (it left the space, or the message burned).
     Refused(Outcome),
     /// The deadline passed first.
     ExpiredUnmet,
@@ -152,9 +153,43 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, state: QuorumState) -> Result<()> {
             }
         }
     };
+    close(ctx, &record)
+}
+
+/// Whether the sequencer said no, as opposed to not answering for now.
+fn is_final(outcome: &Outcome) -> bool {
+    !matches!(
+        outcome,
+        Outcome::TimedOut
+            | Outcome::TargetUnavailable
+            | Outcome::Overloaded
+            | Outcome::JournalUnavailable
+            | Outcome::Fenced
+            | Outcome::OutcomeUnknown { .. }
+    )
+}
+
+/// The sequencer refused to say how a pending quorum stands. A final refusal ends it.
+pub(crate) fn refused(ctx: &mut Ctx<'_>, id: RequestId, outcome: Outcome) -> Result<()> {
+    let key = id.as_bytes();
+    let Some(mut record) = ctx
+        .tx
+        .get::<QuorumRecord>(QUORUM, key)?
+        .filter(|record| record.progress == QuorumProgress::Pending)
+        .filter(|_| is_final(&outcome))
+    else {
+        return Ok(());
+    };
+    record.progress = QuorumProgress::Refused(outcome);
+    close(ctx, &record)
+}
+
+/// Keep how a quorum ended, without the message it held.
+fn close(ctx: &Ctx<'_>, record: &QuorumRecord) -> Result<()> {
+    let key = record.watch.id.as_bytes();
     ctx.tx.delete(PENDING, key)?;
     ctx.tx.clear_secret(QUORUM, key)?;
-    ctx.tx.put(QUORUM, key, &record)
+    ctx.tx.put(QUORUM, key, record)
 }
 
 fn queue(ctx: &mut Ctx<'_>, record: &QuorumRecord, text: String) -> Result<OutboxId> {
@@ -230,13 +265,7 @@ impl Endpoint {
                 // Refused, the condition does not exist. Unanswered, it may: it stays pending
                 // here and is asked about again.
                 if let SdkError::Outcome(outcome) = &error
-                    && !matches!(
-                        outcome,
-                        Outcome::TimedOut
-                            | Outcome::TargetUnavailable
-                            | Outcome::Overloaded
-                            | Outcome::OutcomeUnknown { .. }
-                    )
+                    && is_final(outcome)
                 {
                     self.run(move |ctx| {
                         ctx.tx.delete(PENDING, id.as_bytes())?;

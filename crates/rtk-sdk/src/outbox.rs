@@ -284,6 +284,11 @@ pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> 
     }
 }
 
+/// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
+pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
+    tx.get(WAKE_OUTCOME, &id.0)
+}
+
 fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&order.to_be_bytes());
@@ -544,10 +549,16 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     space::require_sendable(&record)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
-    if let Some(right) = space::post_right(&compose.payload.kind())
-        && !record.policy.holds_at(ctx.principal()?, right, ctx.now)
-    {
+    if !record.policy.posts(
+        ctx.principal()?,
+        &compose.payload.kind(),
+        compose.thread,
+        ctx.now,
+    ) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    if record.policy.is_guest(ctx.principal()?) {
+        crate::join_link::guest_says(&compose.payload)?;
     }
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
@@ -843,9 +854,12 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     if verdict(crate::delegate::recheck_queued(ctx, &record, entry))?.is_err() {
         return Ok(SendGate::Refused);
     }
-    if let Some(right) = space::post_right(&entry.meta.kind)
-        && !record.policy.holds_at(ctx.principal()?, right, ctx.now)
-    {
+    if !record.policy.posts(
+        ctx.principal()?,
+        &entry.meta.kind,
+        entry.meta.thread,
+        ctx.now,
+    ) {
         return Ok(SendGate::Refused);
     }
     if let Some(bytes) = body(ctx.tx, entry)? {
@@ -888,17 +902,20 @@ fn default_op_class(payload: &Payload) -> OpClass {
 const COMMIT_BASIS: &str = "commit-basis";
 /// The commit `id` was made under `right` as this device knows it now: the sequencer refuses it if
 /// the right may be gone by the time it would be sequenced. It can wait here for long, and what
-/// this device applies meanwhile does not make it any newer.
+/// this device applies meanwhile does not make it any newer. `until` is when anything else it needs
+/// runs out: members judge the commit at its sequenced time.
 pub(crate) fn commit_rests_on(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     id: OutboxId,
     right: Option<&str>,
+    until: Option<Timestamp>,
 ) -> Result<()> {
     let me = ctx.principal()?;
+    let runs_out = right.and_then(|right| record.policy.runs_out(me, right, ctx.now));
     let basis = rtk_broker::wire::CommitBasis {
         after: record.cursor,
-        until: right.and_then(|right| record.policy.runs_out(me, right, ctx.now)),
+        until: runs_out.into_iter().chain(until).min(),
     };
     ctx.tx.put(COMMIT_BASIS, &id.0, &basis)
 }
@@ -953,6 +970,24 @@ pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> 
             [crate::authority::CONTROL, crate::space_management::CONTROL].contains(&name)
         })
     }))
+}
+
+/// This device's newest change of a space's policy or of somebody's authority there, by space.
+const NEWEST_CHANGE: &str = "newest-policy-change";
+pub(crate) fn note_change(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    ctx.tx.put(NEWEST_CHANGE, space.as_bytes(), &id)
+}
+/// Whether that change is not applied here yet, so that this device still judges by what it is
+/// about to replace.
+pub(crate) fn change_unapplied(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let Some(id) = tx.get::<OutboxId>(NEWEST_CHANGE, record.space.as_bytes())? else {
+        return Ok(false);
+    };
+    Ok(match load(tx, id)?.map(|entry| entry.state) {
+        None | Some(EntryState::Failed(_)) => false,
+        Some(EntryState::Accepted { seq, .. }) => record.cursor < seq,
+        Some(_) => true,
+    })
 }
 
 /// Queue an already prepared commit after everything queued before it.
@@ -1250,7 +1285,7 @@ pub(crate) fn prepare_entry(
     header.content_commitment =
         rtk_crypto::commit(&body.franking_key, &header.commitment_input()?, &encoded);
     let signed = sign_and_link(ctx, record, header)?;
-    let mls = encrypt(ctx, space, &signed, &padded)?;
+    let mls = crate::transparent::frame(ctx, space, &signed, &padded)?;
     let generation = ctx.next_generation()?;
     entry.state = EntryState::Prepared {
         header: signed,
@@ -1259,18 +1294,6 @@ pub(crate) fn prepare_entry(
     };
     store(ctx.tx, &entry)?;
     Ok(true)
-}
-
-fn encrypt(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    header: &SignedHeader,
-    padded: &[u8],
-) -> Result<Vec<u8>> {
-    let group = Group::from_space(space);
-    let keys = ctx.inner.keys();
-    let signer = keys.mls();
-    with_mls(ctx, |p, v| Ok(group.encrypt(p, signer, header, padded, v)?))
 }
 
 /// A definite epoch refusal invalidates only the ciphertext. A second commit
@@ -1306,6 +1329,9 @@ pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
+    if crate::contradiction::lost(ctx.tx, entry.space)? {
+        return Ok(None);
+    }
     let mut refusal = burn_refusal(ctx.tx, &entry)?;
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
@@ -1331,6 +1357,10 @@ pub(crate) fn for_release(
     else {
         return Ok(None);
     };
+    if matches!(entry.kind, EntryKind::Message) {
+        let record = space::load(ctx.tx, entry.space)?;
+        crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
+    }
     Ok(Some(SendMessage {
         header,
         mls,
@@ -1339,13 +1369,14 @@ pub(crate) fn for_release(
 }
 
 fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
-    let EntryState::Prepared { mls, .. } = &entry.state else {
+    let EntryState::Prepared { mls, header, .. } = &entry.state else {
         return Ok(());
     };
     let epoch = with_mls(ctx, |p, v| {
         Ok(Group::from_space(entry.space).info(p, v)?.epoch)
     })?;
-    if rtk_mls::Envelope::decode(mls)?.epoch == epoch {
+    let record = space::load(ctx.tx, entry.space)?;
+    if crate::transparent::epoch(&record, &header.statement.kind, mls)? == epoch {
         return Ok(());
     }
     let plaintext = pending_body(ctx.tx, entry)?;
@@ -1364,7 +1395,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
             return Err(Outcome::HeaderMismatch.into());
         }
         padded.resize(signed_len, 0);
-        *mls = encrypt(ctx, entry.space, header, &padded)?;
+        *mls = crate::transparent::frame(ctx, entry.space, header, &padded)?;
         *generation = ctx.next_generation()?;
     }
     store(ctx.tx, entry)
@@ -1498,7 +1529,9 @@ pub(crate) fn sendable(
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
-        if crate::device_rotation::holds(ctx.tx, space.space)? {
+        if crate::device_rotation::holds(ctx.tx, space.space)?
+            || crate::contradiction::lost(ctx.tx, space.space)?
+        {
             continue;
         }
         working.space(space.space);
@@ -1743,7 +1776,19 @@ impl Endpoint {
 
     /// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
     pub async fn wake_outcome(&self, id: OutboxId) -> Result<Option<Outcome>> {
-        self.run(move |ctx| ctx.tx.get(WAKE_OUTCOME, &id.0)).await
+        self.run(move |ctx| wake_outcome(ctx.tx, id)).await
+    }
+
+    /// The lowest wake an accepted entry was granted among those it asked to wake.
+    pub async fn wake_granted(&self, id: OutboxId) -> Result<WakeLevel> {
+        self.run(move |ctx| {
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            Ok(match entry.state {
+                EntryState::Accepted { annotation, .. } => annotation.statement.wake_granted,
+                _ => WakeLevel::None,
+            })
+        })
+        .await
     }
 
     /// The sequenced reference of an accepted outbox entry.

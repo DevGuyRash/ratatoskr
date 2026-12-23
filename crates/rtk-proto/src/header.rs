@@ -174,6 +174,12 @@ pub enum Audience {
     /// An explicit subset of principals.
     Principals(BTreeSet<PrincipalId>),
 }
+impl Audience {
+    /// Whether it is an explicit subset with `principal` in it.
+    pub fn names(&self, principal: PrincipalId) -> bool {
+        matches!(self, Self::Principals(principals) if principals.contains(&principal))
+    }
+}
 
 /// A claim or request-state transition a message claims (§6.5, §6.6, §14.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

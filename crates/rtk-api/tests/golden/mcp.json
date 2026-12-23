@@ -4941,6 +4941,108 @@
     }
   },
   {
+    "name": "space_search",
+    "description": "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.",
+    "inputSchema": {
+      "$defs": {
+        "PostOrderView": {
+          "description": "The order a search at the broker answers in.",
+          "oneOf": [
+            {
+              "const": "newest",
+              "description": "Newest first.",
+              "type": "string"
+            },
+            {
+              "const": "reactions",
+              "description": "Most reactions first, over the posts with a reaction, in a Listed space (PRD §6.9).",
+              "type": "string"
+            }
+          ]
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceSearchRequest": {
+          "additionalProperties": false,
+          "description": "Search the posts of a transparent space at its broker (PRD §6.10, §13.1). The broker reads the\nquery. A sealed space is never searched there.",
+          "properties": {
+            "cursor": {
+              "description": "`next_cursor` of the page before.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "order": {
+              "$ref": "#/$defs/PostOrderView",
+              "default": "newest"
+            },
+            "query": {
+              "description": "Every word of it occurs in a post found; empty finds every post.",
+              "type": "string"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "query",
+            "limit"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.search/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Search the posts of a transparent space at its broker (PRD §6.10, §13.1). The broker reads the\nquery. A sealed space is never searched there.",
+      "properties": {
+        "cursor": {
+          "description": "`next_cursor` of the page before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "order": {
+          "$ref": "#/$defs/PostOrderView",
+          "default": "newest"
+        },
+        "query": {
+          "description": "Every word of it occurs in a post found; empty finds every post.",
+          "type": "string"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "query",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "thread_create",
     "description": "Create a thread with a sealed title.",
     "inputSchema": {
@@ -8098,6 +8200,84 @@
       "required": [
         "query",
         "page"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "message_moderate",
+    "description": "As a moderator the broker's operator named, hide a post of a transparent space from its search and feed, or show it again.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageModerateRequest": {
+          "additionalProperties": false,
+          "description": "Hide a post of a transparent space from the broker's search and feed, or show it again, as a\nmoderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post\neverywhere with `burn` instead.",
+          "properties": {
+            "hidden": {
+              "type": "boolean"
+            },
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message",
+            "hidden"
+          ],
+          "type": "object"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.message.moderate/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Hide a post of a transparent space from the broker's search and feed, or show it again, as a\nmoderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post\neverywhere with `burn` instead.",
+      "properties": {
+        "hidden": {
+          "type": "boolean"
+        },
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message",
+        "hidden"
       ],
       "type": "object"
     },
@@ -25536,7 +25716,7 @@
   },
   {
     "name": "delegate_create",
-    "description": "Create a scoped delegate and separated credential handoff.",
+    "description": "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.",
     "inputSchema": {
       "$defs": {
         "DelegateClass": {
@@ -25550,33 +25730,102 @@
         },
         "DelegateCreateRequest": {
           "additionalProperties": false,
-          "description": "Create a scoped delegate with explicit class; credentials use a separate handoff.",
+          "description": "Hand part of the caller's own authority to a delegate (PRD §12.5). Class `GD` registers a\nremote principal at the gateway. Otherwise the delegate is local: with a program, the daemon\nstarts it in the sandbox and it is D1; where no sandbox can be built, or without a program, it\nis D2 and the caller hands it the credential file.",
           "properties": {
             "class": {
-              "$ref": "#/$defs/DelegateClass"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DelegateClass"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "`GD`, or the local class wanted. The answer states the class the environment earned."
             },
             "expiry": {
               "$ref": "#/$defs/Timestamp"
             },
             "principal": {
-              "$ref": "#/$defs/PrincipalId"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The remote principal, for `GD`. A local delegate is named after its own key."
+            },
+            "program": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DelegateProgram"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "rights": {
+              "description": "Rights the caller holds itself, such as `read`, `send`, `claim` or `secret:use`.",
               "items": {
                 "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
+            "secrets": {
+              "default": [],
+              "description": "Handles a local delegate may ask the caller's gate to use, with `secret:use`.",
+              "items": {
+                "$ref": "#/$defs/SecretHandleId"
+              },
+              "type": "array"
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "threads": {
+              "default": [],
+              "description": "The threads it may act in. A local delegate names at least one, `GD` at most one.",
+              "items": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": "array"
             }
           },
           "required": [
-            "principal",
-            "class",
             "space",
             "rights",
             "expiry"
+          ],
+          "type": "object"
+        },
+        "DelegateProgram": {
+          "additionalProperties": false,
+          "description": "What a local delegate runs, confined: only system files, `rtk`, `rtk-mcp`, its own files and\nthe workspace are there, and the daemon is its only network peer.",
+          "properties": {
+            "command": {
+              "description": "An absolute path or a name in /usr/bin, and its arguments.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "workspace": {
+              "default": null,
+              "description": "A directory it may change, seen as /workspace. Never one that holds the daemon's state.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "command"
           ],
           "type": "object"
         },
@@ -25590,8 +25839,16 @@
           "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "Timestamp": {
@@ -25601,33 +25858,77 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Create a scoped delegate with explicit class; credentials use a separate handoff.",
+      "description": "Hand part of the caller's own authority to a delegate (PRD §12.5). Class `GD` registers a\nremote principal at the gateway. Otherwise the delegate is local: with a program, the daemon\nstarts it in the sandbox and it is D1; where no sandbox can be built, or without a program, it\nis D2 and the caller hands it the credential file.",
       "properties": {
         "class": {
-          "$ref": "#/$defs/DelegateClass"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DelegateClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "`GD`, or the local class wanted. The answer states the class the environment earned."
         },
         "expiry": {
           "$ref": "#/$defs/Timestamp"
         },
         "principal": {
-          "$ref": "#/$defs/PrincipalId"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The remote principal, for `GD`. A local delegate is named after its own key."
+        },
+        "program": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DelegateProgram"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "rights": {
+          "description": "Rights the caller holds itself, such as `read`, `send`, `claim` or `secret:use`.",
           "items": {
             "$ref": "#/$defs/Right"
           },
           "type": "array"
         },
+        "secrets": {
+          "default": [],
+          "description": "Handles a local delegate may ask the caller's gate to use, with `secret:use`.",
+          "items": {
+            "$ref": "#/$defs/SecretHandleId"
+          },
+          "type": "array"
+        },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "threads": {
+          "default": [],
+          "description": "The threads it may act in. A local delegate names at least one, `GD` at most one.",
+          "items": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "principal",
-        "class",
         "space",
         "rights",
         "expiry"
@@ -25639,17 +25940,36 @@
     }
   },
   {
-    "name": "delegate_revoke",
-    "description": "Revoke a delegate and its future actions.",
+    "name": "delegate_list",
+    "description": "List your local delegates with their class, scope and state; a delegate sees itself.",
     "inputSchema": {
       "$defs": {
-        "PrincipalId": {
-          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
-        "PrincipalRequest": {
+        "Empty": {
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.delegate.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "delegate_revoke",
+    "description": "End a delegate: its credential, its connections, its process and what it queued.",
+    "inputSchema": {
+      "$defs": {
+        "DelegateRevokeRequest": {
           "additionalProperties": false,
+          "description": "End a delegate at once: its credential, its connections and, for D1, its process.",
           "properties": {
+            "exited": {
+              "default": false,
+              "description": "It finished by itself, so what it already queued still goes out. Otherwise that is\nrefused too.",
+              "type": "boolean"
+            },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             }
@@ -25658,12 +25978,22 @@
             "principal"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.revoke/2:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.revoke/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "description": "End a delegate at once: its credential, its connections and, for D1, its process.",
       "properties": {
+        "exited": {
+          "default": false,
+          "description": "It finished by itself, so what it already queued still goes out. Otherwise that is\nrefused too.",
+          "type": "boolean"
+        },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
         }
@@ -27691,6 +28021,25 @@
             },
             {
               "additionalProperties": false,
+              "description": "On the enrolling device: send the ticket's claim to the org's identity authority through\nthe broker this device is provisioned for, and take on the identity it approves. When the\nauthority cannot be reached this reports `target-unavailable`, nothing is spent, and the\nclaim can be carried by hand instead.",
+              "properties": {
+                "claim": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: TicketClaim. Its bearer token is sealed to the issuing device's claim key."
+                },
+                "step": {
+                  "const": "submit-claim",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "claim"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "On the new device: take on the identity the approval admits this device to, from a\nlinking device or from a redeemed enrollment ticket.",
               "properties": {
                 "approval": {
@@ -28065,6 +28414,28 @@
               "const": "human",
               "description": "A human's first device, which also sets up the recovery signer.",
               "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A service whose device keys `operator` holds, such as a gateway (§4.1, §17.4). Every\nmember of its spaces sees the operator.",
+              "properties": {
+                "service": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "operator": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "operator"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "service"
+              ],
+              "type": "object"
             }
           ]
         }

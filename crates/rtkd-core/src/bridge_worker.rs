@@ -79,16 +79,46 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
             if record.admitted && !record.announced {
                 let announced = async {
                     let registration = Registration::open(store.clone(), id).await?;
-                    attach::publish(endpoint, &client, &registration).await
+                    // Read first: whoever joins while it goes out is told again.
+                    let told = endpoint
+                        .member_devices(record.view.space)
+                        .await
+                        .map_err(|error| rtk_bridges::Error(error.outcome()))?;
+                    attach::publish(endpoint, &client, &registration).await?;
+                    Ok::<_, rtk_bridges::Error>(told)
                 }
                 .await;
                 match announced {
-                    Ok(()) => {
+                    Ok(told) => {
                         record.announced = true;
+                        record.told = told;
                         changed = true;
                     }
                     Err(error) => {
                         tracing::warn!(outcome = %error.0, "bridge announcement failed");
+                    }
+                }
+            }
+            // Who joined since cannot read it, and would take the bridge for a member that
+            // imitates one.
+            if record.announced {
+                let said = async {
+                    let space = record.view.space;
+                    let members = endpoint.member_devices(space).await?;
+                    if members.is_subset(&record.told) {
+                        return Ok(None);
+                    }
+                    endpoint.repeat_bridge_announcement(space, id).await?;
+                    Ok::<_, rtk_sdk::SdkError>(Some(members))
+                };
+                match said.await {
+                    Ok(None) => {}
+                    Ok(Some(members)) => {
+                        record.told = members;
+                        changed = true;
+                    }
+                    Err(error) => {
+                        tracing::debug!(outcome = %error.outcome(), "bridge announcement not repeated");
                     }
                 }
             }

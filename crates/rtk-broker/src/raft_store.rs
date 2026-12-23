@@ -210,8 +210,25 @@ impl RaftLogReader<TypeConfig> for Storage {
     }
 
     async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> Result<Vec<Entry>> {
-        self.try_get_log_entries(start..end.min(start.saturating_add(64)))
-            .await
+        self.access(false, move |state| {
+            // At least one entry, then as many as together carry no more than the largest single
+            // entry may, so that an append always fits a peer message.
+            let mut requests = 0;
+            Ok(state
+                .entries
+                .range(start..end.max(start))
+                .take(crate::raft::MAX_APPEND_ENTRIES)
+                .enumerate()
+                .take_while(|(position, (_, entry))| {
+                    if let EntryPayload::Normal(batch) = &entry.payload {
+                        requests += batch.len();
+                    }
+                    *position == 0 || requests <= crate::raft::MAX_BATCH
+                })
+                .map(|(_, (_, entry))| entry.clone())
+                .collect())
+        })
+        .await
     }
 }
 

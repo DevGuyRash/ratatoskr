@@ -453,12 +453,6 @@ impl ReadClaims {
         self.recorded = false;
         Ok(self.attempts >= self.limit)
     }
-    /// The attempt a grant allowed is spent though the grant was never used: its device lost it
-    /// with the process. The state a grant carries is the one before that attempt.
-    pub fn attempt_lost(&mut self) {
-        self.owner = None;
-        self.attempts = self.attempts.saturating_add(1).min(self.limit);
-    }
     pub fn recover_unconfirmed(&mut self) -> Option<Outcome> {
         if !self.recorded {
             return None;

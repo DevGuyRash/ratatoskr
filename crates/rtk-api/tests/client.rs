@@ -545,6 +545,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 provenance: None,
                                 message,
                                 author: PrincipalId::from_bytes([4; 16]),
+                                on_behalf_of: None,
                                 thread,
                                 kind: rtk_types::Kind::Text,
                                 state: MessageStateView::Own,
@@ -562,6 +563,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 at: Timestamp::from_millis(100),
                                 shared: None,
                                 burn_label: None,
+                                host_readable: Some(false),
                             });
                             json!(
                                 ops::MessageSend::response(Reply::Reported {

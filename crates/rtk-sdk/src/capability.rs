@@ -150,7 +150,8 @@ pub(crate) struct Mint {
     pub holder: VerifyingKey,
     pub rights: BTreeSet<Right>,
     pub expires: Timestamp,
-    pub thread: Option<ThreadId>,
+    /// The threads it is narrowed to; none leaves it good for the whole space.
+    pub threads: BTreeSet<ThreadId>,
     pub constraints: BTreeSet<rtk_policy::Constraint>,
 }
 
@@ -190,17 +191,20 @@ pub(crate) fn mint(
     );
     // The scope names the space in its typed form (`space:<SpaceId>`), as rtk-policy matches it
     // against the operation's space.
-    claims.scopes = scopes(space, what.thread);
+    claims.scopes = scopes(space, what.threads);
     claims.constraints = what.constraints;
     claims.authority_generation = record.policy.authority_generation();
     let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
     Ok((token, issuer.root()?))
 }
 
-/// The scopes of a token for `space`, narrowed to a thread where one is named.
-pub(crate) fn scopes(space: SpaceId, thread: Option<ThreadId>) -> BTreeSet<String> {
+/// The scopes of a token for `space`, narrowed to the named threads where there are any.
+pub(crate) fn scopes(
+    space: SpaceId,
+    threads: impl IntoIterator<Item = ThreadId>,
+) -> BTreeSet<String> {
     std::iter::once(format!("space:{space}"))
-        .chain(thread.map(|thread| format!("thread:{thread}")))
+        .chain(threads.into_iter().map(|thread| format!("thread:{thread}")))
         .collect()
 }
 

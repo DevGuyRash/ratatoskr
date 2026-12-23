@@ -22,6 +22,7 @@ mod error;
 mod links;
 mod operation;
 mod roles;
+mod statement;
 mod templates;
 mod token;
 mod withdrawal;
@@ -55,14 +56,15 @@ pub use enforcement::{
 pub use error::{LinkForbiddenReason, PolicyError};
 pub use links::{
     GatewayDeclaration, JoinDecision, JoinLabel, JoinPolicy, LinkDecision, LinkRequest, LinkVerb,
-    LinkVerdict, RetrievalMode, evaluate_join_policy, evaluate_link, guest_rights,
-    link_grants_allowed, link_rights_ceiling, listed_space_join_mode,
+    LinkVerdict, RetrievalMode, evaluate_join_policy, evaluate_link, gateway_bearer_allowed,
+    guest_may_send, guest_rights, link_grants_allowed, link_rights_ceiling, listed_space_join_mode,
 };
 pub use operation::{OperationDescriptor, OperationRegistry};
 pub use roles::{
     InFlightAuthority, MAX_ROLE_REASON, ReplacementAuthority, RoleChangeEffect, RoleEditKind,
     RoleEditRecord, RoleState, apply_role_edit_verified, replace_authority, role_edit_record,
 };
+pub use statement::render_statement;
 pub use templates::{
     ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,
     TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,

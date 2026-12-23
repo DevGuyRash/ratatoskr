@@ -22,7 +22,7 @@ use rtk_links::{
 use rtk_proto::Signed;
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, RestoreDecision};
 use rtk_types::{HasOutcome, LinkId, Outcome, SpaceId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -38,13 +38,21 @@ const MAX_DEPOSIT_POSTERS: usize = 8;
 /// The most ciphertext a deposit carries (one broker frame, with room for the envelope).
 const MAX_CIPHERTEXT: usize = 700 * 1024;
 
+/// How often what lapsed is deleted in the spaces that deposits wait in, for a space whose
+/// receiver no longer asks.
+const SWEEP: Duration = Duration::from_secs(10 * 60);
+
 /// The posters waiting to be told what became of their deposits.
 #[derive(Default)]
-pub(crate) struct Posters(Mutex<BTreeMap<[u8; 32], (LinkId, Weak<Notify>)>>);
+pub(crate) struct Posters {
+    waiting: Mutex<BTreeMap<[u8; 32], (LinkId, Weak<Notify>)>>,
+    /// The spaces a deposit was queued in, or found waiting, since this broker started.
+    spaces: Mutex<BTreeSet<SpaceId>>,
+}
 
 impl Posters {
     fn join(&self, link: LinkId, id: [u8; 32]) -> BrokerResult<Arc<Notify>> {
-        let mut posters = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut posters = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         posters.retain(|_, (_, notify)| notify.strong_count() > 0);
         let waiting = |notify: &Weak<Notify>| notify.strong_count();
         if posters.values().map(|(_, n)| waiting(n)).sum::<usize>() >= MAX_POSTERS
@@ -64,12 +72,48 @@ impl Posters {
 
     /// Have whoever waits on the deposits that `of` names look again.
     fn wake(&self, of: impl Fn(&[u8; 32], LinkId) -> bool) {
-        let posters = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let posters = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         for (id, (link, notify)) in posters.iter() {
             if of(id, *link)
                 && let Some(notify) = notify.upgrade()
             {
                 notify.notify_waiters();
+            }
+        }
+    }
+
+    /// Something waits in `space`.
+    fn note(&self, space: SpaceId) {
+        let mut spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
+        spaces.insert(space);
+    }
+
+    /// Delete what lapses in the noted spaces, until the broker stops.
+    pub(super) async fn sweep<P, J>(self: Arc<Self>, shared: Weak<Shared<P, J>>)
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        loop {
+            tokio::time::sleep(SWEEP).await;
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let spaces = self
+                .spaces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for space in spaces {
+                let Ok(store) = store(&shared, space, &RestoreDecision::Serve) else {
+                    continue;
+                };
+                if let Ok(false) = store.drop_lapsed().await {
+                    self.spaces
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&space);
+                }
             }
         }
     }
@@ -96,6 +140,7 @@ impl Posted {
         id: [u8; 32],
         secret: bool,
     ) -> BrokerResult<Self> {
+        posters.note(space);
         Ok(Self {
             space,
             id,
@@ -152,24 +197,24 @@ impl Posted {
         if let Some(standing) = self.until(shared, SCREEN_WAIT, taken).await? {
             return Ok(standing);
         }
-        if self.secret {
-            return Ok(Some(Standing::Waiting));
+        if !self.secret {
+            let withdrawn = store(shared, self.space, &RestoreDecision::Serve)?
+                .withdraw_deposit(None, self.id)
+                .await
+                .map_err(|e| BrokerError::from_outcome(&e))?;
+            if withdrawn {
+                return Ok(None);
+            }
         }
-        let withdrawn = store(shared, self.space, &RestoreDecision::Serve)?
-            .withdraw_deposit(None, self.id)
-            .await
-            .map_err(|e| BrokerError::from_outcome(&e))?;
-        if withdrawn {
-            return Ok(None);
-        }
-        // Taken or refused at the last moment.
+        // It may have been taken or refused, or its link may have ended, at the last moment.
         Ok(self
             .until(shared, Duration::ZERO, |standing| Some(standing))
             .await?
             .flatten())
     }
 
-    /// What the poster is told in the end.
+    /// What the poster is told in the end. The deposit is in the queue, so only its receiver or
+    /// its link's end makes it a refusal, never a fault here.
     async fn answer<P, J>(self, shared: &Shared<P, J>) -> BrokerResult<LinkAnswer>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -177,7 +222,7 @@ impl Posted {
     {
         match self.screened(shared).await? {
             None => return Ok(LinkAnswer::NotFound),
-            Some(Standing::Waiting) => return Ok(pending()),
+            Some(Standing::Waiting) => return Ok(LinkAnswer::Served(pending())),
             Some(Standing::Redeemed { .. }) => {}
         }
         // The deposit is redeemed. Whatever happens from here, it is not a refusal.
@@ -199,17 +244,17 @@ impl Posted {
                 content_type: "application/vnd.ratatoskr.deposit-receipt".into(),
                 body: rtk_codec::to_vec(&committed)?.into(),
             }),
-            _ => pending(),
+            _ => LinkAnswer::Served(pending()),
         })
     }
 }
 
 /// Neither a refusal nor a receipt: the poster must take it for neither.
-fn pending() -> LinkAnswer {
-    LinkAnswer::Served(LinkResponse {
+fn pending() -> LinkResponse {
+    LinkResponse {
         content_type: PENDING_CONTENT.into(),
         body: Default::default(),
-    })
+    }
 }
 
 impl<P, J> Handler<P, J>
@@ -236,6 +281,9 @@ where
                     .waiting_deposits(caller.principal)
                     .await
                     .map_err(refused)?;
+                if !heads.is_empty() {
+                    self.posters.note(q.space);
+                }
                 Ok(rtk_codec::to_vec(&heads)?)
             }
             deposits::FETCH => {
@@ -268,7 +316,8 @@ where
                     )
                     .await
                     .map_err(refused)?;
-                self.posters.wake(|id, _| *id == q.task);
+                // If this used the link up, whatever else waited on it is gone.
+                self.posters.wake_link(q.link);
                 Ok(rtk_codec::to_vec(&result)?)
             }
             deposits::REJECT => {
@@ -349,18 +398,27 @@ where
                 &facts,
                 signer,
             )
-            .await
-            .map_err(|e| BrokerError::from_outcome(&e))
-            .and_then(|(id, _)| Posted::new(&self.posters, d.space, d.link, id, secret));
-        let posted = match posted {
-            Ok(posted) => posted,
+            .await;
+        let id = match posted {
+            Ok((id, _)) => id,
             Err(error) if error.outcome() == Outcome::Overloaded => return Ok(LinkAnswer::Busy),
-            Err(error) => return Err(error),
+            Err(error) => return Err(BrokerError::from_outcome(&error)),
+        };
+        // From here on the deposit is the receiver's to take: nothing that goes wrong is told as
+        // a refusal.
+        let Ok(posted) = Posted::new(&self.posters, d.space, d.link, id, secret) else {
+            return Ok(LinkAnswer::Served(pending()));
         };
         let shared = shared.clone();
-        Ok(LinkAnswer::Later(Box::pin(async move {
-            posted.answer(&shared).await.unwrap_or(LinkAnswer::NotFound)
-        })))
+        Ok(LinkAnswer::Later {
+            answer: Box::pin(async move {
+                posted
+                    .answer(&shared)
+                    .await
+                    .unwrap_or_else(|_| LinkAnswer::Served(pending()))
+            }),
+            meanwhile: pending(),
+        })
     }
 }
 

@@ -16,8 +16,11 @@ use rtk_kt::{
     CheckpointNote, KtEntry, LogAppend, LogHead, LookupIdentifier, LookupResult, SqliteStore,
     TransparencyLog, TransparencySigningKey, VrfKey,
 };
-use rtk_types::{PrincipalId, Timestamp};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{Outcome, PrincipalId, Timestamp};
+use std::sync::Arc;
 
+use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 
 /// The hosted log.
@@ -139,4 +142,66 @@ impl KtLog {
                 .map_err(|_| BrokerError::not_found())
         })
     }
+}
+
+/// List a principal as the org's own authority names it: under a certificate the org's live root
+/// gave the authority, for a device nobody revoked, and after the announcement of the recovery
+/// that admitted the device is journaled (§4.6).
+pub(crate) async fn list<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    listing: crate::Listing,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let refused = || BrokerError::refused(Outcome::NotAdmitted);
+    let crate::Listing {
+        authority,
+        device,
+        entry,
+        recovery,
+    } = listing;
+    let org = authority.org;
+    let trust = crate::org_root::trust(shared, org).await?;
+    let (root, authorities) = trust.current()?;
+    if !authorities.contains(&authority)
+        || authority.verify(root, shared.now()).is_err()
+        || shared
+            .is_revoked(entry.principal, device)
+            .await
+            .unwrap_or(true)
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return Err(refused());
+    }
+    if let Some(record) = recovery {
+        crate::identity::announce(shared, entry.principal, record).await?;
+    }
+    let kt = shared.kt.clone();
+    let now = shared.now();
+    crate::space::run_compute(shared, move || {
+        // An entry the authority changed since follows the one held, compared under the KT
+        // lock; none held requires absence. A racing retry may have published the very same
+        // entry before this attempt.
+        let principal = entry.principal;
+        let held = kt.entry(principal);
+        if held.as_ref() == Some(&entry) {
+            return Ok(());
+        }
+        let previous = held
+            .as_ref()
+            .map(crate::wire::kt_entry_digest)
+            .transpose()?;
+        match kt.publish(org, previous, entry.clone(), now) {
+            Ok(_) => Ok(()),
+            Err(BrokerError::Refused(Outcome::CasConflict))
+                if kt.entry(principal).as_ref() == Some(&entry) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .await
 }

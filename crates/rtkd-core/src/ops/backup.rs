@@ -176,6 +176,7 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
                     thread: held.thread,
                     kind: held.kind,
                     at: held.at,
+                    host_readable: held.host_readable,
                     body: held.body,
                 })
                 .map_err(domain)

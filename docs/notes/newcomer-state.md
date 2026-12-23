@@ -135,6 +135,7 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 
 ## Limits
 
+- **Guests do not count.** Who came by a join link (§13.5) is no holder: a link without approval lets anybody in who found its URL. Its anchors are void, it confirms nobody, and its comparison changes nothing unless the evidence proves itself ([join-links.md](join-links.md)).
 - **Principals, not people.** "Another holder" is another principal. A person who controls two principals in a space can be both sources. Nothing in a credential says so.
 - **Fork.** A committer can always put a newcomer in a group of its own (RFC 9420 §16.12). The epoch comparisons of §7.7 detect that, not this mechanism.
 - **Late truth.** Until an honest holder speaks, colluders can have a false state confirmed. The newcomer has acted on it by then. The evidence says who signed it.

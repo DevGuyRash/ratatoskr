@@ -362,10 +362,14 @@ fn validate_steps(
     // Step 4: the sender's right to post this kind in the space; for a request, the capability
     // token, ancestry and hop limit, and the budget; for a result, its lineage and the claim's
     // fence.
-    if let Some(right) = space::post_right(&header.kind)
-        && !record.policy.holds_at(sender.principal, right, ctx.now)
+    if !record
+        .policy
+        .posts(sender.principal, &header.kind, header.thread, ctx.now)
     {
         return Err(Rejection::Step(4, Outcome::PolicyDenied));
+    }
+    if record.policy.is_guest(sender.principal) {
+        crate::join_link::guest_says(&opened.body().payload).map_err(at_step(4))?;
     }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
         &opened.body().payload
@@ -429,18 +433,8 @@ fn validate_steps(
             }
         }
         Payload::Secret(secret) => {
-            crate::handoff::check_secret_constraints(ctx, record, secret).map_err(at_step(5))?;
-            let result = crate::consent::decide(
-                ctx,
-                rtk_proto::ConsentAction::Secrets,
-                record,
-                sender.principal,
-                Some(header.thread),
-            )
-            .map_err(at_step(5))?;
-            if !result.is_allow() {
-                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
-            }
+            crate::secret_consent::receive(ctx, record, sender.principal, header.thread, secret)
+                .map_err(at_step(5))?;
         }
         _ => {}
     }
@@ -1966,11 +1960,27 @@ fn foreign_delivery(
     // A commit travels under a membership header. MLS says which one it really is, and the two
     // must agree. Each delivery is processed once: decrypting consumes its ratchet key.
     let labeled_commit = header.statement.op_class == OpClass::Membership;
+    // Whether it is in the clear is the group's and the kind's to say (§6.2), before anything is
+    // read of it. A commit is a control, which never is.
+    let clear = crate::transparent::travels(record, &header.statement.kind)?;
     let mut is_commit = None;
+    let mut oversteps = false;
     let tx = ctx.tx;
     let now = ctx.now;
     let inner = ctx.inner;
     let processed = with_savepoint(tx, || {
+        if clear {
+            is_commit = Some(false);
+            if labeled_commit {
+                return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+            }
+            let (plaintext, sender) = crate::transparent::open(ctx, space_id, &header, &mls)?;
+            return Ok(Decrypted::Application(Box::new((
+                Zeroizing::new(plaintext),
+                header.aad()?,
+                sender,
+            ))));
+        }
         with_mls(ctx, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
@@ -1994,6 +2004,7 @@ fn foreign_delivery(
                     }
                     let summary = staged.summary().clone();
                     let at = annotation.statement.delivered_at;
+                    oversteps = space::oversteps(tx, record, at, &summary)?;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
@@ -2062,8 +2073,13 @@ fn foreign_delivery(
                     ctx,
                     space_id,
                     (&annotation, &header),
-                    is_commit == Some(true),
-                    &error,
+                    if matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)) {
+                        crate::contradiction::Breaks::Lock
+                    } else if oversteps {
+                        crate::contradiction::Breaks::Authority
+                    } else {
+                        crate::contradiction::Breaks::Nothing
+                    },
                 )?;
             }
             if !commit {
@@ -2096,7 +2112,7 @@ fn foreign_delivery(
         &aad,
         &plaintext,
     ) {
-        Ok(opened) => opened,
+        Ok(opened) => opened.in_the_clear(clear),
         Err(error) => {
             // A body its sender sealed under this header and that does not decode does so nowhere.
             if header.verify(&sender.device_key).is_err()
@@ -2353,16 +2369,24 @@ pub struct HistoryEntry {
     pub thread: rtk_types::ThreadId,
     /// Where it stands.
     pub status: HistoryStatus,
+    /// It travelled in the clear: its space's host can read it (§3.5).
+    pub host_readable: bool,
 }
 
 impl HistoryEntry {
-    pub(crate) fn of(record: MessageRecord) -> Self {
-        HistoryEntry {
+    /// The row of `record`, a message of `space`.
+    pub(crate) fn of(record: MessageRecord, space: Option<&SpaceRecord>) -> Result<Self> {
+        let host_readable = match space {
+            Some(space) => crate::transparent::travels(space, &record.header.statement.kind)?,
+            None => false,
+        };
+        Ok(HistoryEntry {
             message: record.reference(),
             sender: record.sender,
             kind: record.header.statement.kind.clone(),
             at: record.annotation.statement.delivered_at,
             thread: record.header.statement.thread,
+            host_readable,
             status: match record.status {
                 MessageStatus::Validated => HistoryStatus::Validated,
                 MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
@@ -2373,7 +2397,7 @@ impl HistoryEntry {
                 MessageStatus::NotAddressed => HistoryStatus::NotAddressed,
                 MessageStatus::Withheld => HistoryStatus::Withheld,
             },
-        }
+        })
     }
 }
 
@@ -2489,10 +2513,10 @@ impl Endpoint {
         self.run(move |ctx| {
             let rows: Vec<(Vec<u8>, MessageRecord)> =
                 ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
-            Ok(rows
-                .into_iter()
-                .map(|(_, record)| HistoryEntry::of(record))
-                .collect())
+            let space = space::find(ctx.tx, space)?;
+            rows.into_iter()
+                .map(|(_, record)| HistoryEntry::of(record, space.as_ref()))
+                .collect()
         })
         .await
     }
@@ -2501,9 +2525,11 @@ impl Endpoint {
     /// content still requires `body` or the dispatch gates.
     pub async fn history_entry(&self, reference: MessageRef) -> Result<Option<HistoryEntry>> {
         self.run(move |ctx| {
-            Ok(self::message(ctx.tx, reference.space, reference.seq)?
+            let space = space::find(ctx.tx, reference.space)?;
+            self::message(ctx.tx, reference.space, reference.seq)?
                 .filter(|record| record.reference() == reference)
-                .map(HistoryEntry::of))
+                .map(|record| HistoryEntry::of(record, space.as_ref()))
+                .transpose()
         })
         .await
     }

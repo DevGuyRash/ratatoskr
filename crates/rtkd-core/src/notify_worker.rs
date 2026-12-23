@@ -8,7 +8,7 @@
 //! registration is logged and never stops the pass, the daemon or another registration.
 use crate::{
     Error, Result,
-    bound_use::{BoundUses, UseGate},
+    bound_use::{BoundUses, UseGate, usable},
     custody::CustodianPeer,
     ops::DispatchContext,
     secret_state,
@@ -157,7 +157,7 @@ async fn deliver<G: Gate + 'static>(
         .config()
         .credential
         .ok_or_else(|| Error::refused(Outcome::CapabilityAbsent, "notify credential handle"))?;
-    let (profile, origin) = profile(&secret_state::load(&context.state_dir, handle)?, "notify")?;
+    let (profile, origin) = profile(&usable(context, handle)?, "notify")?;
     let sender = Sender::new(
         runtime.endpoint().clone(),
         client,
@@ -195,7 +195,7 @@ async fn deliver<G: Gate + 'static>(
 /// The creator-fixed routing facts of a platform credential: the exact values its policy
 /// allows for the `notify` use, and the origin it may reach.
 pub(crate) fn profile(
-    record: &secret_state::Record,
+    record: &secret_state::Usable,
     use_name: &str,
 ) -> Result<(Profile, rtk_net::Origin)> {
     let name = format!("{CLAUSE}{use_name}");
@@ -244,18 +244,30 @@ pub(crate) struct SecretUse<G> {
     uses: Arc<BoundUses>,
     rejected: std::sync::Mutex<BTreeMap<SecretHandleId, Rejections>>,
 }
-/// Verification uses that found no valid signature, waiting to be told of together. Anyone who
-/// knows a callback's URL can cause one, and each told by itself would let a stranger fill the
-/// secret's space.
+/// Verification uses that found no valid signature, since the space was last told of any. Anyone who
+/// knows a callback's URL can cause one, so the space gets one message of a fixed size for an
+/// interval, however many there were. The custodian keeps each by itself, and the sequence numbers
+/// say which (PRD §7.11).
 #[derive(Default)]
 struct Rejections {
     told: Option<tokio::time::Instant>,
-    waiting: Vec<Signed<rtk_custodian::UseLedgerEntry>>,
+    since: Option<RejectedUses>,
+}
+/// What a secret's space is told of the signatures refused under it.
+#[derive(serde::Serialize)]
+struct RejectedUses {
+    handle: SecretHandleId,
+    use_name: String,
+    count: u64,
+    first: rtk_types::Timestamp,
+    last: rtk_types::Timestamp,
+    /// The custodian's own ledger records from the first to the last of them. Other uses of the
+    /// secret may lie between.
+    first_seq: u64,
+    last_seq: u64,
 }
 /// The space is told of the first at once, and of what followed after this long.
 const REJECTIONS_TOLD: Duration = Duration::from_mins(10);
-/// The most records one message holds. None is left out: a full one is told of early.
-const REJECTIONS_HELD: usize = 256;
 
 struct BridgeGate<'a, G>(&'a G);
 impl<G: Gate> UseGate for BridgeGate<'_, G> {
@@ -286,50 +298,53 @@ impl<G: Gate> SecretUse<G> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             rejected
-                .iter_mut()
-                .filter(|(_, held)| {
-                    !held.waiting.is_empty()
-                        && (all
-                            || held.waiting.len() >= REJECTIONS_HELD
-                            || held
-                                .told
-                                .is_none_or(|told| told.elapsed() >= REJECTIONS_TOLD))
+                .values_mut()
+                .filter(|held| {
+                    all || held
+                        .told
+                        .is_none_or(|told| told.elapsed() >= REJECTIONS_TOLD)
                 })
-                .map(|(handle, held)| {
+                .filter_map(|held| {
+                    let since = held.since.take()?;
                     held.told = Some(tokio::time::Instant::now());
-                    (*handle, std::mem::take(&mut held.waiting))
+                    Some(since)
                 })
                 .collect()
         };
         let mut result = Ok(());
-        for (handle, ledgers) in due {
+        for uses in due {
             let told = async {
                 let runtime = self.context.endpoint()?;
-                let record = secret_state::load(&self.context.state_dir, handle)?;
-                crate::ops::secret::queue_ledgers(runtime.endpoint(), record.space, &ledgers).await
+                let record = usable(&self.context, uses.handle)?;
+                crate::ops::secret::queue_rejections(runtime.endpoint(), record.space, &uses).await
             };
             if let Err(error) = told.await {
-                // They are told of with the next ones.
-                self.rejected
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(handle)
-                    .or_default()
-                    .waiting
-                    .splice(0..0, ledgers);
                 result = Err(error);
             }
         }
         result
     }
     async fn reject(&self, ledger: Signed<rtk_custodian::UseLedgerEntry>) {
-        self.rejected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(ledger.statement.handle)
-            .or_default()
-            .waiting
-            .push(ledger);
+        let entry = ledger.statement;
+        {
+            let mut rejected = self
+                .rejected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let held = rejected.entry(entry.handle).or_default();
+            let since = held.since.get_or_insert_with(|| RejectedUses {
+                handle: entry.handle,
+                use_name: entry.use_name.clone(),
+                count: 0,
+                first: entry.at,
+                last: entry.at,
+                first_seq: entry.seq,
+                last_seq: entry.seq,
+            });
+            since.count += 1;
+            since.last = since.last.max(entry.at);
+            since.last_seq = since.last_seq.max(entry.seq);
+        }
         // The signature is no better for the space not knowing yet.
         if let Err(error) = self.tell_rejections(false).await {
             tracing::warn!(outcome = %error.outcome(), "rejected signatures not yet on the space's record");
@@ -342,7 +357,7 @@ impl<G: Gate> SecretUse<G> {
         wanted: &BoundUse,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
-    ) -> Result<(UseCall, secret_state::Record)> {
+    ) -> Result<(UseCall, secret_state::Usable)> {
         self.uses
             .call(
                 &self.context,
@@ -404,7 +419,7 @@ impl<G: Gate> SecretUse<G> {
         verdict: bool,
     ) -> Result<()> {
         let runtime = self.context.endpoint()?;
-        let record = secret_state::load(&self.context.state_dir, ledger.statement.handle)?;
+        let record = usable(&self.context, ledger.statement.handle)?;
         if verdict {
             return crate::ops::secret::queue_ledger(runtime.endpoint(), record.space, ledger)
                 .await
@@ -471,7 +486,7 @@ fn verifies(name: &str) -> bool {
 }
 /// The clause of `record` that permits `operation` of `adapter`.
 pub(crate) fn permitted<'a>(
-    record: &'a secret_state::Record,
+    record: &'a secret_state::Usable,
     adapter: &str,
     operation: &str,
 ) -> Result<&'a UseClause> {

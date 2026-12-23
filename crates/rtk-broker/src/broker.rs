@@ -56,6 +56,7 @@ pub struct BrokerBuilder<P, J> {
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
+    embedded: bool,
     postgres: bool,
     behind_proxy: bool,
     member_operated_log: bool,
@@ -67,6 +68,7 @@ pub struct BrokerBuilder<P, J> {
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    moderators: std::collections::BTreeSet<rtk_types::PrincipalId>,
 }
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
@@ -130,9 +132,11 @@ where
             router: Router::default(),
             secret_revocations: None,
             metadata: None,
+            moderators: Default::default(),
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
+            embedded: false,
             postgres: false,
             behind_proxy: false,
             member_operated_log: false,
@@ -218,6 +222,16 @@ where
         self
     }
 
+    /// The principals that moderate, for the operator, what the broker shows of the transparent
+    /// spaces it hosts (§13.1).
+    pub fn moderators(
+        mut self,
+        moderators: impl IntoIterator<Item = rtk_types::PrincipalId>,
+    ) -> Self {
+        self.moderators = moderators.into_iter().collect();
+        self
+    }
+
     /// Peer with other brokers (§18).
     pub fn federation(mut self, settings: crate::federation::FederationSettings) -> Self {
         self.federation = Some(settings);
@@ -266,6 +280,13 @@ where
     /// (including any `LocalOnly` journal) makes the broker fail closed.
     pub fn restored(mut self, restored: bool) -> Self {
         self.restored = restored;
+        self
+    }
+
+    /// Run inside a member's own daemon (§5.1): restored over `LocalOnly` journals, it keeps
+    /// messages flowing for its owner and refuses effects and authority changes.
+    pub fn embedded(mut self, embedded: bool) -> Self {
+        self.embedded = embedded;
         self
     }
 
@@ -326,7 +347,12 @@ where
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
         let report = journals
-            .restore(self.restored, self.witnessed.as_ref(), self.clock.now())
+            .restore(
+                self.restored,
+                self.embedded,
+                self.witnessed.as_ref(),
+                self.clock.now(),
+            )
             .await;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
@@ -344,7 +370,10 @@ where
             self.keys.kt_vrf(),
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
-        let audit = crate::audit::AuditStore::open(self.state_dir.join("audit.db"))?;
+        let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+            self.witnessing.as_ref(),
+            &self.state_dir,
+        )?)?;
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
         let audit_key = self.keys.verifying_key();
@@ -437,8 +466,10 @@ where
         };
         let shared = Arc::new(Shared {
             enrollment: self.enrollment,
+            enrollment_relay: Default::default(),
             secret_revocations: self.secret_revocations,
             metadata: self.metadata,
+            moderators: self.moderators,
             journals,
             keys: Arc::new(self.keys),
             limits: self.limits,
@@ -462,7 +493,6 @@ where
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
-            quiet_hours: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
             retention_deadlines: Default::default(),
