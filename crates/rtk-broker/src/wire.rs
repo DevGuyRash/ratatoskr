@@ -107,6 +107,12 @@ pub mod ops {
     pub const PUSH_REGISTER: &str = "push.register";
     /// [`CardPublish`](super::CardPublish).
     pub const CARD_PUBLISH: &str = "authority.card-publish";
+    /// [`CardEdit`](super::CardEdit).
+    pub const CARD_EDIT: &str = "authority.card-edit";
+    /// [`CardRead`](super::CardRead).
+    pub const CARD_READ: &str = "authority.card-read";
+    /// [`CardState`](super::CardState).
+    pub const CARD_STATE: &str = "authority.card-state";
     /// [`CardUnlist`](super::CardUnlist).
     pub const CARD_UNLIST: &str = "authority.card-unlist";
     /// [`CardAck`](super::CardAck).
@@ -707,6 +713,29 @@ pub struct CardPublish {
     pub card: Signed<rtk_proto::Card>,
 }
 
+/// Replace the card of the caller's listed principal, under the rules of [`CardPublish`]. It
+/// never lists: a principal that is not listed is refused (§13.9, §23.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardEdit {
+    /// The card, signed by the caller's device, its subject the caller's principal.
+    pub card: Signed<rtk_proto::Card>,
+}
+
+/// Read the caller's own listing, listed or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRead {}
+
+/// The caller's own listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardState {
+    /// Whether the directory shows the card now.
+    pub listed: bool,
+    /// The last card published, kept after unlisting so that its version is never reused.
+    pub card: Option<Signed<rtk_proto::Card>>,
+    /// When the declared availability may next change (§13.1), if a card was ever published.
+    pub availability_editable_at: Option<Timestamp>,
+}
+
 /// Unlist the caller's principal: its card leaves the directory for future searches (§13.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardUnlist {
@@ -1275,6 +1304,9 @@ frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
+frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
+frame_body!(CardRead, AUTHORITY_CAP, ops::CARD_READ);
+frame_body!(CardState, AUTHORITY_CAP, ops::CARD_STATE);
 frame_body!(CardUnlist, AUTHORITY_CAP, ops::CARD_UNLIST);
 frame_body!(CardAck, AUTHORITY_CAP, ops::CARD_ACK);
 

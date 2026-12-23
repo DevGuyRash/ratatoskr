@@ -8,6 +8,9 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 pub use rtk_broker::wire::TrustAnchor;
 
+/// How long publishing a space waits for a broker cluster that is electing a leader (§18.3).
+const ELECTION_WAIT: Duration = Duration::from_secs(15);
+
 fn domain(error: impl HasOutcome) -> SdkError {
     error.outcome().into()
 }
@@ -272,8 +275,25 @@ impl Endpoint {
                 })
             })
             .await?;
-        let _: rtk_broker::wire::SpaceCreated =
-            client.request(&request, Duration::from_secs(10)).await?;
+        // A broker cluster electing a leader refuses with `fenced` before it writes anything
+        // (§18.3). Creating the same space again is idempotent, so wait for the election.
+        let electing = tokio::time::Instant::now() + ELECTION_WAIT;
+        loop {
+            let created: Result<rtk_broker::wire::SpaceCreated> =
+                client.request(&request, Duration::from_secs(10)).await;
+            match created {
+                Err(error)
+                    if error.outcome() == Outcome::Fenced
+                        && tokio::time::Instant::now() < electing =>
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                created => {
+                    created?;
+                    break;
+                }
+            }
+        }
         self.activate_published_space(space).await?;
         Ok(())
     }
