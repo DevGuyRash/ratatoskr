@@ -333,7 +333,7 @@ impl Endpoint {
             let postures = crate::authority::postures(ctx, &record, &roster, &conferred)?;
             check_role_edit(ctx, &record, &roster, &edit, prior.as_ref(), &postures)?;
             let statement = Signed::sign(edit, ctx.inner.keys().signing())?;
-            crate::outbox::queue(
+            let id = crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
                     space,
@@ -346,7 +346,9 @@ impl Endpoint {
                         })?,
                     }),
                 ),
-            )
+            )?;
+            crate::outbox::note_change(ctx, space, id)?;
+            Ok(id)
         })
         .await
     }
@@ -451,7 +453,7 @@ impl Endpoint {
             let signer = crate::capability::issuer(ctx, &record, &token)?;
             check_grant_issuance(ctx, &record, &roster, &issuance, signer, &postures)?;
             let statement = Signed::sign(issuance, ctx.inner.keys().signing())?;
-            crate::outbox::queue(
+            let id = crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
                     space,
@@ -465,6 +467,7 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, id)?;
             Ok(capability)
         })
         .await
@@ -494,7 +497,7 @@ impl Endpoint {
                 },
                 ctx.inner.keys().signing(),
             )?;
-            crate::outbox::queue(
+            let id = crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
                     space,
@@ -505,6 +508,7 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, id)?;
             Ok(())
         })
         .await

@@ -2793,6 +2793,68 @@ async fn a_removed_member_returns_by_nothing_older_than_its_removal() {
     shutdown(world).await;
 }
 
+/// Whoever asks chooses the ID of the request, and every member of the space sees it. The same ID
+/// on a request into another space is another request: it replaces nothing, and is not decided
+/// for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_under_somebody_elses_id_is_not_taken_for_theirs() {
+    let world = world().await;
+    let alice = &world.alice.endpoint;
+    let spaces = [
+        listed_community(&world).await,
+        listed_community(&world).await,
+    ];
+    let request = rtk_types::RequestId::from_bytes([35; 16]);
+    let mut asking = Vec::new();
+    for (space, seed) in spaces.into_iter().zip([7451, 7452]) {
+        let member = Member::enroll(&world.pki, seed, PrincipalKind::Human).await;
+        let client = session(&world, &member).await;
+        client.register_endpoint_state().await.unwrap();
+        common::introduce(&world.alice, &member).await;
+        let key = alice.admission_public_key(space).await.unwrap();
+        let sealed = member
+            .endpoint
+            .prepare_join_request_with_key(space, request, key, "please".into())
+            .await
+            .unwrap();
+        member.endpoint.queue_join_submission(sealed).await.unwrap();
+        member.endpoint.drive_pending_joins(&client).await.unwrap();
+        common::eventually(alice, || async {
+            !alice.join_requests(space).await.unwrap().is_empty()
+        })
+        .await;
+        asking.push((space, member, client));
+    }
+    for (space, member, _) in &asking {
+        let waiting = alice.join_requests(*space).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].requester, member.principal);
+    }
+    let unclear = alice.queue_join_decision(request, true).await;
+    assert_eq!(unclear.unwrap_err().outcome(), Outcome::CasConflict);
+    let (space, member, client) = &asking[0];
+    alice
+        .decide_join(Some(*space), request, true)
+        .await
+        .unwrap();
+    common::eventually(&member.endpoint, || async {
+        member.endpoint.drive_pending_joins(client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        world.client.flush();
+        let progress = member.endpoint.join_progress(request).await.unwrap();
+        progress.unwrap().status == rtk_sdk::JoinStatus::Admitted
+    })
+    .await;
+    let (other, second, _) = &asking[1];
+    assert_eq!(alice.join_requests(*other).await.unwrap().len(), 1);
+    let members = alice.space_info(*other).await.unwrap().members;
+    assert!(!members.contains(&second.principal));
+    for (_, _, client) in asking {
+        client.close().await;
+    }
+    shutdown(world).await;
+}
+
 /// One person with two computers: the second asks to come in, and the first lets it in. The
 /// exchange is between devices, so the first does not take its own invitation for the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -946,6 +946,7 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     .await;
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request,
             approve: true,
             proposal: None,

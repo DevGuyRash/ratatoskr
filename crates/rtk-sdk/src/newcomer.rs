@@ -437,6 +437,7 @@ pub(crate) fn epoch_started(
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
     for device in adds {
+        crate::join_flow::came_in(ctx, space, *device)?;
         open.insert(
             *device,
             Admission {

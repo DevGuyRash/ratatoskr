@@ -259,7 +259,7 @@ impl Endpoint {
                     &[],
                 )? {
                     if pending.expires <= ctx.now
-                        || crate::join_flow::decision(ctx, pending.request)?
+                        || crate::join_flow::decision(ctx, pending.space, pending.request)?
                             != crate::join_flow::Decision::None
                     {
                         continue;
@@ -271,14 +271,14 @@ impl Endpoint {
                         continue;
                     };
                     if permits(&record.policy, me, facts.credential.statement.org) {
-                        meeting.push(pending.request);
+                        meeting.push((pending.space, pending.request));
                     }
                 }
                 Ok(meeting)
             })
             .await?;
-        for request in requests {
-            if let Err(error) = self.queue_join_decision(request, true).await {
+        for (space, request) in requests {
+            if let Err(error) = self.decide_join(Some(space), request, true).await {
                 if !crate::receive::item_error(&error) {
                     return Err(error);
                 }
