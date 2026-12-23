@@ -14691,16 +14691,6 @@
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             },
-            "request": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/RequestId"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
             "rights": {
               "items": {
                 "$ref": "#/$defs/Right"
@@ -14734,10 +14724,6 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "RequestId": {
-          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
         "Right": {
           "maxLength": 128,
           "minLength": 1,
@@ -14759,7 +14745,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.issue/2:request",
+      "$id": "urn:ratatoskr:cli.json.grant.issue/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Issue a scoped grant; returned tokens use the credential channel and never JSON.",
@@ -14772,16 +14758,6 @@
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
-        },
-        "request": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequestId"
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "rights": {
           "items": {

@@ -505,9 +505,9 @@
   },
   "grant.issue": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
-    "request": "e1b1989c8867b2ade290e739688eacda9496b128f87288be3716f871a87544ed",
-    "response": "ed39f00eda1f6d72180209a97ce1b3fad90f757681b4971678a9bcff46b84a2e",
-    "schema": "cli.json.grant.issue/2"
+    "request": "2804d5e4df90aaf1b57b8bb8a6eac25a3828f7827d2b0c33c3ac548a1768c836",
+    "response": "066cc1685835c3e1e73642a87f54d0f7b3d306ac1cc132def1e7d839301ae6a4",
+    "schema": "cli.json.grant.issue/3"
   },
   "grant.list": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
