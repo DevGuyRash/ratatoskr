@@ -245,6 +245,7 @@ fn announcement(certificate: &Signed<DeviceCertificate>, key: &SigningKey) -> Id
             .unwrap(),
         authority: None,
         certificate: Some(certificate.clone()),
+        controllers: None,
     }
 }
 

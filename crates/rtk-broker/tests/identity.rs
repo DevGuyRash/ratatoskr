@@ -607,6 +607,7 @@ async fn authority_journal(env: Env) {
                 announcement,
                 authority: Some(env.org.anchor.authorities[0].clone()),
                 certificate: None,
+                controllers: None,
             }
             .encode()
             .unwrap(),

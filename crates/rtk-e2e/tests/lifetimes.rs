@@ -8,8 +8,14 @@
 #![cfg(target_os = "linux")]
 #[path = "support/moved_clock.rs"]
 mod moved_clock;
+#[path = "support/recovery_client.rs"]
+mod recovery_client;
+#[path = "support/second_device.rs"]
+mod second_device;
 
 use moved_clock::MovedClock;
+use recovery_client::Client;
+use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -379,4 +385,123 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
 fn key_of(words: &str) -> [u8; 16] {
     let digest = rtk_crypto::sha256(words.as_bytes());
     std::array::from_fn(|index| digest[index])
+}
+
+/// Somebody loses the device that decides for them, and no other of theirs may take its place by
+/// itself: the recovery code on a third one brings that back after the 72 hours in which a device
+/// they had before could have objected (PRD §4.6, §12.9, §20.1). Until then the lost one decides, and
+/// from then on it decides nothing.
+#[test]
+fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
+    let rtkd = rtk_testkit::bin_path("rtkd", "rtkd");
+    let mut home = Machine::new();
+    let clock = home.clock.clone();
+    home.done(None, &["up"]);
+    home.start();
+    let up = home.done(None, &["up"]);
+    let principal = text(&up, "principal");
+    let place = rtk_testkit::private_tempdir().unwrap();
+    let own = |name: &str| SecondDevice::new(&place.path().join(name), None).under(clock.starter());
+
+    // Their phone takes the controllers over, and then the recovery code.
+    let phone = own("phone");
+    let invitation = home.done(None, &["enroll", "--add-device"]);
+    let admit = phone.join(&rtkd, &invitation);
+    let admitted = home.done(None, &admit.each_ref().map(String::as_str));
+    phone.finish(&rtkd, &admitted);
+    let state = phone.state.to_str().unwrap();
+    let mut keeper =
+        Client::start(phone.command(&rtkd, &["recovery", "save", "--state-dir", state]));
+    let recipient = keeper.next();
+    let shown = |asked: &Value| {
+        assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+        let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+        home.done(None, &["proposal", "get", "--args", &proposal])
+    };
+    let setup = ["enroll", "--recovery-setup", text(&recipient, "recipient")];
+    keeper.say(&shown(&home.rtk(None, &setup).0).to_string());
+    let rendered = keeper.next();
+    keeper.say(&format!("CONFIRM {}", text(&rendered, "code")));
+    let confirmation = keeper.next();
+    let release = [
+        "enroll",
+        "--recovery-code",
+        text(&confirmation, "confirmation"),
+    ];
+    let released = home.eventually("the recovery code is released", || {
+        let (mut reply, _) = home.rtk(None, &release);
+        (reply["status"] == "completed").then(|| reply["result"].take())
+    });
+    keeper.say(text(&released, "recovery_code"));
+    let sheet = keeper.next();
+    keeper.finished();
+    let written = text(&sheet, "code");
+
+    // What only the person decides: that another daemon belongs to them.
+    let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+    let decided_by = |device: &SecondDevice, daemon: &Machine| {
+        let invite = step(json!({"step": "invite"}));
+        let invitation = home.done(None, &["enroll", "--args", &invite])["invitation"].take();
+        let offer = step(json!({"step": "offer", "invitation": invitation}));
+        let offer = daemon.done(None, &["--start-daemon", "enroll", "--args", &offer]);
+        let approve = step(json!({
+            "step": "approve", "invitation": invitation, "offer": offer["offer"],
+        }));
+        let proposal = shown(&home.rtk(None, &["enroll", "--args", &approve]).0);
+        let (_, confirmation) = device.confirm(&rtkd, "confirm", &proposal.to_string());
+        home.rtk(None, &["confirm", "--args", &confirmation]).0["outcome"].take()
+    };
+
+    // The phone is gone. The code goes into the device that takes its place.
+    let ask = home.done(None, &["enroll", "--recover-device"]);
+    let next = own("next");
+    let state = next.state.to_str().unwrap();
+    let mut client = Client::start(next.command(&rtkd, &["recovery", "use", "--state-dir", state]));
+    client.say(text(&ask, "handover"));
+    let rendered = client.next();
+    assert!(
+        text(&rendered, "rendered").contains(principal),
+        "{rendered}"
+    );
+    let (sheet, admission) = client.spend(written);
+    assert_ne!(text(&sheet, "code"), written, "a code works once");
+    let admit = ["enroll", "--admit-recovery", text(&admission, "handover")];
+    let admitted = home.done(None, &admit);
+    assert!(
+        text(&admitted, "note").contains("can object until"),
+        "{admitted}"
+    );
+    let finish =
+        |admitted: &Value| next.run(&rtkd, ["recovery", "finish"], text(admitted, "handover"));
+    let waiting = finish(&admitted);
+    assert_eq!(waiting["controllers"], json!([]), "{waiting}");
+    assert!(waiting["objection_until"].is_string(), "{waiting}");
+
+    // Until the window closes the lost phone decides, as before, and the new device does not.
+    let (first, second) = (Machine::at(clock.clone()), Machine::at(clock.clone()));
+    assert_eq!(decided_by(&next, &second), "separation-required");
+    home.eventually("the phone still decides", || {
+        (decided_by(&phone, &first) == "durably-queued").then_some(())
+    });
+
+    clock.pass(71 * HOUR);
+    assert_eq!(decided_by(&next, &second), "separation-required");
+    clock.pass(2 * HOUR);
+    home.eventually("the new device decides", || {
+        (decided_by(&next, &second) == "durably-queued").then_some(())
+    });
+    let third = Machine::at(clock.clone());
+    assert_eq!(decided_by(&phone, &third), "separation-required");
+    let decides = finish(&home.done(None, &admit));
+    assert_eq!(
+        decides["controllers"].as_array().unwrap().len(),
+        2,
+        "{decides}"
+    );
+    assert!(decides["objection_until"].is_null(), "{decides}");
+
+    // Now the person takes the lost phone out of their devices.
+    let lost = json!({"device": recipient["device"]}).to_string();
+    home.done(None, &["device", "revoke", "--args", &lost]);
+    home.stop();
 }

@@ -57,6 +57,7 @@ fn announcements(record: &rtk_authority::PrincipalRecord) -> Vec<rtk_identity::I
                 announcement: recovery.announcement.clone()?,
                 authority: None,
                 certificate: Some(recovery.certificate.clone()),
+                controllers: recovery.controllers.clone(),
             })
         })
         .collect()

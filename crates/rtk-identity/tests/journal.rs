@@ -323,6 +323,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
             announcement: announcement.clone(),
             authority: Some(p.certificate.clone()),
             certificate: None,
+            controllers: None,
         }),
     ));
     let open = p.replay(&set, &entries, &[], 21 * HOUR);
@@ -367,6 +368,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
             announcement: forged,
             authority: Some(p.certificate.clone()),
             certificate: None,
+            controllers: None,
         }),
     ));
     let refused = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
@@ -571,6 +573,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
         announcement,
         authority: None,
         certificate: None,
+        controllers: None,
     });
     let entries = [(10 * HOUR, event.clone())];
     let open = p.replay_with(&devices, &set, &entries, &[], 11 * HOUR);
@@ -695,6 +698,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
             .unwrap(),
             authority: None,
             certificate: None,
+            controllers: None,
         })
     };
     let rotation = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
@@ -788,6 +792,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
             .unwrap(),
             authority: None,
             certificate: None,
+            controllers: None,
         })
     };
     // The approving device rotates its key in the same instant as the announcement.
@@ -1949,4 +1954,306 @@ fn a_binding_counts_only_for_what_the_journal_holds_after_its_grant() {
         state(&replay(&granted(None)), &early),
         StatementState::Pending(_)
     ));
+}
+
+/// A person's own device that the recovery signer admits, with the controller keys made on it.
+struct Recovered {
+    device: DeviceId,
+    key: SigningKey,
+    controllers: Vec<SigningKey>,
+    certificate: Signed<DeviceCertificate>,
+    /// The device set with the device in it.
+    devices: DeviceSet,
+}
+
+impl Recovered {
+    fn new(p: &Principal) -> Self {
+        let mut rng = SeededRng::from_u64(4600);
+        let device = DeviceId::from_bytes([60; 16]);
+        let key = SigningKey::generate(&mut rng, KeyClass::Device);
+        let certificate = Signed::sign(
+            DeviceCertificate {
+                principal: p.id,
+                device,
+                device_key: key.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::RecoverySigner(p.id),
+                issued_at: at(9 * HOUR),
+            },
+            &p.recovery,
+        )
+        .unwrap();
+        let mut devices = p.devices.clone();
+        devices
+            .admit_certificate(
+                certificate.clone(),
+                &p.recovery.verifying_key(),
+                at(10 * HOUR),
+            )
+            .unwrap();
+        Self {
+            device,
+            key,
+            controllers: (0..2)
+                .map(|_| SigningKey::generate(&mut rng, KeyClass::Controller))
+                .collect(),
+            certificate,
+            devices,
+        }
+    }
+
+    fn set(&self) -> ControllerSet {
+        let keys = self.controllers.iter();
+        ControllerSet::new(
+            1,
+            keys.map(|key| KeyMaterial::Ed25519(key.verifying_key()))
+                .collect(),
+            1,
+            2,
+        )
+        .unwrap()
+    }
+
+    /// The controllers it brings, as `signer` names them.
+    fn named(&self, p: &Principal, signer: &SigningKey) -> RecoveredControllers {
+        let holding = |key: &SigningKey| {
+            let holding = ControllerHolding {
+                principal: p.id,
+                device: self.device,
+                key: key.verifying_key(),
+            };
+            Signed::sign(holding, key).unwrap()
+        };
+        RecoveredControllers {
+            named: Signed::sign(
+                ControllerRecovery {
+                    principal: p.id,
+                    device: self.device,
+                    set: self.set(),
+                    at: at(9 * HOUR),
+                },
+                signer,
+            )
+            .unwrap(),
+            standing: Signed::sign(
+                DeviceStanding {
+                    principal: p.id,
+                    device: self.device,
+                    host: HostMark::new(p.id, Some(b"another machine"), None),
+                    serves_agents: false,
+                    controllers: self.controllers.iter().map(holding).collect(),
+                    classes: None,
+                    at: at(9 * HOUR),
+                },
+                &self.key,
+            )
+            .unwrap(),
+        }
+    }
+
+    fn announced(&self, controllers: Option<RecoveredControllers>) -> IdentityEvent {
+        let announcement = Signed::sign(
+            RecoveryAnnouncement::recovered_with(&self.certificate.statement, self.set()),
+            &self.key,
+        )
+        .unwrap();
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement,
+            authority: None,
+            certificate: Some(self.certificate.clone()),
+            controllers,
+        })
+    }
+}
+
+/// A recovery brings the controllers made on the new device once nobody objected for 72 hours of
+/// the journal's time, whatever the holder of the lost keys changed meanwhile (§4.6, §12.9).
+#[test]
+fn a_recovery_brings_the_controllers_of_the_new_device_after_its_window() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let new = Recovered::new(&p);
+    // Whoever has the lost keys makes one of their own a controller at once, with both of them.
+    let grabbed = p.change(4601, &[&p.controllers[0], &p.controllers[1]], 20 * HOUR);
+    let entries = [
+        (10 * HOUR, new.announced(Some(new.named(&p, &p.recovery)))),
+        (20 * HOUR, IdentityEvent::Statement(grabbed)),
+    ];
+    let open = p.replay_with(&new.devices, &set, &entries, &[], 82 * HOUR - 1);
+    assert_eq!(open.high_risk_withheld_until(), Some(at(82 * HOUR)));
+    assert_eq!(open.controller_set.as_ref().unwrap().version(), 2);
+    assert!(open.controller_set.unwrap().keys().starts_with(set.keys()));
+
+    let closed = p.replay_with(&new.devices, &set, &entries, &[], 82 * HOUR);
+    let taken = closed.controller_set.unwrap();
+    assert_eq!(taken.keys(), new.set().keys());
+    assert_eq!((taken.version(), taken.change_threshold()), (3, 2));
+    assert_eq!(closed.high_risk_withheld_until(), None);
+
+    // The lost keys sign nothing afterwards, and the new ones change the set at once.
+    let change = |signers: &[&SigningKey]| {
+        SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: p.id,
+                body: ControllerStatementBody::ControllerChange {
+                    base_version: 3,
+                    change: ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                        p.recovery.verifying_key(),
+                    )),
+                    proposed_at: at(90 * HOUR),
+                },
+                signed_at: at(90 * HOUR),
+            },
+            signers,
+        )
+        .unwrap()
+    };
+    let lost = change(&[&p.controllers[0], &p.controllers[1]]);
+    let own = change(&[&new.controllers[0], &new.controllers[1]]);
+    let mut entries = entries.to_vec();
+    entries.push((90 * HOUR, IdentityEvent::Statement(lost.clone())));
+    entries.push((90 * HOUR, IdentityEvent::Statement(own.clone())));
+    let after = p.replay_with(&new.devices, &set, &entries, &[], 91 * HOUR);
+    assert!(matches!(state(&after, &lost), StatementState::Refused(_)));
+    assert!(matches!(
+        state(&after, &own),
+        StatementState::Applied { .. }
+    ));
+
+    // What the used code signed is journaled again, in other bytes: it takes nothing back.
+    let IdentityEvent::Record(IdentityRecord::Recovery {
+        announcement,
+        controllers,
+        ..
+    }) = &entries[0].1
+    else {
+        unreachable!()
+    };
+    entries.push((
+        100 * HOUR,
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: announcement.clone(),
+            authority: None,
+            certificate: None,
+            controllers: controllers.clone(),
+        }),
+    ));
+    let again = p.replay_with(&new.devices, &set, &entries, &[], 300 * HOUR);
+    assert_eq!(again.controller_set.unwrap().version(), 4);
+}
+
+/// The controllers stay as they are where somebody objected, where the new device was removed in
+/// time, where the org manages them, and where the recovery signer did not name the keys. The
+/// recovery opens its window in every case.
+#[test]
+fn a_recovery_brings_no_controllers_without_every_condition() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let new = Recovered::new(&p);
+    let announced = (10 * HOUR, new.announced(Some(new.named(&p, &p.recovery))));
+    let unchanged = |devices: &DeviceSet, entries: &[(u64, IdentityEvent)]| {
+        let open = p.replay_with(devices, &set, entries, &[], 11 * HOUR);
+        assert_eq!(open.high_risk_withheld_until(), Some(at(82 * HOUR)));
+        let closed = p.replay_with(devices, &set, entries, &[], 200 * HOUR);
+        assert_eq!(closed.controller_set.as_ref(), Some(&set));
+        closed
+    };
+
+    let open = p.replay_with(&new.devices, &set, &[announced.clone()], &[], 11 * HOUR);
+    let veto = DeviceControllerVeto {
+        principal: p.id,
+        change: open.recoveries[0].event.as_ref().unwrap().digest().unwrap(),
+    };
+    let veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(veto, &p.device).unwrap(),
+    ));
+    let objected = unchanged(
+        &new.devices,
+        &[announced.clone(), (12 * HOUR, veto.clone())],
+    );
+    assert_eq!(objected.recoveries[0].state, RecoveryState::Vetoed);
+    // An objection after the window comes too late.
+    let late = [announced.clone(), (82 * HOUR, veto)];
+    let late = p.replay_with(&new.devices, &set, &late, &[], 200 * HOUR);
+    assert_eq!(late.controller_set.unwrap().keys(), new.set().keys());
+
+    let removal = Signed::sign(
+        DeviceSetRemoval {
+            principal: p.id,
+            device: new.device,
+            removed_at: at(12 * HOUR),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let mut without = new.devices.clone();
+    without
+        .remove(removal.clone(), &p.device.verifying_key())
+        .unwrap();
+    let removed = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal,
+        signer: p.device.verifying_key(),
+    }));
+    unchanged(&without, &[announced.clone(), (12 * HOUR, removed.clone())]);
+    // Removed once it had taken over, it leaves the set it brought.
+    let later = [announced.clone(), (90 * HOUR, removed)];
+    let later = p.replay_with(&without, &set, &later, &[], 200 * HOUR);
+    assert_eq!(later.controller_set.unwrap().keys(), new.set().keys());
+
+    let managed = OrgControllerCustody {
+        principal: p.id,
+        keys: vec![(set.keys()[0].id().unwrap(), OrgHolder::ApprovalService)],
+        at: at(5 * HOUR),
+    };
+    let managed = IdentityEvent::Record(IdentityRecord::OrgCustody(SignedOrgCustody {
+        custody: Signed::sign(managed, &p.authority).unwrap(),
+        authority: p.certificate.clone(),
+    }));
+    unchanged(&new.devices, &[(5 * HOUR, managed), announced]);
+
+    let stranger = SigningKey::generate(&mut SeededRng::from_u64(4602), KeyClass::RecoverySigner);
+    for controllers in [None, Some(new.named(&p, &stranger))] {
+        unchanged(&new.devices, &[(10 * HOUR, new.announced(controllers))]);
+    }
+}
+
+/// The new device decides from the end of the window on and not before, and the lost one no more.
+/// A device a stolen code brought says nothing about the person's keys once somebody objected.
+#[test]
+fn a_recovered_device_decides_once_its_controllers_are_in_force() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let new = Recovered::new(&p);
+    let (position, sequenced_at) = (1, at(10 * HOUR));
+    let announced = JournaledIdentity {
+        position,
+        sequenced_at,
+        event: new.announced(Some(new.named(&p, &p.recovery))),
+    };
+    let custody = |entries: &[JournaledIdentity], now: u64| {
+        let root = Some(&p.root);
+        replay_custody(entries, p.id, &new.devices, root, WINDOW, at(now)).unwrap()
+    };
+    let active = new.devices.active_devices().collect();
+    let records = custody(std::slice::from_ref(&announced), 11 * HOUR);
+    assert!(!records.decides(new.device, &set, &active));
+    assert!(records.decides(new.device, &new.set(), &active));
+
+    let entries = [(10 * HOUR, announced.event.clone())];
+    let open = p.replay_with(&new.devices, &set, &entries, &[], 11 * HOUR);
+    let veto = DeviceControllerVeto {
+        principal: p.id,
+        change: open.recoveries[0].event.as_ref().unwrap().digest().unwrap(),
+    };
+    let veto = JournaledIdentity {
+        position: 2,
+        sequenced_at: at(12 * HOUR),
+        event: IdentityEvent::Record(IdentityRecord::DeviceVeto(
+            Signed::sign(veto, &p.device).unwrap(),
+        )),
+    };
+    let records = custody(&[announced, veto], 200 * HOUR);
+    assert!(!records.had_separate_device());
+    assert!(!records.decides(new.device, &new.set(), &active));
 }

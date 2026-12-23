@@ -15,8 +15,8 @@
 //! signatures ever leaves the native client.
 
 use rtk_identity::{
-    DEVICE_SET_RECOVERY_KEY_ROTATION, IdentityRecord, LinkApproval, RecoveryAdmission,
-    RecoveryAnnouncement, RecoveryKeyRotation, RecoveryState,
+    DEVICE_SET_RECOVERY_KEY_ROTATION, IdentityRecord, LinkApproval, RecoveredControllers,
+    RecoveryAdmission, RecoveryAnnouncement, RecoveryKeyRotation, RecoveryState,
 };
 use rtk_proto::{Admitter, DeviceCertificate, Signed};
 use rtk_types::{ClientClass, KeyCustody, Outcome, PrincipalId};
@@ -69,31 +69,67 @@ pub(crate) fn installed(ctx: &Ctx<'_>, approval: &LinkApproval) -> Result<()> {
             .tx
             .get(kind::RECOVERY_REQUESTED, certificate.principal.as_bytes())?
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        ctx.tx
-            .put(kind::SINGLETON, UNANNOUNCED, &admission.announced(ctx.now)?)?;
-        // The admission and the recovery signer's rotation go to the principal's journal too,
-        // in that order, so every device of the principal and its identity authority hold them.
-        let facts = crate::facts::load(ctx.tx, certificate.principal)?
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        crate::identity_journal::journal_device_set(
-            ctx,
-            rtk_identity::DeviceSetChange::Admitted {
-                certificate: approval.certificate.clone(),
-                signer: approval.certificate_signer,
-            },
-        )?;
-        if let Some(change) = facts.recovery_changes.last() {
-            crate::identity_journal::journal_device_set(
-                ctx,
-                rtk_identity::DeviceSetChange::RecoveryRotated {
-                    rotation: change.rotation.clone(),
-                    device_signature: change.device_signature,
-                    signer: change.signer,
-                },
-            )?;
-        }
+        let announced = admission.announced(ctx.now)?;
+        ctx.tx.put(kind::SINGLETON, UNANNOUNCED, &announced)?;
+        journal_admission(ctx, &admission, approval.certificate_signer)?;
     }
     ctx.tx.delete_prefix(kind::RECOVERY_REQUESTED, &[])
+}
+
+/// The journal record that announces `admission`, and the recovery signer in force in `facts`, which
+/// must have signed it: a spent code signs for nobody any more.
+fn checked(
+    ctx: &Ctx<'_>,
+    facts: &PrincipalFacts,
+    admission: &RecoveryAdmission,
+) -> Result<(IdentityRecord, rtk_crypto::VerifyingKey)> {
+    let announced = admission.announced(ctx.now)?;
+    let certificate = &admission.certificate.statement;
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    let signer = set
+        .recovery_key()
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    if admission.certificate.verify(&signer).is_err() {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    if let Some(controllers) = &admission.controllers {
+        controllers.named_by(&signer)?;
+    }
+    if certificate.client_class != ClientClass::Native
+        || certificate.key_custody != KeyCustody::PrincipalHeld
+        || certificate.admitted_by != Admitter::RecoverySigner(certificate.principal)
+        || admission.rotation.statement.principal != certificate.principal
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if set.device(certificate.device).is_some() {
+        return Err(Outcome::DeviceDuplicate.into());
+    }
+    Ok((announced, signer))
+}
+
+/// The admission and the recovery signer's rotation go to the principal's journal too, in that
+/// order, so every device of the principal and its identity authority hold them.
+fn journal_admission(
+    ctx: &Ctx<'_>,
+    admission: &RecoveryAdmission,
+    signer: rtk_crypto::VerifyingKey,
+) -> Result<()> {
+    crate::identity_journal::journal_device_set(
+        ctx,
+        rtk_identity::DeviceSetChange::Admitted {
+            certificate: admission.certificate.clone(),
+            signer,
+        },
+    )?;
+    crate::identity_journal::journal_device_set(
+        ctx,
+        rtk_identity::DeviceSetChange::RecoveryRotated {
+            rotation: admission.rotation.clone(),
+            device_signature: admission.device_signature,
+            signer: admission.certificate.statement.device_key,
+        },
+    )
 }
 
 /// A recovery announced in a principal's journal: record the device the recovery signer
@@ -135,6 +171,21 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
     Ok(())
 }
 
+/// Another device of the principal announced this one's recovery where `held` has that entry.
+pub(crate) fn announced_elsewhere(
+    ctx: &Ctx<'_>,
+    held: &[crate::identity_journal::IdentityNotice],
+) -> Result<()> {
+    let Some(record) = ctx.tx.get::<IdentityRecord>(kind::SINGLETON, UNANNOUNCED)? else {
+        return Ok(());
+    };
+    let event = rtk_identity::IdentityEvent::Record(record).to_authority()?;
+    if held.iter().any(|notice| notice.event == event) {
+        ctx.tx.delete(kind::SINGLETON, UNANNOUNCED)?;
+    }
+    Ok(())
+}
+
 /// Whether this device holds a recovered identity it has not announced yet.
 pub(crate) fn unannounced(ctx: &Ctx<'_>) -> Result<bool> {
     ctx.tx.exists(kind::SINGLETON, UNANNOUNCED)
@@ -144,12 +195,15 @@ impl Endpoint {
     /// On the new device: take part in the recovery a native client authorized with the
     /// principal's recovery signer. `certificate` must certify this device's own key for the
     /// principal, admitted by its recovery signer; this device countersigns `rotation`, the
-    /// recovery signer's rotation to the key of the native client's fresh code. Only an
-    /// endpoint that belongs to no space can take on a recovered identity.
+    /// recovery signer's rotation to the key of the native client's fresh code. `controllers` are the
+    /// keys made here that the recovery signer names to take the controllers' place, where this
+    /// device serves no agent (§12.9). Only an endpoint that belongs to no space can take on a
+    /// recovered identity.
     pub async fn prepare_recovery_admission(
         &self,
         certificate: Signed<DeviceCertificate>,
         rotation: Signed<RecoveryKeyRotation>,
+        controllers: Option<RecoveredControllers>,
     ) -> Result<RecoveryAdmission> {
         let device = self.device();
         let key = self.device_key();
@@ -180,7 +234,13 @@ impl Endpoint {
                 .signing()
                 .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation.statement)?;
             let announcement = Signed::sign(
-                RecoveryAnnouncement::recovered(&certificate.statement),
+                match &controllers {
+                    Some(controllers) => RecoveryAnnouncement::recovered_with(
+                        &certificate.statement,
+                        controllers.named.statement.set.clone(),
+                    ),
+                    None => RecoveryAnnouncement::recovered(&certificate.statement),
+                },
                 ctx.inner.keys().signing(),
             )?;
             let admission = RecoveryAdmission {
@@ -188,7 +248,9 @@ impl Endpoint {
                 rotation,
                 device_signature,
                 announcement,
+                controllers,
             };
+            admission.announced(ctx.now)?;
             ctx.tx
                 .put(kind::RECOVERY_REQUESTED, principal.as_bytes(), &admission)?;
             Ok(admission)
@@ -225,25 +287,7 @@ impl Endpoint {
             {
                 return approval(&facts, entry.certificate.clone(), entry.signer);
             }
-            let announced = admission.announced(ctx.now)?;
-            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            let signer = set
-                .recovery_key()
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            // A spent code no longer signs for the principal's recovery signer.
-            if admission.certificate.verify(&signer).is_err() {
-                return Err(Outcome::NotAdmitted.into());
-            }
-            if certificate.client_class != ClientClass::Native
-                || certificate.key_custody != KeyCustody::PrincipalHeld
-                || certificate.admitted_by != Admitter::RecoverySigner(principal)
-                || admission.rotation.statement.principal != principal
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            if set.device(certificate.device).is_some() {
-                return Err(Outcome::DeviceDuplicate.into());
-            }
+            let (announced, signer) = checked(ctx, &facts, &admission)?;
             facts.chain.push(ChainEntry {
                 certificate: admission.certificate.clone(),
                 signer,
@@ -325,6 +369,42 @@ impl Endpoint {
         })
         .await?;
         Ok(true)
+    }
+
+    /// On a device of the principal that `admission` recovers: journal the announcement, which opens
+    /// the objection window, and then the admission and the rotation of the recovery signer. The new
+    /// device reads and writes no broker, so another device of its principal does this for it. The
+    /// same admission again goes on where it stopped.
+    pub async fn announce_for(
+        &self,
+        client: &BrokerClient,
+        admission: RecoveryAdmission,
+    ) -> Result<()> {
+        let carried = admission.clone();
+        let (record, signer) = self
+            .run(move |ctx| {
+                let principal = ctx.principal()?;
+                let certificate = &carried.certificate;
+                if certificate.statement.principal != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let known = facts
+                    .chain
+                    .iter()
+                    .find(|entry| entry.certificate == *certificate)
+                    .map(|entry| entry.signer);
+                match known {
+                    Some(signer) => Ok((carried.announced(ctx.now)?, signer)),
+                    None => checked(ctx, &facts, &carried),
+                }
+            })
+            .await?;
+        self.submit_identity_record(client, record).await?;
+        self.run(move |ctx| journal_admission(ctx, &admission, signer))
+            .await?;
+        self.submit_device_set_changes(client).await
     }
 
     /// On a device that installed a recovered identity: journal its recovery announcement at

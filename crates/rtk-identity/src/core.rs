@@ -412,6 +412,41 @@ impl DeviceSet {
         })
     }
 
+    /// The device a recovery signer admitted that `device` is in the set through: itself, or the
+    /// one that admitted it or whoever did (§4.6). `None` for a device no recovery brought.
+    pub fn recovered_through(&self, device: DeviceId) -> Option<DeviceId> {
+        let mut device = device;
+        // Each admitter was in the set before, so the way back is no longer than the set.
+        for _ in 0..self.devices.len() {
+            match self.devices.get(&device)?.certificate.admitted_by {
+                Admitter::RecoverySigner(_) => return Some(device),
+                Admitter::Device(admitter) if admitter != device => device = admitter,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The recovery signer that admitted `device`: the one in force where the chain holds its
+    /// certificate.
+    pub(crate) fn recovery_signer_of(&self, device: DeviceId) -> Option<VerifyingKey> {
+        let mut key = self.initial_recovery_key;
+        for entry in &self.entries {
+            match &entry.kind {
+                DeviceSetEntryKind::Certificate(held) if held.statement.device == device => {
+                    return key.filter(|_| {
+                        matches!(held.statement.admitted_by, Admitter::RecoverySigner(_))
+                    });
+                }
+                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
+                    key = Some(recovery.statement.new_key);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
     /// once it is in force.
     pub fn recovery_key_at(&self, at: JournalPoint) -> Option<VerifyingKey> {

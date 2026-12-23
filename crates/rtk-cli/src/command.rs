@@ -502,6 +502,10 @@ pub struct RecoveryArgs {
     /// Release the code, sealed, to the client that signed this confirmation.
     #[arg(long, value_name = "CONFIRMATION")]
     pub recovery_code: Option<String>,
+    /// When your own device is lost: print the text for `rtkd recovery use --state-dir DIR` on the
+    /// device that takes its place and will decide for you.
+    #[arg(long)]
+    pub recover_device: bool,
     /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
     #[arg(long, value_name = "PRINCIPAL")]
     pub recover: Option<rtk_types::PrincipalId>,
@@ -509,7 +513,8 @@ pub struct RecoveryArgs {
     /// admission for whoever enrolled the principal.
     #[arg(long, value_name = "PROOF")]
     pub recovery_proof: Option<String>,
-    /// Where the principal was enrolled: admit the new device and print its approval.
+    /// On the daemon's machine, for a device `--recover-device` was printed for, or where the
+    /// principal was enrolled: admit the new device and print what to carry back to it.
     #[arg(long, value_name = "ADMISSION")]
     pub admit_recovery: Option<String>,
     /// On the new device: take on the identity this approval returns.
@@ -540,6 +545,8 @@ impl RecoveryArgs {
             EnrollLink::RecoveryCode {
                 confirmation: carried(confirmation)?,
             }
+        } else if self.recover_device {
+            EnrollLink::ReplaceDevice
         } else if let Some(principal) = self.recover {
             EnrollLink::RecoverDevice { principal }
         } else if let Some(proof) = &self.recovery_proof {

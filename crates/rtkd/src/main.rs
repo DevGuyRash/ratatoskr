@@ -85,7 +85,18 @@ enum RecoveryStep {
     },
     /// When every device is lost: certify the new device whose request (`rtk enroll --recover`)
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
-    Use,
+    /// With `--state-dir`, when your own device is lost: make this one take its place. The text of
+    /// `rtk enroll --recover-device` comes on the input.
+    Use {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// On the device that takes the place of a lost one: take on what `rtk enroll
+    /// --admit-recovery` printed. Repeat it with a newer answer to see whether it decides yet.
+    Finish {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
 }
 /// Every step reads the text an earlier step printed on its input and shows what it signs.
 #[cfg(any(unix, windows))]
@@ -644,7 +655,11 @@ fn entry() -> Result<()> {
         Command::Recovery { step } => runtime()?.block_on(async {
             match step {
                 RecoveryStep::Save { state_dir } => rtkd_core::recovery::save(&state_dir).await,
-                RecoveryStep::Use => rtkd_core::recovery::spend().await,
+                RecoveryStep::Use { state_dir: None } => rtkd_core::recovery::spend().await,
+                RecoveryStep::Use {
+                    state_dir: Some(state_dir),
+                } => rtkd_core::recovery::replace(&state_dir).await,
+                RecoveryStep::Finish { state_dir } => rtkd_core::recovery::finish(&state_dir).await,
             }
         }),
         #[cfg(any(unix, windows))]

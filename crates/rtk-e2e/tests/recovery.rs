@@ -3,68 +3,19 @@
 #![cfg(target_os = "linux")]
 #[path = "support/org_daemons.rs"]
 mod org_daemons;
+#[path = "support/recovery_client.rs"]
+mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
 mod support;
 
 use org_daemons::{attach, blank, done, enrolled, phone_of, reply, take_on, text};
+use recovery_client::Client;
 use rtk_api::{dto::UpRequest, ops};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
 use std::time::Duration;
 use support::{Daemon, completed};
-
-/// `rtkd recovery` as a person drives it: one line in, one line out.
-struct Client {
-    child: std::process::Child,
-    input: ChildStdin,
-    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
-}
-impl Client {
-    fn start(mut command: Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Self {
-            input: child.stdin.take().unwrap(),
-            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
-            child,
-        }
-    }
-    /// The recovery client on a machine that holds nothing of the principal.
-    fn bare(rtkd: &std::path::Path) -> Self {
-        let mut command = Command::new(rtkd);
-        command.args(["recovery", "use"]).env_clear();
-        Self::start(command)
-    }
-    fn say(&mut self, line: &str) {
-        writeln!(self.input, "{line}").unwrap();
-    }
-    fn next(&mut self) -> Value {
-        match self.lines.next() {
-            Some(line) => serde_json::from_str(&line.unwrap()).unwrap(),
-            None => panic!("the client ended: {}", self.refusal()),
-        }
-    }
-    /// What it said when it ended without an answer.
-    fn refusal(&mut self) -> String {
-        use std::io::Read;
-        let mut said = String::new();
-        self.child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut said)
-            .unwrap();
-        assert!(!self.child.wait().unwrap().success());
-        said
-    }
-}
 
 /// The admission of `daemon`'s device with `code`, and the code that replaces it. Nothing signed
 /// with the old code is out before the new one was shown.
@@ -78,13 +29,8 @@ async fn authorize(
     let mut client = Client::bare(rtkd);
     client.say(text(&request["handover"]));
     assert!(text(&client.next()["rendered"]).contains(text(&request["device"])));
-    client.say(code);
-    let sheet = client.next();
+    let (sheet, proof) = client.spend(code);
     assert_eq!(sheet["principal"], principal);
-    let confirm = client.next();
-    client.say(&format!("CONFIRM {}", text(&confirm["code"])));
-    let proof = client.next();
-    assert!(client.child.wait().unwrap().success());
     let admission = done(
         daemon,
         &["enroll", "--recovery-proof", text(&proof["handover"])],
@@ -168,7 +114,7 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     let sheet = keeper.next();
     assert_eq!(sheet["principal"], principal.as_str());
     let written = text(&sheet["code"]).to_owned();
-    assert!(keeper.child.wait().unwrap().success());
+    keeper.finished();
     assert!(!released.to_string().contains(&written));
 
     // Every device is gone.

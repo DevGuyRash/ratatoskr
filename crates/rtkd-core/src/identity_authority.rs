@@ -329,6 +329,7 @@ async fn open_local(
                 rotation: change.rotation.clone(),
                 device_signature: change.device_signature,
                 announcement: None,
+                controllers: None,
             })
             .collect::<Vec<_>>();
         authority

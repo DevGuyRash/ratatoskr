@@ -213,6 +213,9 @@ pub struct Recovery {
     /// The device's announcement, for the journal its principal's devices read. A recovery this
     /// authority took over from another was announced there.
     pub announcement: Option<Signed<rtk_identity::RecoveryAnnouncement>>,
+    /// The controllers it brings, which go to that journal with the announcement (§12.9).
+    #[serde(default)]
+    pub controllers: Option<rtk_identity::RecoveredControllers>,
 }
 impl PrincipalRecord {
     /// The recovery signer the device set began with.
@@ -1708,6 +1711,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .certificate
             .verify(&signer)
             .map_err(|_| missing())?;
+        if let Some(controllers) = &admission.controllers {
+            controllers.named_by(&signer)?;
+        }
         let rotation = &admission.rotation.statement;
         if c.admitted_by != Admitter::RecoverySigner(c.principal)
             || c.client_class != ClientClass::Native
@@ -1741,6 +1747,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             rotation: admission.rotation.clone(),
             device_signature: admission.device_signature,
             announcement: Some(admission.announcement.clone()),
+            controllers: admission.controllers.clone(),
         });
         // The chain checks both signatures of the rotation, and that no earlier code comes back.
         if self.device_set(&record).await?.is_none() {
