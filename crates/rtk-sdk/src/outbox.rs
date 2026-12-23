@@ -408,6 +408,22 @@ pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
     Ok(entries)
 }
 
+/// This device is about to be a member of `space` again after it left or was removed: what it had
+/// queued was for the members of that time, and fails instead of reaching those of now.
+pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for mut entry in entries(ctx.tx, space)? {
+        if matches!(
+            entry.state,
+            EntryState::Queued | EntryState::Prepared { .. }
+        ) {
+            entry.state = EntryState::Failed(Outcome::NotAdmitted);
+            store(ctx.tx, &entry)?;
+            forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
+        }
+    }
+    Ok(())
+}
+
 /// The first open outbox entry of `space` that may leave it. Unsealed content a stale
 /// verification holds (§7.7) is passed over.
 pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {

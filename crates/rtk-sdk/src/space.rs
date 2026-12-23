@@ -3611,11 +3611,20 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     }
     let commit_seq = commit.seq;
     let previous = find(ctx.tx, statement.space)?;
-    if previous
-        .as_ref()
-        .is_some_and(|r| r.state != SpaceState::Rejoining)
-    {
-        return Err(SdkError::Outcome(Outcome::CasConflict));
+    let mut returns = false;
+    if let Some(record) = &previous {
+        // A device that left or was removed may be invited again (§4.3); a direct space ended for
+        // both when one of them left it (§6.11). The Add has to come after what this device
+        // applied: one from before its removal admits it to nothing.
+        returns = record.state == SpaceState::Removed
+            && !matches!(record.group.membership, MembershipLock::Pair(..))
+            && commit_seq > record.cursor;
+        if record.state != SpaceState::Rejoining && !returns {
+            return Err(SdkError::Outcome(Outcome::CasConflict));
+        }
+        if returns {
+            outbox::abandon(ctx, statement.space)?;
+        }
     }
     // A mechanism withdrawn since the invitation was considered stops the join here, before
     // the group is joined (§23.4).
@@ -3711,6 +3720,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         .find(|head| head.sender == ctx.inner.device)
         .copied();
     let rejoined = previous.is_some();
+    // A restored device may have lost what the space last saw of its chain, or be ahead of it. A
+    // device that comes back after its removal has nothing in flight: the space's word is all.
+    let own = previous.as_ref().filter(|_| !returns);
     let record = SpaceRecord {
         space,
         policy: statement.policy.clone(),
@@ -3722,9 +3734,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         // A rejoining device continues its own chain from wherever the space last saw it.
         chain_position: own_head
             .map(|head| head.position)
-            .max(previous.as_ref().map(|p| p.chain_position))
+            .max(own.map(|p| p.chain_position))
             .unwrap_or(0),
-        chain_link: match (own_head, previous.as_ref()) {
+        chain_link: match (own_head, own) {
             (Some(head), Some(p)) if head.position >= p.chain_position => head.link,
             (_, Some(p)) => p.chain_link,
             (Some(head), None) => head.link,

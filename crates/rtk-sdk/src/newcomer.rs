@@ -505,6 +505,7 @@ pub(crate) fn accept(
     ctx.tx.delete_prefix(ADMISSION, space.as_bytes())?;
     ctx.tx.delete(EVIDENCE, space.as_bytes())?;
     ctx.tx.delete(GAP, space.as_bytes())?;
+    crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.
     let digest = state.digest()?;

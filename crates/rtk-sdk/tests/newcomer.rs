@@ -2290,6 +2290,79 @@ async fn a_member_that_cannot_judge_a_posture_blames_nobody() {
     t.close(vec![c, d]).await;
 }
 
+/// Carol is removed and invited again (§4.3). The device she had joins as a new member does: with
+/// default rights, no trace of what it had queued for the members of that time, and a sender chain
+/// everybody can follow. The Welcome from before her removal admits her to nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_device_joins_the_same_space_again() {
+    let t = team(10_121).await;
+    let (carol, c) = carol_of(&t, 10_123).await;
+    let invitation = t.invitation(&carol).await;
+    let (_, first) = t.welcome(&carol, invitation).await;
+    carol.endpoint.accept_welcome(first.clone()).await.unwrap();
+    t.confirmed(&carol).await;
+    let everyone = [&t.alice, &t.bob, &carol];
+    common::confirm_growth(&t.bob, t.space).await;
+    let role = write("editors", 0, &["role:create"], &[carol.principal]);
+    t.role(RoleMutation::Create, role, &everyone).await;
+    let thread = carol
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let say = async |text: &str| {
+        carol
+            .endpoint
+            .send_text(t.space, thread, text.into())
+            .await
+            .unwrap()
+    };
+    let said = say("before").await;
+    c.wait_accepted(said, WAIT).await.unwrap();
+
+    c.close().await;
+    let unsent = say("never sent").await;
+    let removal = t.alice.endpoint.remove_device(t.space, carol.device).await;
+    t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    let from = t.info_cursor(&carol).await;
+    for item in t.broker.log(t.space).await {
+        if item.annotation.statement.seq > from {
+            carol.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    assert_eq!(t.state(&carol).await, SpaceState::Removed);
+    assert!(carol.endpoint.accept_welcome(first).await.is_err());
+
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.agree(&everyone).await;
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    let view = t.bob.endpoint.authority_view(t.space, carol.principal);
+    assert!(view.await.unwrap().roles.is_empty());
+    assert_eq!(
+        carol.endpoint.outbox_status(unsent).await.unwrap(),
+        rtk_sdk::OutboxStatus::Failed(Outcome::NotAdmitted)
+    );
+    let said = say("after").await;
+    c.wait_accepted(said, WAIT).await.unwrap();
+    let message = carol.endpoint.sent_ref(said).await.unwrap();
+    for member in [&t.alice, &t.bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.body(message).await.is_ok()
+        })
+        .await;
+    }
+    // The members compare sender chains too, and hers is the same at everybody.
+    let (_dave, d) = t.digests_agree(10_124, &everyone).await;
+    for member in everyone {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    t.close(vec![c, d]).await;
+}
+
 /// Carol knows who Alice is, and never got the org's word on where Alice keeps her keys. Alice's
 /// right to invite needs it (§25 F1), so her admission of Dave presents it: Carol follows a commit
 /// everybody else accepts.

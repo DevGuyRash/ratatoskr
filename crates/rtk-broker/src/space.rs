@@ -142,14 +142,18 @@ pub(crate) enum Command {
     },
     Subscribe {
         caller: Caller,
+        /// The last position the device has.
+        after: Seq,
         subscriber: Subscriber,
         reply: oneshot::Sender<BrokerResult<Subscribed>>,
     },
     Unsubscribe {
         session: SessionId,
     },
+    /// Whether, and what, the caller may read of the space after `after`.
     Member {
         caller: Caller,
+        after: Seq,
         reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
     GrantFence {
@@ -1200,10 +1204,11 @@ where
             }
             Command::Subscribe {
                 caller,
+                after,
                 subscriber,
                 reply,
             } => {
-                let result = self.subscribe(caller, subscriber).await;
+                let result = self.subscribe(caller, after, subscriber).await;
                 let _ = reply.send(result);
             }
             Command::Unsubscribe { session } => {
@@ -1211,12 +1216,12 @@ where
                     self.subscribers = self.subscribers.saturating_sub(1);
                 }
             }
-            Command::Member { caller, reply } => {
-                let _ = reply.send(self.reader(&caller).map(|entry| Recipient {
-                    device: caller.device,
-                    principal: entry.principal,
-                    joined_at: entry.joined_at,
-                }));
+            Command::Member {
+                caller,
+                after,
+                reply,
+            } => {
+                let _ = reply.send(self.reader(&caller, after));
             }
             Command::GrantFence {
                 caller,
@@ -1417,21 +1422,41 @@ where
             .ok_or_else(BrokerError::not_found)
     }
 
-    /// The caller's roster entry for reading the space: a member, or a device whose sequenced
-    /// rotation moved it off the key its session still authenticates (§4.5), which learns from
-    /// the space that its rotation landed. Nothing else is open to the previous key.
-    fn reader(&self, caller: &Caller) -> BrokerResult<&RosterEntry> {
+    /// What the caller may read of the space, having read up to `after`: a member, or a device whose
+    /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
+    /// from the space that its rotation landed. Nothing else is open to the previous key. A device
+    /// that was removed since reads up to its removal and nothing later, also when it was added
+    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended.
+    fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        self.roster
-            .members
+        let is_caller = |entry: &RosterEntry| {
+            entry.principal == caller.principal
+                && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
+        };
+        let left = self
+            .roster
+            .departed
             .get(&caller.device)
-            .filter(|entry| {
-                entry.principal == caller.principal
-                    && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
-            })
-            .ok_or_else(BrokerError::not_found)
+            .filter(|left| after < left.until && is_caller(&left.entry));
+        let (entry, until) = match left {
+            Some(left) => (&left.entry, Some(left.until)),
+            None => (
+                self.roster
+                    .members
+                    .get(&caller.device)
+                    .filter(|entry| is_caller(entry))
+                    .ok_or_else(BrokerError::not_found)?,
+                None,
+            ),
+        };
+        Ok(Recipient {
+            device: caller.device,
+            principal: entry.principal,
+            joined_at: entry.joined_at,
+            until,
+        })
     }
 
     /// The checks every write by a member passes first.
@@ -1608,6 +1633,7 @@ where
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
             None => Roster {
+                departed: BTreeMap::new(),
                 epoch: create.epoch,
                 members: BTreeMap::new(),
             },
@@ -2524,6 +2550,7 @@ where
                 device: *device,
                 principal: entry.principal,
                 joined_at: entry.joined_at,
+                until: None,
             });
         let adds = match record {
             LogRecord::Commit(commit) => commit.adds.as_slice(),
@@ -2533,6 +2560,7 @@ where
             device: cert.statement.device,
             principal: cert.statement.principal,
             joined_at: seq,
+            until: None,
         });
         let recipients: Vec<_> = members
             .chain(newcomers)
@@ -2973,7 +3001,12 @@ where
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
-                roster.members.remove(device);
+                // A readmission gives a device a new leaf (§4.6): it never left.
+                if c.adds.iter().any(|cert| cert.statement.device == *device) {
+                    roster.members.remove(device);
+                } else {
+                    roster.remove(*device, acceptance.seq);
+                }
             }
             // Each added device keeps its join-consent, given in the order of the adds.
             for cert in &c.adds {
@@ -3048,14 +3081,10 @@ where
     async fn subscribe(
         &mut self,
         caller: Caller,
+        after: Seq,
         subscriber: Subscriber,
     ) -> BrokerResult<Subscribed> {
-        let entry = self.reader(&caller)?;
-        let recipient = Recipient {
-            device: caller.device,
-            principal: entry.principal,
-            joined_at: entry.joined_at,
-        };
+        let recipient = self.reader(&caller, after)?;
         self.fanout
             .send(Fanout::Subscribe(recipient, subscriber))
             .await

@@ -348,6 +348,14 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     let bytes = rtk_codec::to_vec(&admitted).unwrap();
     assert_eq!(decode::<Roster>(&bytes).unwrap(), admitted);
     vectors.push(("roster-journal-admitted", bytes));
+    // A device a commit removed keeps the stay it had.
+    let mut departed = roster.clone();
+    departed.remove(s.device, Seq(9));
+    assert!(departed.members.is_empty());
+    assert_eq!(departed.departed[&s.device].until, Seq(9));
+    let bytes = rtk_codec::to_vec(&departed).unwrap();
+    assert_eq!(decode::<Roster>(&bytes).unwrap(), departed);
+    vectors.push(("roster-departed", bytes));
 
     // A membership commit sent before rotations, framed as the commit operation.
     let commit = LegacyMembershipCommit {

@@ -1980,3 +1980,139 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
     b.close().await;
     f.close().await;
 }
+
+/// PRD §12.2 at the production broker: a member that holds `admit` alone, through a role, admits
+/// whom it approved and invites nobody, and one that holds `space:admin` through a role removes
+/// a member. Whom it removed may ask again, with the device it had, and is a member again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administers() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let (bob, carol) = (f.members[1].principal(), f.members[2].principal());
+    let confer = async |name: &str, right: &str| {
+        let mut write = role(f.space, 0, right);
+        write.role = name.into();
+        write.holders = vec![bob];
+        reported(
+            a.call::<ops::RoleCreate>(&write).await,
+            Outcome::DurablyQueued,
+        );
+        until(async || {
+            let view = b
+                .call::<ops::AuthorityGet>(&AuthorityRequest {
+                    space: f.space,
+                    principal: bob,
+                    operation: None,
+                    thread: None,
+                })
+                .await;
+            matches!(view.reply, Reply::Completed { result }
+                if result.rights.iter().any(|held| held.as_str() == right))
+        })
+        .await;
+    };
+    confer("moderators", "admit").await;
+    // The key join requests are sealed to is shared with every member that may decide on one.
+    let receiver = f.members[1]
+        .endpoint()
+        .publish_admission_receiver(f.space)
+        .await
+        .unwrap();
+    let client = f.members[1].sequencer().await.unwrap();
+    let published = client.wait_accepted(receiver, support::WAIT).await.unwrap();
+    until(async || {
+        let info = f.members[0].endpoint().space_info(f.space).await.unwrap();
+        info.cursor >= published
+    })
+    .await;
+    f.publish_card().await;
+
+    let admitted = async || {
+        let request = api::completed(
+            c.call::<ops::Join>(&JoinRequest {
+                space: f.space,
+                note: "may I".into(),
+                introduction: None,
+            })
+            .await,
+        )
+        .request;
+        until(async || {
+            let waiting = f.members[1].endpoint().join_requests(f.space).await;
+            waiting.unwrap().iter().any(|held| held.request == request)
+        })
+        .await;
+        reported(
+            b.call::<ops::JoinApprove>(&JoinDecisionRequest {
+                request,
+                approve: true,
+                proposal: None,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+        until(async || {
+            let input = RequestRef {
+                space: f.space,
+                request,
+            };
+            let progress = api::completed(c.call::<ops::RequestGet>(&input).await);
+            assert_eq!(progress.outcome, None, "{progress:?}");
+            progress.accepted
+        })
+        .await;
+    };
+    let member = async |of: usize| {
+        let info = f.members[of].endpoint().space_info(f.space).await.unwrap();
+        info.members.contains(&carol)
+    };
+    admitted().await;
+    until(async || member(0).await).await;
+
+    // `admit` pulls in nobody that did not ask, and removes nobody.
+    let target = MemberRequest {
+        space: f.space,
+        principal: carol,
+    };
+    let refused = b.call::<ops::SpaceRemove>(&target).await;
+    assert!(
+        !matches!(refused.reply, Reply::Completed { .. }),
+        "{refused:?}"
+    );
+    assert!(member(0).await);
+
+    confer("deputies", "space:admin").await;
+    api::completed(b.call::<ops::SpaceRemove>(&target).await);
+    until(async || !member(0).await).await;
+    until(async || {
+        let info = f.members[2].endpoint().space_info(f.space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+
+    admitted().await;
+    until(async || member(0).await && member(1).await).await;
+    until(async || {
+        let info = f.members[2].endpoint().space_info(f.space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Active
+    })
+    .await;
+    // The session she had since hears the space again.
+    let heard = f.members[1]
+        .endpoint()
+        .create_thread(f.space, "welcome back".into())
+        .await
+        .unwrap();
+    client.flush();
+    until(async || {
+        let threads = f.members[2].endpoint().threads(f.space).await.unwrap();
+        threads.iter().any(|(thread, _)| *thread == heard)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    c.close().await;
+    f.close().await;
+}
