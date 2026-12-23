@@ -5,7 +5,7 @@ use rtk_crypto::{FileKeyStore, HpkeEnvelope, KeyStore, OsRng, X25519Secret};
 use rtk_custodian::protocol::{CreatorContext, GrantFacts};
 use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
 use rtk_secrets::policy::{PolicyCredential, UsePolicy};
-use rtk_types::{Outcome, SecretHandleId, Timestamp};
+use rtk_types::{HasOutcome, Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
