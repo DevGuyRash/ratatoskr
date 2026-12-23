@@ -132,8 +132,6 @@ pub(crate) struct Restores {
     staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
     directory: PathBuf,
     keys: Arc<FileKeyStore>,
-    /// A PostgreSQL store is not replaced by a restore.
-    sqlite: bool,
     restart: tokio_util::sync::CancellationToken,
 }
 impl Restores {
@@ -142,9 +140,6 @@ impl Restores {
         &self,
         backup: rtk_proto::CustodyBackup,
     ) -> std::result::Result<rtk_types::RequestId, Outcome> {
-        if !self.sqlite {
-            return Err(Outcome::CapabilityAbsent);
-        }
         let mut id = [0; 16];
         rand_core::OsRng
             .try_fill_bytes(&mut id)
@@ -215,31 +210,78 @@ impl Restores {
     }
 }
 
+/// The store a restore replaces, whichever it is: files in the custodian's directory, or the
+/// custodian's tables in its PostgreSQL database.
+enum Replaced<'a> {
+    Files(&'a Path),
+    #[cfg(feature = "postgres")]
+    Tables(deadpool_postgres::Pool),
+}
+impl<'a> Replaced<'a> {
+    fn of(store: &StoreConfig, directory: &'a Path) -> Self {
+        match store {
+            StoreConfig::Sqlite(_) => Self::Files(directory),
+            #[cfg(feature = "postgres")]
+            StoreConfig::Postgres(pool) => Self::Tables(pool.clone()),
+        }
+    }
+    async fn set_aside(&self) -> Result<()> {
+        match self {
+            Self::Files(directory) => set_aside(directory),
+            #[cfg(feature = "postgres")]
+            Self::Tables(pool) => rtk_custodian::replaced_store::set_aside(pool)
+                .await
+                .map_err(domain),
+        }
+    }
+    async fn put_back(&self) -> Result<()> {
+        match self {
+            Self::Files(directory) => put_back(directory),
+            #[cfg(feature = "postgres")]
+            Self::Tables(pool) => rtk_custodian::replaced_store::put_back(pool)
+                .await
+                .map_err(domain),
+        }
+    }
+    /// The aside copy, then the marker: a crash before the restore itself is removed restores
+    /// again from the original being aside, or from nothing.
+    async fn discard_aside(&self) -> Result<()> {
+        match self {
+            Self::Files(directory) => {
+                for name in STORE_FILES {
+                    remove_if_present(&aside(directory, name))?;
+                }
+                Ok(remove_if_present(&directory.join(RESTORE_STARTED))?)
+            }
+            #[cfg(feature = "postgres")]
+            Self::Tables(pool) => rtk_custodian::replaced_store::discard_aside(pool)
+                .await
+                .map_err(domain),
+        }
+    }
+}
+
 /// Open the custodian, adopting a restored custody backup when one waits (§7.9, §7.11
 /// "Backups"): the store the custodian had is set aside while it is restored into a new one,
 /// and put back if the restore fails. See [`set_aside`] and [`put_back`] for why no crash
 /// loses the original store or opens a partial restored one as live.
 async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Custodian> {
     let pending = directory.join(RESTORE_FILE);
+    let replaced = Replaced::of(&config.store, directory);
     let bytes = match std::fs::read(&pending) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            put_back(directory)?;
+            replaced.put_back().await?;
             return Custodian::open(config).await.map_err(domain);
         }
         Err(error) => return Err(error.into()),
     };
     let restored: rtk_custodian::backup::RestoredCustody =
         rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("restored custody backup"))?;
-    set_aside(directory)?;
+    replaced.set_aside().await?;
     match Custodian::open_restored(config, &restored).await {
         Ok(custodian) => {
-            // The aside copy, then the marker, then the restore: a crash before the restore
-            // is removed restores again from the original being aside, or from nothing.
-            for name in STORE_FILES {
-                remove_if_present(&aside(directory, name))?;
-            }
-            remove_if_present(&directory.join(RESTORE_STARTED))?;
+            replaced.discard_aside().await?;
             remove_if_present(&pending)?;
             rtk_crypto::private_fs::sync_directory(directory)?;
             Ok(custodian)
@@ -247,7 +289,7 @@ async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Cus
         Err(error) => {
             tracing::warn!(outcome = %error.outcome, "custody backup not restored; the custodian keeps its store");
             // The original first, and only then the restore.
-            put_back(directory)?;
+            replaced.put_back().await?;
             remove_if_present(&pending)?;
             rtk_crypto::private_fs::sync_directory(directory)?;
             Err(domain(error))
@@ -1111,7 +1153,6 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         build_digest,
         constructions: vec!["none".into()],
     };
-    let sqlite = matches!(store, StoreConfig::Sqlite(_));
     let custodian = open_custodian(
         CustodianConfig {
             deployment_keys: None,
@@ -1139,7 +1180,6 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         staged: Default::default(),
         directory: directory.clone(),
         keys,
-        sqlite,
         restart: context.cancellation.clone(),
     };
     let info = CustodianInfo {
