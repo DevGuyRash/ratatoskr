@@ -458,7 +458,8 @@ impl Endpoint {
                     client_class: ClientClass::Native,
                     key_custody: ticket.custody.clone(),
                     admitted_by: Admitter::Device(device),
-                    issued_at: ctx.now,
+                    // This machine's clock may be behind the one that issued the ticket.
+                    issued_at: ctx.now.max(ticket.issued_at),
                 },
                 key,
             )?;
@@ -506,6 +507,10 @@ impl Endpoint {
             }
             if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
                 return Err(Outcome::NotFound.into());
+            }
+            // A link's use may be on its way for it, and nobody could enroll by that link then.
+            if crate::link_enroll::in_use(ctx, id)? {
+                return Err(Outcome::CasConflict.into());
             }
             ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
             Ok(None)

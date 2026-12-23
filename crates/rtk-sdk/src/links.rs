@@ -295,7 +295,7 @@ pub(crate) fn mark_fallen(
     })
 }
 
-/// This device is out of `space`: its enrollment links there end for good. Its join links ended in
+/// This device is out of `space`, or came back into it: its enrollment links there end for good. Its join links ended in
 /// the shared state.
 pub(crate) fn left(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     fall(ctx, space, |link| link.verb == LinkVerb::Enroll)

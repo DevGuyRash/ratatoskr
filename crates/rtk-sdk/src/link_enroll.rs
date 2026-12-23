@@ -49,6 +49,9 @@ const ISSUED: &str = "enroll-link-issued";
 const WAITING: &str = "enroll-link-waiting";
 /// Why the last redeemer of a link this device created could not be enrolled, by link.
 const PROBLEM: &str = "enroll-link-problem";
+/// How far ahead a new machine's clock may be: what it signed is waited for that long. The same as
+/// for other signed times (`rtk-delivery`, the broker's authority journal).
+const CLOCK_AHEAD: DurationMs = DurationMs::from_mins(5);
 /// How long its creator has to compare codes.
 const PATIENCE: DurationMs = DurationMs::from_days(1);
 
@@ -146,7 +149,8 @@ struct Waiting {
 struct UseAsked {
     /// When the claim was judged.
     at: Timestamp,
-    consume: Signed<rtk_links::wire::ConsumeTicket>,
+    /// Signed anew at each send, because the device key may have been replaced meanwhile.
+    consume: rtk_links::wire::ConsumeTicket,
     /// The org's ticket is handed over with the use itself.
     #[serde(with = "serde_bytes")]
     reply: Option<Vec<u8>>,
@@ -566,6 +570,16 @@ pub(crate) fn ended(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
         None => Ok(()),
     }
 }
+/// Whether the use of a link was asked for with this device's `ticket`.
+pub(crate) fn in_use(ctx: &Ctx<'_>, ticket: EnrollmentTicketId) -> Result<bool> {
+    for (link, issued) in ctx.tx.scan::<EnrollmentTicketId>(ISSUED, &[])? {
+        let held = ctx.tx.get::<Waiting>(WAITING, &link)?;
+        if issued == ticket && held.is_some_and(|held| held.use_asked.is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 /// `held` is not enrolled: its ticket is to be freed.
 fn settle(ctx: &Ctx<'_>, mut held: Waiting, decision: Decision) -> Result<()> {
     if let Some(proposal) = held.proposal.take() {
@@ -738,7 +752,19 @@ fn ask_enrollment(
     };
     let now = ctx.now;
     let judged = crate::identity_ticket::enrollable(ctx, claim, now);
-    let ticket = match crate::receive::verdict(judged)? {
+    let judged = crate::receive::verdict(judged)?;
+    // A machine whose clock is a little ahead dates what it signs in the future. That passes.
+    let presented = &claim.presentation;
+    let confirmed = presented.ceremony.as_ref();
+    let ahead = confirmed
+        .map(|ceremony| ceremony.confirmation.statement.confirmed_at)
+        .into_iter()
+        .chain([presented.certificate.statement.issued_at])
+        .any(|dated| dated > now && dated <= now.saturating_add(CLOCK_AHEAD));
+    if ahead && judged.is_err() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let ticket = match judged {
         Ok((ticket, ..)) => ticket,
         Err(
             outcome @ (Outcome::NotAdmitted
@@ -827,7 +853,8 @@ fn ask_use(
 ) -> Result<()> {
     let consume = grant
         .consumption_request(ctx.inner.device, ctx.inner.keys().signing())
-        .map_err(mapped)?;
+        .map_err(mapped)?
+        .statement;
     held.use_asked = Some(UseAsked {
         at: ctx.now,
         consume,
@@ -900,7 +927,7 @@ impl BrokerClient {
     }
 
     /// An approved redeemer of `link` waits, because of `error`: its creator is shown why.
-    async fn note_problem(&self, link: LinkId, error: &SdkError) -> Result<()> {
+    pub async fn note_problem(&self, link: LinkId, error: &SdkError) -> Result<()> {
         let outcome = error.outcome();
         tracing::debug!(%link, %outcome, "link enrollment deferred");
         self.endpoint
@@ -931,17 +958,17 @@ impl BrokerClient {
     /// answer. `None` when the link had ended first: nobody was enrolled, and its redeemer is let
     /// go.
     async fn take_use(&self, link: LinkId) -> Result<Option<LinkEnrollment>> {
-        let asked = self
+        let (consume, reply, taken) = self
             .endpoint
             .run(move |ctx| {
-                waiting(ctx, link)?
-                    .use_asked
-                    .ok_or(Outcome::NotAdmitted.into())
+                let asked = waiting(ctx, link)?.use_asked.ok_or(Outcome::NotAdmitted)?;
+                let consume = Signed::sign(asked.consume, ctx.inner.keys().signing())?;
+                Ok((consume, asked.reply, asked.taken))
             })
             .await?;
-        if !asked.taken {
-            match self.consume_ticket(asked.consume, asked.reply).await {
-                Ok(()) => {}
+        if !taken {
+            match self.consume_ticket(consume, reply).await {
+                Ok(()) => rtk_env::failpoint!("enrollment.after_use")?,
                 Err(error) if error.outcome() == Outcome::NotFound => {
                     self.endpoint
                         .run_changed(move |ctx| {
@@ -965,6 +992,9 @@ impl BrokerClient {
                 asked.taken = true;
                 let judged_at = asked.at;
                 ctx.tx.put(WAITING, link.as_bytes(), &held)?;
+                if !taken {
+                    ctx.tx.delete(PROBLEM, link.as_bytes())?;
+                }
                 Ok(match held.claim {
                     Claim::Ticket(claim) => Some(LinkEnrollment {
                         link,
@@ -1069,8 +1099,10 @@ impl BrokerClient {
         self.answer_ticket(answer).await?;
         self.endpoint
             .run_changed(move |ctx| {
-                ctx.tx.delete(ISSUED, link.as_bytes())?;
-                ctx.tx.delete(WAITING, link.as_bytes())
+                for kind in [ISSUED, PROBLEM, WAITING] {
+                    ctx.tx.delete(kind, link.as_bytes())?;
+                }
+                Ok(())
             })
             .await
     }
