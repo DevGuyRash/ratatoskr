@@ -145,6 +145,21 @@ pub(crate) fn held_plaintext(tx: &Tx<'_>, held: &MessageRecord) -> Result<Zeroiz
     }
 }
 
+/// A held body padded again to the size its signed header names. A sent message keeps its body
+/// unpadded, so whoever checks it again restores the zero padding that the signed size was taken
+/// over. A body that arrived is stored padded and stays as it is. `None` for a body longer than
+/// the header names.
+pub(crate) fn as_sent(header: &rtk_proto::PublicHeader, body: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let size = usize::try_from(header.size_bucket.0).ok()?;
+    if body.len() > size {
+        return None;
+    }
+    let mut padded = Zeroizing::new(Vec::with_capacity(size));
+    padded.extend_from_slice(body);
+    padded.resize(size, 0);
+    Some(padded)
+}
+
 /// The sealed body of a message this endpoint holds, as it stored it: it decoded when the
 /// endpoint composed or opened it, so what no longer decodes is a fault of its own storage.
 pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody> {
