@@ -200,7 +200,7 @@ fn unpack(user: &User, channels: &[(&str, Vec<u8>)]) -> PathBuf {
     std::fs::copy(&user.rtkd, programs.join("rtkd")).unwrap();
     std::fs::write(programs.join("rtk-mcp"), "not started here").unwrap();
     std::fs::write(programs.join("rtk-cell-init"), CELL_INIT).unwrap();
-    for name in ["ratatoskr", "rtk-gateway", "release-trust"] {
+    for name in ["ratatoskr", "release-trust"] {
         std::fs::write(trust.join(format!("{name}.rce")), "not read here").unwrap();
     }
     for (name, bytes) in channels {
@@ -231,6 +231,7 @@ fn unpack(user: &User, channels: &[(&str, Vec<u8>)]) -> PathBuf {
     room.join("usr/bin")
 }
 const CELL_INIT: &[u8] = b"the released cell init";
+const GATEWAY: &[u8] = b"the released gateway";
 
 /// The channel file of a package: it accepts version 1 and nothing older.
 fn channel_file(channel: &mut Channel) -> Vec<u8> {
@@ -243,20 +244,22 @@ fn channel_file(channel: &mut Channel) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_user_install_runs_as_a_service_from_login_to_removal() {
-    let (mut user, first, cell_init, mut log) = tokio::task::spawn_blocking(|| {
+    let (mut user, first, cell_init, gateway, mut log) = tokio::task::spawn_blocking(|| {
         let user = User::new();
         let open = || RecordLog::open(super::support::ORIGIN.into(), MemoryStore::new()).unwrap();
         let mut log = open();
         let first = package(&mut log, 1, &std::fs::read(&user.rtkd).unwrap(), None);
         let cell_init = package(&mut open(), 1, CELL_INIT, None);
-        (user, first, cell_init, log)
+        let gateway = package(&mut open(), 1, GATEWAY, None);
+        (user, first, cell_init, gateway, log)
     })
     .await
     .unwrap();
     let mut release = Channel::start(&first).await;
     let mut cells = Channel::start(&cell_init).await;
+    let mut gateways = Channel::start(&gateway).await;
 
-    let (release, cells) = tokio::task::spawn_blocking(move || {
+    let (release, cells, gateways) = tokio::task::spawn_blocking(move || {
         let state = user.state();
         // A build that came with no release: nobody signed it, and the answer says so.
         let refused = user.rtk(&["install"]);
@@ -279,6 +282,7 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
             &[
                 ("rtkd", channel_file(&mut release)),
                 ("rtk-cell-init", channel_file(&mut cells)),
+                ("rtk-gateway", channel_file(&mut gateways)),
             ],
         );
         (user.rtk, user.rtkd) = (programs.join("rtk"), programs.join("rtkd"));
@@ -301,6 +305,14 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
         let refused = user.rtk(&["daemon", "status"]);
         assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
         assert!(user.units().is_empty());
+
+        // A daemon that runs from the package finds the gateway's channel in it.
+        let gateway = state.join("gateway/rtk-gateway");
+        let channel = state.join("gateway/channel.rce");
+        user.completed(&["--start-daemon", "gateway", "install"]);
+        assert_eq!(std::fs::read(&gateway).unwrap(), GATEWAY);
+        assert!(!channel.exists());
+        std::fs::remove_dir_all(state.join("gateway")).unwrap();
 
         // A server that offers other bytes than the signers released installs nothing.
         let mut forged = first.clone();
@@ -373,6 +385,11 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
             "{}",
             String::from_utf8_lossy(&agent.stderr)
         );
+        // The service runs outside the package, and still installs the gateway from its channel.
+        assert!(!gateway.exists());
+        user.completed(&["gateway", "install"]);
+        assert_eq!(std::fs::read(&gateway).unwrap(), GATEWAY);
+
         // Installing again changes nothing that works.
         user.completed(&["install"]);
         assert_eq!(pid(&user), first);
@@ -459,16 +476,22 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
         ] {
             assert!(!state.join(brought).exists(), "{brought}");
         }
+        // The gateway is not the service's: it stays, with the channel it came from.
+        assert!(gateway.exists() && channel.exists());
+        // A channel that no gateway came from goes, so another package can bring its own.
+        std::fs::remove_file(state.join("gateway/release.db")).unwrap();
         user.completed(&["install", "--remove"]);
+        assert!(!channel.exists());
         assert_eq!(
             user.completed(&["up"])["principal"],
             identity["principal"],
             "the state survives the removal"
         );
-        (release, cells)
+        (release, cells, gateways)
     })
     .await
     .unwrap();
     release.stop().await;
     cells.stop().await;
+    gateways.stop().await;
 }

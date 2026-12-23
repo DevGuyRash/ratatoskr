@@ -209,7 +209,7 @@ impl UserService {
                 remove_file(&line.records.join(format!("release.db{suffix}")))?;
             }
         }
-        Ok(())
+        crate::ops::gateway::forget_unused_channel(&self.state)
     }
 
     /// Whether this service, and no other daemon, answers on its socket.
@@ -272,7 +272,7 @@ fn lines(state: &Path) -> Vec<Line> {
 /// The channel file of `line` in the package this program was started from: `bin` and `share` lie
 /// side by side in every one. It is never taken from a caller, because whoever names the release
 /// signers chooses the program that runs.
-fn packaged_channel(line: &str) -> Result<Option<PathBuf>> {
+pub(crate) fn packaged_channel(line: &str) -> Result<Option<PathBuf>> {
     let executable = std::env::current_exe()?.canonicalize()?;
     let channel = executable
         .parent()
@@ -310,6 +310,7 @@ pub async fn install(state: &Path) -> Result<Vec<(&'static str, crate::release::
             None => {}
         }
     }
+    crate::ops::gateway::keep_channel(state)?;
     Ok(verified)
 }
 
@@ -376,7 +377,7 @@ pub fn read_token(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     Ok(seed)
 }
 
-fn remove_file(path: &Path) -> Result<()> {
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
