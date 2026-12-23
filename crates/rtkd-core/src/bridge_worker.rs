@@ -52,7 +52,7 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
     let client = runtime.sequencer().await?;
     let endpoint = runtime.endpoint();
     let store = enabled::store(context)?;
-    let kt = runtime.kt_reader().await.ok();
+    let kt = runtime.kt_reader().await?;
     {
         let _changes = enabled::CHANGES.lock().await;
         let mut records = enabled::records(context).await?;
@@ -66,14 +66,8 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
             }
             let id = record.view.registration;
             if !record.admitted {
-                match attach::admit_offers(
-                    endpoint,
-                    &client,
-                    kt.as_ref(),
-                    &store,
-                    record.view.space,
-                )
-                .await
+                match attach::admit_offers(endpoint, &client, Some(&kt), &store, record.view.space)
+                    .await
                 {
                     Ok(admitted) if admitted.contains(&id) => {
                         record.admitted = true;

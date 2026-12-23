@@ -153,10 +153,12 @@ impl DispatchContext {
             let Ok(client) = runtime.sequencer().await else {
                 return;
             };
-            let kt = runtime.kt_reader().await.ok();
+            let Ok(kt) = runtime.kt_reader().await else {
+                return;
+            };
             if let Err(error) = runtime
                 .endpoint()
-                .drive_introductions(&client, kt.as_ref())
+                .drive_introductions(&client, Some(&kt))
                 .await
             {
                 tracing::debug!(outcome = %error.outcome(), "an introduction waits for the next pass");
