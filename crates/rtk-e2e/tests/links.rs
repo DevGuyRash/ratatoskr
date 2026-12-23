@@ -17,9 +17,22 @@ use rtk_types::Outcome;
 use std::sync::Arc;
 use support::{Daemon, completed};
 
-async fn bootstrap() -> (Daemon, UpResult) {
-    // Finish both builds before starting a daemon that re-execs itself as the broker.
+/// Build every executable these tests run before any daemon starts: a daemon re-execs itself,
+/// and a build of `rtkd` for one feature set replaces the file another test's daemon runs.
+async fn build_binaries() {
     support::binary("rtk-cli", "rtk").await;
+    // The secret fixture's daemon.
+    #[cfg(target_os = "linux")]
+    tokio::task::spawn_blocking(|| {
+        rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["postgres"])
+    })
+    .await
+    .unwrap();
+    support::binary("rtkd", "rtkd").await;
+}
+
+async fn bootstrap() -> (Daemon, UpResult) {
+    build_binaries().await;
     let daemon = Daemon::start().await;
     let (status, reply) = daemon.cli(&["up"], None).await;
     assert!(
@@ -353,6 +366,7 @@ async fn search(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> Vec<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_activates_it() {
     use rtk_testkit::canary::Canary;
+    build_binaries().await;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
     let space = fixture.up.solo.space;
