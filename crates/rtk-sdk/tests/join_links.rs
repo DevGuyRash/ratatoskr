@@ -390,7 +390,7 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
     assert!(
         world
             .client
-            .approved_enrollments()
+            .approved_enrollments(&world.pki.authority)
             .await
             .unwrap()
             .is_empty()
@@ -403,7 +403,11 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
         CeremonyDecision::Confirm,
     )
     .await;
-    let approved = world.client.approved_enrollments().await.unwrap();
+    let approved = world
+        .client
+        .approved_enrollments(&world.pki.authority)
+        .await
+        .unwrap();
     let [approved] = <[_; 1]>::try_from(approved).ok().expect("one redeemer");
     let approval = alice
         .redeem_enrollment_ticket(approved.claim, world.pki.authority.clone())
@@ -412,7 +416,7 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
     // A lost answer to the creator's own request is asked for again.
     world
         .client
-        .answer_enrollment(link, approval, &world.pki.authority)
+        .answer_enrollment(link, approval)
         .await
         .unwrap();
 
@@ -559,13 +563,14 @@ fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
     input
 }
 
-/// Revoking an enrollment link reaches whoever waited for it: before the creator's human
-/// answered, and after they said yes. Nobody is enrolled from then on, not even by the claim
-/// that was already approved (§13.8).
+/// Revoking an enrollment link reaches whoever waited for it: its creator revokes it before their
+/// human answered, and an administrator does after they said yes, which the creator's device has
+/// not heard of. Nobody is enrolled from then on, and no principal was made (§13.8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_enrollment_link_makes_nobody() {
     let world = world().await;
-    let space = bare_space(&world).await;
+    let (space, _, bob, bob_client) = room(&world).await;
+    empower(&world, space, &bob, &["link:create:L1"]).await;
     let alice = &world.alice.endpoint;
     for (seed, answered) in [(391, false), (392, true)] {
         let (link, url) = create(&world, enrollment(&world, space)).await;
@@ -577,7 +582,8 @@ async fn a_revoked_enrollment_link_makes_nobody() {
         let network = world.holder();
         let opened = device.open_enrollment_link(&url, None, &network).await;
         let ticket = opened.unwrap().1;
-        let controllers = common::controllers(ticket.principal.unwrap());
+        let principal = ticket.principal.unwrap();
+        let controllers = common::controllers(principal);
         let rtk_sdk::TicketPresented::Presentation(presentation) = device
             .present_enrollment_ticket(ticket, controllers, None, None, None)
             .await
@@ -594,34 +600,80 @@ async fn a_revoked_enrollment_link_makes_nobody() {
         alice.drive_pending_joins(&world.client).await.unwrap();
         let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
         let proposal = waiting.proposal.unwrap();
-        let mut claims = Vec::new();
         if answered {
             confirm(&world, proposal, &seen.code, CeremonyDecision::Confirm).await;
-            claims = world.client.approved_enrollments().await.unwrap();
-            assert_eq!(claims.len(), 1);
+            bob_client.revoke_link(space, link).await.unwrap();
+        } else {
+            world.client.revoke_link(space, link).await.unwrap();
+            assert!(alice.proposal(proposal).await.is_err(), "nothing to answer");
         }
-
-        world.client.revoke_link(space, link).await.unwrap();
-        assert!(
+        // Whoever keeps the identity authority is given nobody to make a principal of.
+        let approved = world.client.approved_enrollments(&world.pki.authority);
+        assert!(approved.await.unwrap().is_empty());
+        assert!(alice.identity_facts(principal).await.is_err());
+        let answer = device.enrollment_link_answer(link, &network).await;
+        assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+        eventually(alice, || async {
+            alice.drive_pending_joins(&world.client).await.unwrap();
             alice
                 .enrollment_link_redeemer(link)
                 .await
                 .unwrap()
                 .is_none()
-        );
-        assert!(alice.proposal(proposal).await.is_err(), "nothing to answer");
-        let approved = world.client.approved_enrollments().await.unwrap();
-        assert!(approved.is_empty());
-        for approved in claims {
-            let late = alice
-                .redeem_enrollment_ticket(approved.claim, world.pki.authority.clone())
-                .await;
-            assert!(late.is_err(), "the ticket is void");
-        }
-        alice.drive_pending_joins(&world.client).await.unwrap();
-        let answer = device.enrollment_link_answer(link, &network).await;
-        assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+        })
+        .await;
     }
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// A link ends with what its creator needed for it, and what gives the right back gives back no
+/// link (§13.6). It is one without approval, so the label tells whether it is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_does_not_return_with_its_creators_right() {
+    let world = world().await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let made = ["read", "send", "invite", "declassify", "link:create:L1"];
+    empower(&world, space, &bob, &made).await;
+    let open = |at: &Endpoint| {
+        let at = at.clone();
+        async move { at.space_info(space).await.unwrap().label == ConfidentialityLabel::OpenSealed }
+    };
+    let input = request(&world, space, &[thread], false);
+    let prepared = bob.endpoint.prepare_link(input, world.origin(), None).await;
+    let link = bob_client
+        .create_link(prepared.unwrap().link)
+        .await
+        .unwrap();
+    let link = link.summary.declaration.link;
+    let alice = &world.alice.endpoint;
+    for at in [alice, &bob.endpoint] {
+        eventually(at, || open(at)).await;
+    }
+
+    restate(
+        &world,
+        space,
+        &bob,
+        &["read", "send", "declassify", "link:create:L1"],
+    )
+    .await;
+    for at in [alice, &bob.endpoint] {
+        assert!(!open(at).await, "the link fell with the right");
+    }
+    restate(&world, space, &bob, &made).await;
+    for at in [alice, &bob.endpoint] {
+        assert!(!open(at).await, "the right came back, the link did not");
+        assert!(at.link_guests(space, link).await.unwrap().is_empty());
+    }
+    hears(
+        &world.alice,
+        &bob,
+        &bob_client,
+        text(space, thread, "on we go"),
+    )
+    .await;
+    bob_client.stop().await.ok();
     shutdown(world).await;
 }
 

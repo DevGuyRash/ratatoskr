@@ -697,6 +697,16 @@ impl BrokerClient {
         }
     }
 
+    pub(crate) async fn answer_ticket(&self, answer: tickets::TicketReply) -> Result<()> {
+        self.domain_request(
+            crate::links::capability(LinkLevel::L1)?,
+            tickets::ANSWER.into(),
+            answer,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn consume_ticket(
         &self,
         consume: Signed<rtk_links::wire::ConsumeTicket>,

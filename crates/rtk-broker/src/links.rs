@@ -39,7 +39,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 9] = [
+const OPS: [&str; 10] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
@@ -48,6 +48,7 @@ const OPS: [&str; 9] = [
     rtk_links::tickets::REDEEM,
     rtk_links::tickets::POLL,
     rtk_links::tickets::CONSUME,
+    rtk_links::tickets::ANSWER,
     rtk_links::tickets::REFUSE,
 ];
 /// The most links one list reply carries.
@@ -452,7 +453,10 @@ where
                 self.redeem_in_session(&shared, request, &restore, &signer)
                     .await?
             }
-            rtk_links::tickets::POLL | rtk_links::tickets::CONSUME | rtk_links::tickets::REFUSE => {
+            rtk_links::tickets::POLL
+            | rtk_links::tickets::CONSUME
+            | rtk_links::tickets::ANSWER
+            | rtk_links::tickets::REFUSE => {
                 self.ticket_op(&shared, request, &restore, &signer).await?
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),

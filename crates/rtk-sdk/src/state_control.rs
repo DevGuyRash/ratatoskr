@@ -210,6 +210,10 @@ pub(crate) fn apply(
         | crate::join_link::ENDED_CONTROL => false,
         _ => true,
     };
+    if changes_rights {
+        // A right can have run out by itself since the last change, and come back with this one.
+        crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
+    }
     let before = crate::newcomer::state_size(ctx, space)?;
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
@@ -255,6 +259,7 @@ pub(crate) fn apply(
         crate::space_management::drop_abandoned(ctx, space, &roster)?;
         let at = annotation.statement.delivered_at;
         crate::contradiction::administrators(ctx, space, at, false)?;
+        crate::join_link::close_fallen(ctx, space, at)?;
         // What a member may do changed: a participant that lost `call:join` leaves the call here.
         #[cfg(feature = "calls")]
         crate::calls::authority_changed(ctx, space)?;

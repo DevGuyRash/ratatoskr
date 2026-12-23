@@ -808,12 +808,15 @@ pub(crate) fn kind_of(principal: &TicketPrincipal) -> rtk_proto::PrincipalKind {
 /// claim as if it had been carried back by hand, publish the principal, and answer its device.
 pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result<()> {
     let endpoint = runtime.endpoint();
-    let client = runtime.sequencer().await?;
-    let approved = client.approved_enrollments().await.map_err(domain)?;
-    if approved.is_empty() {
+    // Without the org's identity authority this endpoint makes no such link (`ops::link`).
+    let Ok(authority) = org_authority(runtime).await else {
         return Ok(());
-    }
-    let authority = org_authority(runtime).await?;
+    };
+    let client = runtime.sequencer().await?;
+    let approved = client
+        .approved_enrollments(&authority)
+        .await
+        .map_err(domain)?;
     for enrollment in approved {
         let settled = async {
             let approval = endpoint
@@ -823,7 +826,7 @@ pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result
             let principal = approval.credential.statement.principal_id;
             publish_principal(endpoint, &client, &authority, principal).await?;
             client
-                .answer_enrollment(enrollment.link, approval, &authority)
+                .answer_enrollment(enrollment.link, approval)
                 .await
                 .map_err(domain)
         };
