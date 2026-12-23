@@ -127,6 +127,9 @@ pub struct InboxHookResult {
     /// `inbox.presented`.
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub shown: Vec<MessageRef>,
+    /// The wakes it names without their content, for `inbox.presented` too.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub named: Vec<MessageRef>,
 }
 
 /// The harness took a briefing that shows these messages: the `injected-into-context` claim.
@@ -135,6 +138,10 @@ pub struct InboxHookResult {
 pub struct InboxPresentedRequest {
     #[schemars(with = "Vec<Via<MessageRef>>", length(max = 256))]
     pub messages: Vec<MessageRef>,
+    /// Wakes it named without their content. They stay unread, and no receipt says more of them.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<MessageRef>>", length(max = 256))]
+    pub named: Vec<MessageRef>,
 }
 
 /// Install, inspect or remove the lifecycle hooks of a harness in the user's own settings.

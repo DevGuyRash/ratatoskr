@@ -24,6 +24,7 @@ configuration values. Nothing is served before the operator's declaration is rec
 
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_sdk::services::env::STACK)
         .enable_all()
         .build()
         .expect("gateway runtime");

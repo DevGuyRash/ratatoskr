@@ -68,7 +68,7 @@ impl Fixture {
     }
 
     fn launch(&self, name: &str, settings: RunSettings, briefing: &str) -> Run {
-        let wake = common::text("wake", WakeLevel::Normal);
+        let wake = common::text("wake", WakeLevel::Normal).wake();
         Activation::authorize(
             AGENT,
             [&wake],
@@ -76,6 +76,7 @@ impl Fixture {
             &Rendered {
                 text: briefing.into(),
                 shown: Vec::new(),
+                named: Vec::new(),
             },
             self.path(name),
         )
@@ -302,8 +303,9 @@ fn only_wakes_that_reached_this_agent_authorize_a_run() {
     let rendered = Rendered {
         text: String::new(),
         shown: Vec::new(),
+        named: Vec::new(),
     };
-    let authorize = |agent, wakes: &[&rtk_proto::DispatchableMessage]| {
+    let authorize = |agent, wakes: &[&rtk_proto::WakeCleared]| {
         Activation::authorize(
             agent,
             wakes.iter().copied(),
@@ -314,8 +316,8 @@ fn only_wakes_that_reached_this_agent_authorize_a_run() {
         .map(|_| ())
         .map_err(|error| error.outcome())
     };
-    let wake = common::text("wake", WakeLevel::Normal);
-    let quiet = common::text("flag only", WakeLevel::None);
+    let wake = common::text("wake", WakeLevel::Normal).wake();
+    let quiet = common::text("flag only", WakeLevel::None).wake();
     assert_eq!(authorize(AGENT, &[&wake]), Ok(()));
     for wakes in [&[][..], &[&quiet], &[&wake, &quiet]] {
         assert_eq!(authorize(AGENT, wakes), Err(Outcome::PolicyDenied));

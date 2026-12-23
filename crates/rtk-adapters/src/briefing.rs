@@ -22,6 +22,8 @@ pub const RUN_LIMIT: usize = 64 * 1024;
 pub const HOOK_LIMIT: usize = 8 * 1024;
 /// Room kept for the titles of the parts and for the counts of what is left out.
 const FRAME: usize = 768;
+/// What every line of somebody else's text begins with.
+const QUOTE: &str = "  | ";
 
 mod sealed {
     pub trait Sealed {}
@@ -194,7 +196,7 @@ impl Item {
         self
     }
 
-    /// The entry with at most `share` bytes of each quotation.
+    /// The entry with each quotation cut where its lines, as they are shown, take `share` bytes.
     fn render(&self, share: usize) -> String {
         let mut text = format!("- {}\n", self.own.0);
         for (own, theirs) in &self.quotes {
@@ -207,12 +209,26 @@ impl Item {
                     .0
                     .replace(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], "\n"),
             );
-            let cut = clean.floor_char_boundary(share);
-            for line in clean[..cut].split('\n') {
-                let _ = writeln!(text, "  | {line}");
+            let (mut room, mut taken) = (share, 0);
+            for line in clean.split_inclusive('\n') {
+                let content = line.trim_end_matches('\n');
+                let Some(fits) = room.checked_sub(QUOTE.len() + 1) else {
+                    break;
+                };
+                let fits = content.floor_char_boundary(fits);
+                let _ = writeln!(text, "{QUOTE}{}", &content[..fits]);
+                room -= QUOTE.len() + 1 + fits;
+                if fits < content.len() {
+                    taken += fits;
+                    break;
+                }
+                taken += line.len();
             }
-            if cut < clean.len() {
-                let _ = writeln!(text, "  (cut after {cut} of {} bytes)", clean.len());
+            if clean.is_empty() {
+                let _ = writeln!(text, "{QUOTE}");
+            }
+            if taken < clean.len() {
+                let _ = writeln!(text, "  (cut after {taken} of {} bytes)", clean.len());
             }
         }
         text
@@ -245,6 +261,8 @@ pub struct Briefing {
     pub active_notices: Vec<Item>,
     /// Open requests.
     pub open_requests: Vec<Item>,
+    /// Open requests left out because the constraints on them could not be read.
+    pub unreadable_requests: usize,
     /// Current values of the registers the agent follows.
     pub followed_registers: Vec<Item>,
     /// Secret handles and use classes, never secret values.
@@ -264,6 +282,10 @@ pub struct BriefingMessage {
     pub kind: Kind,
     /// How far its origin is established.
     pub trust: Trust,
+    /// The sender's delegate that wrote it (§12.5). The sender vouches for the name.
+    pub on_behalf_of: Option<PrincipalId>,
+    /// The original author, where the sender shared somebody else's message (§7.3).
+    pub shared: Option<OriginalAuthor>,
     /// Whether the host of its space can read it (§3.5).
     pub host_readable: bool,
     /// Whether it carries a wake this briefing answers.
@@ -276,12 +298,23 @@ pub struct BriefingMessage {
     pub body: Body,
 }
 
+/// Who wrote a message that a member shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalAuthor {
+    /// The author.
+    pub author: PrincipalId,
+    /// Whether the author's own signature was checked. Otherwise the member who shared it names
+    /// the author.
+    pub author_verified: bool,
+}
+
 /// The content of a message, as far as a briefing has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     /// Its text.
     Text(Theirs),
-    /// It may be read only so often, and this briefing did not take one of those views.
+    /// It may be read only so often. A briefing takes none of those views, because it cannot
+    /// promise to show all of the message: the agent reads it itself.
     Limited,
     /// The endpoint could not read it now.
     Unreadable,
@@ -293,6 +326,15 @@ impl BriefingMessage {
             .fact(&self.kind)
             .say(" from ")
             .fact(&self.sender);
+        if let Some(delegate) = &self.on_behalf_of {
+            own = own.say(", written by its delegate ").fact(delegate);
+        }
+        if let Some(shared) = &self.shared {
+            own = own.say(", who shares a message of ").fact(&shared.author);
+            if !shared.author_verified {
+                own = own.say(" by its own account; the author's signature was not checked");
+            }
+        }
         if self.trust != Trust::MemberVerified {
             own = own.say(", ").fact(&self.trust);
         }
@@ -323,8 +365,16 @@ impl BriefingMessage {
         }
     }
 
-    fn without_content(&self, reason: &'static str) -> String {
-        Item::new(self.own().say(reason)).render(0)
+    /// The message by name alone, with the reason.
+    fn name(&self) -> String {
+        Item::new(self.own().say(match self.body {
+            Body::Text(_) => ", no room to show it here; read it with `rtk message read`",
+            Body::Limited => {
+                ", may be read only a limited number of times; `rtk message read` takes one of them"
+            }
+            Body::Unreadable => ", could not be read; try `rtk message read`",
+        }))
+        .render(0)
     }
 }
 
@@ -359,6 +409,8 @@ pub struct Rendered {
     pub text: String,
     /// The messages it shows, for their receipts.
     pub shown: Vec<MessageRef>,
+    /// The wakes it only names: the agent knows of them and reads them itself.
+    pub named: Vec<MessageRef>,
 }
 
 impl Briefing {
@@ -366,9 +418,6 @@ impl Briefing {
     /// never dropped silently, and stays unread. The wakes go first: nothing else takes the room
     /// they need to be named.
     pub fn render(&self, limit: usize) -> Rendered {
-        const NO_ROOM: &str = ", no room to show it here; read it with `rtk message read`";
-        const LIMITED: &str = ", may be read only a limited number of times, so it is not shown";
-        const UNREADABLE: &str = ", could not be read; try `rtk message read`";
         // A long text leaves room for the ones after it.
         let share = limit / 5;
         let mut page = Page {
@@ -379,7 +428,7 @@ impl Briefing {
             .unread_messages
             .iter()
             .filter(|message| message.wake)
-            .map(|message| message.without_content(NO_ROOM).len())
+            .map(|message| message.name().len())
             .sum();
 
         page.text.push_str("\nInherited constraints:\n");
@@ -398,29 +447,27 @@ impl Briefing {
         );
 
         let mut shown = Vec::new();
+        let mut named = Vec::new();
         let mut unlisted = self.more_unread;
         let mut unnamed = 0;
         page.text.push_str("Unread messages:\n");
         for message in &self.unread_messages {
             if message.wake {
-                reserved = reserved.saturating_sub(message.without_content(NO_ROOM).len());
+                reserved = reserved.saturating_sub(message.name().len());
             }
-            let added = match &message.body {
-                Body::Text(text) if page.add(&message.item(text).render(share), reserved) => {
-                    shown.push(message.message);
-                    true
-                }
-                Body::Text(_) if message.wake => {
-                    page.add(&message.without_content(NO_ROOM), reserved)
-                }
-                Body::Text(_) => false,
-                Body::Limited => page.add(&message.without_content(LIMITED), reserved),
-                Body::Unreadable => page.add(&message.without_content(UNREADABLE), reserved),
-            };
-            if !added && message.wake {
-                unnamed += 1;
-            } else if !added {
-                unlisted += 1;
+            if let Body::Text(text) = &message.body
+                && page.add(&message.item(text).render(share), reserved)
+            {
+                shown.push(message.message);
+                continue;
+            }
+            // A text that is no wake is not worth a line without its content: it stays unread.
+            let worth_naming = message.wake || !matches!(message.body, Body::Text(_));
+            match worth_naming && page.add(&message.name(), reserved) {
+                true if message.wake => named.push(message.message),
+                true => {}
+                false if message.wake => unnamed += 1,
+                false => unlisted += 1,
             }
         }
         page.count(unnamed, "more wakes; `rtk inbox` lists them");
@@ -447,10 +494,17 @@ impl Briefing {
                 .filter(|item| !page.add(&item.render(share), 0))
                 .count();
             page.count(omitted, "more, not shown for length");
+            if title.starts_with("Open requests") {
+                page.count(
+                    self.unreadable_requests,
+                    "more whose constraints could not be read; do not act on them",
+                );
+            }
         }
         Rendered {
             text: page.text,
             shown,
+            named,
         }
     }
 

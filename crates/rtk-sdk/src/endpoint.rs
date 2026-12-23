@@ -114,6 +114,8 @@ pub(crate) struct Inner {
     /// How far this machine's clock was ahead of the broker's when the last session began, in
     /// milliseconds.
     pub clock_ahead: std::sync::atomic::AtomicI64,
+    /// The spaces that the session under way has read to where they stood when it resumed them.
+    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
     duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
@@ -123,6 +125,9 @@ pub(crate) struct Inner {
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// The spaces whose agent was told that they are public and has not written there since. After
+    /// a restart it is told again.
+    pub told_public: Mutex<BTreeSet<SpaceId>>,
     /// When the pending quorum wakes are read next (§6.6).
     pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
@@ -536,10 +541,12 @@ impl Endpoint {
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
+                read_to_end: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                told_public: Default::default(),
                 quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
                 opened_at,

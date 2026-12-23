@@ -233,12 +233,18 @@ impl SpaceTemplate {
 }
 
 /// The full policy that a template preview displays before creation.
+///
+/// Whether webhooks are allowed came later. It is left out while they are, which is what a policy
+/// without it meant, so an endpoint reads the policies it stored before, and their signatures hold
+/// (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct TemplatePolicy {
     /// Whether recipients may register fixed-schema activity notices (§17.6).
     pub notify_allowed: bool,
     /// Whether members may register ping, egress and ingest webhooks (§17.3). A member's own
     /// delivery webhook is its transport, and not the space's to refuse.
+    #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks_allowed: bool,
     pub discoverability: Discoverability,
     pub confidentiality: Confidentiality,
@@ -296,6 +302,26 @@ impl TemplatePolicy {
         } else if self.min_label == ConfidentialityLabel::Transparent {
             self.min_label = ConfidentialityLabel::Sealed;
         }
+    }
+}
+
+fn allowed() -> bool {
+    true
+}
+fn is_allowed(value: &bool) -> bool {
+    *value
+}
+impl Serialize for TemplatePolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+impl<'de> Deserialize<'de> for TemplatePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Fields(#[serde(with = "TemplatePolicy")] TemplatePolicy);
+        rtk_proto::compat::fields(deserializer).map(|Fields(policy)| policy)
     }
 }
 

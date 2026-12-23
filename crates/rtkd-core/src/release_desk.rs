@@ -419,18 +419,10 @@ pub fn show_channel(channel: &Path) -> Result<String> {
         );
     }
     let _ = match &channel.installer_artifact {
-        Some(artifact) if artifact.digest == [0; 32] => {
-            writeln!(
-                text,
-                "Accepts nothing older than: {}",
-                artifact.version.saturating_add(1)
-            )
-        }
         Some(artifact) => writeln!(
             text,
-            "Updates: version {} with digest {}",
-            artifact.version,
-            hex(&artifact.digest)
+            "Accepts nothing older than: {}",
+            artifact.version.saturating_add(1)
         ),
         None => writeln!(text, "Accepts any version at first"),
     };

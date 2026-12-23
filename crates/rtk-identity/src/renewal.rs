@@ -61,9 +61,10 @@ pub struct CredentialRenewal {
     pub authority: IdentityAuthorityKeyCertificate,
 }
 
-/// Whether `next` says what `held` says and lasts longer.
+/// Whether `next` says what `held` says and lasts longer, from the same day on or from an earlier
+/// one: what a clock that ran ahead issued was issued again with a right date.
 pub fn renews(held: &PrincipalCredential, next: &PrincipalCredential) -> bool {
-    next.expiry > held.expiry && next.issued_at == held.issued_at && says_the_same(held, next)
+    next.expiry > held.expiry && next.issued_at <= held.issued_at && says_the_same(held, next)
 }
 
 /// Whether `next` takes the place of `held` at `now`: it renews it, or `held` is one of a clock that
@@ -72,10 +73,7 @@ pub fn replaces(held: &PrincipalCredential, next: &PrincipalCredential, now: Tim
     let wrong = |credential: &PrincipalCredential| {
         overlong(credential.expiry, now) || credential.issued_at > now
     };
-    says_the_same(held, next)
-        && !wrong(next)
-        && (wrong(held) || next.issued_at == held.issued_at && next.expiry > held.expiry)
-        && (next.issued_at == held.issued_at || held.issued_at > now)
+    says_the_same(held, next) && !wrong(next) && (wrong(held) || renews(held, next))
 }
 
 fn says_the_same(held: &PrincipalCredential, next: &PrincipalCredential) -> bool {

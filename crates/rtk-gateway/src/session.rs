@@ -136,6 +136,7 @@ pub(crate) async fn attach(
     endpoint: &Endpoint,
     connector: WssConnector,
     observer: &rtk_sdk::KtSource,
+    placement: &rtk_sdk::services::labels::inventory::Placement,
 ) -> Result<Arc<BrokerClient>> {
     let client = Arc::new(BrokerClient::start_bootstrap(endpoint.clone(), connector));
     client
@@ -167,17 +168,32 @@ pub(crate) async fn attach(
         report("key transparency was not refreshed", &error.outcome);
     }
     // A root that rotated or was declared compromised meanwhile decides whom to believe.
-    endpoint
-        .sync_org_roots(&client)
-        .await
-        .map_err(|e| Error::new(e.outcome(), "the organization's root was not read"))?;
+    root(endpoint, &client).await?;
     client
         .refresh_authority()
         .await
         .map_err(|e| Error::new(e.outcome(), "revocation and burn feeds unavailable"))?;
     client.register_endpoint_state().await?;
+    // What its members and approvers were told has to hold here (§3.5). A gateway that was moved
+    // to the host's side goes before it fetches what the space said while it was stopped.
+    endpoint.end_outdated_joins(placement.clone()).await?;
+    crate::inventory::leave_unfit_spaces(endpoint, placement).await?;
     client.flush();
     Ok(client)
+}
+
+/// Follow the organization's root, as far as the broker tells of it (§18.6).
+pub(crate) async fn root(endpoint: &Endpoint, client: &BrokerClient) -> Result<()> {
+    let what = "the organization's root was not read";
+    let unserved = endpoint
+        .sync_org_roots(client)
+        .await
+        .map_err(|e| Error::new(e.outcome(), what))?;
+    if !unserved.is_empty() {
+        // It is this broker's own organization. The gateway keeps the root it has, and says so.
+        report(what, &Outcome::NotAdmitted);
+    }
+    Ok(())
 }
 
 /// Tell the operator what upkeep could not do. It is tried again; the SDK's gates close every
@@ -200,11 +216,9 @@ pub(crate) async fn observe(endpoint: &Endpoint, observer: &rtk_sdk::KtSource) -
     Ok(())
 }
 
-/// Learn what changed about the organization's root (§18.6), and about this gateway's own principal
-/// and the other members: devices linked, removed or rotated, and principals recovered or replaced
-/// (§4.5–§4.7).
+/// Learn what changed about this gateway's own principal and the other members: devices linked,
+/// removed or rotated, and principals recovered or replaced (§4.5–§4.7).
 pub(crate) async fn identities(endpoint: &Endpoint, client: &BrokerClient) -> Result<()> {
-    endpoint.sync_org_roots(client).await?;
     endpoint.submit_device_set_changes(client).await?;
     endpoint.sync_identity(client).await?;
     endpoint.sync_member_identities(client).await?;

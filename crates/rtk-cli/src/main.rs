@@ -3,6 +3,7 @@
 
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_env::STACK)
         .enable_all()
         .build()
         .expect("surface runtime");

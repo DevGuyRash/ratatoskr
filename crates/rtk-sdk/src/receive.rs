@@ -10,6 +10,8 @@
 //! contradicted, the whole delivery rolls back with the cursor where it was, and the item comes
 //! again.
 
+use std::collections::BTreeMap;
+
 use rtk_mls::Group;
 use rtk_policy::{Boundary, CapabilityToken, ConsentResult, OperationRequest, verify_capability};
 use rtk_proto::{
@@ -153,12 +155,16 @@ pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody>
 
 /// [`held_body`], checked again against the commitment of the header that was verified when the
 /// message was stored. A body that no longer opens its commitment was damaged in storage: a fault
-/// of this endpoint, not a signature that is wrong.
+/// of this endpoint, not a signature that is wrong. A reply whose quoted message burned lost its
+/// excerpt here, so nobody else could check this copy: `target-burned`.
 pub(crate) fn held_opened(
     tx: &Tx<'_>,
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
     let bytes = held_plaintext(tx, held)?;
+    if crate::burn::redacted(tx, held.reference())? {
+        return Err(Outcome::TargetBurned.into());
+    }
     let body = crate::store::stored_body(&bytes)?;
     let header = &held.header.statement;
     fn damaged<E>(_: E) -> SdkError {
@@ -815,7 +821,8 @@ pub(crate) fn operation_authority_constraints(
     // that principal. No principal-level authority is inferred from a failed candidate.
     let mut holders = vec![holder];
     if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
-        let device_set = principal_facts.device_set_at(ctx.tx, ctx.now, &ctx.inner.trust)?;
+        let device_set =
+            principal_facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
         for key in device_set.active_device_keys() {
             if !holders.contains(&key) {
                 holders.push(key);
@@ -1080,13 +1087,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
     if statement.seq <= record.cursor {
-        // The same position again must be the same item. Two broker-signed items at one
-        // position are sequencer equivocation: detected here, not prevented (§18.5, §7.7).
-        if let Some(held) = message(ctx.tx, statement.space, statement.seq)?
-            && held.annotation.statement.header_digest != statement.header_digest
-        {
-            equivocation(ctx, &held.annotation, item.annotation())?;
-        }
+        again(ctx, item.annotation())?;
         // The broker's acceptance of this device's own entry at a position already applied: the
         // entry is settled now if the item applied there was not, so that nothing an earlier
         // pass could not settle stays pending and holds up the space's later sends.
@@ -1098,14 +1099,6 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
             })
         {
             settle_own(ctx, entry, annotation.clone())?;
-        }
-        if let Sequenced::BrokerNotice(notice) = item
-            && ctx.tx.exists(
-                "native-broker-notice",
-                &seq_key(statement.space, statement.seq),
-            )?
-        {
-            crate::native_broker::apply_notice(ctx, *notice)?;
         }
         return Ok(Taken::Already);
     }
@@ -1140,6 +1133,98 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
     }
 }
 
+/// The broker's word for a position this device passed. It must be the item it was shown there,
+/// whatever kind that was: two broker-signed items at one position are sequencer equivocation,
+/// detected here, not prevented (§18.5, §7.7).
+pub(crate) fn again(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<()> {
+    let statement = annotation.verify(&ctx.inner.trust.broker)?;
+    if let Some(held) = shown(ctx.tx, statement.space, statement.seq)?
+        && held.statement.header_digest != statement.header_digest
+    {
+        equivocation(ctx, &held, annotation)?;
+    }
+    Ok(())
+}
+
+/// What a burn notice says of the item this device was shown at the burned position.
+pub(crate) enum BurnedItem {
+    /// It is the one that burned.
+    Same,
+    /// This device was shown nothing there.
+    NotShown,
+    /// The broker signed another one for that position, and the notice proves it: the space is
+    /// contradicted.
+    Another,
+    /// The notice names another one and proves nothing.
+    Unproven,
+}
+pub(crate) fn burned_item(
+    ctx: &mut Ctx<'_>,
+    notice: &rtk_broker::wire::NoticeDeliver,
+    burn: &BurnNotice,
+) -> Result<BurnedItem> {
+    let Some(held) = shown(ctx.tx, burn.space, burn.seq)? else {
+        return Ok(BurnedItem::NotShown);
+    };
+    if held.statement.header_digest == burn.header_digest {
+        return Ok(BurnedItem::Same);
+    }
+    let Some((_, annotation)) = notice.burn_proof.as_deref() else {
+        return Ok(BurnedItem::Unproven);
+    };
+    let named = MessageRef {
+        space: burn.space,
+        seq: burn.seq,
+        header_digest: burn.header_digest,
+    };
+    if !annotation
+        .verify(&ctx.inner.trust.broker)
+        .is_ok_and(|statement| statement.message_ref() == named)
+    {
+        return Ok(BurnedItem::Unproven);
+    }
+    equivocation(ctx, &held, annotation)?;
+    Ok(BurnedItem::Another)
+}
+
+/// The notices of burned positions of `space` from `from` on: those applied, and those held ahead
+/// of the cursor.
+pub(crate) fn burns_from(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    from: Seq,
+) -> Result<BTreeMap<Seq, (BurnNotice, rtk_broker::wire::NoticeDeliver)>> {
+    let after = seq_key(space, from);
+    let prefix = space.as_bytes();
+    let applied = tx
+        .scan_after::<rtk_broker::wire::NoticeDeliver>(
+            "native-broker-notice",
+            prefix,
+            Some(&after),
+            usize::MAX,
+        )?
+        .into_iter()
+        .map(|(_, notice)| notice);
+    let ahead = tx
+        .scan_after::<Sequenced>(kind::AHEAD, prefix, Some(&after), usize::MAX)?
+        .into_iter()
+        .filter_map(|(_, item)| match item {
+            Sequenced::BrokerNotice(notice) => Some(*notice),
+            _ => None,
+        });
+    let mut burns = BTreeMap::new();
+    for notice in applied.chain(ahead) {
+        if let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
+            && burn.space == space
+            && burn.seq >= from
+            && burn.seq < notice.annotation.statement.seq
+        {
+            burns.insert(burn.seq, (burn.clone(), notice));
+        }
+    }
+    Ok(burns)
+}
+
 /// Two broker-signed items for one position: keep both as evidence, contradict the space.
 fn equivocation(
     ctx: &mut Ctx<'_>,
@@ -1155,6 +1240,9 @@ fn equivocation(
     if ctx.tx.exists(kind::EQUIVOCATION, &key)? {
         return Ok(());
     }
+    first
+        .verify(&ctx.inner.trust.broker)
+        .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
     tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
@@ -1225,16 +1313,8 @@ fn proves(ctx: &mut Ctx<'_>, item: &Sequenced) -> Result<bool> {
 
 /// When the item at the cursor of `space` was sequenced.
 pub(crate) fn applied_until(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Timestamp>> {
-    let record = space::load(tx, space)?;
-    if let Some(held) = message(tx, space, record.cursor)? {
-        return Ok(Some(held.annotation.statement.delivered_at));
-    }
-    Ok(tx
-        .get::<rtk_broker::wire::NoticeDeliver>(
-            "native-broker-notice",
-            &seq_key(space, record.cursor),
-        )?
-        .map(|notice| notice.annotation.statement.delivered_at))
+    let cursor = space::load(tx, space)?.cursor;
+    Ok(shown(tx, space, cursor)?.map(|annotation| annotation.statement.delivered_at))
 }
 
 /// What stands at a position whose message burned before it reached this endpoint: the broker has
@@ -1436,8 +1516,10 @@ pub(crate) fn permanent_fault(error: &SdkError) -> bool {
 /// How far a broker's clock may run ahead of this device's before it waits with what the broker
 /// dated. It has to cover devices nobody set the clock of, and nothing is gained by dating ahead.
 const CLOCK_AHEAD: DurationMs = DurationMs::from_hours(1);
-/// The annotation of the latest item applied, by space.
-const LATEST: &str = "latest-annotation";
+/// The broker's annotation of the item this device passed at each position, by space and position.
+/// It stands for every kind of item, also one that left no other row: a notice, the commit this
+/// device joined with, what it read while it left, a message compacted since.
+const SHOWN: &str = "sequenced-annotation";
 /// Two annotations of the broker, by space: the later item is dated before the earlier.
 pub(crate) const MISDATED: &str = "misdated-item";
 /// The spaces that wait with an item dated ahead of this device's clock.
@@ -1459,8 +1541,8 @@ fn well_dated(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<bool> 
         annotation.statement.space,
         annotation.statement.delivered_at,
     );
-    let latest: Option<SignedAnnotation> = ctx.tx.get(LATEST, space.as_bytes())?;
-    if let Some(latest) = latest
+    let cursor = space::load(ctx.tx, space)?.cursor;
+    if let Some(latest) = shown(ctx.tx, space, cursor)?
         && at < latest.statement.delivered_at
     {
         if space::load(ctx.tx, space)?.state == SpaceState::Active {
@@ -1477,9 +1559,15 @@ fn well_dated(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<bool> 
     }
     Ok(true)
 }
-/// Every later item of the space follows `annotation`.
+/// The space's cursor passes the item `annotation` names: every later one follows it, and nothing
+/// else may ever stand at its position.
 pub(crate) fn dated(tx: &Tx<'_>, annotation: &SignedAnnotation) -> Result<()> {
-    tx.put(LATEST, annotation.statement.space.as_bytes(), annotation)
+    let statement = &annotation.statement;
+    tx.put(SHOWN, &seq_key(statement.space, statement.seq), annotation)
+}
+/// What this device was shown at a position it passed.
+pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<SignedAnnotation>> {
+    tx.get(SHOWN, &seq_key(space, seq))
 }
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -2113,7 +2201,6 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::admission_key::RECEIVER_CONTROL,
             crate::approval::CEREMONY_CONTROL,
             crate::approval::REVOKE_CONTROL,
-            crate::bridge_approval::ATTACHMENT,
             crate::coordination::CONTROL,
             crate::delegate::CONTROL,
             crate::derivation::CONSENT_CONTROL,
@@ -2197,7 +2284,6 @@ fn foreign_delivery(
     // read of it. A commit is a control, which never is.
     let clear = crate::transparent::travels(record, &header.statement.kind)?;
     let mut is_commit = None;
-    let mut oversteps = false;
     let tx = ctx.tx;
     let inner = ctx.inner;
     // MLS judges the item, and the devices in it, by the time the broker sequenced it (§4.3).
@@ -2238,7 +2324,6 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
-                    oversteps = space::oversteps(tx, record, at, &summary)?;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
@@ -2307,13 +2392,7 @@ fn foreign_delivery(
                     ctx,
                     space_id,
                     (&annotation, &header),
-                    if matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)) {
-                        crate::contradiction::Breaks::Lock
-                    } else if oversteps {
-                        crate::contradiction::Breaks::Authority
-                    } else {
-                        crate::contradiction::Breaks::Nothing
-                    },
+                    matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)),
                 )?;
             }
             if !commit {
@@ -2562,6 +2641,7 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
         seq: notice.seq,
         header_digest: notice.header_digest,
     };
+    crate::derivation::burn_elsewhere(ctx, target)?;
     match message(ctx.tx, notice.space, notice.seq)? {
         Some(record) if record.reference() == target => {
             burn_copy(ctx, notice.space, notice.seq)?;

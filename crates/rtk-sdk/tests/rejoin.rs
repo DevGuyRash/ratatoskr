@@ -345,6 +345,86 @@ async fn work_done_offline_is_no_loss_of_the_brokers() {
     assert_eq!(lost, StartupState::Synchronizing);
 }
 
+/// Every row of the startup comparison (§4.6 step 1) that the broker's answer decides: what the
+/// device did since the broker last confirmed its generation, against the broker's record of it,
+/// the epochs its group is ahead in one of two spaces, and the commits that wait there. The space
+/// is the later one compared, so that the first one's answer does not settle it.
+#[tokio::test]
+async fn an_older_copy_work_done_offline_and_a_lost_record_are_told_apart() {
+    use StartupState::{Normal, Restored, Synchronizing};
+    let pki = common::system_pki();
+    let cases = [
+        // (worked offline, record - confirmed, epochs behind, commits waiting)
+        ((false, 0, 0, 0), Normal),
+        ((false, 0, 2, 2), Normal),
+        ((false, 0, 2, 1), Restored),
+        ((false, 1, 0, 0), Restored),
+        ((false, -1, 0, 0), Synchronizing),
+        ((true, 0, 0, 0), Normal),
+        ((true, 0, 2, 2), Normal),
+        ((true, 0, 2, 1), Restored),
+        ((true, -1, 0, 0), Synchronizing),
+        ((true, -1, 2, 2), Synchronizing),
+    ];
+    for (index, (case, expected)) in (0_u64..).zip(cases) {
+        let (offline, record, behind, waiting) = case;
+        let seed = 14_500 + index * 10;
+        let member = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        for _ in 0..2 {
+            let solo = pki.template(rtk_policy::SpaceTemplate::Solo);
+            let created = member.endpoint.create_space(solo, SpaceKind::Solo).await;
+            created.unwrap();
+        }
+        let open = async |seed| {
+            let store = rtk_store::EndpointStore::open(&member.db).unwrap();
+            let config = pki.config(member.keystore.clone(), seed);
+            rtk_sdk::Endpoint::open(store, config).await.unwrap()
+        };
+        let compare = async |endpoint: &rtk_sdk::Endpoint, generation, behind, waiting| {
+            let state = endpoint.device_state().await.unwrap().statement;
+            let mut epochs: Vec<_> = state
+                .epochs
+                .iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space: *space,
+                    epoch: *epoch,
+                    queued_handshakes: 0,
+                })
+                .collect();
+            assert_eq!(epochs.len(), 2);
+            epochs[1].epoch += behind;
+            epochs[1].queued_handshakes = waiting;
+            let evidence = rtk_sdk::StartupEvidence {
+                device: state.device,
+                nonce: endpoint.startup_challenge().await.unwrap().nonce,
+                generation,
+                at: pki.now(),
+                epochs,
+            };
+            let evidence = rtk_proto::Signed::sign(evidence, &pki.broker).unwrap();
+            let compared = endpoint.synchronize_startup(evidence, Vec::new()).await;
+            compared.unwrap()
+        };
+        let endpoint = open(seed + 1).await;
+        let confirmed = endpoint.device_state().await.unwrap().statement.generation;
+        assert_eq!(compare(&endpoint, confirmed, 0, 0).await, Normal);
+        if offline {
+            let held = endpoint.posture(endpoint.device()).await.unwrap().unwrap();
+            let mut posture = held.statement;
+            posture.generation = rtk_types::Generation(posture.generation.0 + 1);
+            let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+            endpoint.record_posture(posture).await.unwrap();
+            let own = endpoint.device_state().await.unwrap().statement.generation;
+            assert!(own > confirmed);
+        }
+        drop(endpoint);
+        let endpoint = open(seed + 2).await;
+        let record = confirmed.checked_add_signed(record).unwrap();
+        let state = compare(&endpoint, record, behind, waiting).await;
+        assert_eq!(state, expected, "{case:?}");
+    }
+}
+
 async fn restored_rejoin_case<P, J>(
     pki: &common::Pki,
     broker: &common::TestBroker<P, J>,

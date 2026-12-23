@@ -219,3 +219,77 @@ async fn a_removed_member_gives_a_resting_deposit_up_at_once() {
     client.stop().await.ok();
     shutdown(world).await;
 }
+
+/// A closed space takes no notice any more and nothing opens it again, so nobody could be told of
+/// the secret that the custodian holds, or of the one it is importing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_space_gives_its_deposits_up() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let (world, _clock) = passing_world().await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let creator = (&world.alice, &world.client);
+    let (_, mut found) = waiting_secrets(&world, creator, space, 2).await;
+    redeemed_and_refused(&world, &world.client, found.remove(0)).await;
+    let closed = alice.close_space(space).await.unwrap();
+    world.client.wait_accepted(closed, WAIT).await.unwrap();
+    common::eventually(alice, || async {
+        alice.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Closed
+    })
+    .await;
+    world.client.advance_deposits().await.unwrap();
+    assert_eq!(world.client.abandoned_deposits().await.unwrap().len(), 2);
+    assert!(
+        world
+            .client
+            .unannounced_deposits()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    shutdown(world).await;
+}
+
+/// A contradicted space may still go on, so what waits for it waits, and no longer than the link
+/// it was deposited through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contradicted_space_keeps_a_deposit_until_its_link_ends() {
+    use rtk_store::PrimaryStore;
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let (world, clock) = passing_world().await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let creator = (&world.alice, &world.client);
+    let (_, mut found) = waiting_secrets(&world, creator, space, 1).await;
+    redeemed_and_refused(&world, &world.client, found.remove(0)).await;
+    // The sequencer signs another item for a position that Alice has applied.
+    let last = world
+        .primary
+        .read_space_from(space, rtk_types::Seq(1), 1000)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut other: rtk_proto::Deliver = rtk_codec::from_slice(&last.ciphertext).unwrap();
+    let position = other.annotation.statement.seq;
+    common::eventually(alice, || async {
+        alice.space_info(space).await.unwrap().cursor >= position
+    })
+    .await;
+    let mut statement = other.annotation.statement.clone();
+    statement.header_digest = rtk_types::HeaderDigest::from_bytes([0x5A; 32]);
+    other.annotation = rtk_proto::Signed::sign(statement, &world.pki.broker).unwrap();
+    alice.process_delivery(other).await.unwrap();
+    let state = alice.space_info(space).await.unwrap().state;
+    assert_eq!(state, rtk_sdk::SpaceState::Contradicted);
+
+    let pass = |time: DurationMs| clock.0.fetch_add(time.as_millis(), Ordering::SeqCst);
+    pass(DurationMs::from_mins(5));
+    world.client.advance_deposits().await.unwrap();
+    assert!(world.client.abandoned_deposits().await.unwrap().is_empty());
+    assert_eq!(world.client.unannounced_deposits().await.unwrap().len(), 1);
+    pass(DurationMs::from_hours(2));
+    world.client.advance_deposits().await.unwrap();
+    assert_eq!(world.client.abandoned_deposits().await.unwrap().len(), 1);
+    shutdown(world).await;
+}

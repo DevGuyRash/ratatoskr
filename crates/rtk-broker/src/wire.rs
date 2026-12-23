@@ -205,6 +205,8 @@ pub mod ops {
     pub const KT_CURRENT: &str = "authority.kt-current";
     /// [`MemberRevoke`](super::MemberRevoke).
     pub const REVOKE_MEMBER: &str = "authority.revoke-member";
+    /// [`DecidedRemoval`](super::DecidedRemoval).
+    pub const REMOVE_DECIDED: &str = "authority.remove-decided";
     /// [`EnrollmentExchange`](super::EnrollmentExchange).
     pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
     /// [`EnrollmentPage`](super::EnrollmentPage).
@@ -775,6 +777,31 @@ pub struct MemberRevoke {
     pub credential: Signed<rtk_proto::PrincipalCredential>,
     /// The revocation of exactly that principal.
     pub revocation: RevokeSubmit,
+}
+
+/// The removal of a device, with who decided it (§4.6). The broker asks for this where the device
+/// holds the principal's controllers; for any other a [`RevokeSubmit`] does. Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidedRemoval {
+    /// The revocation of exactly that device.
+    pub revocation: RevokeSubmit,
+    /// Who decided it.
+    pub ground: RemovalGround,
+}
+
+/// Who decided that a device is removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemovalGround {
+    /// Its person, on that device itself.
+    Confirmed(Box<Signed<rtk_proto::CeremonyConfirmation>>),
+    /// The administrator of an installed service, on the word of that service: the device whose
+    /// statement of itself is the first in the principal's identity journal.
+    Administrator,
+    /// A device that no recovery brought, together with the recovery code: the settlement that says
+    /// so is in the principal's identity journal (§4.6).
+    RecoveryCode,
 }
 
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
@@ -1491,6 +1518,7 @@ frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
 frame_body!(MemberRevoke, AUTHORITY_CAP, ops::REVOKE_MEMBER);
+frame_body!(DecidedRemoval, AUTHORITY_CAP, ops::REMOVE_DECIDED);
 frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
 frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
@@ -1659,6 +1687,40 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
             space: fields.space.0,
             org: fields.org.0,
         })
+    }
+}
+
+/// What a device may send without a session about a recovery of its principal (§4.6): the one that the
+/// recovered device removed, whose sessions the broker ended, and the person's own device, which
+/// reads no broker. Each proves itself against the devices the principal had immediately before the
+/// recovery was announced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoveryAppeal {
+    /// Read the recoveries it can object to, or whose contest it can settle.
+    Read(Signed<RecoveryRead>),
+    /// Object to one of them.
+    Object(Signed<rtk_identity::DeviceControllerVeto>),
+    /// Remove the device that a contested recovery brought, as a device that holds the controllers
+    /// in force.
+    Remove(Signed<rtk_identity::DeviceSetRemoval>),
+}
+
+/// The read of [`RecoveryAppeal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRead {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// When it was signed; it is good for the broker's replay window.
+    pub at: Timestamp,
+}
+
+impl rtk_proto::Statement for RecoveryRead {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.recovery-read",
+            rtk_crypto::KeyClass::Device,
+        )
     }
 }
 

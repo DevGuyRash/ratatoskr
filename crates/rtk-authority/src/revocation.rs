@@ -203,13 +203,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let public = self.active_device(signer).await?;
         let removal = request.verify(&public)?;
         if self.db.read::<PrincipalId>(key("device", &signer)?).await? != Some(removal.principal)
-            || removal.removed_at > self.clock.now()
             || self.clock.now().saturating_since(removal.removed_at)
                 > rtk_types::DurationMs::from_hours(1)
         {
             return Err(denied());
         }
         let record = self.principal(removal.principal).await?;
+        if removal.removed_at > record.latest_change(self.clock.now()) {
+            return Err(denied());
+        }
         if record.revoked_devices.contains(&removal.device) {
             return Err(Error::Refused(Outcome::CasConflict));
         }

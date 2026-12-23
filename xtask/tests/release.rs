@@ -133,7 +133,7 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         std::fs::write(programs.join(program.file_name()), bytes).unwrap();
     }
     for component in package::COMPONENTS {
-        for line in component.channels {
+        for line in component.channels() {
             std::fs::write(channels.join(format!("{line}.rce")), line).unwrap();
         }
     }
@@ -142,6 +142,7 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         package::all(
             &workspace::root(),
             &graph,
+            package::COMPONENTS,
             &programs,
             Some(&channels),
             &dir.path().join(output),
@@ -181,6 +182,9 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         "./usr/share/doc/ratatoskr/PROVENANCE.txt",
         "./usr/share/ratatoskr/channels/ratatoskr.rce",
         "./usr/share/ratatoskr/channels/rtk-gateway.rce",
+        "./usr/share/ratatoskr/channels/rtkd.rce",
+        "./usr/share/ratatoskr/channels/rtk-cell-init.rce",
+        "./usr/share/ratatoskr/channels/release-trust.rce",
     ] {
         assert!(listing.contains(path), "{path}: {listing}");
     }

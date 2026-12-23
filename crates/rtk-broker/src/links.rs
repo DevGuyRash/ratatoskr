@@ -137,6 +137,22 @@ pub(crate) async fn creation_ledger(
     Ok(ledger)
 }
 
+/// The deployment-scope index entry under which the holder of a drop box's bearer credential, and
+/// nobody else, finds the box's space.
+fn credential_key(link: LinkId, credential: [u8; 32]) -> BrokerResult<DedupKey> {
+    Ok(DedupKey(rtk_proto::tagged_digest(
+        "ratatoskr.broker.deposit-credential/1",
+        &(link, credential),
+    )?))
+}
+
+/// The link that `id` names in a URL, in its one canonical spelling.
+fn link_named(id: &str) -> Option<LinkId> {
+    let bytes = data_encoding::BASE32_NOPAD.decode(id.as_bytes()).ok()?;
+    let link = LinkId::from_bytes(bytes.try_into().ok()?);
+    (data_encoding::BASE32_NOPAD.encode(link.as_bytes()) == id).then_some(link)
+}
+
 /// The deployment-scope index entry mapping a link to its space.
 fn index_key(link: LinkId) -> BrokerResult<DedupKey> {
     Ok(DedupKey(rtk_proto::tagged_digest(
@@ -173,21 +189,31 @@ where
     }
 
     /// Record which space `link` belongs to. Idempotent for the same space; a link ID that
-    /// already names another space is never reassigned.
-    async fn index(&self, shared: &Shared<P, J>, link: LinkId, space: SpaceId) -> BrokerResult<()> {
+    /// already names another space is never reassigned. The `credential` that posts to a drop box
+    /// is found by its own entry, written with the link's.
+    async fn index(
+        &self,
+        shared: &Shared<P, J>,
+        link: LinkId,
+        space: SpaceId,
+        credential: Option<[u8; 32]>,
+    ) -> BrokerResult<()> {
         let mut tx = shared
             .journals
             .primary
             .begin_apply(JournalKind::Authority, Scope::Deployment, None)
             .await?;
-        if let Some(old) = tx.get(index_key(link)?).await? {
-            return if crate::wire::decode::<SpaceId>(&old)? == space {
-                Ok(())
-            } else {
-                Err(BrokerError::refused(Outcome::CasConflict))
-            };
+        if let Some(old) = tx.get(index_key(link)?).await?
+            && crate::wire::decode::<SpaceId>(&old)? != space
+        {
+            return Err(BrokerError::refused(Outcome::CasConflict));
         }
-        tx.put(index_key(link)?, rtk_codec::to_vec(&space)?).await?;
+        let entry = rtk_codec::to_vec(&space)?;
+        if let Some(credential) = credential {
+            tx.put(credential_key(link, credential)?, entry.clone())
+                .await?;
+        }
+        tx.put(index_key(link)?, entry).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -262,6 +288,7 @@ where
                 let signed: Signed<rtk_links::wire::CreateRequest> =
                     crate::wire::decode(&request.frame.body)?;
                 let declaration = signed.statement.record.declaration().clone();
+                let credential = signed.statement.record.deposit_credential();
                 if declaration.level != level
                     || declaration.creator != caller.principal
                     || declaration.device != caller.device
@@ -298,7 +325,8 @@ where
                 // The row is durable; the index makes it servable. A retry after a crash
                 // between the two finds the row (identical creation is idempotent) and
                 // completes the index here.
-                self.index(&shared, declaration.link, space).await?;
+                self.index(&shared, declaration.link, space, credential)
+                    .await?;
                 rtk_codec::to_vec(&declaration.link)?
             }
             endpoint::CREATE_HANDLE => {
@@ -343,7 +371,7 @@ where
                     )
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                self.index(&shared, declaration.link, space).await?;
+                self.index(&shared, declaration.link, space, None).await?;
                 rtk_codec::to_vec(&declaration.link)?
             }
             endpoint::GET => {
@@ -505,17 +533,11 @@ where
         store(shared, space, restore)
     }
 
-    /// `GET` or `POST` on `/l/<id>` from anyone (§13.4).
+    /// `GET` or `POST` on `/l/<id>` from anyone (§13.4), except a deposit, which
+    /// [`Self::public_deposit`] takes. Every error is told as not found.
     async fn public_fetch(&self, request: crate::router::LinkRequest) -> BrokerResult<LinkAnswer> {
         let shared = self.shared()?;
-        let bytes = data_encoding::BASE32_NOPAD
-            .decode(request.id.as_bytes())
-            .map_err(|_| BrokerError::not_found())?;
-        let link = LinkId::from_bytes(bytes.try_into().map_err(|_| BrokerError::not_found())?);
-        // Only the canonical spelling names a link.
-        if data_encoding::BASE32_NOPAD.encode(link.as_bytes()) != request.id {
-            return Err(BrokerError::not_found());
-        }
+        let link = link_named(&request.id).ok_or_else(BrokerError::not_found)?;
         let space = self.space_of(&shared, link).await?;
         self.warm(&shared, space).await?;
         let restore = rtk_store::RestoreDecision::Serve;
@@ -534,13 +556,10 @@ where
             compute: shared.journals.compute().clone(),
         };
         let ip = ip_class(request.client);
-        // A `POST` with a body to a drop box is a deposit (§13.5), and to a ticket a redemption.
-        // The empty `POST` redeems a box, and fetches a ticket's without consuming it.
+        // A `POST` with a body redeems a ticket. The empty `POST` redeems a box, and fetches a
+        // ticket's without consuming it.
         if request.post && !request.body.is_empty() {
             return match row.declaration().verb {
-                rtk_links::LinkVerb::Post => {
-                    self.public_deposit(&shared, &signer, row, request).await
-                }
                 rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll => {
                     let submission = rtk_links::tickets::TicketSubmission::decode(&request.body)
                         .map_err(|e| BrokerError::from_outcome(&e))?;
@@ -553,7 +572,8 @@ where
                             })
                         })
                 }
-                rtk_links::LinkVerb::View => Ok(LinkAnswer::NotFound),
+                // A deposit carries its box's bearer.
+                rtk_links::LinkVerb::Post | rtk_links::LinkVerb::View => Ok(LinkAnswer::NotFound),
             };
         }
         let facts = facts(&shared, row.declaration()).await?;
@@ -773,13 +793,15 @@ where
             // Every outcome waits for the same floor, so an unknown identifier, a hidden one
             // and a live one cannot be told apart by the time the answer takes (§13.4 rule 4).
             let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
-            let deposit =
-                request.post && !request.body.is_empty() && request.authorization.is_some();
-            let answer = match self.public_fetch(request).await {
-                Ok(answer) => answer,
-                Err(error) if deposit => deposits::told(error.outcome()),
-                Err(_) => LinkAnswer::NotFound,
-            };
+            // Only a deposit has a body and an authorization: a ticket's credential is in the body.
+            let answer =
+                if request.post && !request.body.is_empty() && request.authorization.is_some() {
+                    deposits::told(self.public_deposit(request).await)
+                } else {
+                    self.public_fetch(request)
+                        .await
+                        .unwrap_or(LinkAnswer::NotFound)
+                };
             tokio::time::sleep_until(release).await;
             answer
         })

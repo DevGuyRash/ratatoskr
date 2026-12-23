@@ -84,6 +84,9 @@ pub struct Reissue {
     /// Where the authority key was replaced too, the members' credentials signed with the new one.
     /// Empty where the org kept its authority key.
     pub credentials: Vec<Signed<rtk_proto::PrincipalCredential>>,
+    /// The expulsions the org signed before, signed with the new key as well (§4.7): the members
+    /// have no other word on which they keep whoever was expelled out.
+    pub expulsions: Vec<Signed<rtk_identity::Expulsion>>,
 }
 
 impl Reissue {
@@ -105,6 +108,9 @@ impl Reissue {
             .map_err(refused)?;
         for credential in &self.credentials {
             credential.verify(&authority.key).map_err(domain)?;
+        }
+        for expulsion in &self.expulsions {
+            expulsion.verify(&authority.key).map_err(domain)?;
         }
         Ok(())
     }
@@ -639,6 +645,7 @@ fn pinned_by(trust: &OrgTrust) -> Reissue {
     Reissue {
         anchor: trust.anchor.clone(),
         credentials: Vec::new(),
+        expulsions: Vec::new(),
     }
 }
 

@@ -343,7 +343,30 @@ async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() 
                 },
             )
             .await;
-        assert_eq!(result.unwrap_err().outcome(), Outcome::NotFound);
+        // The broker redeemed the link for something, so this is no refusal.
+        assert_eq!(
+            result.unwrap_err().outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+    }
+    // Without the credential a fault of the gateway looks like a link that is not there; with it,
+    // the poster is told that there is a fault.
+    let stranger = ServeRequest {
+        authorization: None,
+        ..request(Method::Post)
+    };
+    for (request, outcome) in [
+        (stranger, Outcome::NotFound),
+        (request(Method::Post), Outcome::PolicyInputStale),
+    ] {
+        let stale = std::future::ready(Err(rtk_links::Error::new(
+            Outcome::PolicyInputStale,
+            "stale facts",
+        )));
+        let result = gateway
+            .deposit(request, rid, content(), stale, &clock, &pool(), &authorize)
+            .await;
+        assert_eq!(result.unwrap_err().outcome(), outcome);
     }
     assert_eq!(
         gateway
