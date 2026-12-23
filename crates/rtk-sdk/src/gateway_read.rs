@@ -511,60 +511,6 @@ impl crate::BrokerClient {
 }
 
 impl crate::BrokerClient {
-    /// Persist this device's signed state at the gateway broker, before handing a completed
-    /// gateway write back to its caller. A restart compares against it without overwriting it.
-    pub async fn register_gateway_state(&self) -> Result<()> {
-        let state = self.endpoint.device_state().await?;
-        let frame = self
-            .domain_request(
-                "link.l3"
-                    .parse()
-                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
-                "gateway.register".into(),
-                state.statement,
-            )
-            .await?;
-        rtk_codec::from_slice(&frame.body).map_err(SdkError::from)
-    }
-    pub async fn synchronize_gateway(&self) -> Result<crate::StartupState> {
-        let challenge = self.endpoint.startup_challenge().await?;
-        let frame = self
-            .domain_request(
-                "link.l3"
-                    .parse()
-                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
-                "gateway.startup".into(),
-                challenge,
-            )
-            .await?;
-        self.endpoint
-            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
-            .await
-    }
-}
-
-impl crate::BrokerClient {
-    /// Re-read each joined space's execution evidence after restart; no cached head can
-    /// satisfy the fresh challenge. Unknown journal domains fail closed in their owner.
-    pub async fn synchronize_gateway_evidence(&self) -> Result<()> {
-        let spaces = self
-            .endpoint
-            .run(|ctx| {
-                Ok(crate::space::all(ctx.tx)?
-                    .into_iter()
-                    .map(|s| s.space)
-                    .collect::<Vec<_>>())
-            })
-            .await?;
-        for space in spaces {
-            self.synchronize_evidence_from(space, "link.l3", "gateway.evidence")
-                .await?;
-        }
-        Ok(())
-    }
-}
-
-impl crate::BrokerClient {
     /// Import a creator-signed L3 declaration only after the normal broker confirms the
     /// same declaration and generated credential. Replay here materializes an existing
     /// creation proof; it does not assert a new independent journal acknowledgment.
