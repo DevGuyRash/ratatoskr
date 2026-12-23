@@ -17,6 +17,8 @@
 - **Features:** default features disabled; span-locations reports source lines in gate findings. Tooling only.
 The SDK's optional `gateway` feature exposes the existing API, IPC, links, custodian and HTTP-signature implementations to the separately built gateway, together with the contracts already used by the SDK. It adds no external dependency or version. Keeping these service dependencies optional preserves the SDK's default dependency surface; the gateway does not link the daemon.
 
+The SDK's optional `calls` feature links `rtk-calls` so the endpoint can keep sequenced call state and derive per-epoch SFrame keys from the MLS exporter inside its own transaction (§6.14, B4). It adds no external dependency or version beyond those `rtk-calls` already declares (`str0m`, `sframe`, `opus-pure`). The default SDK build, the gateway and `rtkd --no-default-features` do not link it.
+
 ### `bech32`
 
 - **Version · license:** 0.9 · MIT.
@@ -699,7 +701,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tempfile`
 
 - **Version · license:** 3.27.0 · `MIT OR Apache-2.0`
-- **Why:** atomic, no-clobber KT pin installation in `rtk-cli`, scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), each T-CELL run's private initramfs file (`rtk-custodian` feature `cell-hypervisor`; it holds the cell init and the veiled program, never a value), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), atomic encrypted ACME account/order/identity state replacement in rtk-net, and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
+- **Why:** atomic, no-clobber KT pin installation in `rtk-cli`, scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), each T-CELL run's private initramfs file (`rtk-custodian` feature `cell-hypervisor`; it holds the cell init and the veiled program, never a value), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), atomic encrypted ACME account/order/identity state replacement in rtk-net, owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads, and private, lifetime-owned authenticated component IPC socket directories in `rtk-calls` (§6.14/B4). Plaintext and attachment keys are never written to these spools.
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).

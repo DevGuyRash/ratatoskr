@@ -2033,6 +2033,7 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )

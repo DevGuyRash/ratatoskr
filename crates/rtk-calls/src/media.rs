@@ -2,10 +2,10 @@
 //! then send the returned datagrams. SDP must travel over an authenticated channel.
 //! No endpoint ever accepts a remote address other than its configured forwarder.
 use crate::{
-    BuildGate, Error,
+    Error,
     audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_MILLIS, MediaCrypto},
-    machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode},
+    machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode, StreamInstance},
 };
 use rtk_types::DeviceId;
 #[cfg(feature = "test-support")]
@@ -26,6 +26,8 @@ use str0m::{
 
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 const MAX_DATAGRAM_BYTES: usize = 2048;
+/// A forwarder silent for this long is gone, or out of reach: it misses several ICE checks.
+const FORWARDER_SILENCE: Duration = Duration::from_secs(10);
 
 /// DTLS/SRTP/SRTCP/STUN only. No decrypted media is returned by the forwarder.
 #[derive(Clone, Debug)]
@@ -66,6 +68,8 @@ pub struct ReceivedFrame {
 pub struct EndpointOutput {
     pub datagrams: Vec<Datagram>,
     pub media: Vec<ReceivedFrame>,
+    /// The endpoint's own clocked transmission, for its declared local recorder.
+    pub captured: Vec<ReceivedAudio>,
     pub rejected_frames: u64,
 }
 
@@ -175,6 +179,8 @@ pub struct Endpoint {
     next_frame: Option<Instant>,
     media_ticks: u64,
     last_now: Instant,
+    /// When the forwarder was last heard: it answers the endpoint's ICE checks every few seconds.
+    last_heard: Instant,
     encoder: Encoder,
     decoders: BTreeMap<DeviceId, (Decoder, Instant)>,
     decode_clock: Instant,
@@ -186,7 +192,6 @@ pub struct Endpoint {
 }
 impl Endpoint {
     pub fn new(
-        gate: BuildGate,
         keys: EpochKeys,
         cap: usize,
         mode: SpeakingMode,
@@ -194,7 +199,6 @@ impl Endpoint {
         forwarder: SocketAddr,
         now: Instant,
     ) -> Result<(Self, String, EndpointOutput), Error> {
-        gate.check()?;
         if !(2..=MAX_PARTICIPANTS).contains(&cap)
             || local.port() == 0
             || forwarder.port() == 0
@@ -231,6 +235,7 @@ impl Endpoint {
             next_frame: None,
             media_ticks: 0,
             last_now: now,
+            last_heard: now,
             encoder: Encoder::new()?,
             decoders: BTreeMap::new(),
             decode_clock: now,
@@ -243,7 +248,11 @@ impl Endpoint {
         let out = endpoint.output(batch, now)?;
         Ok((endpoint, offer, out))
     }
+    /// Whether this endpoint has a connection to the forwarder and still hears it.
     pub fn is_connected(&self) -> bool {
+        self.established() && self.last_now.duration_since(self.last_heard) < FORWARDER_SILENCE
+    }
+    fn established(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.connected)
     }
     pub fn is_closed(&self) -> bool {
@@ -304,9 +313,7 @@ impl Endpoint {
     pub fn accept_answer(&mut self, answer: &str, now: Instant) -> Result<EndpointOutput, Error> {
         let result = (|| {
             self.check_time(now)?;
-            validate_answer(answer, self.forwarder)?;
-            let answer =
-                guarded(|| SdpAnswer::from_sdp_string(answer).map_err(|_| Error::Malformed))?;
+            let answer = parse_answer(answer, self.forwarder)?;
             let pending = self.pending.take().ok_or(Error::Conflict)?;
             let session = self.session.as_mut().ok_or(Error::Inactive)?;
             guarded(|| {
@@ -323,27 +330,6 @@ impl Endpoint {
             self.close();
         }
         result
-    }
-    /// Bind an authenticated broker answer to this endpoint's call, epoch and SFU.
-    /// The broker/SDK verifies the enclosing session signature and correlation ID.
-    pub fn accept_signal_answer(
-        &mut self,
-        answer: &crate::signaling::Answer,
-        now: Instant,
-    ) -> Result<EndpointOutput, Error> {
-        let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
-        crate::signaling::check_context(
-            answer.call,
-            answer.space,
-            answer.epoch,
-            context.call,
-            context.space,
-            context.epoch,
-        )?;
-        if answer.forwarder != self.forwarder {
-            return Err(Error::PolicyDenied);
-        }
-        self.accept_answer(answer.sdp.as_str(), now)
     }
     pub fn receive(
         &mut self,
@@ -363,6 +349,7 @@ impl Endpoint {
                 .as_mut()
                 .ok_or(Error::Inactive)?
                 .input(Input::Receive(now, received))?;
+            self.last_heard = now;
             self.output(batch, now)
         })();
         if result.is_err() {
@@ -430,6 +417,20 @@ impl Endpoint {
                     .pop_front()
                     .unwrap_or_else(|| voice.map_or_else(PcmFrame::silence, Voice::pcm))
             };
+            let timestamp = self
+                .media_ticks
+                .checked_mul(960)
+                .ok_or(Error::CounterExhausted)?;
+            out.captured.push(ReceivedAudio {
+                sender: self
+                    .crypto
+                    .as_ref()
+                    .ok_or(Error::Inactive)?
+                    .context()
+                    .own_device,
+                timestamp,
+                pcm: pcm.clone(),
+            });
             if self.mode == SpeakingMode::Hidden || !pcm.is_silent() {
                 let encoded = self.encoder.encode(&pcm)?;
                 let data = self
@@ -484,7 +485,7 @@ impl Endpoint {
         {
             return Err(Error::PolicyDenied);
         }
-        if self.is_connected() && self.next_frame.is_none() {
+        if self.established() && self.next_frame.is_none() {
             self.next_frame = Some(now);
         }
         let mut out = EndpointOutput {
@@ -559,6 +560,8 @@ impl Endpoint {
 struct Leg {
     session: Session,
     slot: usize,
+    /// The send-counter reservation this leg was negotiated for.
+    stream: StreamInstance,
 }
 
 /// Reference SFU: only SDP, device IDs, WebRTC hop state and opaque payloads.
@@ -582,13 +585,7 @@ pub struct ForwarderOutput {
     pub disconnected: Vec<DeviceId>,
 }
 impl Forwarder {
-    pub fn new(
-        gate: BuildGate,
-        call: &Call,
-        local: SocketAddr,
-        now: Instant,
-    ) -> Result<Self, Error> {
-        gate.check()?;
+    pub fn new(call: &Call, local: SocketAddr, now: Instant) -> Result<Self, Error> {
         call.require_active()?;
         if !(2..=MAX_PARTICIPANTS).contains(&call.cap())
             || local.port() == 0
@@ -609,35 +606,6 @@ impl Forwarder {
     pub fn participant_count(&self) -> usize {
         self.legs.len()
     }
-    /// The device and Call come from the broker's authenticated, committed admission,
-    /// never from the wire body. This adapter does not dial or serve signaling.
-    pub fn join_signal(
-        &mut self,
-        call: &Call,
-        device: DeviceId,
-        offer: &crate::signaling::Offer,
-        now: Instant,
-    ) -> Result<(crate::signaling::Answer, ForwarderOutput), Error> {
-        offer.profile(call)?;
-        let (sdp, out) = self.join(call, device, offer.sdp.as_str(), now)?;
-        let sdp = match crate::signaling::Sdp::new(sdp) {
-            Ok(sdp) => sdp,
-            Err(error) => {
-                self.legs.remove(&device);
-                return Err(error);
-            }
-        };
-        Ok((
-            crate::signaling::Answer {
-                call: call.id(),
-                space: call.space(),
-                epoch: call.epoch(),
-                forwarder: self.local,
-                sdp,
-            },
-            out,
-        ))
-    }
     pub fn deadline(&self) -> Option<Instant> {
         self.legs.values().map(|l| l.session.timeout).min()
     }
@@ -654,17 +622,23 @@ impl Forwarder {
         self.check_call(call)?;
         call.require_active()?;
         self.check_time(now)?;
-        if !call.participants().contains_key(&device) {
-            return Err(Error::PolicyDenied);
-        }
-        if self.legs.contains_key(&device) {
+        let stream = *call
+            .participants()
+            .get(&device)
+            .ok_or(Error::PolicyDenied)?;
+        // A rejoin holds a newer reservation and replaces the leg of the departed process,
+        // which may not have been observed leaving; a repeat of the same one is a conflict.
+        if self
+            .legs
+            .get(&device)
+            .is_some_and(|leg| leg.stream.generation() >= stream.generation())
+        {
             return Err(Error::Conflict);
         }
-        if self.legs.len() >= self.cap {
+        if self.legs.keys().filter(|id| **id != device).count() >= self.cap {
             return Err(Error::ParticipantCap);
         }
-        validate_offer(offer, self.cap, self.mode)?;
-        let offer = guarded(|| SdpOffer::from_sdp_string(offer).map_err(|_| Error::Malformed))?;
+        let (_, offer) = parse_offer(offer, self.cap, self.mode)?;
         let (mut session, mut batch) = Session::new(now, self.local, true, self.mode)?;
         let answer = guarded(|| {
             session
@@ -676,9 +650,20 @@ impl Forwarder {
         batch.append(session.drain()?);
         // MediaAdded is emitted after DTLS connects, not during SDP acceptance.
         let slot = (0..self.cap)
-            .find(|slot| self.legs.values().all(|leg| leg.slot != *slot))
+            .find(|slot| {
+                self.legs
+                    .iter()
+                    .all(|(id, leg)| *id == device || leg.slot != *slot)
+            })
             .ok_or(Error::ParticipantCap)?;
-        self.legs.insert(device, Leg { session, slot });
+        self.legs.insert(
+            device,
+            Leg {
+                session,
+                slot,
+                stream,
+            },
+        );
         Ok((
             answer.to_sdp_string(),
             ForwarderOutput {
@@ -867,9 +852,23 @@ fn mark_cbr(sdp: &str) -> String {
         .collect()
 }
 
-/// Bounded join-profile parser, followed by str0m's SDP parser. Hidden offers must
-/// declare CBR/no DTX and cannot negotiate voice extensions, video or data channels.
+/// Everything a receiver can check about an offer without a live session: the bounded
+/// join-profile parser, then str0m's own SDP parser, so an offer that admission accepts is
+/// one the forwarder can parse. Hidden offers must declare CBR/no DTX and cannot negotiate
+/// voice extensions, video or data channels.
 pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendProfile, Error> {
+    parse_offer(sdp, cap, mode).map(|(profile, _)| profile)
+}
+fn parse_offer(
+    sdp: &str,
+    cap: usize,
+    mode: SpeakingMode,
+) -> Result<(SendProfile, SdpOffer), Error> {
+    let profile = check_offer_profile(sdp, cap, mode)?;
+    let offer = guarded(|| SdpOffer::from_sdp_string(sdp).map_err(|_| Error::Malformed))?;
+    Ok((profile, offer))
+}
+fn check_offer_profile(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendProfile, Error> {
     if sdp.len() > MAX_SDP_BYTES || !(2..=MAX_PARTICIPANTS).contains(&cap) {
         return Err(Error::Malformed);
     }
@@ -923,7 +922,16 @@ pub fn validate_offer(sdp: &str, cap: usize, mode: SpeakingMode) -> Result<SendP
     profile.check(mode)?;
     Ok(profile)
 }
-fn validate_answer(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
+/// An answer is admitted only when it names the call's forwarder as its single ICE-lite
+/// candidate and str0m's SDP parser accepts it.
+pub fn validate_answer(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
+    parse_answer(sdp, forwarder).map(|_| ())
+}
+fn parse_answer(sdp: &str, forwarder: SocketAddr) -> Result<SdpAnswer, Error> {
+    check_answer_profile(sdp, forwarder)?;
+    guarded(|| SdpAnswer::from_sdp_string(sdp).map_err(|_| Error::Malformed))
+}
+fn check_answer_profile(sdp: &str, forwarder: SocketAddr) -> Result<(), Error> {
     if sdp.len() > MAX_SDP_BYTES || !sdp.lines().any(|l| l == "a=ice-lite") {
         return Err(Error::Malformed);
     }

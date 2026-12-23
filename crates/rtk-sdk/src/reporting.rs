@@ -70,7 +70,7 @@ pub(crate) fn apply(
 ) -> Result<()> {
     let value: ReportingPolicy = rtk_codec::from_slice(bytes)?;
     let record = crate::space::load(ctx.tx, space)?;
-    if value.space != space || !record.policy.holds(sender, "space:admin") {
+    if value.space != space || !record.policy.holds_at(sender, "space:admin", ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     check_recipient(ctx, &value.recipient)?;
@@ -118,7 +118,10 @@ impl Endpoint {
             let bytes = rtk_codec::to_vec(&policy)?;
             // Validate without publishing an unsequenced policy.
             let record = crate::space::load(ctx.tx, policy.space)?;
-            if !record.policy.holds(ctx.principal()?, "space:admin") {
+            if !record
+                .policy
+                .holds_at(ctx.principal()?, "space:admin", ctx.now)
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             check_recipient(ctx, &policy.recipient)?;
@@ -183,7 +186,7 @@ impl Endpoint {
     ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "report")
+            if !record.policy.holds_at(ctx.principal()?, "report", ctx.now)
                 || !record.policy.rights.contains_key(&moderator)
             {
                 return Err(Outcome::PolicyDenied.into());
@@ -322,7 +325,7 @@ impl ExternalSystem for ReportSystem {
                 }
                 check_recipient(ctx, &current.recipient)?;
                 let record = crate::space::load(ctx.tx, plan.source.space)?;
-                let right = if record.policy.holds(ctx.principal()?, "report") {
+                let right = if record.policy.holds_at(ctx.principal()?, "report", ctx.now) {
                     Ok(())
                 } else {
                     Err(Outcome::PolicyDenied)
