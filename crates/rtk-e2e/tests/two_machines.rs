@@ -702,3 +702,42 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     ada_daemon.stop();
     running.stop();
 }
+
+/// The operator gives a stolen root up (§18.6). Whoever joins afterwards trusts the new one, with a
+/// file whose fingerprint is another.
+#[test]
+fn a_replaced_root_reaches_the_broker_and_the_connection_file() {
+    let mut server = Server::set_up(rtk_testkit::free_port());
+    let mut replace = server
+        .machine
+        .command(rtkd())
+        .args(["org-root", "replace", "--state-dir"])
+        .arg(&server.machine.state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = replace.stdin.take().unwrap();
+    for line in BufReader::new(replace.stdout.take().unwrap()).lines() {
+        let line: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if let Some(digest) = line["digest"].as_str() {
+            writeln!(typed, "CONFIRM {digest}").unwrap();
+        }
+    }
+    assert!(replace.wait().unwrap().success());
+
+    let running = server.run();
+    let file = server.directory.join("connection.toml");
+    let shown = Machine::new().rtk(&["connect", file.to_str().unwrap()]);
+    let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
+    assert_ne!(fingerprint, server.fingerprint);
+    server.fingerprint = fingerprint.to_owned();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "under the new root");
+    hears(&bob, "under the new root");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+}

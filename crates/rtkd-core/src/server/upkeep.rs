@@ -245,6 +245,45 @@ pub fn renew_certificate(layout: &Layout) -> Result<()> {
     Ok(())
 }
 
+/// After the operator's daemon took on another root (`rtkd org-root`, PRD §18.6): have the broker
+/// pin it and the connection file name it. The old file would have everyone who joins with it trust
+/// the root that was given up. Returns the new connection when there was anything to change.
+pub fn follow_root(layout: &Layout) -> Result<Option<Connection>> {
+    let mut connection = layout.read_connection()?;
+    let Some(held) = crate::connection::pinned(&layout.operator())? else {
+        return Ok(None);
+    };
+    // The daemon takes a replacement on when it starts, which is after the broker did.
+    let anchor = crate::founded_root::replaced_anchor(&layout.operator())?
+        .filter(|new| new.generation >= held.broker.anchor.generation)
+        .unwrap_or(held.broker.anchor);
+    let pinned: rtk_broker::TrustAnchor =
+        rtk_codec::from_slice(&std::fs::read(layout.broker().join(super::TRUST))?)
+            .map_err(domain)?;
+    let same = |other: &rtk_broker::TrustAnchor| {
+        other.root == anchor.root && other.generation == anchor.generation
+    };
+    if same(&connection.broker.anchor) && same(&pinned) {
+        return Ok(None);
+    }
+    if anchor.org != connection.broker.anchor.org {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the operator's daemon belongs to another organization than this server",
+        ));
+    }
+    connection.broker.anchor = anchor;
+    let text = connection.to_toml().map_err(domain)?;
+    crate::connection::replace(
+        &layout.broker(),
+        super::TRUST,
+        &rtk_codec::to_vec(&connection.broker.anchor).map_err(domain)?,
+    )?;
+    crate::connection::write(&layout.operator(), &connection)?;
+    crate::connection::replace(&layout.root, super::CONNECTION, text.as_bytes())?;
+    Ok(Some(connection))
+}
+
 /// An independent party's witness, as its operator describes it.
 pub struct Witness {
     pub record: WitnessRecord,

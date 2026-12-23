@@ -41,13 +41,9 @@ impl FoundedRoot {
     /// The replacement in force in `state`, its keys in their places; `None` for an org that still
     /// has the root it was founded with.
     pub(crate) fn settle(keys: &FileKeyStore, state: &Path) -> Result<Option<Self>> {
-        let bytes = match std::fs::read(state.join(FILE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(held) = replacement(state)? else {
+            return Ok(None);
         };
-        let held: Reissue =
-            rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("replaced org root"))?;
         let authority = held.authority()?.key;
         for (name, next, wanted) in [
             (ROOT_KEY, NEXT_ROOT, held.anchor.root),
@@ -68,6 +64,22 @@ impl FoundedRoot {
         org_root::pin_remote(state, &held.anchor)?;
         Ok(Some(Self(held)))
     }
+}
+
+fn replacement(state: &Path) -> Result<Option<Reissue>> {
+    let bytes = match std::fs::read(state.join(FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    rtk_codec::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| Error::malformed("replaced org root"))
+}
+
+/// The org's anchor after a replacement, also before the daemon in `state` took it on.
+pub(crate) fn replaced_anchor(state: &Path) -> Result<Option<TrustAnchor>> {
+    Ok(replacement(state)?.map(|held| held.anchor))
 }
 
 /// This daemon's root and its anchor. Only the daemon that founded the org holds them.
