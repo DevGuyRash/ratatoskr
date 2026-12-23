@@ -24,7 +24,8 @@ pub(super) async fn dispatch(
                         .map(|item| AirlockItemView {
                             space: item.space,
                             sender: item.inviter,
-                            org: item.org,
+                            org: item.who.credential.map(|(_, org)| org),
+                            who: item.who.to_string(),
                             introduction: item.introduction,
                             direct: item.direct,
                             name: item.name,

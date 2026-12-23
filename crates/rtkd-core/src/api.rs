@@ -266,6 +266,22 @@ fn write_once(path: &FsPath, contents: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
+/// Tell the installation what its person calls `agent`: when it asks them something, they read that
+/// name. Without it they read that it is an agent of theirs, and its ID.
+async fn named(
+    installation: &crate::endpoint::EndpointRuntime,
+    agent: rtk_types::PrincipalId,
+    name: &str,
+) {
+    if valid_agent_name(name)
+        && let Err(error) = installation
+            .endpoint()
+            .name_own_agent(agent, name.to_owned())
+            .await
+    {
+        tracing::warn!(%agent, %error, "the name of an agent is not known to its person's endpoint");
+    }
+}
 /// The local names of the agents of the installation in `state`.
 pub(crate) fn agent_names(
     state: &FsPath,
@@ -343,6 +359,7 @@ impl AgentState {
                 let principal = endpoint.principal();
                 match name {
                     Some(name) => {
+                        named(installation, principal, &name).await;
                         self.names.insert(principal, name);
                     }
                     None => self.unnamed.push(directory.to_owned()),
@@ -769,6 +786,7 @@ impl AgentDirectory {
         state
             .agents
             .insert(principal, (Some(token.id()), endpoint.clone(), directory));
+        named(&owner, principal, name).await;
         // Without a broker session the agent works offline until the installation has one.
         if owner.sequencer().await.is_ok()
             && let Err(error) = endpoint.attach_with(&owner).await

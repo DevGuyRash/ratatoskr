@@ -1,0 +1,137 @@
+//! Who asks something of this principal, in one line for the person who answers (PRD §13.9,
+//! §20.1): one's own agent by the name it has here, anybody else with their org and with how far
+//! their name is verified.
+
+use rtk_proto::{Admitter, PrincipalKind};
+use rtk_types::{OrgId, PrincipalId};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::Ctx;
+use crate::{Endpoint, Result, facts};
+
+/// The names this installation's agents have here, by principal.
+const OWN_AGENTS: &str = "own-agent-names";
+
+/// Who somebody is, as far as this endpoint can tell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Who {
+    pub principal: PrincipalId,
+    /// Its kind and the org that vouches for it, from its verified credential.
+    pub credential: Option<(PrincipalKind, OrgId)>,
+    /// Whether that is the reader's org too.
+    pub same_org: bool,
+    pub name: Name,
+}
+
+/// What somebody is called, and on whose word.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Name {
+    /// The reader's own agent, with the name it has on this device.
+    OwnAgent(Option<String>),
+    /// A handle the key-transparency log gives it.
+    Logged(String),
+    /// A handle only its credential carries: the log does not confirm it.
+    Unverified(String),
+    None,
+}
+
+impl Who {
+    pub(crate) fn of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
+        let known = facts::load(ctx.tx, principal)?;
+        let own = facts::load(ctx.tx, ctx.principal()?)?;
+        let here: Option<String> = ctx.tx.get(OWN_AGENTS, principal.as_bytes())?;
+        let credential = known.as_ref().map(|facts| &facts.credential.statement);
+        // A device of the reader's admitted its first one: the reader made it, on this machine or
+        // on another. Nobody else can sign that.
+        let sponsored = known
+            .as_ref()
+            .zip(own.as_ref())
+            .is_some_and(|(agent, own)| {
+                agent.sponsored_admission().is_some()
+                    && matches!(
+                        agent.chain.first().map(|first| first.certificate.statement.admitted_by),
+                        Some(Admitter::Device(device)) if own.entry(device).is_some()
+                    )
+            });
+        // Text that is no handle is not shown as one.
+        let handle = |raw: &str| {
+            rtk_identity::normalize_handle(raw)
+                .ok()
+                .map(|handle| handle.as_str())
+        };
+        let name = if here.is_some()
+            || sponsored && credential.is_some_and(|held| held.kind == PrincipalKind::Agent)
+        {
+            Name::OwnAgent(here)
+        } else if let Some(name) = known
+            .as_ref()
+            .and_then(|facts| facts.active_handles().find_map(handle))
+        {
+            Name::Logged(name)
+        } else {
+            credential
+                .and_then(|held| held.handle.as_deref())
+                .and_then(handle)
+                .map_or(Name::None, Name::Unverified)
+        };
+        Ok(Self {
+            principal,
+            credential: credential.map(|held| (held.kind, held.org)),
+            same_org: credential
+                .zip(own.as_ref())
+                .is_some_and(|(held, own)| held.org == own.credential.statement.org),
+            name,
+        })
+    }
+}
+
+impl std::fmt::Display for Who {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let principal = self.principal;
+        match &self.name {
+            Name::OwnAgent(Some(name)) => {
+                return write!(f, "your own agent `{name}` ({principal})");
+            }
+            Name::OwnAgent(None) => {
+                return write!(
+                    f,
+                    "your own agent {principal}, which has no name on this device"
+                );
+            }
+            Name::Logged(name) => write!(f, "`{name}` ({principal}), ")?,
+            Name::Unverified(_) | Name::None => write!(f, "{principal}, ")?,
+        }
+        match self.credential {
+            Some((kind, org)) => {
+                f.write_str(match kind {
+                    PrincipalKind::Human => "a person",
+                    PrincipalKind::Agent => "an agent",
+                    PrincipalKind::Service => "a service",
+                    PrincipalKind::ExtensionHost => "an extension host",
+                })?;
+                if self.same_org {
+                    write!(f, " of your own organization ({org})")?;
+                } else {
+                    write!(f, " of another organization ({org})")?;
+                }
+            }
+            None => f.write_str("of an organization this device does not know")?,
+        }
+        match &self.name {
+            Name::Logged(_) => f.write_str("; the key-transparency log confirms the name"),
+            Name::Unverified(name) => write!(
+                f,
+                "; unverified name: `{name}`, which the key-transparency log does not confirm"
+            ),
+            _ => f.write_str("; no verified name"),
+        }
+    }
+}
+
+impl Endpoint {
+    /// Remember what the reader calls an agent of its own on this device.
+    pub async fn name_own_agent(&self, agent: PrincipalId, name: String) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(OWN_AGENTS, agent.as_bytes(), &name))
+            .await
+    }
+}
