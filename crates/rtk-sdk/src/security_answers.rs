@@ -281,10 +281,7 @@ impl Endpoint {
     pub async fn burn_consequences(&self, message: MessageRef) -> Result<BurnAnswer> {
         self.message_trace(message).await?;
         self.run(move |ctx| {
-            let outcome = match crate::receive::verdict(crate::ops::check_burn(ctx, message))? {
-                Ok(()) => None,
-                Err(outcome) => Some(outcome),
-            };
+            let outcome = crate::receive::verdict(crate::ops::check_burn(ctx, message))?.err();
             Ok(BurnAnswer {
                 permitted: outcome.is_none(),
                 outcome,
