@@ -37,16 +37,21 @@ pub use protocol::{
     Secret as AuthoritySecret, call_local_authority,
 };
 
-const IDENTITY_KEY: &str = "rtk-authority.identity";
+/// The authority's online signing key in its key store.
+pub(crate) const IDENTITY_KEY: &str = "rtk-authority.identity";
 const SEED_KEY: &str = "rtk-authority.kt-seed";
 
 /// The root-pinned `state_dir/authority/configuration.rce`. The org root signs the
 /// configuration offline; the role holds only its public key.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityRoleConfiguration {
     pub root: VerifyingKey,
     pub organization: Signed<rtk_authority::OrgConfiguration>,
+    /// Online keys of the org certified again under `root` after an earlier root was replaced
+    /// (§18.6): principals enrolled under them stay enrolled.
+    #[serde(default)]
+    pub recertified: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
     /// PostgreSQL primary and journal. Absent, the role keeps local SQLite files whose journal
     /// never qualifies as independent, so a restore over it fails closed (§19).
     pub postgres: Option<AuthorityPostgres>,
@@ -59,13 +64,13 @@ pub struct AuthorityRoleConfiguration {
 
 /// Public routing data. The password is the PostgreSQL client's own private credential, never
 /// part of this file.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityPostgres {
     pub primary: AuthorityDatabase,
     pub journal: AuthorityDatabase,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityDatabase {
     pub connection: String,
@@ -372,13 +377,17 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     pool: Arc<rtk_crypto::ComputePool>,
 ) -> Result<()> {
     let org = configuration.organization.statement.org;
+    let mut root = rtk_identity::OrgRoot::new(org, configuration.root);
+    for certificate in configuration.recertified {
+        root.recertify(certificate).map_err(domain)?;
+    }
     let lease = acquire_lease(journal.as_ref(), org).await?;
     let service = Authority::open(
         primary,
         journal,
         lease,
         configuration.organization,
-        rtk_identity::OrgRoot::new(org, configuration.root),
+        root,
         keys,
         IDENTITY_KEY.into(),
         Arc::new(rtk_env::SystemClock),
@@ -572,6 +581,10 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
                 .approve_device_code(ticket, confirmation, certificate)
                 .await?,
         )),
+        Request::BindRecoverySigner(binding) => {
+            service.bind_recovery_signer(binding).await?;
+            Response::Done
+        }
         Request::PollDeviceCode(poll) => {
             Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
         }

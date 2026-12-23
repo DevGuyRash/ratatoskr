@@ -299,6 +299,7 @@ impl RemoteCustodian {
             custodian_key: rtk_crypto::X25519Public::from_bytes(key(&self.custodian_key)?),
             statement_key: rtk_crypto::VerifyingKey::from_bytes(&key(&self.statement_key)?)
                 .map_err(|_| Error::malformed("remote custodian statement key"))?,
+            earlier: Vec::new(),
         })
     }
 }
@@ -495,6 +496,26 @@ impl DaemonConfig {
     }
     pub fn credentials(&self) -> &BTreeMap<String, SecretHandleId> {
         &self.0.credentials
+    }
+    /// Refuse what an installed service takes from its administrator alone (§17.5): which
+    /// custodian it uses, whose releases it trusts, where it listens and what it attaches to. Its
+    /// own configuration is written through its local API, which the operator's agents can call.
+    pub fn require_installed(&self) -> Result<()> {
+        for (named, setting) in [
+            (self.0.custodian.is_some(), "custodian"),
+            (!self.0.trust.release_signers.is_empty(), "trust"),
+            (self.0.socket_directory.is_some(), "socket_directory"),
+            (self.0.broker_endpoint.is_some(), "broker_endpoint"),
+            (self.0.loopback.enabled, "loopback"),
+        ] {
+            if named {
+                tracing::warn!(target: "rtk_service", setting, "refused a setting that is the administrator's");
+                return Err(Error::denied(
+                    "on a system install the custodian, trust, socket, broker and loopback settings are the administrator's, through the installer",
+                ));
+            }
+        }
+        Ok(())
     }
     /// The remote custodian this daemon uses instead of its own, if one is configured.
     pub fn remote_custodian(&self) -> Option<&RemoteCustodian> {

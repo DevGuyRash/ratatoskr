@@ -154,7 +154,7 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     );
     println!(
         "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
-        written(&secret).as_str(),
+        crate::recovery::written(&secret).as_str(),
         state.display(),
         principal = shown.proposal.principal,
     );
@@ -175,22 +175,6 @@ async fn admit(
     let principal = identity.certificate.statement.principal;
     runtime.save_bootstrap(identity)?;
     Ok(principal)
-}
-
-/// The code as a person writes it down: its 128 bits and a check byte, in groups of four.
-fn written(code: &[u8; 16]) -> zeroize::Zeroizing<String> {
-    let mut bytes = zeroize::Zeroizing::new([0; 17]);
-    bytes[..16].copy_from_slice(code);
-    bytes[16] = rtk_crypto::sha256(code)[0];
-    let text = zeroize::Zeroizing::new(data_encoding::BASE32_NOPAD.encode(bytes.as_ref()));
-    let mut grouped = zeroize::Zeroizing::new(String::with_capacity(text.len() * 2));
-    for (index, symbol) in text.chars().enumerate() {
-        if index > 0 && index % 4 == 0 {
-            grouped.push('-');
-        }
-        grouped.push(symbol);
-    }
-    grouped
 }
 
 /// What the page posts. The person's browser made it; the authority checks every byte again.

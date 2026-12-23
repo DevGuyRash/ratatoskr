@@ -75,6 +75,11 @@ fn load(tx: &Tx<'_>) -> Result<Option<Pending>> {
     tx.get(kind::SINGLETON, PENDING)
 }
 
+/// Whether a rotation of this device's key still has spaces to go through.
+pub(crate) fn under_way(tx: &Tx<'_>) -> Result<bool> {
+    tx.exists(kind::SINGLETON, PENDING)
+}
+
 fn store(tx: &Tx<'_>, pending: &Pending) -> Result<()> {
     tx.put(kind::SINGLETON, PENDING, pending)
 }

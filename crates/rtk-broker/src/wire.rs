@@ -97,6 +97,12 @@ pub mod ops {
     pub const REVOKE: &str = "authority.revoke";
     /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
     pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
+    /// [`OrgRootSubmit`](super::OrgRootSubmit).
+    pub const ORG_ROOT_SUBMIT: &str = "authority.org-root-submit";
+    /// [`OrgRootRead`](super::OrgRootRead).
+    pub const ORG_ROOT_READ: &str = "authority.org-root-read";
+    /// [`OrgRoots`](super::OrgRoots).
+    pub const ORG_ROOTS: &str = "authority.org-roots";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
     /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
@@ -718,6 +724,27 @@ pub struct PrincipalStatusSubmit {
     pub status: Signed<PrincipalStatus>,
 }
 
+/// A rotation or compromise of an org's root (§18.6). It proves itself, so any device may bring it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRootSubmit {
+    /// The statement.
+    pub statement: rtk_identity::OrgRootStatement,
+}
+
+/// Ask for the statements this broker holds about an org's root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRootRead {
+    /// The org.
+    pub org: OrgId,
+}
+
+/// The statements about an org's root, oldest first; the reader checks each itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRoots {
+    /// The statements.
+    pub statements: Vec<rtk_identity::OrgRootStatement>,
+}
+
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published
 /// as a manifest projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1336,6 +1363,9 @@ frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
+frame_body!(OrgRootSubmit, AUTHORITY_CAP, ops::ORG_ROOT_SUBMIT);
+frame_body!(OrgRootRead, AUTHORITY_CAP, ops::ORG_ROOT_READ);
+frame_body!(OrgRoots, AUTHORITY_CAP, ops::ORG_ROOTS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
@@ -1771,6 +1801,30 @@ pub struct TrustAnchor {
     pub namespace: Option<Signed<rtk_identity::OrgNamespace>>,
     /// Whether the org is untrusted: its principals are probationary (§13.3).
     pub probationary: bool,
+    /// The generation of `root`: how often the org had rotated its root when it was pinned.
+    #[serde(default)]
+    pub generation: u64,
+    /// The org's signers, whose threshold a rotation of `root` needs (§18.6). Without them the
+    /// root changes only by pinning another here.
+    #[serde(default)]
+    pub signers: Option<rtk_identity::OrgSigners>,
+}
+
+impl TrustAnchor {
+    /// The root as this anchor pins it, with its generation, signers, namespace and the online
+    /// keys certified under it.
+    pub fn org_root(&self) -> Result<rtk_identity::OrgRoot, rtk_identity::IdentityError> {
+        let mut root = rtk_identity::OrgRoot::new(self.org, self.root)
+            .pinned(self.generation, self.signers.clone())?;
+        if let Some(namespace) = &self.namespace {
+            root.pin_namespace(namespace)?;
+        }
+        for authority in &self.authorities {
+            // One this root did not sign certifies nothing.
+            let _ = root.recertify(authority.clone());
+        }
+        Ok(root)
+    }
 }
 
 /// One record of a space log.

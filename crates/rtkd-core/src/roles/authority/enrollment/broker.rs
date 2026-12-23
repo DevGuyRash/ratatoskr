@@ -135,6 +135,16 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                         result.certificate.statement.device,
                         proof.lookup.entry,
                     )),
+                    (
+                        protocol::Reply::Completed(AuthorityResponse::MemberDeclared {
+                            posture,
+                            entry,
+                        }),
+                        None,
+                    ) => posture
+                        .statement
+                        .issued
+                        .map(|issued| (issued.authority, posture.statement.device, *entry)),
                     _ => None,
                 };
             Ok(DeviceCodeReply { body, admission })

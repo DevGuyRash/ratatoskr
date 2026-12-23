@@ -38,8 +38,6 @@ use tokio::sync::Mutex;
 pub(crate) const ROOT_KEY: &str = "daemon-org-root";
 const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
-const CONTROLLER_KEY: &str = "daemon-working-controller";
-const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
 const ORG_FILE: &str = "daemon.org";
 
 /// One persistent SDK endpoint owned by the `run` process.
@@ -48,6 +46,8 @@ pub struct EndpointRuntime {
     endpoint: Endpoint,
     principal: PrincipalId,
     enrollment: Option<Arc<RemoteBrokerProvision>>,
+    /// What this device asks to be when it enrolls.
+    enrolls_as: EnrollAs,
     device: DeviceId,
     release: SigningKey,
     state_dir: PathBuf,
@@ -64,10 +64,16 @@ pub struct EndpointRuntime {
     /// The operations of those extensions, which provisioning them allows.
     provisioned_operations: BTreeSet<String>,
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
+    /// Held while a bridge's own space is made or read ([`Self::own_space`]).
+    own_space: Arc<Mutex<()>>,
+    /// The custodian a system install runs beside this endpoint, whose key and conformance the
+    /// identity maintenance publishes (§4.1, §25 F2).
+    #[cfg(target_os = "linux")]
+    custodian: Arc<std::sync::OnceLock<Arc<crate::custody::ServicePeer>>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
             Arc<crate::identity_authority::LocalAuthority>,
-            Arc<SigningKey>,
+            Option<Arc<SigningKey>>,
         )>,
     >,
 }
@@ -83,6 +89,8 @@ pub struct PublicBootstrap {
 
 pub use rtk_sdk::provision::RemoteBrokerProvision;
 
+/// How often an attached device asks its broker for changes of the org's root.
+const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// The broker of this installation: its directory and the loopback port it listens on.
 #[derive(Clone)]
 struct LocalBroker {
@@ -116,6 +124,8 @@ impl BrokerSession {
     ) -> Self {
         let mut changes = endpoint.changes();
         let worker = Arc::downgrade(&client);
+        let follow = endpoint.clone();
+        let mut roots: Option<tokio::time::Instant> = None;
         let links = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -132,6 +142,16 @@ impl BrokerSession {
                 }
                 if let Err(error) = client.drive_deposits().await {
                     tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
+                }
+                // A device that shares no space with whoever changed the org's root learns of it
+                // here (§18.6).
+                if roots.is_none_or(|read| read.elapsed() >= ORG_ROOT_INTERVAL)
+                    && client.connected(std::time::Duration::ZERO).await.is_ok()
+                {
+                    roots = Some(tokio::time::Instant::now());
+                    if let Err(error) = follow.sync_org_roots(&client).await {
+                        tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
+                    }
                 }
             }
         });
@@ -166,6 +186,26 @@ pub enum EnrollAs {
     /// never be a member of a direct or note-to-self space.
     Bridge(rtk_types::OperatingParty),
 }
+impl EnrollAs {
+    fn kind(&self) -> PrincipalKind {
+        match self {
+            Self::Agent => PrincipalKind::Agent,
+            Self::Person => PrincipalKind::Human,
+            Self::Bridge(_) => PrincipalKind::Service,
+        }
+    }
+    fn key_custody(&self) -> KeyCustody {
+        match self {
+            Self::Agent | Self::Person => KeyCustody::PrincipalHeld,
+            Self::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
+        }
+    }
+    /// Whether an identity another organization made for this device is the one it asked for: a
+    /// bridge takes only one that tells every member who operates it (§17.6).
+    pub(crate) fn accepts(&self, kind: PrincipalKind, custody: &KeyCustody) -> bool {
+        kind == self.kind() && (!matches!(self, Self::Bridge(_)) || *custody == self.key_custody())
+    }
+}
 
 impl EndpointRuntime {
     /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
@@ -189,13 +229,6 @@ impl EndpointRuntime {
             KeyClass::IdentityAuthority,
         )?;
         let release = signing_key(keystore.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
-        let working_controller =
-            signing_key(keystore.as_ref(), CONTROLLER_KEY, KeyClass::Controller)?;
-        let recovery_controller = signing_key(
-            keystore.as_ref(),
-            RECOVERY_CONTROLLER_KEY,
-            KeyClass::Controller,
-        )?;
         let org = load_org(&state_dir.join(ORG_FILE))?;
         let now = rtk_env::SystemClock.now();
         let authority_certificate = IdentityAuthorityKeyCertificate::sign(
@@ -234,11 +267,16 @@ impl EndpointRuntime {
         } else {
             None
         };
+        let provision_root = remote
+            .as_ref()
+            .map(|provision| provision.anchor.org_root())
+            .transpose()
+            .map_err(domain)?;
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
                 kt: pinned.as_ref().unwrap_or(&local_trust.kt).clone(),
-                org_roots: vec![OrgRoot::new(provision.anchor.org, provision.anchor.root)],
+                org_roots: provision_root.clone().into_iter().collect(),
                 broker: provision.broker,
                 release_signers: local_trust.release_signers.clone(),
             },
@@ -252,6 +290,13 @@ impl EndpointRuntime {
         }
         let endpoint =
             open_endpoint(state_dir, &keystore, &release, trust.clone(), operations).await?;
+        // A device brings controller keys to its first enrollment. Afterwards it makes none: those
+        // its principal's set names may be on another device (§12.9).
+        if endpoint.identity().await.is_err() {
+            for name in crate::second_device::CONTROLLER_KEYS {
+                signing_key(keystore.as_ref(), name, KeyClass::Controller)?;
+            }
+        }
         // A device provisioned for a remote org holds that org's public trust, not its keys: it
         // waits to be enrolled there (a ticket, a link, a recovery) instead of enrolling itself.
         let own_org = remote
@@ -279,38 +324,27 @@ impl EndpointRuntime {
                     &claim,
                     principal,
                     ClientClass::Native,
-                    match who {
-                        EnrollAs::Agent | EnrollAs::Person => KeyCustody::PrincipalHeld,
-                        EnrollAs::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
-                    },
+                    who.key_custody(),
                     now,
                     Some(endpoint.device()),
                 )
                 .map_err(domain)?;
             let certificate = endpoint.certify_device(certificate).await.map_err(domain)?;
+            let controllers = crate::second_device::CONTROLLER_KEYS
+                .iter()
+                .map(|name| {
+                    signing_key(keystore.as_ref(), name, KeyClass::Controller)
+                        .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
-                    kind: match who {
-                        EnrollAs::Agent => PrincipalKind::Agent,
-                        EnrollAs::Person => PrincipalKind::Human,
-                        EnrollAs::Bridge(_) => PrincipalKind::Service,
-                    },
+                    kind: who.kind(),
                     org,
                     handle: None,
                     controller_set: Some(
-                        rtk_proto::ControllerSet::new(
-                            1,
-                            vec![
-                                rtk_proto::KeyMaterial::Ed25519(working_controller.verifying_key()),
-                                rtk_proto::KeyMaterial::Ed25519(
-                                    recovery_controller.verifying_key(),
-                                ),
-                            ],
-                            1,
-                            2,
-                        )
-                        .map_err(domain)?,
+                        rtk_proto::ControllerSet::new(1, controllers, 1, 2).map_err(domain)?,
                     ),
                     issued_at: Timestamp::from_millis(
                         now.as_millis()
@@ -343,6 +377,7 @@ impl EndpointRuntime {
         )
         .await?;
         runtime.keystore = Some(keystore);
+        runtime.enrolls_as = who.clone();
         runtime.trust = Some(trust);
         if let Some(catalog) = catalog {
             // Provisioning a module is the operator's decision that this endpoint executes
@@ -407,6 +442,7 @@ impl EndpointRuntime {
         Ok(Self {
             principal,
             enrollment: None,
+            enrolls_as: EnrollAs::Agent,
             device: endpoint.device(),
             endpoint,
             release,
@@ -420,9 +456,89 @@ impl EndpointRuntime {
             calls: Default::default(),
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
+            own_space: Default::default(),
+            #[cfg(target_os = "linux")]
+            custodian: Default::default(),
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
+    }
+
+    /// What a device needs to belong to this principal beside its keys: the attached broker's
+    /// public address and trust, and the org's anchor. A second device that only confirms
+    /// decisions keeps it as its trust and connects to nothing.
+    pub(crate) async fn broker_provision(&self) -> Result<RemoteBrokerProvision> {
+        if let Some(provision) = load_remote_provision(&self.state_dir)? {
+            return Ok(provision);
+        }
+        let (origin, ca, addresses) = self.broker_http_parameters().await?;
+        Ok(RemoteBrokerProvision {
+            endpoint: format!("{}/v1/ws", origin.replacen("https://", "wss://", 1)),
+            ca,
+            broker: rtk_sdk::local_broker::key(&self.state_dir.join("broker")).map_err(domain)?,
+            anchor: self.broker_anchor().await?,
+            addresses,
+        })
+    }
+
+    /// Publish `custodian` as this device's from now on.
+    #[cfg(target_os = "linux")]
+    pub fn with_installed_custodian(self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
+        // A runtime has one custodian for its life.
+        let _ = self.custodian.set(custodian);
+        self
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
+        self.custodian.get()
+    }
+    /// The remote broker this daemon attaches to, if any: the one its configuration names, or
+    /// the one an installed service's administrator provisioned for it.
+    pub fn remote_broker(&self, config: &crate::config::DaemonConfig) -> Result<Option<String>> {
+        if let Some(configured) = config.broker_endpoint() {
+            return Ok(Some(configured.to_owned()));
+        }
+        #[cfg(target_os = "linux")]
+        if self.installed_custodian().is_some() {
+            return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
+        }
+        Ok(None)
+    }
+
+    /// Attach an installed service to the remote broker its administrator provisioned, at every
+    /// start and without a session behind it, trying again until it can or `stop` is cancelled;
+    /// the broker client then keeps the session. The custodian's class waits for this
+    /// principal's KT entry, so the identity is maintained at once.
+    #[cfg(target_os = "linux")]
+    pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
+        let mut wait = std::time::Duration::from_secs(1);
+        loop {
+            let attached = match load_remote_provision(&self.state_dir) {
+                Ok(Some(remote)) => self.start_remote_broker(&remote.endpoint).await,
+                // An embedded broker was resumed, or waits for the operator's `rtk up`.
+                Ok(None) => {
+                    let _ = crate::identity::maintain(self).await;
+                    return;
+                }
+                Err(error) => Err(error),
+            };
+            match attached {
+                Ok(()) => match crate::identity::maintain(self).await {
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(target: "rtk_service", %error, "identity publication; trying again");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %error, "broker attachment; trying again");
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(std::time::Duration::from_secs(60));
+        }
     }
 
     /// This runtime with the key store its bridge signer is kept in. A runtime assembled around
@@ -504,7 +620,9 @@ impl EndpointRuntime {
         let Some(keys) = self.keystore.as_ref().filter(|_| set.use_threshold() == 1) else {
             return Ok(None);
         };
-        let key = keys.signing_key(CONTROLLER_KEY).map_err(domain)?;
+        let key = keys
+            .signing_key(crate::second_device::CONTROLLER_KEYS[0])
+            .map_err(domain)?;
         Ok(key.filter(|key| {
             set.keys()
                 .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
@@ -574,6 +692,9 @@ impl EndpointRuntime {
             )
         })
     }
+    pub(crate) fn enrolls_as(&self) -> &EnrollAs {
+        &self.enrolls_as
+    }
     pub(crate) fn enrollment(&self) -> Result<&RemoteBrokerProvision> {
         self.enrollment.as_deref().ok_or_else(|| {
             Error::refused(
@@ -584,6 +705,9 @@ impl EndpointRuntime {
     }
     pub fn principal(&self) -> PrincipalId {
         self.principal
+    }
+    pub(crate) fn state_directory(&self) -> &Path {
+        &self.state_dir
     }
     pub fn device(&self) -> DeviceId {
         self.device
@@ -646,6 +770,8 @@ impl EndpointRuntime {
             authorities: vec![identity.authority.clone()],
             namespace: None,
             probationary: false,
+            generation: 0,
+            signers: None,
         }
     }
 
@@ -885,6 +1011,8 @@ impl EndpointRuntime {
                 authorities: vec![identity.authority.clone()],
                 namespace: None,
                 probationary: false,
+                generation: 0,
+                signers: None,
             },
             port,
         )
@@ -1061,7 +1189,7 @@ impl EndpointRuntime {
         #[cfg(unix)]
         std::fs::create_dir_all(state_dir)?;
         let keystore = open_keystore(state_dir)?;
-        for name in [CONTROLLER_KEY, RECOVERY_CONTROLLER_KEY] {
+        for name in crate::second_device::CONTROLLER_KEYS {
             signing_key(keystore.as_ref(), name, KeyClass::Controller)?;
         }
         let endpoint = open_endpoint(
@@ -1255,7 +1383,9 @@ impl EndpointRuntime {
                 ));
             }
         }
-        self.ensure_solo().await?;
+        if !self.is_service().await? {
+            self.ensure_solo().await?;
+        }
         self.publish_broker_spaces(client).await?;
         rtk_env::failpoint!("daemon.after_space_publication").map_err(domain)?;
         // Try startup replay before accepting new effects (§4.6). A broker with stale feeds
@@ -1320,6 +1450,96 @@ impl EndpointRuntime {
         }
         std::fs::write(self.state_dir.join("display-name"), display_name)?;
         Ok(())
+    }
+
+    /// Whether this principal is a service whose keys its operator holds. A solo space admits only
+    /// a principal-held key custody (PRD §4.3), so a bridge has none.
+    async fn is_service(&self) -> Result<bool> {
+        let identity = self.endpoint.identity().await.map_err(domain)?;
+        Ok(identity.credential.statement.kind == PrincipalKind::Service)
+    }
+
+    /// The space only this principal belongs to, which `rtk up` makes and returns: its solo space,
+    /// or a bridge's general space of its own. There a bridge journals its posts, and there its
+    /// operator, acting through its local API, creates its platform credential: as the space's
+    /// creator the bridge confers on itself, by an ordinary signed authority revision (§12.1), the
+    /// secret rights a solo space carries (§6.11). Needs the attached broker for a bridge.
+    pub async fn own_space(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
+        if !self.is_service().await? {
+            return self.ensure_solo().await;
+        }
+        let _guard = self.own_space.lock().await;
+        let client = self.sequencer().await?;
+        let directory = self.state_dir.join("bridge-role");
+        rtk_ipc::ensure_secure_socket_dir(&directory)?;
+        let path = directory.join("carrier");
+        let known = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse::<rtk_types::SpaceId>().ok());
+        let space = match known {
+            Some(space) if self.endpoint.space_info(space).await.is_ok() => space,
+            _ => {
+                let space = self
+                    .endpoint
+                    .create_space(
+                        self.release_template(SpaceTemplate::Team)?,
+                        SpaceKind::Group,
+                    )
+                    .await
+                    .map_err(|error| assembly(error, "bridge space creation"))?;
+                self.publish_space(space).await?;
+                std::fs::write(&path, space.to_string())?;
+                space
+            }
+        };
+        let rights = async || {
+            self.endpoint
+                .authority_view(space, self.principal)
+                .await
+                .map(|view| view.rights)
+                .map_err(domain)
+        };
+        let secrets = ["secret:create", "secret:use"]
+            .into_iter()
+            .map(rtk_policy::Right::new)
+            .collect::<std::result::Result<BTreeSet<_>, _>>()
+            .map_err(domain)?;
+        let mut held = rights().await?;
+        if !secrets.is_subset(&held) {
+            held.extend(secrets.iter().cloned());
+            let change = self
+                .endpoint
+                .publish_authority(
+                    space,
+                    self.principal,
+                    rtk_sdk::AuthorityRules {
+                        rights: Some(held),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| assembly(error, "bridge space rights"))?;
+            let wait = std::time::Duration::from_secs(15);
+            client.wait_accepted(change, wait).await.map_err(domain)?;
+            self.endpoint
+                .publish_managed_policy(&client, space)
+                .await
+                .map_err(domain)?;
+            // The revision is in force once this endpoint reads it back in sequence.
+            let deadline = tokio::time::Instant::now() + wait;
+            while !secrets.is_subset(&rights().await?) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::refused(Outcome::TimedOut, "bridge space rights"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let info = self
+            .endpoint
+            .space_info(space)
+            .await
+            .map_err(|error| assembly(error, "bridge space read"))?;
+        Ok((space, info))
     }
 
     pub fn display_name(&self) -> Result<Option<String>> {
@@ -1451,10 +1671,14 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let provision: RemoteBrokerProvision = rtk_codec::from_slice(&bytes)
-        .map_err(|_| Error::malformed("remote broker provisioning"))?;
+    decode_remote_provision(&bytes).map(Some)
+}
+
+pub(crate) fn decode_remote_provision(bytes: &[u8]) -> Result<RemoteBrokerProvision> {
+    let provision: RemoteBrokerProvision =
+        rtk_codec::from_slice(bytes).map_err(|_| Error::malformed("remote broker provisioning"))?;
     provision.validate().map_err(domain)?;
-    Ok(Some(provision))
+    Ok(provision)
 }
 
 /// A listed card says what it must disclose now. An edit never lists (§13.9), so a principal

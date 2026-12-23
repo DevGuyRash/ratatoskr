@@ -24,10 +24,15 @@ use std::{
     time::Duration,
 };
 
+#[path = "../../../rtkd-core/tests/support/static_kt.rs"]
+pub mod static_kt;
+
 pub const NAMESPACE: &str = "roles.invalid";
 
+/// The `rtkd` under test: the one built here, or the one `RTK_E2E_RTKD` names where nothing builds.
 pub fn binary() -> PathBuf {
-    rtk_testkit::bin_path("rtkd", "rtkd")
+    std::env::var_os("RTK_E2E_RTKD")
+        .map_or_else(|| rtk_testkit::bin_path("rtkd", "rtkd"), PathBuf::from)
 }
 
 /// The org: its offline root, its operator and the authority's provisioned state directory.
@@ -88,6 +93,7 @@ impl Org {
                 &root,
             )
             .unwrap(),
+            recertified: Vec::new(),
             postgres: None,
             restored: false,
             last_verified_journal_head: None,
@@ -161,6 +167,8 @@ pub struct Daemon {
     pub child: tokio::process::Child,
     pub socket: PathBuf,
     pub token: rtk_ipc::BearerToken,
+    /// What the daemon wrote to its standard error, for the failure that needs it.
+    errors: std::fs::File,
 }
 impl Daemon {
     pub async fn start(state: &Path) -> Self {
@@ -172,10 +180,12 @@ impl Daemon {
         client.set_token(clone_token(&daemon.token));
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                assert!(
-                    daemon.child.try_wait().unwrap().is_none(),
-                    "configured daemon exited at startup"
-                );
+                if let Some(status) = daemon.child.try_wait().unwrap() {
+                    panic!(
+                        "configured daemon exited at startup: {status}: {}",
+                        daemon.errors()
+                    );
+                }
                 if client
                     .call::<rtk_api::ops::DaemonStatus>(
                         &rtk_api::dto::Empty {},
@@ -190,21 +200,33 @@ impl Daemon {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "configured daemon is not ready after two minutes: {}",
+                daemon.errors()
+            )
+        });
         daemon
+    }
+    fn errors(&self) -> String {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0; 64 * 1024];
+        let read = self.errors.read_at(&mut bytes, 0).unwrap_or(0);
+        String::from_utf8_lossy(&bytes[..read]).into_owned()
     }
     /// Start without waiting for readiness, for configurations the daemon must refuse.
     pub async fn spawn(state: &Path, binary: &Path) -> Self {
         use tokio::io::AsyncWriteExt;
         let seed = zeroize::Zeroizing::new([33; 32]);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
+        let errors = tempfile::tempfile().unwrap();
         let mut child = tokio::process::Command::new(binary)
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(errors.try_clone().unwrap())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -212,6 +234,7 @@ impl Daemon {
         Self {
             socket: state.join("api/rtkd.sock"),
             token: token.authorization_header(),
+            errors,
             child,
         }
     }
@@ -253,7 +276,11 @@ impl Daemon {
             .await
             .unwrap()
             .unwrap();
-        assert!(status.success(), "daemon shutdown failed: {status}");
+        assert!(
+            status.success(),
+            "daemon shutdown failed: {status}: {}",
+            self.errors()
+        );
     }
 }
 impl Drop for Daemon {
@@ -288,6 +315,9 @@ pub struct Human {
     pub device: DeviceId,
     pub device_key: SigningKey,
     pub controllers: Vec<SigningKey>,
+    /// Read by the targets that recover somebody.
+    #[allow(dead_code)]
+    pub recovery_code: [u8; 16],
 }
 /// What a device sends to redeem a ticket; `bearer` is its private payload.
 pub struct Redemption {
@@ -358,7 +388,9 @@ impl Org {
             EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &device_key).unwrap();
         let working = SigningKey::generate(&mut self.rng, KeyClass::Controller);
         let offline = SigningKey::generate(&mut self.rng, KeyClass::Controller);
-        let recovery = RecoveryCode::generate(&mut self.rng);
+        let mut recovery_code = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut self.rng, &mut recovery_code);
+        let recovery = RecoveryCode::from_bytes(&recovery_code).unwrap();
         let enrollment = HumanEnrollment {
             ticket: ticket.id,
             certificate: Signed::sign(
@@ -404,6 +436,7 @@ impl Org {
                 device,
                 device_key,
                 controllers: vec![working, offline],
+                recovery_code,
             },
             Redemption { request, bearer },
         )
@@ -870,4 +903,124 @@ impl Org {
             })
             .expect("the binding is published")
     }
+}
+
+impl Org {
+    /// Set up the broker that serves the org's devices and enrolls headless ones beside its
+    /// authority, and what such a device is given of it: the broker's trust and the KT log's.
+    pub fn enrollment_broker(
+        &self,
+    ) -> (rtkd_core::endpoint::RemoteBrokerProvision, rtk_sdk::KtTrust) {
+        let broker = self.directory().join("broker");
+        let pins = &self.configuration.organization.statement;
+        let anchor = rtk_sdk::local_broker::TrustAnchor {
+            org: self.org,
+            root: self.configuration.root,
+            authorities: vec![pins.authority.clone()],
+            namespace: None,
+            probationary: false,
+            generation: 0,
+            signers: None,
+        };
+        let port = rtk_testkit::free_port();
+        rtk_sdk::local_broker::prepare(&broker, anchor.clone(), port).unwrap();
+        std::fs::copy(
+            broker.join("broker.toml"),
+            self.directory().join("enrollment-broker.toml"),
+        )
+        .unwrap();
+        let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+            endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
+            ca: std::fs::read(broker.join("tls.der")).unwrap(),
+            broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+            anchor,
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        };
+        let kt = rtk_sdk::KtTrust {
+            origin: format!("rtk.{}/kt/1", pins.namespace),
+            log_key: pins.kt_log.clone(),
+            vrf: pins.kt_vrf,
+            ..static_kt::trust()
+        };
+        (provision, kt)
+    }
+}
+
+/// The org's host with its authority and the broker that enrolls headless devices, both ready.
+pub async fn start_enrollment_host(org: &Org) -> Daemon {
+    use rtk_api::dto::{DaemonRole, Empty, Reply};
+    let daemon = Daemon::start(org.state.path()).await;
+    let client = daemon.client();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Reply::Completed { result } = client
+                .call::<rtk_api::ops::DaemonStatus>(&Empty {}, Duration::from_secs(5))
+                .await
+                .unwrap()
+                .reply
+                && result.running.contains(&DaemonRole::Broker)
+                && result.running.contains(&DaemonRole::Authority)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("enrollment broker and authority ready");
+    daemon
+}
+
+/// Enroll the device in `state` as a human of `org`, who can then approve headless devices.
+pub async fn enroll_approver(org: &mut Org, daemon: &Daemon, state: &Path) -> Human {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
+    let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let device = endpoint.device();
+    drop(endpoint);
+    let directory = state.join("endpoint");
+    let machine = MachineId::detect().unwrap();
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        &machine,
+    )
+    .unwrap();
+    let plan = org.human_plan(2);
+    let (ticket, bearer) = issued(
+        daemon
+            .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
+            .await
+            .unwrap(),
+    );
+    let (human, redemption) = org.redeem_device(
+        plan,
+        ticket,
+        bearer,
+        device,
+        keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+    );
+    drop(keys);
+    let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let result = enrolled(
+        daemon
+            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    endpoint
+        .endpoint()
+        .install_identity(rtk_sdk::Identity {
+            certificate: result.certificate,
+            credential: result.credential,
+            certificate_signer: endpoint.endpoint().device_key(),
+            authority: org.configuration.organization.statement.authority.clone(),
+        })
+        .await
+        .unwrap();
+    human
 }

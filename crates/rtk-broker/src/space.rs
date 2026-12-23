@@ -2817,7 +2817,8 @@ where
 
     /// Whether something sequenced since `basis`, or the time, may have taken the right the commit of
     /// `committer` rests on. What changes authority is sealed; its header says that it is a control
-    /// (§6.2, `op_class`), and the committer knows its own. One that is far behind reads first.
+    /// (§6.2, `op_class`), which counts from a member that may change it. The committer knows its own.
+    /// One that is far behind reads first.
     async fn overtaken(
         &self,
         committer: DeviceId,
@@ -2841,7 +2842,13 @@ where
         for item in primary.read_space_from(self.space, from, page).await? {
             if let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? {
                 let header = &message.header.statement;
-                if header.op_class == OpClass::Control && header.sender_device != committer {
+                let device = header.sender_device;
+                if header.op_class == OpClass::Control
+                    && device != committer
+                    && self.roster.members.get(&device).is_some_and(|sender| {
+                        crate::policy::changes_authority(&self.policy.rights_of(sender.principal))
+                    })
+                {
                     return Ok(true);
                 }
             }
@@ -3033,7 +3040,6 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        self.limit_joins(&caller, &commit, now).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -3046,7 +3052,12 @@ where
         let mut machine = self.machine(lease, state.next_seq)?;
         let decision = machine.accept(now, request.clone())?;
         let acceptance = match decision {
-            SequencerDecision::Accepted(acceptance) => acceptance,
+            SequencerDecision::Accepted(acceptance) => {
+                // Last, so that a commit that is refused or repeated costs nobody a join.
+                self.limit_joins(&caller, &commit, &validations, now)
+                    .await?;
+                acceptance
+            }
             SequencerDecision::Deduplicated(prior) => {
                 drop(txn);
                 return self.accepted(prior.seq, true).await;
@@ -3986,11 +3997,14 @@ where
     }
 
     /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
-    /// admits it. A further device of a present member is no join.
+    /// admits it. Only a join its device signed for, as this broker or its home validated it, is
+    /// charged to it: anybody can name a principal in an Add. The rest of a commit is charged to
+    /// the committer, once. A further device of a present member is no join.
     async fn limit_joins(
         &self,
         caller: &Caller,
         commit: &MembershipCommit,
+        validations: &[Signed<crate::identity_admission::ValidatedAdmission>],
         now: Timestamp,
     ) -> BrokerResult<()> {
         let members = self.roster.principals();
@@ -4000,27 +4014,28 @@ where
             .map(|added| added.statement.principal)
             .filter(|principal| !members.contains(principal))
             .collect();
+        let mut signed = BTreeMap::new();
+        for validation in validations {
+            let permission = &validation.statement.permission.statement;
+            signed.insert(permission.principal, permission.org);
+        }
+        let (limiter, rates) = (&self.shared.limiter, &self.shared.rates);
+        let mut allowed = joining
+            .iter()
+            .all(|principal| signed.contains_key(principal))
+            || limiter.allow_identity("join-unsigned", caller, rates.joins, rates, now);
         for principal in joining {
-            // The joining device's own permission names its org; without one, whoever admits it
-            // answers for it.
-            let org = commit
-                .permissions
-                .iter()
-                .find(|permission| permission.statement.principal == principal)
-                .map_or(caller.org, |permission| permission.statement.org);
-            let probationary = self.shared.probationary(org, principal).await?;
-            let rates = &self.shared.rates;
-            if !self.shared.limiter.allow_principal(
-                "join",
-                (principal, org, probationary),
-                rates.joins,
-                rates,
-                now,
-            ) {
-                return Err(BrokerError::Overloaded {
-                    retry_after: DurationMs::from_millis(rates.joins.per_ms),
-                });
-            }
+            let Some(org) = signed.get(&principal) else {
+                continue;
+            };
+            let probationary = self.shared.probationary(*org, principal).await?;
+            let joiner = (principal, *org, probationary);
+            allowed = allowed && limiter.allow_principal("join", joiner, rates.joins, rates, now);
+        }
+        if !allowed {
+            return Err(BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(rates.joins.per_ms),
+            });
         }
         Ok(())
     }

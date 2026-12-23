@@ -435,6 +435,28 @@ pub struct RecoveryAdmission {
     pub device_signature: Signature,
 }
 
+/// What a new device asks a person's recovery client for (§4.6): to certify it for `principal`.
+/// None of it is secret, and none of it is trusted: the person compares it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRequest {
+    /// The principal to recover.
+    pub principal: PrincipalId,
+    /// The new device.
+    pub device: DeviceId,
+    /// Its key.
+    pub device_key: VerifyingKey,
+}
+
+/// What the recovery client answers: both statements signed with the recovery signer the code
+/// yields. The new device completes it into a [`RecoveryAdmission`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryProof {
+    /// The new device's certificate.
+    pub certificate: Signed<DeviceCertificate>,
+    /// The recovery signer's rotation to the key of the next code.
+    pub rotation: Signed<crate::core::RecoveryKeyRotation>,
+}
+
 /// The value signed by a newly generated device key to prove possession.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentProof {
@@ -905,6 +927,9 @@ pub struct DeviceLinkRequest {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// Exact text shown to the user before confirmation.
     pub rendered: String,
+    /// The principal has no separate device yet: the comparison may be confirmed in the approving
+    /// machine's own shell, "without a separated confirmation" (§20.1).
+    pub first_separate_device: bool,
 }
 
 /// An unforgeable result that can be supplied to the device-set append path.
@@ -970,10 +995,7 @@ pub fn validate_device_link(
         || confirmation.device != request.approving_device
         || confirmation.confirmed_at < request.proposal.created_at
         || confirmation.confirmed_at >= request.proposal.expiry
-        || !matches!(
-            confirmation.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || (confirmation.channel == CeremonyChannel::SharedShell && !request.first_separate_device)
         || rendered_digest(&request.proposal, &request.rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmation.rendered

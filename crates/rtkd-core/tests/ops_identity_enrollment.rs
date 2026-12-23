@@ -3,7 +3,8 @@
 //! enrolled by a short-lived, single-use ticket and published in KT; a human's first device that
 //! generates the recovery signer during enrollment and hands its code to the native client
 //! once; and a new device that recovers the human with that code, consuming it, in an objection
-//! window a surviving device can veto.
+//! window a surviving device can veto. A person's second device (§12.9, §20.1, §25 F1): its keys
+//! become the principal's controllers, and the class follows from what was signed about them.
 #[path = "support/ops_l_api.rs"]
 mod api;
 #[path = "support/identity.rs"]
@@ -12,8 +13,8 @@ mod identity;
 mod support;
 
 use identity::{
-    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, confirmation, enroll, install, new_device,
-    new_device_with_key, new_device_with_keys, posture, proposed, reported,
+    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, classified, confirmation, enroll, install,
+    new_device, new_device_with_key, new_device_with_keys, posture, proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -1175,8 +1176,16 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
     );
     assert_eq!(published().await.1, 3);
 
-    // Renewed before it expires: KT carries the new expiry.
+    // The org's classifier declares the device again for the keys the set now has.
+    let set = d_runtime.endpoint().controller_set().await.unwrap();
     let renewed = d_runtime.endpoint().now();
+    d_runtime
+        .endpoint()
+        .record_posture(posture(&f, principal, d_runtime.device(), &set, renewed))
+        .await
+        .unwrap();
+
+    // Renewed before it expires: KT carries the new expiry.
     confirm(proposed(
         d.call::<ops::KeyBind>(&bind(
             renewed,
@@ -1446,4 +1455,352 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
     a.close().await;
     drop((d_runtime, e_runtime));
     f.close().await;
+}
+
+/// Enroll a device that holds no key of the org by a ticket `a` issues and redeems.
+async fn enroll_by_ticket(
+    f: &Fixture,
+    a: &api::Api,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<rtkd_core::endpoint::EndpointRuntime>,
+    api::Api,
+) {
+    let (dir, runtime) = new_device(f).await;
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &open(&native, &grant), presentation),
+        }))
+        .await,
+    )
+    .approval
+    .unwrap();
+    let (runtime, d) = install(f, &dir, d, runtime, approval).await;
+    (dir, runtime, d)
+}
+
+/// The marks of a machine that is not this one.
+fn elsewhere(principal: PrincipalId) -> rtk_identity::HostMark {
+    rtk_identity::HostMark::new(principal, Some(b"another machine"), Some(b"another kernel"))
+}
+
+/// Carry the texts between the daemon behind `a` and a second device on `host`'s machine.
+async fn move_controllers(
+    f: &Fixture,
+    a: &api::Api,
+    host: rtk_identity::HostMark,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<rtkd_core::endpoint::EndpointRuntime>,
+    EnrollmentResult,
+) {
+    use rtkd_core::second_device;
+    let (dir, device) = new_device(f).await;
+    let invitation = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::InviteDevice))
+            .await,
+    )
+    .handover
+    .unwrap();
+    let (answer, code) = second_device::answer(
+        &device,
+        second_device::Invitation::read(&invitation).unwrap(),
+        host,
+    )
+    .await
+    .unwrap();
+    // The person must have read the second device: a code that is not its own links nothing.
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitDevice {
+            answer: answer.clone(),
+            code: "000000".into(),
+        }))
+        .await,
+        Outcome::PolicyDenied,
+    );
+    let admitted = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitDevice { answer, code }))
+            .await,
+    );
+    (dir, device, admitted)
+}
+
+async fn controllers(a: &api::Api, principal: PrincipalId) -> ControllerView {
+    api::completed(
+        a.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    )
+}
+
+fn team(name: &str) -> SpaceCreateRequest {
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let mut request = golden["space.create"].clone();
+    request["name"] = name.into();
+    request["template"] = "template.team".into();
+    serde_json::from_value(request).unwrap()
+}
+
+/// A daemon whose own machine holds its controller keys is refused a multi-party space and told
+/// what to do. A second device on the same machine changes nothing about the class, whatever the
+/// person says of it; the daemon keeps no controller key, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controllers_on_the_agents_own_machine_are_refused_on_either_device() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (dir, runtime, d) = enroll_by_ticket(&f, &a).await;
+    let principal = runtime.principal();
+    let declared = async || {
+        rtkd_core::identity::maintain(&runtime).await.unwrap();
+        rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+        rtkd_core::identity::maintain(&runtime).await.unwrap();
+    };
+    declared().await;
+    let refused = async |name: &str| match d.call::<ops::SpaceCreate>(&team(name)).await.reply {
+        Reply::Reported {
+            outcome: Outcome::SeparationRequired,
+            reason: Some(reason),
+            ..
+        } => reason,
+        reply => panic!("a reachable controller is refused: {reply:?}"),
+    };
+    let reason = refused("co-located").await;
+    assert!(reason.contains("rtk enroll --add-device"), "{reason}");
+    assert!(reason.contains(&runtime.device().to_string()), "{reason}");
+
+    let here = rtkd_core::second_device::host_mark(principal);
+    let (_second_dir, second, _) = move_controllers(&f, &d, here).await;
+    declared().await;
+    let view = controllers(&d, principal).await;
+    assert_eq!(view.controller_set.decode().unwrap().version(), 3);
+    assert_eq!(view.custody.len(), 2);
+    for key in view.custody {
+        assert_eq!(
+            key.separation,
+            rtk_types::ControllerSeparation::Cc3,
+            "{key:?}"
+        );
+        assert!(key.basis.contains("own machine"), "{key:?}");
+    }
+    // Nor does it confirm a secret: the agents' machine would be confirming to itself (§20.1).
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(
+            &runtime
+                .endpoint()
+                .secret_confirming_device(second.device())
+                .await
+                .unwrap_err()
+        ),
+        Outcome::SeparationRequired
+    );
+    let reason = refused("same machine").await;
+    assert!(reason.contains(&second.device().to_string()), "{reason}");
+
+    d.close().await;
+    drop(runtime);
+    drop(support::open_runtime(dir.path()).await);
+    let keys = support::keys(dir.path()).await;
+    for name in ["daemon-working-controller", "daemon-recovery-controller"] {
+        assert!(
+            rtk_crypto::KeyStore::signing_key(keys.as_ref(), name)
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+    }
+}
+
+/// A member of an organization whose identity authority is another daemon: once its controllers
+/// are keys made on another machine, the authority reads what the devices signed and declares the
+/// class, and only then does the member hold a multi-party space's high-authority rights.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organization_declares_a_member_whose_controllers_are_on_another_machine() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (_dir, runtime, d) = enroll_by_ticket(&f, &a).await;
+    let principal = runtime.principal();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    let (_second_dir, second, admitted) = move_controllers(&f, &d, elsewhere(principal)).await;
+    assert!(admitted.note.unwrap().contains("destroyed"));
+    // Only the organization declares its members: until it has, nothing is claimed.
+    reported(
+        d.call::<ops::SpaceCreate>(&team("undeclared")).await,
+        Outcome::SeparationRequired,
+    );
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    let declared = runtime
+        .endpoint()
+        .posture(runtime.device())
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    assert_eq!(
+        declared.declaration.controller_separation,
+        rtk_types::ControllerSeparation::Cc1
+    );
+    let issued = declared.issued.unwrap();
+    assert_eq!(
+        issued.authority,
+        f.members[0].endpoint().identity().await.unwrap().authority
+    );
+    assert_eq!(
+        issued.basis,
+        vec![
+            rtk_identity::CustodyBasis::OtherMachine {
+                device: second.device()
+            };
+            2
+        ]
+    );
+    let space = api::completed(d.call::<ops::SpaceCreate>(&team("separated")).await).space;
+    assert!(
+        runtime
+            .endpoint()
+            .authority_view(space, principal)
+            .await
+            .unwrap()
+            .rights
+            .contains(&rtk_policy::Right::new("space:admin").unwrap())
+    );
+    // The second device takes on the identity it was given, and knows its keys as the
+    // controllers, which it signs a secret's grants and controller statements with.
+    rtkd_core::second_device::take_on(&second, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    let identity = second.endpoint().identity().await.unwrap();
+    assert_eq!(
+        second.endpoint().controller_set().await.unwrap(),
+        runtime.endpoint().controller_set().await.unwrap()
+    );
+    assert_eq!(identity.certificate.statement.principal, principal);
+    // Declaring again what already stands adds nothing to the journal.
+    let before = runtime.endpoint().identity_journal_through().await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    assert_eq!(
+        runtime.endpoint().identity_journal_through().await.unwrap(),
+        before
+    );
+}
+
+/// The other member of a shared space reads the change of the set and the declaration from the
+/// principal's identity journal, and grants a high-authority right to it on their strength.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_journal() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let f = Fixture::new().await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let member = f.members[1].principal();
+    // The org's classifier found the member's keys on its agents' machine.
+    let set = f.members[1].endpoint().controller_set().await.unwrap();
+    let reachable = classified(
+        &f,
+        member,
+        f.members[1].device(),
+        &set,
+        f.members[1].endpoint().now(),
+        rtk_types::ControllerSeparation::Cc3,
+    );
+    for reader in &f.members[..2] {
+        reader
+            .endpoint()
+            .record_posture(reachable.clone())
+            .await
+            .unwrap();
+    }
+    let (_second_dir, second, _) = move_controllers(&f, &b, elsewhere(member)).await;
+    rtkd_core::identity::maintain(&f.members[1]).await.unwrap();
+    let peer = f.members[0].endpoint();
+    let known = async |device| {
+        peer.posture(device)
+            .await
+            .unwrap()
+            .is_some_and(|posture| posture.statement.issued.is_some())
+    };
+    let client = f.members[0].sequencer().await.unwrap();
+    until(async || {
+        peer.sync_member_identities(&client).await.unwrap();
+        known(f.members[1].device()).await
+    })
+    .await;
+    let mut rights = peer.authority_view(f.space, member).await.unwrap().rights;
+    let invite = rtk_policy::Right::new("invite").unwrap();
+    rights.insert(invite.clone());
+    let change = peer
+        .publish_authority(
+            f.space,
+            member,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(change, REQUEST)
+        .await
+        .unwrap();
+    until(async || {
+        f.members[1]
+            .endpoint()
+            .authority_view(f.space, member)
+            .await
+            .unwrap()
+            .rights
+            .contains(&invite)
+    })
+    .await;
+
+    // The separate device confirms secrets. Whoever holds this daemon's token can remove it, and
+    // still cannot link one of their own in the shell instead (§20.1).
+    f.members[1]
+        .endpoint()
+        .secret_confirming_device(second.device())
+        .await
+        .unwrap();
+    api::completed(
+        b.call::<ops::DeviceRevoke>(&DeviceRequest {
+            device: second.device(),
+        })
+        .await,
+    );
+    assert!(
+        f.members[1]
+            .endpoint()
+            .secret_confirming_device(second.device())
+            .await
+            .is_err()
+    );
+    reported(
+        b.call::<ops::Enroll>(&enroll(EnrollLink::InviteDevice))
+            .await,
+        Outcome::SeparationRequired,
+    );
 }
