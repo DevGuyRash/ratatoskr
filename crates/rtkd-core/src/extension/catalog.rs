@@ -8,7 +8,7 @@ use crate::{Error, Result};
 use rtk_crypto::{KeyClass, SigningKey, VerifyingKey};
 use rtk_policy::{OperationDescriptor, OperationRegistry, Right};
 use rtk_types::{HasOutcome, defaults};
-use rtk_wasm::{Budgets, Capability, ExtensionPackage, Manifest, Runtime, Side};
+use rtk_wasm::{Budgets, Capability, ExtensionPackage, Manifest, Placement, Runtime, Side};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, net::IpAddr, path::Path, sync::Arc};
 
@@ -258,6 +258,20 @@ pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<
         packages,
         network,
     })?;
+    // A module its runtime cannot load is refused here, not when somebody installs it in a space.
+    if let Some(added) = catalog.provision().packages.iter().find(|held| held.pin == pin) {
+        runtime
+            .host()
+            .and_then(|host| {
+                host.compile(
+                    &added.package,
+                    &signer.verifying_key(),
+                    pin,
+                    Placement::Endpoint,
+                )
+            })
+            .map_err(refused)?;
+    }
     let bytes = rtk_codec::to_vec(catalog.provision())
         .map_err(|_| Error::malformed("extension provision"))?;
     rtk_ipc::ensure_secure_socket_dir(state_dir)
