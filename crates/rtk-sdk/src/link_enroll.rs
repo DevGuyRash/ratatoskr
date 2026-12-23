@@ -378,7 +378,7 @@ pub(crate) fn confirm(
     let principal = ctx.principal()?;
     let devices = crate::facts::load(ctx.tx, principal)?
         .ok_or(Outcome::NotAdmitted)?
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let decision = match crate::ceremony::complete(
         &pending,
         &confirmation,
@@ -562,7 +562,7 @@ impl BrokerClient {
                     .map(|approval| {
                         let devices = crate::facts::load(ctx.tx, held.declaration.creator)?
                             .ok_or(Outcome::NotAdmitted)?
-                            .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                            .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                         approval.verify(&devices, &redemption.context(&held.declaration), ctx.now)
                     })
                     .transpose()?;

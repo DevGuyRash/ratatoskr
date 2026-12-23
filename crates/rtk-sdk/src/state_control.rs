@@ -242,6 +242,7 @@ pub(crate) fn apply(
         }
         crate::join_link::ENDED_CONTROL => {
             crate::join_link::apply_ended(ctx, space, &author, bytes)?;
+            Effect::Bounded
         }
         crate::reporting::CONTROL => {
             crate::reporting::apply(ctx, space, &author, &roster, bytes)?;

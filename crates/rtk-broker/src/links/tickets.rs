@@ -90,7 +90,7 @@ where
             }
             let space = self.space_of(shared, redemption.link).await?;
             self.warm(shared, space).await?;
-            let store = self.store(shared, space, restore)?;
+            let store = super::store(shared, space, restore)?;
             let row = store
                 .inspect(redemption.link)
                 .await
