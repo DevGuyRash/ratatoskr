@@ -42,6 +42,7 @@ fn is_named(name: &str) -> bool {
         crate::andon::ANDON_CONTROL,
         crate::andon::LEGACY_ANDON_CONTROL,
         crate::capability::CONTROL,
+        crate::reporting::CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
@@ -212,6 +213,10 @@ pub(crate) fn apply(
         }
         crate::space_management::CONTROL => {
             crate::space_management::apply(ctx, space, &author, bytes)?;
+            Effect::Bounded
+        }
+        crate::reporting::CONTROL => {
+            crate::reporting::apply(ctx, space, &author, &roster, bytes)?;
             Effect::Bounded
         }
         _ => return Err(Outcome::Malformed.into()),

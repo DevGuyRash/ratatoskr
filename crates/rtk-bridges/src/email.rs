@@ -1,5 +1,6 @@
 //! MIME parsing and protected OpenPGP MIME (§17.6). SMTP/IMAP live in the custodian.
 use crate::error::malformed;
+use crate::ingest::SignatureRefusal;
 use crate::{Error, Result};
 use rtk_types::Outcome;
 
@@ -126,6 +127,62 @@ pub struct MailKey {
     pub expires: Option<rtk_types::Timestamp>,
     /// The OpenPGP certificate it was checked against.
     pub certificate: Option<String>,
+    /// When its holder says the mail was signed, under that signature.
+    pub signed_at: Option<rtk_types::Timestamp>,
+}
+/// Whether a signature its member made still makes this mail that member's words here and now
+/// (PRD §17.6 inbound flow, "inside its replay window"; the window is
+/// [`rtk_types::defaults::MAIL_SIGNATURE_WINDOW`]). A signature proves who wrote a mail, not that it was
+/// written for this bridge or recently, so whoever ever received one could send it again.
+/// Deduplication stops only a second copy.
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+fn refusal(
+    entity: &[u8],
+    signed_at: Option<rtk_types::Timestamp>,
+    bridge: &str,
+    now: rtk_types::Timestamp,
+) -> Result<Option<SignatureRefusal>> {
+    use mailparse::MailHeaderMap;
+    use rtk_types::defaults::{MAIL_SIGNATURE_WINDOW, SIGNATURE_FRESHNESS};
+    let Some(signed_at) = signed_at else {
+        return Ok(Some(SignatureRefusal::Undated));
+    };
+    // A sender's clock may run a little ahead.
+    if signed_at > now.saturating_add(SIGNATURE_FRESHNESS)
+        || now > signed_at.saturating_add(MAIL_SIGNATURE_WINDOW)
+    {
+        return Ok(Some(SignatureRefusal::OutsideWindow));
+    }
+    // A client that protects its headers signs the recipients too (RFC 9788).
+    let (headers, _) = mailparse::parse_headers(entity).map_err(malformed)?;
+    let mut named = false;
+    for value in ["To", "Cc", "Bcc"]
+        .iter()
+        .flat_map(|name| headers.get_all_values(name))
+    {
+        named = true;
+        for recipient in mailparse::addrparse(&value).map_err(malformed)?.iter() {
+            let here = |single: &mailparse::SingleInfo| single.addr.eq_ignore_ascii_case(bridge);
+            if match recipient {
+                mailparse::MailAddr::Single(single) => here(single),
+                mailparse::MailAddr::Group(group) => group.addrs.iter().any(here),
+            } {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(named.then_some(SignatureRefusal::OtherRecipients))
+}
+/// When an OpenPGP signature says it was made. The caller has verified it, and the time is part of
+/// what is signed.
+#[cfg(feature = "openpgp")]
+fn openpgp_signed_at(armored: &str) -> Option<rtk_types::Timestamp> {
+    use pgp::composed::{Deserializable, DetachedSignature};
+    let (signature, _) = DetachedSignature::from_string(armored).ok()?;
+    let created = signature.signature.created()?;
+    Some(rtk_types::Timestamp::from_millis(
+        u64::from(created.as_secs()) * 1000,
+    ))
 }
 #[cfg(any(feature = "openpgp", feature = "smime"))]
 impl SignedMail {
@@ -201,6 +258,7 @@ impl SignedMail {
                         .to_vec(),
                     expires: Some(signer.not_after),
                     certificate: None,
+                    signed_at: signer.signed_at,
                 })
             }
         }
@@ -278,6 +336,7 @@ fn openpgp_key(
                 expires: (signer.expires != rtk_types::Timestamp::from_millis(u64::MAX))
                     .then_some(signer.expires),
                 certificate: Some(certificate.to_owned()),
+                signed_at: openpgp_signed_at(armored),
             });
         }
     }
@@ -672,6 +731,8 @@ pub struct ReceivedMail {
     pub files: Vec<crate::outbound::File>,
     pub operation: Option<crate::identity::Operation>,
     pub trust: crate::ingest::Trust,
+    /// Why a member's valid signature did not make this mail that member's words.
+    pub refused_signature: Option<SignatureRefusal>,
 }
 impl ReceivedMail {
     pub fn parse(mime: &[u8]) -> Result<Self> {
@@ -709,6 +770,7 @@ impl ReceivedMail {
             files: Vec::new(),
             operation: None,
             trust: crate::ingest::Trust::BridgeAsserted,
+            refused_signature: None,
         };
         let subject = parsed
             .headers
@@ -720,18 +782,27 @@ impl ReceivedMail {
         Ok(result)
     }
     /// This mail as its verified signature leaves it: only the signed entity supplies words, files
-    /// and a command, and `principal`, whom the key's live binding names, is who said them.
+    /// and a command, and `principal`, whom the key's live binding names, is who said them. A
+    /// signature made too long ago, or for other recipients than `bridge`, leaves it what unsigned
+    /// mail is, and says why.
     #[cfg(any(feature = "openpgp", feature = "smime"))]
     pub(crate) fn signed_by(
         mut self,
         mime: &[u8],
         signed: &SignedMail,
+        signed_at: Option<rtk_types::Timestamp>,
         principal: rtk_types::PrincipalId,
+        bridge: &str,
+        now: rtk_types::Timestamp,
     ) -> Result<Self> {
         use mailparse::MailHeaderMap;
         let bytes = mime
             .get(signed.entity.clone())
             .ok_or(Error(Outcome::Malformed))?;
+        self.refused_signature = refusal(bytes, signed_at, bridge, now)?;
+        if self.refused_signature.is_some() {
+            return Ok(self);
+        }
         let entity = mailparse::parse_mail(bytes).map_err(malformed)?;
         self.trust = crate::ingest::Trust::MemberVerified { principal };
         // One entity has one identity however its line endings were stored.
@@ -753,6 +824,7 @@ impl ReceivedMail {
         mut self,
         mime: &[u8],
         signer: &BoundEmailSigner,
+        bridge: &str,
         now: rtk_types::Timestamp,
     ) -> Result<Self> {
         let parsed = mailparse::parse_mail(mime).map_err(malformed)?;
@@ -763,7 +835,17 @@ impl ReceivedMail {
             return Err(Outcome::SignatureInvalid.into());
         }
         let signature = parsed.subparts[1].get_body().map_err(malformed)?;
-        self.trust = signer.verify_mime(parsed.subparts[0].raw_bytes, &signature, now)?;
+        let trust = signer.verify_mime(parsed.subparts[0].raw_bytes, &signature, now)?;
+        self.refused_signature = refusal(
+            parsed.subparts[0].raw_bytes,
+            openpgp_signed_at(&signature),
+            bridge,
+            now,
+        )?;
+        if self.refused_signature.is_some() {
+            return Ok(self);
+        }
+        self.trust = trust;
         self.signed_digest = Some(rtk_crypto::sha256(parsed.subparts[0].raw_bytes));
         // The enclosing From/Subject are not part of this signature. Only the signed
         // entity supplies content and proposed operations at member-verified provenance.

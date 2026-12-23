@@ -582,6 +582,7 @@ pub(crate) fn accept(
     check_admissions(&state, &group.members, me, commit, group.epoch, committer)?;
     crate::space_management::check_leaving(&state.leaving, &group.members)?;
     check_documents(ctx, space, &state)?;
+    crate::reporting::verify_held(space, &state.policy, &group.members)?;
 
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::andon::replace(ctx.tx, space, &state.andons)?;

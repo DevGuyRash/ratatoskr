@@ -2723,6 +2723,14 @@ async fn a_tampered_ciphertext_is_refused_without_disturbing_the_ratchet() {
     let history = bob.endpoint.history(space).await.unwrap();
     let entry = history.iter().find(|e| e.message == sent[0]).unwrap();
     assert!(matches!(entry.status, HistoryStatus::Denied(_)));
+    assert!(
+        bob.endpoint
+            .reputation_observations(None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "what the host did to a message is no signal about its sender (§13.3)"
+    );
 
     let reports = bob
         .endpoint

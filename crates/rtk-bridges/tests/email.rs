@@ -12,7 +12,7 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
     let mut rng = rtk_crypto::SeededRng::from_u64(7);
     let secret = mail::recipient(&mut rng);
     let public = secret.to_public_key();
-    let now = rtk_types::Timestamp::from_millis(1000);
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let key = rtk_bridges::email::BoundEncryptionKey::parse(
         &public.to_armored_string(Default::default()).unwrap(),
         public.public_subkeys[0].key.fingerprint().as_bytes(),
@@ -114,7 +114,7 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
     );
     let verified = rtk_bridges::email::ReceivedMail::parse(signed_mail.as_bytes())
         .unwrap()
-        .verify(signed_mail.as_bytes(), &signer, now)
+        .verify(signed_mail.as_bytes(), &signer, "bridge@example.test", now)
         .unwrap();
     assert_eq!(verified.text, "signed content");
     assert!(

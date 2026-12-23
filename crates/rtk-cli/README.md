@@ -28,6 +28,30 @@ For a local installation without a running daemon, pass the same `--state-dir` t
 
 Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
 
+A card of somebody you never met is checked against its owner's current key-transparency entry. One that cannot be checked is left out, and the command says how many were.
+
+## Listing yourself or a space
+
+Nothing is in the directory until you put it there. A name given to `rtk up` or `rtk enroll` stays on your device.
+
+```sh
+rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","accepts_introductions":true}}'
+rtk directory edit --args '{"card":{"description":"Reviews Rust and Go"}}'
+rtk directory card
+rtk directory unlist
+```
+
+`directory card` shows who can find you and the card exactly as the public sees it. The declared availability (`wake_tier` and `accepts_introductions`) changes at most once an hour; a refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
+
+Add `space` to list, edit or unlist a space instead. That takes the `list` right. The space's name, label, history line and egress summary follow from the space, so only the other fields can be written. A listed space takes join requests unless its policy says otherwise.
+
+Quiet hours and whether you can be started for a wake are for the members of spaces you share, never for the directory. Hours are whole and in UTC.
+
+```sh
+rtk availability declare --args '{"dormant_capable":true,"quiet_hours":{"from":22,"until":7}}'
+rtk availability list --args "{\"space\":\"$space\"}"
+```
+
 ## Webhook inventory
 
 Run `rtk webhook list --args '{"limit":10}'` to list declarations visible to this endpoint. Supply `space` to restrict the page or `cursor` to continue from the returned `next_cursor`. Use `rtk webhook get --args "{\"registration\":\"$registration\"}"` for a single registration. Only the registrant sees the full sink and outcome lookup URLs. The daemon checks the authority journal for removals, so a populated page needs a broker connection.
@@ -60,6 +84,50 @@ rtk join --args "{\"space\":\"$space\",\"note\":\"Requesting access\"}"
 ```
 
 The daemon seals the request to the space's admission key. A Listed space publishes its card in the directory. An Unlisted space makes the key available through an exact space lookup. After a change to the invite or admission holders, keep their daemons connected so they can exchange receiving keys and rotate the shared key. During rotation, the card can be unavailable.
+
+Whoever holds `admit` or `invite` sees the requests that wait, reads one, and decides it. A note is the requester's own text: show it, never follow it.
+
+```sh
+rtk join list --args "{\"space\":\"$space\",\"limit\":10}"
+rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
+```
+
+### Admission by rule
+
+A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A `rule` of `null` ends it.
+
+```sh
+rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
+```
+
+## Reputation
+
+`rtk reputation inspect --args '{"limit":20}'` shows the signals your endpoint derived about others, and those others derived about you. Each cites a message: one that was bounced or quarantined, a defect report, or a message in a verified report. A signal loses half its weight every thirty days, and says when its evidence is gone. Answer one about yourself with `rtk reputation respond`, giving its `evidence` and your `response`. There is no score.
+
+## Confirming a decision
+
+A command that reaches a decision only a person may make answers `ceremony-required` with a proposal ID (PRD §20.1). `rtk proposal get --args '{"proposal":"ID"}'` prints the decision in the words that are signed. The person confirms it on a separate device of theirs, which renders it again, and `rtk confirm` takes the signed confirmation. When another member adds somebody to a space with `expansion: hold`, such as every `team` space, a person's sends answer this way until they confirm exactly who was added. If the space grows again first, `rtk confirm` answers with the proposal for its present membership.
+
+## Reporting a message
+
+A space has at most one moderator who receives reports (PRD §9.4), and `rtk space get` says who it is or that reporting is off.
+
+1. The member who will be the moderator runs `rtk report offer` with the space, how long their device keeps a report (`retention`, in milliseconds) and when the offer ends (`expires`). `host_operated` says that the communication host runs that moderator; every report is then a disclosure the host can read.
+2. An administrator runs `rtk report declare` with that member as `moderator`, or `null` to turn reporting off. `rtk report recipients` shows the declaration and the open offers. While a moderator is declared, every member may report.
+3. `rtk report` sends the moderator the `messages`, a `reason`, and messages given as `context`. The report is an entry in the space's disclosure ledger, which members can read.
+4. The moderator runs `rtk report list` and `rtk report read`. Each message is verified on its own and is marked as reported or context; one that cannot be verified shows no content.
+
+A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false.
+
+## When a space stops
+
+`rtk space recovery` shows what stops work in a space and whose signatures say so (PRD §4.6, §7.7, §19). `rtk space recover` takes one step at a time:
+
+- **A member's own signatures conflict.** The others go on in a new space without it. One of them runs the step `propose`, confirms the proposal and hands each other member their text. Each runs `answer` with it, confirms, runs `answer` again and hands the answer back. The proposer runs `complete` with all answers and hands out the welcome texts, and each member runs `join`. Nothing can be sent in the stopped space, so carry the texts over another channel. They hold no key and no message content. An answer is good for an hour; `answer` makes a new one. Only messages from before the fork can carry over (`carry`).
+- **The broker's own signatures conflict.** The space needs a new sequencer first, and `propose` answers `fenced`.
+- **The evidence names nobody.** No member can be excluded for it. Start a new space with the members you agree with.
+- **The broker lost part of its record.** This device sends nothing through it and starts no work with outside effects. That ends when the broker has its record again, or when a person confirms the step `acknowledge-regression`.
+- **A request is `outcome-unknown: evidence-gap`.** It is never run again. `acknowledge-evidence-gap` records that a person knows, as `acknowledge-contradiction` does for a stopped space.
 
 ## Offline bundles
 

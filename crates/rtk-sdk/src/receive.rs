@@ -231,6 +231,7 @@ pub(crate) fn queue_report(ctx: &mut Ctx<'_>, report: &DeliveryReport) -> Result
     }
     if let Some(denial) = &report.denial {
         queue_denial(ctx.tx, denial.message, denial.outcome.clone())?;
+        crate::reputation::bounced(ctx, denial.message, &denial.outcome)?;
     }
     Ok(())
 }
@@ -1890,13 +1891,13 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
-                // One that missed a control may be judging without what the commit rests on.
-                let reason = if crate::newcomer::misses_any(ctx.tx, space_id)? {
-                    "missing-control"
-                } else {
-                    "invalid-commit"
-                };
-                space::contradict_with(ctx, space_id, reason)?;
+                crate::contradiction::reject_commit(
+                    ctx,
+                    space_id,
+                    (&annotation, &header),
+                    is_commit == Some(true),
+                    &error,
+                )?;
             }
             if !commit {
                 unread(ctx, &header)?;
