@@ -156,6 +156,9 @@ const NO_CELLS: &str = "ProtectKernelModules=true\n";
 /// T-CELL boots the running kernel's own image, which is among its modules, under KVM.
 const CELLS: &str = "SupplementaryGroups=kvm\n";
 
+/// Every unit is started again however its process ends: one ends cleanly to serve an identity it
+/// was just given (§4.2), and a local caller's `daemon stop` does not keep it down. Stopping a
+/// service for good is the administrator's, with `systemctl stop`.
 struct Unit<'a> {
     description: String,
     dependencies: String,
@@ -163,7 +166,6 @@ struct Unit<'a> {
     command: String,
     state: String,
     runtime: String,
-    restart: &'a str,
     credentials: String,
     hardening: &'a str,
 }
@@ -176,12 +178,11 @@ impl Unit<'_> {
             command,
             state,
             runtime,
-            restart,
             credentials,
             hardening,
         } = self;
         format!(
-            "[Unit]\nDescription=Ratatoskr {description}\n{dependencies}After=network-online.target nss-lookup.target\nWants=network-online.target\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser={user}\nGroup={user}\nExecStart={command}\nStateDirectory={state}\nStateDirectoryMode=0700\nRuntimeDirectory={runtime}\nRuntimeDirectoryMode=0711\nRestart={restart}\n{credentials}{HARDENING}{hardening}\n[Install]\nWantedBy=multi-user.target\n"
+            "[Unit]\nDescription=Ratatoskr {description}\n{dependencies}After=network-online.target nss-lookup.target\nWants=network-online.target\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser={user}\nGroup={user}\nExecStart={command}\nStateDirectory={state}\nStateDirectoryMode=0700\nRuntimeDirectory={runtime}\nRuntimeDirectoryMode=0711\nRestart=always\n{credentials}{HARDENING}{hardening}\n[Install]\nWantedBy=multi-user.target\n"
         )
     }
 }
@@ -246,8 +247,6 @@ impl SystemInstall {
                     command: format!("{executable} custodian --service {name}"),
                     state: format!("{CUSTODIAN_USER}/{name}"),
                     runtime: format!("{CUSTODIAN_USER}/{name}"),
-                    // A custody restore ends the process cleanly to adopt the restored store.
-                    restart: "always",
                     credentials: credential_line("link", *service),
                     hardening: &custodian_hardening,
                 }
@@ -268,7 +267,6 @@ impl SystemInstall {
                     },
                     state: user.clone(),
                     runtime: user.clone(),
-                    restart: "on-failure",
                     credentials: credential_line("link", *service)
                         + &credential_line("api", *service),
                     hardening: "",

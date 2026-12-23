@@ -1214,6 +1214,18 @@ async fn present(
     ticket: rtk_identity::EnrollmentTicket,
     first: FirstDevice,
 ) -> Result<TicketPresented> {
+    // Every member of a bridge's spaces sees who operates it (§17.6), so it takes no ticket that
+    // would make it an ordinary agent, or somebody else's service.
+    if matches!(runtime.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_))
+        && !runtime
+            .enrolls_as()
+            .accepts(rtk_proto::PrincipalKind::Service, &ticket.custody)
+    {
+        return Err(Error::refused(
+            Outcome::NotAdmitted,
+            "a bridge enrolls with a ticket for a service of the operator its configuration names: `rtk enroll --issue-ticket --operated-by OPERATOR`",
+        ));
+    }
     let confirmation = first
         .confirmation
         .map(|confirmation| confirmation.decode())
