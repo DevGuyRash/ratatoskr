@@ -818,10 +818,37 @@ async fn base(report: &mut Report) {
             all.extend(arguments.iter().map(String::as_str));
             result(rtk(OPERATOR, &all, b""))
         };
+        // An agent holds the operator's credential too. It links a device of its own before the
+        // person does, with the same three commands, and would decide everything from then on.
+        let impostor = machine("impostor", OPERATOR, service);
+        let invitation = step(&["enroll".into(), "--add-device".into()]);
+        let mut attempt = vec!["--service".to_owned(), name.clone()];
+        attempt.extend(impostor.join(&rtkd, &invitation));
+        let attempt: Vec<_> = attempt.iter().map(String::as_str).collect();
+        refused(&rtk(OPERATOR, &attempt, b""), "separation-required");
+        // The person's device is admitted by root, who is the person who installed all this.
         let device = phone(service);
         let invitation = step(&["enroll".into(), "--add-device".into()]);
-        let admitted = step(&device.join(&rtkd, &invitation));
-        device.finish(&rtkd, &admitted);
+        let answer = device.join(&rtkd, &invitation);
+        let admit = |user: u32| {
+            let mut child = as_user(user, "/opt/ratatoskr/rtkd")
+                .args(["device", "admit", "--service", &name, "--code", &answer[4]])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.take().unwrap(), "{}", answer[2]).ok();
+            child.wait_with_output().unwrap()
+        };
+        assert!(!admit(OPERATOR).status.success());
+        let admitted = admit(0);
+        assert!(
+            admitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&admitted.stderr)
+        );
+        device.finish(&rtkd, &serde_json::from_slice(&admitted.stdout).unwrap());
     }
     report.step("the operator links a second device to each service's principal with shipped commands, which then holds its controllers");
     let created = eventually("a space for several parties", || {
@@ -1511,9 +1538,13 @@ async fn organized_bridge(build: Vec<String>) {
 
 /// The human's device for `service`'s principal, on a machine of its own.
 fn phone(service: Service) -> SecondDevice {
-    let state = Path::new("/home/phone").join(service.name());
-    let device = SecondDevice::new(&state, Some(PHONE));
-    chown(&state, Some(PHONE), Some(PHONE)).unwrap();
+    machine("phone", PHONE, service)
+}
+/// What passes for a machine of its own, run by `user`, with a device for `service`'s principal.
+fn machine(name: &str, user: u32, service: Service) -> SecondDevice {
+    let state = Path::new("/home").join(name).join(service.name());
+    let device = SecondDevice::new(&state, Some(user));
+    chown(&state, Some(user), Some(user)).unwrap();
     device
 }
 /// The operator asks `service` for a space of several parties.
@@ -1587,6 +1618,17 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         ]);
         refused(&set, "policy-denied");
     }
+    // Somewhere for its webhooks to reach that the administrator did not name.
+    refused(
+        &ask(&[
+            "config",
+            "set",
+            "--args",
+            &json!({ "toml": "[[webhooks.internal]]\norigin = \"https://intranet.test\"\naddresses = [\"127.0.0.1\"]\n" })
+                .to_string(),
+        ]),
+        "policy-denied",
+    );
     // A device of its own, linked in the shell it controls.
     refused(&ask(&["enroll", "--add-device"]), "separation-required");
     // The value itself, sealed to its key: the proposal waits for the person's device, and

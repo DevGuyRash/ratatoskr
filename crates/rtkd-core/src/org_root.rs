@@ -130,21 +130,12 @@ fn print(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// Show `rendered` with the digest of `value`, and go on once the person typed it back.
-async fn confirmed<T: Serialize>(
-    input: &mut DeviceInput,
-    rendered: String,
-    value: &T,
-) -> Result<()> {
-    let digest = data_encoding::HEXLOWER.encode(
-        &rtk_proto::tagged_digest("ratatoskr.daemon.org-root", &(&rendered, value))
-            .map_err(domain)?,
-    );
-    print(&serde_json::json!({ "rendered": rendered, "digest": digest }))?;
+/// Show `rendered`, and go on once the person typed back the code under it.
+async fn confirmed(input: &mut DeviceInput, rendered: String) -> Result<()> {
     input
         .confirmed_by_human(
-            &digest,
             tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
+            |code| print(&serde_json::json!({ "rendered": rendered, "code": code })),
         )
         .await
 }
@@ -227,7 +218,6 @@ pub async fn certify(directory: &Path) -> Result<()> {
             signers.keys.len(),
             signers.keys.iter().map(fingerprint).collect::<Vec<_>>().join("\n"),
         ),
-        &new,
     )
     .await?;
     let at = now();
@@ -395,7 +385,7 @@ pub async fn rotate(
         issued_at: now(),
         signers,
     };
-    confirmed(&mut input, rendered(&rotation), &rotation).await?;
+    confirmed(&mut input, rendered(&rotation)).await?;
     let rotation = Rotation {
         statement: OrgRootStatement::Rotation {
             rotation: SignedOrgRootRotation::sign(rotation, &old).map_err(domain)?,
@@ -480,7 +470,7 @@ pub async fn cosign(directory: &Path) -> Result<()> {
     else {
         return Err(Error::malformed("root rotation"));
     };
-    confirmed(&mut input, rendered(&signed.rotation), &signed.rotation).await?;
+    confirmed(&mut input, rendered(&signed.rotation)).await?;
     signed.add_signer(&signer).map_err(domain)?;
     progress(&rotation, &present)
 }
@@ -509,7 +499,6 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
             since.rfc3339(),
             fingerprint(&statement.root),
         ),
-        &statement,
     )
     .await?;
     let statement = OrgRootStatement::Compromise(Signed::sign(statement, &root).map_err(domain)?);
@@ -532,7 +521,6 @@ pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<
             fingerprint(&current.anchor.root),
             fingerprint(&new.verifying_key()),
         ),
-        &next,
     )
     .await?;
     print(&serde_json::json!({

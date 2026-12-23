@@ -33,10 +33,10 @@ fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
     let mut printed = Vec::new();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        match value["digest"].as_str() {
-            Some(digest) => {
+        match value["code"].as_str() {
+            Some(code) => {
                 assert!(value["rendered"].as_str().unwrap().contains("oot: "));
-                writeln!(stdin, "CONFIRM {digest}").unwrap();
+                writeln!(stdin, "CONFIRM {code}").unwrap();
             }
             None => printed.push(value),
         }
@@ -169,7 +169,7 @@ fn recovered_with(code: &[u8; 16], request: &Value) -> String {
     next();
     writeln!(input, "{}", rtkd_core::recovery::written(code).as_str()).unwrap();
     assert!(next()["code"].is_string(), "the next code comes first");
-    writeln!(input, "CONFIRM {}", next()["digest"].as_str().unwrap()).unwrap();
+    writeln!(input, "CONFIRM {}", next()["code"].as_str().unwrap()).unwrap();
     let proof = next();
     assert!(child.wait().unwrap().success());
     proof["handover"].as_str().unwrap().to_owned()
