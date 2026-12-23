@@ -363,6 +363,7 @@ pub enum IdentityRecord {
         authority: IdentityAuthorityKeyCertificate,
     },
     /// A recovery or re-issuance event opening an objection window (§4.6).
+    #[serde(deserialize_with = "recovery_fields")]
     Recovery {
         /// The announcement.
         announcement: Signed<RecoveryAnnouncement>,
@@ -372,8 +373,9 @@ pub enum IdentityRecord {
         /// principal to, so every device and member that had not seen that admission records
         /// it, checked against the recovery signer it holds, before checking the announcement.
         certificate: Option<Signed<DeviceCertificate>>,
-        /// The controllers the recovery brings.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// The controllers the recovery brings. Omitted where it brings none, as in records from
+        /// before it could.
+        #[serde(skip_serializing_if = "Option::is_none")]
         controllers: Option<RecoveredControllers>,
     },
     /// The two-way attestation evidence of a role binding, journaled before the controller
@@ -428,6 +430,34 @@ pub enum IdentityRecord {
         /// The authority key that signed it, certified by the org root.
         authority: IdentityAuthorityKeyCertificate,
     },
+}
+
+type RecoveryFields = (
+    Signed<RecoveryAnnouncement>,
+    Option<IdentityAuthorityKeyCertificate>,
+    Option<Signed<DeviceCertificate>>,
+    Option<RecoveredControllers>,
+);
+/// The fields of [`IdentityRecord::Recovery`], with or without its newer one.
+fn recovery_fields<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RecoveryFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        announcement: Signed<RecoveryAnnouncement>,
+        authority: Option<IdentityAuthorityKeyCertificate>,
+        certificate: Option<Signed<DeviceCertificate>>,
+        #[serde(default)]
+        controllers: rtk_proto::compat::Newer<Option<RecoveredControllers>>,
+    }
+    let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+    Ok((
+        fields.announcement,
+        fields.authority,
+        fields.certificate,
+        fields.controllers.0,
+    ))
 }
 
 /// A change of a principal's device set: each is signed by a device already in the set or by
