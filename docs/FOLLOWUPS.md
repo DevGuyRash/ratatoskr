@@ -143,14 +143,10 @@ Source reviews: `.git/review-claude-w2-calls.md`, `.git/review-claude-w2-policy.
 
 - **An invitation whose policy was last written by a device the invitee cannot look up** (owner `rtk-sdk` `space.rs`, `verify_invitation_signature`) is refused `not-admitted` at the invitee: an invitation, unlike the handed state, carries no identity facts of a signer who left. Any later policy change by a current administrator removes the condition.
 
-- **Decisions left to a broker's honesty** (owner `rtk-sdk` `facts.rs`): whether a device was active when it signed a sequenced control is judged by each member's copy of the device history. A broker that takes a control from a revoked device can therefore part members whose copies differ, and the next anchor contradicts them. An org-root rotation some members have not learned has the same effect.
-
 - **A role's wake ceiling reaches the broker through an administrator** (owner `rtk-broker` `policy.rs`, `SpacePolicy::realigns`): the broker cannot see the sealed roles, so it lets an editor of named roles add only rights it holds itself and remove only what a departure had added. A restriction that takes an assigned role's right away is published by the next maintenance round of a member with `space:admin`; every endpoint applies it at its own position meanwhile (§11.3).
 
 
-- **Wire changes of the newcomer lane**: `Welcome` gained `state`, the space policy gained `issuers`, and these controls replaced earlier ones: `rtk-sdk.role/3`, `rtk-sdk.grant/2`, `rtk-sdk.authority/2`, `rtk-sdk.capability-issuer/1`, `rtk-sdk.state-anchor/1` and `rtk-sdk.state-request/1`. An endpoint of an earlier build voids them, so the members of a space upgrade together; nothing was distributed with the earlier forms. The local API's space and role operations moved to their next schema revision (`confirmation`, `constraints`, `expires`).
-
-- **A shipped newcomer in a live call** (owner `rtk-e2e`): the shipped daemon's call test covers one daemon end to end, with its rights given by `rtk role create`. A device admitted during a call and joining it is covered with real media processes and daemon sockets in `rtkd-core` `tests/calls.rs`, not with two `rtkd` binaries: no e2e fixture enrolls a second daemon into the first one's org.
+- **Wire changes of the newcomer lane**: `Welcome` gained `state`, the space policy gained `issuers`, and these controls replaced earlier ones: `rtk-sdk.role/3`, `rtk-sdk.grant/2`, `rtk-sdk.authority/2`, `rtk-sdk.capability-issuer/1`, `rtk-sdk.state-anchor/1` and `rtk-sdk.state-request/1`. An endpoint of an earlier build voids them, so the members of a space upgrade together; nothing was distributed with the earlier forms. `CallRecordingProof` lost `posture`, the admission data gained `admitter`, a membership commit gained `rests_on`, and the broker's roster gained `departed`. The local API's space and role operations moved to their next schema revision (`confirmation`, `constraints`, `expires`), and `authority.get` to its second (`stated`).
 
 ## Remaining test timing budgets
 

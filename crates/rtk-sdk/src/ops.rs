@@ -602,8 +602,10 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
                 }
             }
-            crate::trust::ORG_ROOT_CONTROL if !history_only && !own => {
-                if let Err(error) = crate::trust::receive(ctx, bytes) {
+            // Also from a stale bundle: it authenticates itself, only ever moves the root on, and a
+            // control behind it may be signed under the new root.
+            crate::trust::ORG_ROOT_CONTROL if !own => {
+                if let Err(error) = crate::trust::receive(ctx, record.space, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
                 }
             }

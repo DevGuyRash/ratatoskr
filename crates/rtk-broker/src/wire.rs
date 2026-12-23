@@ -244,6 +244,21 @@ pub struct MembershipCommit {
     /// Audience-bound permission for each added device. Legacy commits grant no peer access.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<Signed<crate::identity_admission::JournalPermission>>,
+    /// On what the committer's right to it rests. A commit without one keeps its earlier encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rests_on: Option<CommitBasis>,
+}
+
+/// What a commit's committer knew of who may do what when it made it. Members judge a commit at its
+/// position, by roles the sequencer cannot read, and one they reject stops the space. So a commit
+/// that a change of authority or the end of a right overtook is refused before it is sequenced, and
+/// its committer decides again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitBasis {
+    /// The last position the committer had applied.
+    pub after: Seq,
+    /// When the right it used runs out by itself, if it does.
+    pub until: Option<Timestamp>,
 }
 
 impl<'de> Deserialize<'de> for MembershipCommit {
@@ -265,6 +280,8 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             consents: compat::Newer<Vec<Signed<JoinConsent>>>,
             #[serde(default)]
             permissions: compat::Newer<Vec<Signed<crate::identity_admission::JournalPermission>>>,
+            #[serde(default)]
+            rests_on: compat::Newer<Option<CommitBasis>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(MembershipCommit {
@@ -277,6 +294,7 @@ impl<'de> Deserialize<'de> for MembershipCommit {
             rotation: fields.rotation.0,
             consents: fields.consents.0,
             permissions: fields.permissions.0,
+            rests_on: fields.rests_on.0,
         })
     }
 }
@@ -2039,15 +2057,68 @@ impl RosterEntry {
 
 /// What the broker knows of a space's membership: the MLS epoch and the member devices. The
 /// roster is visible to members and the host (§13.9), never to anyone else.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Roster {
     /// The current MLS epoch.
     pub epoch: u64,
     /// Member devices.
     pub members: BTreeMap<DeviceId, RosterEntry>,
+    /// The latest stay of devices that were removed, so that one that was away can still read up to
+    /// its removal and learn of it. A roster without any keeps the shape stored before.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub departed: BTreeMap<DeviceId, Departure>,
 }
 
+impl<'de> Deserialize<'de> for Roster {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            epoch: u64,
+            members: BTreeMap<DeviceId, RosterEntry>,
+            #[serde(default)]
+            departed: compat::Newer<BTreeMap<DeviceId, Departure>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(Roster {
+            epoch: fields.epoch,
+            members: fields.members,
+            departed: fields.departed.0,
+        })
+    }
+}
+
+/// A stay in a space that a commit ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Departure {
+    /// The device as the roster held it.
+    pub entry: RosterEntry,
+    /// The position of the commit that removed it, the last item it may read.
+    pub until: Seq,
+}
+
+/// How many departures a space remembers, latest first.
+const MAX_DEPARTED: usize = 256;
+
 impl Roster {
+    /// The commit at `seq` removes `device`.
+    pub fn remove(&mut self, device: DeviceId, seq: Seq) {
+        let Some(entry) = self.members.remove(&device) else {
+            return;
+        };
+        self.departed
+            .insert(device, Departure { entry, until: seq });
+        if self.departed.len() > MAX_DEPARTED
+            && let Some(oldest) = self
+                .departed
+                .iter()
+                .min_by_key(|(_, left)| left.until)
+                .map(|(device, _)| *device)
+        {
+            self.departed.remove(&oldest);
+        }
+    }
+
     /// The member principals.
     pub fn principals(&self) -> BTreeSet<PrincipalId> {
         self.members.values().map(|m| m.principal).collect()
@@ -2081,17 +2152,19 @@ pub(crate) enum ViewClass {
     Notice,
 }
 
-/// One recipient: a device, its principal, and the position it joined at.
+/// One recipient: a device, its principal, the position it joined at and, for one that was removed,
+/// the position of its removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Recipient {
     pub(crate) device: DeviceId,
     pub(crate) principal: PrincipalId,
     pub(crate) joined_at: Seq,
+    pub(crate) until: Option<Seq>,
 }
 
 /// What `recipient` receives for item `seq`.
 pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> ViewClass {
-    if seq < recipient.joined_at {
+    if seq < recipient.joined_at || recipient.until.is_some_and(|until| seq > until) {
         return ViewClass::Skip;
     }
     match record {
