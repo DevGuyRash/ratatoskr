@@ -68,7 +68,7 @@ async fn pair() -> Pair {
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     let space = SpaceCreateRequest {
         name: "team".into(),
-        template: "template.team".parse().unwrap(),
+        template: "template.community".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec!["call.sframe".parse().unwrap()],
