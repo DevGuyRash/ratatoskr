@@ -246,15 +246,6 @@ impl ConfirmingDevice {
         })
     }
 
-    /// This device's signature over `value`.
-    pub(crate) fn sign<T: serde::Serialize>(
-        &self,
-        class: rtk_crypto::StatementClass,
-        value: &T,
-    ) -> Result<rtk_crypto::Signature> {
-        self.key.sign(class, value).map_err(super::custody::domain)
-    }
-
     /// Refuse a proposal of another principal, or one that has lapsed.
     fn admits(&self, proposal: &rtk_proto::Proposal) -> Result<()> {
         if proposal.principal != self.endpoint.principal()

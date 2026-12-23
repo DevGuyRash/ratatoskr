@@ -410,10 +410,6 @@ pub struct RecoveryAdmission {
     pub rotation: Signed<crate::core::RecoveryKeyRotation>,
     /// The new device's signature over the rotation.
     pub device_signature: Signature,
-    /// How a recovery key beside the code (§4.11) named the signer of the certificate, where one
-    /// did.
-    #[serde(default)]
-    pub succession: Option<crate::recovery_keys::RecoveryKeyChange>,
 }
 
 /// What a new device asks a person's recovery client for (§4.6): to certify it for `principal`.
@@ -436,10 +432,6 @@ pub struct RecoveryProof {
     pub certificate: Signed<DeviceCertificate>,
     /// The recovery signer's rotation to the key of the next code.
     pub rotation: Signed<crate::core::RecoveryKeyRotation>,
-    /// How a recovery key beside the code (§4.11) named the signer of the certificate, where one
-    /// did.
-    #[serde(default)]
-    pub succession: Option<crate::recovery_keys::RecoveryKeyChange>,
 }
 
 /// The value signed by a newly generated device key to prove possession.

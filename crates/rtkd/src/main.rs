@@ -48,64 +48,9 @@ enum RecoveryStep {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// On your second device: let an OpenPGP key or card, or an HSM's Ed25519 key, recover you
-    /// beside the code. Prints the text for `rtk enroll --recovery-key`.
-    AddKey {
-        #[arg(long)]
-        state_dir: PathBuf,
-        #[command(flatten)]
-        key: RecoveryKeyArgs,
-        /// How many days it can. At most a year, and never past the key's own expiry.
-        #[arg(long, default_value_t = 365)]
-        days: u16,
-    },
-    /// On your second device: end such a key's role, when it is lost or no longer yours.
-    RemoveKey {
-        #[arg(long)]
-        state_dir: PathBuf,
-        #[command(flatten)]
-        key: RecoveryKeyArgs,
-    },
-    /// Seal the code under a FIDO2 key that has `hmac-secret`.
-    Wrap,
     /// When every device is lost: certify the new device whose request (`rtk enroll --recover`)
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
-    Use {
-        /// Recover with a code sealed by `rtkd recovery wrap`.
-        #[arg(long, conflicts_with_all = ["openpgp", "ed25519"])]
-        fido2: bool,
-        #[command(flatten)]
-        key: Option<RecoveryKeyArgs>,
-    },
-}
-/// Which key: exactly one.
-#[cfg(any(unix, windows))]
-#[derive(clap::Args)]
-#[group(required = true, multiple = true)]
-struct RecoveryKeyArgs {
-    /// The armored OpenPGP certificate.
-    #[arg(long, value_name = "FILE", conflicts_with = "ed25519")]
-    openpgp: Option<PathBuf>,
-    /// With `--openpgp`: the fingerprint of the subkey that signs, where the primary key does not.
-    #[arg(long, requires = "openpgp")]
-    signer: Option<String>,
-    /// An Ed25519 public key in hexadecimal, as the HSM or KMS shows it.
-    #[arg(long, value_name = "KEY")]
-    ed25519: Option<String>,
-}
-#[cfg(any(unix, windows))]
-impl RecoveryKeyArgs {
-    fn held(self) -> Option<rtkd_core::recovery::HeldKey> {
-        use rtkd_core::recovery::HeldKey;
-        match (self.openpgp, self.ed25519) {
-            (Some(certificate), _) => Some(HeldKey::OpenPgp {
-                certificate,
-                signer: self.signer,
-            }),
-            (None, Some(key)) => Some(HeldKey::Ed25519(key)),
-            (None, None) => None,
-        }
-    }
+    Use,
 }
 /// Every step reads the text an earlier step printed on its input and shows what it signs.
 #[cfg(any(unix, windows))]
@@ -567,30 +512,9 @@ fn entry() -> Result<()> {
         }),
         #[cfg(any(unix, windows))]
         Command::Recovery { step } => runtime()?.block_on(async {
-            use rtkd_core::recovery::{self, With};
-            let which = || Error::refused(Outcome::Malformed, "name one recovery key");
             match step {
-                RecoveryStep::Save { state_dir } => recovery::save(&state_dir).await,
-                RecoveryStep::AddKey {
-                    state_dir,
-                    key,
-                    days,
-                } => {
-                    let lifetime = rtk_types::DurationMs::from_days(days.into());
-                    recovery::add_key(&state_dir, &key.held().ok_or_else(which)?, lifetime).await
-                }
-                RecoveryStep::RemoveKey { state_dir, key } => {
-                    recovery::remove_key(&state_dir, &key.held().ok_or_else(which)?).await
-                }
-                RecoveryStep::Wrap => recovery::wrap().await,
-                RecoveryStep::Use { fido2: true, .. } => recovery::spend(&With::Fido2).await,
-                RecoveryStep::Use { key, .. } => {
-                    let with = match key.and_then(RecoveryKeyArgs::held) {
-                        Some(key) => With::Key(key),
-                        None => With::Code,
-                    };
-                    recovery::spend(&with).await
-                }
+                RecoveryStep::Save { state_dir } => rtkd_core::recovery::save(&state_dir).await,
+                RecoveryStep::Use => rtkd_core::recovery::spend().await,
             }
         }),
         #[cfg(any(unix, windows))]

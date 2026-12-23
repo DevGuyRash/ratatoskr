@@ -818,19 +818,6 @@ pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Resul
                 device_signature: *device_signature,
             });
         }
-        DeviceSetChange::RecoveryKey(change) => {
-            if facts
-                .recovery_keys
-                .iter()
-                .any(|held| held.change == *change)
-            {
-                return Ok(());
-            }
-            facts.recovery_keys.push(crate::facts::RecoveryKeyRecord {
-                after_certificates: facts.chain.len(),
-                change: change.clone(),
-            });
-        }
     }
     if let Err(error) = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
         tracing::info!(target: "rtk_sdk", %principal, %error, "a journaled device-set change did not check");

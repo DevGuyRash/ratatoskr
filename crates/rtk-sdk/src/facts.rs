@@ -88,16 +88,6 @@ pub struct KeyRotationRecord {
     pub rotation: rtk_identity::DeviceKeyRotation,
 }
 
-/// A change to the recovery keys beside the code (§4.11), in its authenticated position relative to
-/// certificate admissions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryKeyRecord {
-    /// Number of certificates admitted before this change.
-    pub after_certificates: usize,
-    /// The change.
-    pub change: rtk_identity::RecoveryKeyChange,
-}
-
 /// What the endpoint knows, authenticated, about one principal: its credential, its
 /// device-set chain in order (starting with the verified enrollment), and KT inclusion
 /// evidence for its devices.
@@ -124,9 +114,6 @@ pub struct PrincipalFacts {
     /// stored before rotations existed (`rtk_broker::wire::compat`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rotations: Vec<KeyRotationRecord>,
-    /// Append-only changes to the recovery keys beside the code (§4.11), absent like `rotations`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub recovery_keys: Vec<RecoveryKeyRecord>,
 }
 
 impl<'de> Deserialize<'de> for PrincipalFacts {
@@ -147,8 +134,6 @@ impl<'de> Deserialize<'de> for PrincipalFacts {
             removals: Vec<DeviceRemoval>,
             #[serde(default)]
             rotations: compat::Newer<Vec<KeyRotationRecord>>,
-            #[serde(default)]
-            recovery_keys: compat::Newer<Vec<RecoveryKeyRecord>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(PrincipalFacts {
@@ -161,7 +146,6 @@ impl<'de> Deserialize<'de> for PrincipalFacts {
             kt: fields.kt,
             removals: fields.removals,
             rotations: fields.rotations.0,
-            recovery_keys: fields.recovery_keys.0,
         })
     }
 }
@@ -267,8 +251,8 @@ impl PrincipalFacts {
         } else {
             DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?
         };
-        // Each change in its position: a removal (0), a recovery-signer rotation (1), a
-        // device-key rotation (2) or a change of the recovery keys beside the code (3).
+        // Each change in its position: a removal (0), a recovery-signer rotation (1) or a
+        // device-key rotation (2).
         let mut changes: Vec<_> =
             self.removals
                 .iter()
@@ -284,12 +268,6 @@ impl PrincipalFacts {
                         .iter()
                         .enumerate()
                         .map(|(i, r)| (r.after_certificates, r.rotation.rotated_at, 2, i)),
-                )
-                .chain(
-                    self.recovery_keys
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| (r.after_certificates, r.change.at(), 3, i)),
                 )
                 .collect();
         changes.sort_by_key(|(position, at, _, _)| (*position, *at));
@@ -308,9 +286,7 @@ impl PrincipalFacts {
                 let (_, _, kind, index) = changes
                     .next()
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-                if kind == 3 {
-                    set.change_recovery_keys(self.recovery_keys[index].change.clone())?;
-                } else if kind == 2 {
+                if kind == 2 {
                     set.apply_device_key_rotation(self.rotations[index].rotation.clone())?;
                 } else if kind == 1 {
                     let rotation = &self.recovery_changes[index];
@@ -354,7 +330,6 @@ impl PrincipalFacts {
             .retain(|entry| entry.removal.statement.removed_at <= now);
         self.recovery_changes
             .retain(|entry| entry.rotation.statement.rotated_at <= now);
-        self.recovery_keys.retain(|entry| entry.change.at() <= now);
         if self
             .recovery_binding
             .as_ref()
@@ -532,7 +507,6 @@ pub(crate) fn record(
         || facts.removals.len() > 4096
         || facts.rotations.len() > 4096
         || facts.recovery_changes.len() > 4096
-        || facts.recovery_keys.len() > 4096
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -610,7 +584,6 @@ pub(crate) fn record(
         }
         if !facts.removals.starts_with(&old.removals)
             || !facts.rotations.starts_with(&old.rotations)
-            || !facts.recovery_keys.starts_with(&old.recovery_keys)
         {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }

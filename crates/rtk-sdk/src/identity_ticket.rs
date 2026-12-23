@@ -433,7 +433,6 @@ impl Endpoint {
                 kt: Vec::new(),
                 removals: Vec::new(),
                 rotations: Vec::new(),
-                recovery_keys: Vec::new(),
             };
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
             let approval = LinkApproval {

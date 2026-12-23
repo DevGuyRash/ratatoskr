@@ -1629,10 +1629,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             return Ok(record);
         }
-        // This authority records no recovery keys beside the code (§4.11).
-        if admission.succession.is_some() {
-            return Err(denied());
-        }
         let signer = record.recovery_key.ok_or_else(missing)?;
         // A spent code signs for nobody any more.
         admission

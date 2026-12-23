@@ -898,7 +898,6 @@ pub(crate) async fn enroll_link(
         EnrollLink::RecoverWithKey {
             certificate,
             rotation,
-            succession,
         } => {
             let certificate = certificate
                 .decode()
@@ -907,14 +906,7 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("recovery signer rotation"))?;
             let admission = endpoint
-                .prepare_recovery_admission(
-                    certificate,
-                    rotation,
-                    succession
-                        .map(|change| change.decode())
-                        .transpose()
-                        .map_err(|_| Error::malformed("recovery succession"))?,
-                )
+                .prepare_recovery_admission(certificate, rotation)
                 .await
                 .map_err(domain)?;
             if let Some(approval) =
@@ -929,16 +921,6 @@ pub(crate) async fn enroll_link(
                     ..result(runtime)
                 },
             )
-        }
-        EnrollLink::RecoveryKey { change } => {
-            let change = change
-                .decode()
-                .map_err(|_| Error::malformed("recovery key change"))?;
-            endpoint
-                .change_recovery_keys(change)
-                .await
-                .map_err(domain)?;
-            completed(operation, result(runtime))
         }
         EnrollLink::AdmitRecovery { admission } => {
             let admission = admission

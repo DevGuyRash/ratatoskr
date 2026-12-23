@@ -753,7 +753,6 @@ impl Endpoint {
                 kt: proof.into_iter().collect(),
                 removals: Vec::new(),
                 rotations: Vec::new(),
-                recovery_keys: Vec::new(),
             };
             match facts::load(ctx.tx, credential.principal_id)? {
                 Some(_) if !sponsored => {}

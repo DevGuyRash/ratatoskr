@@ -244,7 +244,6 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         }],
         removals: Vec::new(),
         rotations: Vec::new(),
-        recovery_keys: Vec::new(),
     };
     Ok(rtk_identity::LinkApproval {
         certificate,

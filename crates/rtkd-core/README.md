@@ -69,8 +69,6 @@ After the loss:
 
 A surviving device can object for 72 hours, and the recovered principal has no high-risk rights until then.
 
-An OpenPGP key or card, or an Ed25519 key in an HSM or a cloud KMS, can recover you beside the code. Run `rtkd recovery add-key --state-dir <dir> --openpgp <certificate>` or `--ed25519 <key>` on the second device, type the code, sign what it prints with the key, and give the result to `rtk enroll --recovery-key`. Then `rtkd recovery use` takes the same `--openpgp` or `--ed25519`. Use `remove-key` when the key is lost. A FIDO2 key does not sign a recovery: `rtkd recovery wrap` seals the code under the key's `hmac-secret`, and `rtkd recovery use --fido2` opens it. Signatures are made by the program you already use for the key, such as `gpg`; `rtkd` prints the bytes and reads the signature.
-
 ## Changing an org's root
 
 An org's root key and the signers a change of it needs are made offline with `rtkd org-root create` (PRD §18.6). `certify` binds them to the org's online authority. Every step reads the text the step before it printed and shows what it signs.

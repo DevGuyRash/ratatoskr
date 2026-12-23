@@ -42,7 +42,6 @@ mod openpgp;
 mod org;
 mod pairing;
 mod recovery;
-pub mod recovery_keys;
 mod rotation;
 mod separation;
 mod successor;
@@ -110,7 +109,6 @@ pub use recovery::{
     member_visible_text_named, recovery_device_replacement_event, recovery_event,
     safe_rejoin_decision,
 };
-pub use recovery_keys::RecoveryKeyChange;
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,
     RevocationRecord, RevocationTarget, StatementStatus, classify_statement, require_role,

@@ -11,7 +11,6 @@ use rtk_types::{DeviceId, Generation, OrgId, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IdentityError;
-use crate::recovery_keys::RecoveryKeyChange;
 
 /// The identity protocol's domain-separated removal statement.  Additions use the
 /// `DeviceCertificate` classes already defined by `rtk-proto`.
@@ -178,8 +177,6 @@ pub enum DeviceSetEntryKind {
     },
     /// A device-key continuity rotation, authenticated by the old key.
     DeviceKeyRotation(crate::rotation::DeviceKeyRotation),
-    /// A recovery key beside the code bound, revoked, or used (§4.11).
-    RecoveryKey(crate::recovery_keys::RecoveryKeyChange),
 }
 
 /// An authenticated device-set chain entry and its author.
@@ -201,8 +198,6 @@ pub struct DeviceSet {
     devices: BTreeMap<DeviceId, Device>,
     recovery_key: Option<VerifyingKey>,
     initial_recovery_key: Option<VerifyingKey>,
-    /// The keys that can name the next recovery signer, while bound (§4.11).
-    recovery_keys: Vec<crate::recovery_keys::RecoveryKeyBinding>,
     org_enrollment_key: Option<VerifyingKey>,
     enrollment_org: Option<OrgId>,
     org_enrollment_expiry: Option<Timestamp>,
@@ -319,7 +314,6 @@ impl DeviceSet {
             devices: BTreeMap::new(),
             recovery_key,
             initial_recovery_key: recovery_key,
-            recovery_keys: Vec::new(),
             org_enrollment_key: None,
             enrollment_org: None,
             org_enrollment_expiry: None,
@@ -423,18 +417,10 @@ impl DeviceSet {
     pub fn recovery_key_at(&self, at: JournalPoint) -> Option<VerifyingKey> {
         let mut key = self.initial_recovery_key;
         for entry in &self.entries {
-            let (new_key, since) = match &entry.kind {
-                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
-                    (recovery.statement.new_key, recovery.statement.rotated_at)
-                }
-                DeviceSetEntryKind::RecoveryKey(RecoveryKeyChange::Succeeded {
-                    succession,
-                    ..
-                }) => (succession.new_key, succession.signed_at),
-                _ => continue,
-            };
-            if self.in_force(entry, since, at) {
-                key = Some(new_key);
+            if let DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } = &entry.kind
+                && self.in_force(entry, recovery.statement.rotated_at, at)
+            {
+                key = Some(recovery.statement.new_key);
             }
         }
         key
@@ -679,99 +665,6 @@ impl DeviceSet {
         Ok(())
     }
 
-    /// The keys bound as recovery signers beside the recovery code, revoked ones left out.
-    pub fn recovery_keys(&self) -> &[crate::recovery_keys::RecoveryKeyBinding] {
-        &self.recovery_keys
-    }
-
-    /// Refuse a next recovery signer the chain had before, or one dated before the present one.
-    fn follows(&self, new_key: VerifyingKey, at: Timestamp) -> Result<(), IdentityError> {
-        let reused = self.initial_recovery_key == Some(new_key)
-            || self.entries.iter().any(|entry| match &entry.kind {
-                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
-                    recovery.statement.rotated_at >= at || recovery.statement.new_key == new_key
-                }
-                DeviceSetEntryKind::RecoveryKey(RecoveryKeyChange::Succeeded {
-                    succession,
-                    ..
-                }) => succession.signed_at > at || succession.new_key == new_key,
-                _ => false,
-            });
-        if reused {
-            return Err(IdentityError::DeviceSetConflict);
-        }
-        Ok(())
-    }
-
-    /// Bind or revoke a recovery key beside the code, or let a bound one name the next recovery
-    /// signer (§4.11). Each proves itself against the chain as it stands.
-    pub fn change_recovery_keys(&mut self, change: RecoveryKeyChange) -> Result<(), IdentityError> {
-        use crate::recovery_keys as keys;
-        if change.principal() != self.principal {
-            return Err(IdentityError::NotAdmitted);
-        }
-        let recovery = self.recovery_key.ok_or(IdentityError::NotAdmitted)?;
-        let held = |key: &rtk_proto::KeyMaterial| {
-            self.recovery_keys
-                .iter()
-                .position(|held| held.binding().is_ok_and(|binding| binding.key == *key))
-        };
-        let admitted_by = match &change {
-            RecoveryKeyChange::Bound(binding) => {
-                if held(&binding.binding()?.key).is_some()
-                    || self.recovery_keys.len() >= keys::MAX_RECOVERY_KEYS
-                {
-                    return Err(IdentityError::DeviceSetConflict);
-                }
-                binding.verify(self.active_device_keys(), &recovery)?;
-                self.recovery_keys.push(binding.clone());
-                Admitter::RecoverySigner(self.principal)
-            }
-            RecoveryKeyChange::Revoked {
-                revocation,
-                device_signature,
-                recovery_signature,
-            } => {
-                let index = held(&revocation.key).ok_or(IdentityError::NotAdmitted)?;
-                if !self.active_device_keys().any(|key| {
-                    key.verify(
-                        keys::RECOVERY_KEY_REVOCATION_DEVICE,
-                        revocation,
-                        device_signature,
-                    )
-                    .is_ok()
-                }) || recovery
-                    .verify(
-                        keys::RECOVERY_KEY_REVOCATION_RECOVERY,
-                        revocation,
-                        recovery_signature,
-                    )
-                    .is_err()
-                {
-                    return Err(IdentityError::SignatureInvalid);
-                }
-                self.recovery_keys.remove(index);
-                Admitter::RecoverySigner(self.principal)
-            }
-            RecoveryKeyChange::Succeeded {
-                succession,
-                signature,
-            } => {
-                let index = held(&succession.key).ok_or(IdentityError::NotAdmitted)?;
-                self.recovery_keys[index].succeeds(succession, signature)?;
-                self.follows(succession.new_key, succession.signed_at)?;
-                self.recovery_key = Some(succession.new_key);
-                Admitter::RecoverySigner(self.principal)
-            }
-        };
-        self.entries.push(DeviceSetEntry {
-            kind: DeviceSetEntryKind::RecoveryKey(change),
-            admitted_by,
-            position: self.entries.len() as u64,
-        });
-        Ok(())
-    }
-
     /// Rotates the principal's recovery signer with both its old key and an active device.
     pub fn rotate_recovery_key(
         &mut self,
@@ -789,7 +682,15 @@ impl DeviceSet {
             .find(|(_, device)| device.active && device.current_key == *signer)
             .map(|(id, _)| Admitter::Device(*id))
             .ok_or(IdentityError::NotAdmitted)?;
-        self.follows(rotation.new_key, rotation.rotated_at)?;
+        let reused = self.initial_recovery_key == Some(rotation.new_key)
+            || self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation { recovery: previous, .. }
+                    if previous.statement.rotated_at >= rotation.rotated_at
+                        || previous.statement.new_key == rotation.new_key)
+            });
+        if reused {
+            return Err(IdentityError::DeviceSetConflict);
+        }
         let recovery_key = self.recovery_key.ok_or(IdentityError::NotAdmitted)?;
         signed
             .verify(&recovery_key)
