@@ -1,0 +1,163 @@
+//! This device's custodian in its principal's KT entry (PRD §4.1, §7.11, §7.6, §25 F2): the
+//! custodian key, certified by the device, with its custodian class and the digest of the
+//! conformance statement that earns it. The entry is what every sealer, relayer and monitor
+//! reads; a class a custodian claims is not earned until the entry carries this digest.
+
+use crate::store::kind;
+use crate::{Endpoint, Result};
+use rtk_crypto::X25519Public;
+use rtk_kt::{KtAttribute, KtEntry};
+use rtk_proto::{CustodianKeyCertificate, Signed};
+use rtk_types::{CustodianClass, DeviceId};
+use serde::{Deserialize, Serialize};
+
+const OWN: &[u8] = b"own-custodian-key";
+
+/// The custodian this device certified last.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OwnCustodian {
+    certificate: Signed<CustodianKeyCertificate>,
+    conformance: [u8; 32],
+}
+
+impl OwnCustodian {
+    fn attribute(&self) -> KtAttribute {
+        KtAttribute::CustodianConformance {
+            custodian_key: self.certificate.statement.custodian_key,
+            digest: self.conformance,
+        }
+    }
+
+    /// The custodian `stated` in a principal's identity journal.
+    pub(crate) fn stated(stated: &rtk_identity::DeviceCustodian) -> Self {
+        Self {
+            certificate: stated.certificate.clone(),
+            conformance: stated.conformance,
+        }
+    }
+
+    pub(crate) fn statement(
+        self,
+        principal: rtk_types::PrincipalId,
+    ) -> rtk_identity::DeviceCustodian {
+        rtk_identity::DeviceCustodian {
+            principal,
+            certificate: self.certificate,
+            conformance: self.conformance,
+        }
+    }
+
+    fn published_in(&self, entry: &KtEntry) -> bool {
+        entry.custodian_keys.contains(&self.certificate.statement)
+            && entry.attributes.contains(&self.attribute())
+    }
+}
+
+pub(crate) fn own(ctx: &crate::endpoint::Ctx<'_>) -> Result<Option<OwnCustodian>> {
+    ctx.tx.get(kind::SINGLETON, OWN)
+}
+
+/// Put this device's certified custodian in `entry`, in place of any earlier one of the same
+/// device, and drop the custodian of a device the entry no longer lists: nothing may be sealed
+/// to a removed device's custodian (§7.6).
+pub(crate) fn publish(entry: &mut KtEntry, device: DeviceId, own: Option<&OwnCustodian>) {
+    let keeps = |certificate: &CustodianKeyCertificate| {
+        entry
+            .devices
+            .iter()
+            .any(|listed| listed.device == certificate.device)
+            && (own.is_none() || certificate.device != device)
+    };
+    let mut kept: Vec<_> = entry
+        .custodian_keys
+        .iter()
+        .filter(|certificate| keeps(certificate))
+        .cloned()
+        .collect();
+    entry.attributes.retain(|attribute| match attribute {
+        KtAttribute::CustodianConformance { custodian_key, .. } => kept
+            .iter()
+            .any(|certificate| certificate.custodian_key == *custodian_key),
+        _ => true,
+    });
+    if let Some(own) = own
+        && entry.devices.iter().any(|listed| listed.device == device)
+    {
+        kept.push(own.certificate.statement.clone());
+        kept.sort_by_key(|certificate| certificate.device);
+        entry.attributes.push(own.attribute());
+    }
+    entry.custodian_keys = kept;
+}
+
+impl Endpoint {
+    /// Certify `custodian_key` as this device's custodian at `class`, with the digest of the
+    /// conformance statement it earns the class with. The next publication of the principal's KT
+    /// entry carries it. Certifying what is already certified changes nothing.
+    pub async fn certify_custodian(
+        &self,
+        custodian_key: X25519Public,
+        class: CustodianClass,
+        conformance: [u8; 32],
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            if own(ctx)?.is_some_and(|held| {
+                held.conformance == conformance
+                    && held.certificate.statement.custodian_key == custodian_key
+                    && held.certificate.statement.custodian_class == class
+            }) {
+                return Ok(());
+            }
+            let certificate = Signed::sign(
+                CustodianKeyCertificate {
+                    device: ctx.inner.device,
+                    custodian_key,
+                    custodian_class: class,
+                    issued_at: ctx.now,
+                },
+                ctx.inner.keys().signing(),
+            )?;
+            ctx.tx.put(
+                kind::SINGLETON,
+                OWN,
+                &OwnCustodian {
+                    certificate,
+                    conformance,
+                },
+            )
+        })
+        .await
+    }
+
+    /// This device's certificates of its custodian's present key and of the `next` one: what a
+    /// custodian needs before it rotates to that key (§4.5). They publish nothing.
+    pub async fn certify_rotation(
+        &self,
+        present: X25519Public,
+        next: X25519Public,
+        class: CustodianClass,
+    ) -> Result<[Signed<CustodianKeyCertificate>; 2]> {
+        self.run(move |ctx| {
+            let certify = |custodian_key| {
+                Signed::sign(
+                    CustodianKeyCertificate {
+                        device: ctx.inner.device,
+                        custodian_key,
+                        custodian_class: class,
+                        issued_at: ctx.now,
+                    },
+                    ctx.inner.keys().signing(),
+                )
+            };
+            Ok([certify(present)?, certify(next)?])
+        })
+        .await
+    }
+
+    /// Whether `entry`, the principal's current KT entry, publishes the custodian this device
+    /// certified last, its class and its conformance digest.
+    pub async fn custodian_published(&self, entry: KtEntry) -> Result<bool> {
+        self.run(move |ctx| Ok(own(ctx)?.is_some_and(|own| own.published_in(&entry))))
+            .await
+    }
+}

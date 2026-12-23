@@ -44,8 +44,10 @@ pub struct ConformanceStatement {
     pub constructions: Vec<String>,
     /// The class claimed.
     pub claimed: CustodianClass,
-    /// The class earned at issuance; evaluate current attestation separately.
-    pub earned: CustodianClass,
+    /// The class these constructions earn once this statement's digest is in the custodian key's
+    /// KT entry (§25 F2). A statement cannot say that of itself, because the digest covers it:
+    /// until then the custodian works at SC-3. Evaluate current attestation separately.
+    pub earned_once_published: CustodianClass,
     /// `attested` (true) or `declared` (false).
     pub attested: bool,
     /// When the attested basis lapses, if attested.
@@ -86,7 +88,7 @@ impl Custodian {
                 custodian_key: self.inner.keys.custodian_key(),
                 constructions: input.constructions.clone(),
                 claimed: input.facts.claimed,
-                earned: custody.class,
+                earned_once_published: custody.class,
                 attested: custody.basis == ClassBasis::Attested,
                 attested_until: (custody.basis == ClassBasis::Attested)
                     .then_some(input.facts.attested_until)

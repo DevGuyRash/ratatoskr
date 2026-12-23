@@ -87,6 +87,20 @@ pub(super) async fn dispatch(
                     controller_set: rtk_api::dto::Rce::new(&controller_set)
                         .map_err(|_| Error::malformed("controller set"))?,
                     pending,
+                    custody: endpoint
+                        .endpoint()
+                        .controller_custody(endpoint.principal(), endpoint.device())
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|key| {
+                            Ok(rtk_api::dto::ControllerCustodyView {
+                                key: key.key.id().map_err(domain)?.into(),
+                                separation: key.basis.separation(),
+                                basis: key.basis.label(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                 },
             )
         }
@@ -322,7 +336,7 @@ pub(super) async fn dispatch(
                         .map(|(role, version)| rtk_api::dto::HeldRoleView { role, version })
                         .collect(),
                     grants: view.grants.into_iter().map(grant_view).collect(),
-                    stated: stated(view.rules),
+                    stated: stated(view.rules, endpoint.endpoint().now()),
                     decision: view.decision.map(|(operation, outcome)| {
                         rtk_api::dto::AuthorityDecisionView {
                             operation,
@@ -666,8 +680,11 @@ fn state(
     rules.contained_secret_uses = authority.contained_secret_uses.into_iter().collect();
 }
 
-/// The inverse of [`state`]: what the snapshot says now.
-fn stated(rules: rtk_sdk::AuthorityRules) -> rtk_api::dto::MemberAuthority {
+/// The inverse of [`state`]: what the snapshot says now. An export that has run out says nothing.
+fn stated(
+    rules: rtk_sdk::AuthorityRules,
+    now: rtk_types::Timestamp,
+) -> rtk_api::dto::MemberAuthority {
     rtk_api::dto::MemberAuthority {
         withheld_rights: rules.restrictions.denied_rights.into_iter().collect(),
         withheld_operations: rules.restrictions.denied_operations.into_iter().collect(),
@@ -683,6 +700,7 @@ fn stated(rules: rtk_sdk::AuthorityRules) -> rtk_api::dto::MemberAuthority {
         exports: rules
             .export_grants
             .into_iter()
+            .filter(|grant| now < grant.expiry)
             .map(|grant| rtk_api::dto::ExportPermission {
                 right: grant.right,
                 thread: grant.source_thread,
@@ -939,6 +957,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             .collect(),
         untrusted_note: request.note,
         expires: request.expires,
+        approved: request.approved,
     }
 }
 

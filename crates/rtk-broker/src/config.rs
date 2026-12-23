@@ -422,7 +422,7 @@ pub struct RateLimits {
     pub card_creation: Rate,
     /// Join requests, per identity and per org.
     pub join_requests: Rate,
-    /// Joins, per joining identity and per org.
+    /// Joins, per joining identity and per org; those no device signed for, per committer.
     pub joins: Rate,
     /// Introductions to a principal, per identity and per org.
     pub introductions: Rate,

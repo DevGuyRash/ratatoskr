@@ -1,4 +1,5 @@
-//! Root-only real UID/IPC proof in a private mount namespace. Never edits the host account DB.
+//! Real UID/IPC proof as root in a private mount namespace: this host's, or an unprivileged user
+//! namespace's with a range of subordinate users. Never edits the host account DB.
 use super::*;
 use nix::unistd::{Gid, Uid, chown};
 use rand_core::SeedableRng;
@@ -15,19 +16,18 @@ const ENDPOINT: u32 = 61102;
 const OTHER: u32 = 61103;
 
 pub fn run() {
-    if !nix::unistd::geteuid().is_root() {
+    let executable = std::env::current_exe().unwrap();
+    let mut fixture = if nix::unistd::geteuid().is_root() {
+        Command::new(executable)
+    } else if let Some(fixture) = crate::installation::namespace_root(&executable) {
+        fixture
+    } else {
         println!(
-            "service separation positive/0750/wrong-account tests skipped: need root with mount namespace and setuid privileges"
+            "service separation positive/0750/wrong-account tests skipped: need root, or a user namespace with subordinate users"
         );
         return;
-    }
-    assert!(
-        Command::new(std::env::current_exe().unwrap())
-            .arg("service-fixture")
-            .status()
-            .unwrap()
-            .success()
-    );
+    };
+    assert!(fixture.arg("service-fixture").status().unwrap().success());
 }
 
 pub fn dispatch(args: &[String]) -> bool {
@@ -78,7 +78,7 @@ fn fixture() {
     .unwrap();
     // The repository may be under a private home directory. All child UIDs can execute this copy.
     let executable = root.path().join("processes");
-    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    fs::copy("/proc/self/exe", &executable).unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     for (index, (uid, mode, expected)) in [
         (CUSTODIAN, 0o700, true),

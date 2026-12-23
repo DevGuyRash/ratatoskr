@@ -10,35 +10,6 @@ use serde_json::json;
 
 use crate::space::Feed;
 
-/// `ms` since the Unix epoch as an RFC 3339 UTC timestamp.
-pub(crate) fn rfc3339(ms: u64) -> String {
-    let secs = ms / 1_000;
-    let millis = ms % 1_000;
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        rem / 3_600,
-        (rem % 3_600) / 60,
-        rem % 60
-    )
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian date (Hinnant's `civil_from_days`).
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    (year, month, day)
-}
-
 /// Text made safe for XML 1.0 character data: markup escaped, and characters XML cannot carry
 /// (controls other than tab, newline and carriage return) dropped.
 fn xml(text: &str) -> String {
@@ -86,19 +57,22 @@ fn names(feed: &Feed) -> (String, String) {
 pub(crate) fn atom(space: SpaceId, feed: &Feed) -> String {
     let (name, description) = names(feed);
     let urn = space_urn(space);
-    let updated = feed.posts.first().map_or(0, |(_, at, _, _)| at.as_millis());
+    let updated = feed
+        .posts
+        .first()
+        .map_or(rtk_types::Timestamp::UNIX_EPOCH, |(_, at, _, _)| *at);
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n<title>{}</title>\n<subtitle>{}</subtitle>\n<id>{urn}</id>\n<updated>{}</updated>\n",
         xml(&name),
         xml(&description),
-        rfc3339(updated)
+        updated.rfc3339()
     );
     for (seq, at, header, text) in &feed.posts {
         out.push_str(&format!(
             "<entry>\n<title>{}</title>\n<id>{urn}:{}</id>\n<updated>{}</updated>\n<author><name>{}</name></author>\n<content type=\"text\">{}</content>\n</entry>\n",
             xml(&title(text)),
             seq.0,
-            rfc3339(at.as_millis()),
+            at.rfc3339(),
             xml(&header.statement.sender_device.to_string()),
             xml(text)
         ));
@@ -119,7 +93,7 @@ pub(crate) fn json_feed(space: SpaceId, feed: &Feed) -> Vec<u8> {
                 "id": format!("{urn}:{}", seq.0),
                 "title": title(text),
                 "content_text": text,
-                "date_published": rfc3339(at.as_millis()),
+                "date_published": at.rfc3339(),
                 "authors": [{ "name": header.statement.sender_device.to_string() }],
             })
         })
@@ -136,15 +110,6 @@ pub(crate) fn json_feed(space: SpaceId, feed: &Feed) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rfc3339_covers_epoch_leap_days_and_centuries() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
-        assert_eq!(rfc3339(4_107_542_399_999), "2100-02-28T23:59:59.999Z");
-        assert_eq!(rfc3339(4_107_542_400_000), "2100-03-01T00:00:00.000Z");
-        assert_eq!(rfc3339(1_791_454_001_123), "2026-10-08T10:06:41.123Z");
-    }
 
     #[test]
     fn xml_escapes_markup_and_drops_what_xml_cannot_carry() {
