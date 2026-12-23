@@ -546,11 +546,18 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 author: PrincipalId::from_bytes([4; 16]),
                                 thread,
                                 kind: rtk_types::Kind::Text,
+                                state: MessageStateView::Own,
+                                trust: TrustFloorView::MemberVerified,
                                 text: Some(args.text),
+                                content: None,
                                 secret: None,
                                 reply_to: args.reply_to,
+                                reply: None,
+                                mentions: vec![],
                                 refs: args.refs,
                                 attachments: vec![],
+                                supersedes: None,
+                                superseded_by: None,
                                 at: Timestamp::from_millis(100),
                             });
                             json!(

@@ -257,7 +257,10 @@ async fn paging_limits_refuse_zero_and_register_reads_follow_the_current_write()
     let current = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Reply::Completed { result } = daemon.call::<ops::StateRead>(&read).await.reply
-                && rtk_codec::from_slice::<String>(&result.value).unwrap() == "second"
+                && result.value
+                    == (ValueView::Unvalidated {
+                        value: serde_json::json!("second"),
+                    })
             {
                 break result;
             }

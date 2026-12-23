@@ -1,6 +1,6 @@
 use super::*;
 use rtk_proto::{Payload, TextPayload};
-use rtk_sdk::{Compose, HistoryEntry, SealedBodyView};
+use rtk_sdk::{Compose, HistoryEntry};
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -128,7 +128,41 @@ pub(super) async fn dispatch(
             queued(operation, queued_send, &context).await
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
-            crate::api::completed(operation, read(&endpoint, input.message).await?)
+            let mut view = read(&endpoint, input.message).await?;
+            // Only this operation takes a view. A listing, a search or a locator never does.
+            match view.state {
+                rtk_api::dto::MessageStateView::AwaitingView => {
+                    if endpoint
+                        .endpoint()
+                        .view_shared(input.message)
+                        .await
+                        .map_err(domain)?
+                    {
+                        endpoint
+                            .sequencer()
+                            .await?
+                            .claim_view(input.message)
+                            .await
+                            .map_err(domain)?;
+                    }
+                    view = endpoint
+                        .endpoint()
+                        .take_view(input.message)
+                        .await
+                        .map_err(domain)?;
+                    context
+                        .changes
+                        .send_modify(|value| *value = value.wrapping_add(1));
+                }
+                rtk_api::dto::MessageStateView::ViewConsumedUnconfirmed => {
+                    return Err(Error::refused(
+                        Outcome::ViewConsumedUnconfirmed,
+                        "a view was taken and not acknowledged",
+                    ));
+                }
+                _ => {}
+            }
+            crate::api::completed(operation, view)
         }
         (OperationId::MessageEdit, Request::MessageEdit(input)) => {
             let intent = intent_digest(operation, &input)?;
@@ -765,13 +799,7 @@ pub(super) async fn read_endpoint(
     endpoint: &rtk_sdk::Endpoint,
     message: rtk_types::MessageRef,
 ) -> Result<rtk_api::dto::MessageView> {
-    let body = endpoint.body(message).await.map_err(domain)?;
-    let entry = endpoint
-        .history_entry(message)
-        .await
-        .map_err(domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))?;
-    message_view(&entry, body)
+    endpoint.message_view(message).await.map_err(domain)
 }
 
 async fn inbox_page(
@@ -904,86 +932,4 @@ async fn search(
             next_cursor: None,
         },
     )
-}
-
-fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
-    let SealedBodyView {
-        payload,
-        reply_to,
-        refs,
-        attachments,
-        ..
-    } = body;
-    let (text, secret) = match payload {
-        Payload::Text(text) => (Some(text.text), None),
-        Payload::Notice(notice) => (Some(notice.text), None),
-        Payload::Progress(progress) => (Some(progress.note), None),
-        Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
-            let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content)
-                .map_err(|_| Error::malformed("derived content"))?;
-            (content.text().map_err(domain)?, None)
-        }
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-            if name == rtk_sdk::SUMMARY_CONTROL =>
-        {
-            let summary: rtk_sdk::SummaryContent =
-                rtk_codec::from_slice(&body).map_err(|_| Error::malformed("summary"))?;
-            (Some(summary.text), None)
-        }
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-            if name == rtk_sdk::REPUTATION_RESPONSE_CONTROL =>
-        {
-            let (_, response): (
-                rtk_types::MessageRef,
-                rtk_proto::Signed<rtk_sdk::ReputationResponse>,
-            ) = rtk_codec::from_slice(&body)
-                .map_err(|_| Error::malformed("reputation response"))?;
-            (Some(response.statement.text), None)
-        }
-        // A device-key rotation is shown as a low-key event (§4.5).
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-            if name == rtk_sdk::DEVICE_ROTATION_CONTROL =>
-        {
-            let text = rtk_codec::from_slice::<rtk_sdk::DeviceRotationNotice>(&body)
-                .ok()
-                .map(|notice| {
-                    rtk_identity::rotation_text(&notice.principal.to_string(), &notice.rotation)
-                });
-            (text, None)
-        }
-        Payload::Secret(secret) => (
-            None,
-            Some(
-                rtk_api::dto::Rce::new(&secret.handle)
-                    .map_err(|_| Error::malformed("secret handle"))?,
-            ),
-        ),
-        _ => (None, None),
-    };
-    Ok(rtk_api::dto::MessageView {
-        message: entry.message,
-        author: entry.sender,
-        thread: entry.thread,
-        kind: entry.kind.clone(),
-        text,
-        secret,
-        reply_to,
-        refs: refs
-            .iter()
-            .map(|reference| {
-                rtk_api::dto::Rce::new(reference).map_err(|_| Error::malformed("locator"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        attachments: attachments
-            .into_iter()
-            .enumerate()
-            .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                index: index as u32,
-                name: attachment.name,
-                media_type: attachment.media_type,
-                size: attachment.size,
-            })
-            .collect(),
-        at: entry.at,
-    })
 }

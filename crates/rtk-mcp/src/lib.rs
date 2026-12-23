@@ -269,6 +269,8 @@ fn parse_request(bytes: &[u8]) -> Result<RpcRequest, String> {
         return Err("message too large".to_owned());
     }
     let mut value: Value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON".to_owned())?;
+    rtk_api::exact_numbers(bytes)
+        .map_err(|_| "a number cannot be held exactly; send it as a string".to_owned())?;
     let object = value
         .as_object_mut()
         .ok_or_else(|| "request must be an object".to_owned())?;

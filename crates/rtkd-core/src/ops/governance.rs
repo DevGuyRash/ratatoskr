@@ -799,7 +799,11 @@ pub async fn join_read(
     }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
-        join_view(progress),
+        rtk_api::dto::RequestDetail {
+            status: join_view(progress),
+            request: None,
+            result: None,
+        },
     )?))
 }
 

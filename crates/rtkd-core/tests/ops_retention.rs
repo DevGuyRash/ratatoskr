@@ -155,6 +155,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
                 })
                 .await
         )
+        .status
         .accepted
     );
     daemon.stop();
@@ -487,6 +488,7 @@ async fn native_reproducible_contract_survives_restart_and_checks_each_citation(
                 .call::<ops::RequestGet>(&RequestRef { space, request })
                 .await
         )
+        .status
         .accepted
     );
     assert!(

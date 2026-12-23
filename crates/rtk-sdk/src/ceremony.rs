@@ -667,7 +667,7 @@ fn render_sources(sources: &[rtk_types::MessageRef]) -> String {
 fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
     // Extension owners may use this fixed primitive schema. An unknown schema gets no
     // digest-only human confirmation; its owning surface must provide a conforming client.
-    if value.schema == "rtk.scalar.u64/1" {
+    if value.schema == crate::arguments::SCALAR_U64 {
         let amount: u64 = rtk_codec::from_slice(&value.args)?;
         return Ok(format!("Unsigned argument: {amount}\n"));
     }

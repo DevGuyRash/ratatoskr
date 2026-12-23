@@ -6020,7 +6020,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6316,7 +6316,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.search/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.search/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Local authorized message search. This is never people or contact discovery.",
@@ -6533,7 +6533,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox/2:request",
+      "$id": "urn:ratatoskr:cli.json.inbox/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -6636,7 +6636,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox.watch/2:request",
+      "$id": "urn:ratatoskr:cli.json.inbox.watch/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -8467,7 +8467,7 @@
   },
   {
     "name": "request_get",
-    "description": "Read operational, acceptance and dispute state.",
+    "description": "Read a request with its operation and arguments, its lifecycle, and its result.",
     "inputSchema": {
       "$defs": {
         "RequestId": {
@@ -8495,7 +8495,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.request.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -17067,7 +17067,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/3:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -17186,7 +17186,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/3:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -17742,7 +17742,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve/3:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
@@ -17811,7 +17811,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.read/2:request",
+      "$id": "urn:ratatoskr:cli.json.state.read/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -17907,7 +17907,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.write/2:request",
+      "$id": "urn:ratatoskr:cli.json.state.write/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Compare-and-set register write; the wire record owns the value and CAS token.",
@@ -17979,7 +17979,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.history/2:request",
+      "$id": "urn:ratatoskr:cli.json.state.history/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -18068,7 +18068,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.state.watch/2:request",
+      "$id": "urn:ratatoskr:cli.json.state.watch/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read a followed register or its history.",
@@ -23605,7 +23605,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.notice.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

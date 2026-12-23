@@ -4,7 +4,7 @@ use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{Compose, Endpoint, MentionResult, OutboxId, Result, SdkError};
 use rtk_proto::{ControlPayload, Mention, MentionTarget, Payload, TextPayload};
-use rtk_types::{Outcome, PrincipalId, SpaceId, ThreadId};
+use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -53,6 +53,73 @@ pub(crate) fn members(
             .unwrap_or_default(),
     })
 }
+fn result_key(message: MessageRef, target: PrincipalId) -> Vec<u8> {
+    let mut key = crate::store::seq_key(message.space, message.seq);
+    key.extend_from_slice(target.as_bytes());
+    key
+}
+
+/// Record, while the roster is the one the message was sent under, which mentioned principals are
+/// outside it: those mentions are plain text for good (§6.8). The entries burn with the message.
+pub(crate) fn record_unresolved(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    mentions: &[Mention],
+) -> Result<()> {
+    let mut named: BTreeSet<PrincipalId> = mentions
+        .iter()
+        .filter_map(|mention| match mention.target {
+            MentionTarget::Principal(principal) => Some(principal),
+            MentionTarget::Role { .. } => None,
+        })
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    for member in crate::space::roster(ctx, message.space)? {
+        named.remove(&member.principal);
+    }
+    for outsider in named {
+        record_result(ctx.tx, message, outsider, MentionResult::Unresolved)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_result(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    target: PrincipalId,
+    result: MentionResult,
+) -> Result<()> {
+    tx.put(
+        crate::store::kind::MENTION_RESULT,
+        &result_key(message, target),
+        &result,
+    )
+}
+
+/// What this endpoint knows of one mention in a message it holds: its own result where one was
+/// recorded, else valid for a member, and for a role whose membership at that epoch is known.
+pub(crate) fn held_result(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    target: &MentionTarget,
+) -> Result<MentionResult> {
+    match target {
+        MentionTarget::Principal(principal) => Ok(tx
+            .get(
+                crate::store::kind::MENTION_RESULT,
+                &result_key(message, *principal),
+            )?
+            .unwrap_or(MentionResult::Valid)),
+        MentionTarget::Role { .. } => Ok(if members(tx, message.space, target)?.is_empty() {
+            MentionResult::Unresolved
+        } else {
+            MentionResult::Valid
+        }),
+    }
+}
+
 pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     record: &crate::space::SpaceRecord,

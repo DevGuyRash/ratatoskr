@@ -149,6 +149,8 @@ pub struct RequestSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestSnapshot {
     pub space: SpaceId,
+    /// The message that carries the request.
+    pub message: MessageRef,
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
@@ -406,6 +408,7 @@ pub(crate) fn apply_sequenced(
     if own && !history_only {
         undelivered_mentions(ctx.tx, &header.statement, body, message)?;
     }
+    crate::mention::record_unresolved(ctx, message, &body.mentions)?;
     match &body.payload {
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
@@ -1707,6 +1710,7 @@ impl Endpoint {
             crate::safety::retire(ctx, space, &lifecycle)?;
             Ok(Some(RequestSnapshot {
                 space: record.space,
+                message: record.message(),
                 request: record.request_id(),
                 thread: record.header.statement.thread,
                 deadline: record.deadline,
