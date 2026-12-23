@@ -427,8 +427,8 @@ fn validate_steps(
         Payload::Request(payload) => {
             let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
                 .map_err(at_step(5))?;
-            if !result.is_allow() {
-                return Err(Rejection::Step(5, Outcome::DeclinedByRecipientPolicy));
+            if let Some(outcome) = result.sender_outcome(rtk_proto::ConsentAction::Dispatch) {
+                return Err(Rejection::Step(5, outcome));
             }
         }
         Payload::Secret(secret) => {
@@ -526,7 +526,8 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
     Ok(())
 }
 
-fn dispatch_consent(
+/// This principal's consent to execute `op` for `sender`.
+pub(crate) fn dispatch_consent(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,

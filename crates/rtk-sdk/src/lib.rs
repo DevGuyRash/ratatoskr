@@ -126,7 +126,7 @@ pub use link_enroll::{EnrollSpec, LinkEnrollment};
 pub use link_join::{LinkRedemption, OpenedJoinTicket};
 mod facts;
 mod transparency;
-pub use consent_review::ConsentReview;
+pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
