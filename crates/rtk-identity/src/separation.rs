@@ -505,8 +505,9 @@ fn needs_a_person(key: &KeyMaterial) -> bool {
         KeyMaterial::Ssh(line) => {
             rtk_crypto::SshPublicKey::from_openssh(line).is_ok_and(|key| key.needs_presence())
         }
-        KeyMaterial::Ed25519(_) | KeyMaterial::ExternalEd25519(_) | KeyMaterial::OpenPgp { .. } => {
-            false
-        }
+        KeyMaterial::Ed25519(_)
+        | KeyMaterial::ExternalEd25519(_)
+        | KeyMaterial::OpenPgp { .. }
+        | KeyMaterial::X509 { .. } => false,
     }
 }

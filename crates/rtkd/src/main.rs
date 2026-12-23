@@ -1048,6 +1048,7 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
         seed,
         false,
         false,
+        false,
         bridge,
         Some((service, custodian)),
     ))
