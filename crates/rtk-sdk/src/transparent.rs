@@ -1,0 +1,163 @@
+//! Transparent spaces at the endpoint (§6.2, §3.4, §6.4): which kind of space this is, and the
+//! only place where a message's content is put in the clear.
+//!
+//! A transparent space is an MLS group like any other. Its members are admitted, removed and
+//! ordered by it, and it still encrypts the space's keys, its state and its secrets
+//! ([`rtk_proto::travels_clear`]). What members say to each other travels as a
+//! [`ClearMessage`], which the broker reads and every member can check as strictly as an MLS
+//! message.
+//!
+//! Whether a space is transparent is part of its GroupContext from its creation: every member
+//! computes with the same answer or is not in the group, no commit changes it
+//! ([`rtk_mls::GroupPolicy::is_transparent`]), and what the broker says about it is never asked.
+//! The signed policy, which people are shown, has to say the same.
+
+use rtk_mls::{Group, GroupPolicy};
+use rtk_proto::{ClearMessage, DeviceCertificate, SignedHeader, travels_clear};
+use rtk_types::{Confidentiality, Kind, Outcome, SpaceId};
+
+use crate::endpoint::{Ctx, with_mls, with_mls_read};
+use crate::error::{Result, SdkError};
+use crate::space::{SpacePolicy, SpaceRecord};
+
+/// The clear messages taken in the current epoch of a space, by header digest.
+const TAKEN: &str = "clear-message-taken";
+
+/// Make `group`, which does not exist yet, require what `policy` says of it.
+pub(crate) fn require(policy: &SpacePolicy, group: &mut GroupPolicy) -> Result<()> {
+    let id = rtk_types::capabilities::SPACE_TRANSPARENT
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))?;
+    match policy.policy.confidentiality {
+        Confidentiality::Transparent => group.required.insert(id),
+        Confidentiality::Sealed => group.required.remove(&id),
+    };
+    Ok(())
+}
+
+/// The policy people are shown says what the group does.
+pub(crate) fn check_agreement(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+    let shown = policy.policy.confidentiality == Confidentiality::Transparent;
+    if shown != group.is_transparent() {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    Ok(())
+}
+
+/// Frame the padded body `header` commits to for its space's current epoch: MLS ciphertext, or,
+/// for a kind that travels that way in a transparent space, in the clear. Nothing else in this
+/// library puts content in the clear, and this does so only on the word of the GroupContext.
+pub(crate) fn frame(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    header: &SignedHeader,
+    padded: &[u8],
+) -> Result<Vec<u8>> {
+    let group = Group::from_space(space);
+    let keys = ctx.inner.keys();
+    if !travels(&crate::space::load(ctx.tx, space)?, &header.statement.kind)? {
+        return with_mls(ctx, |p, v| {
+            Ok(group.encrypt(p, keys.mls(), header, padded, v)?)
+        });
+    }
+    let state = with_mls_read(ctx, |p, v| Ok(group.info(p, v)?))?;
+    if !state.policy.is_transparent() {
+        return Err(crate::store::corrupt(
+            "a sealed group recorded as transparent",
+        ));
+    }
+    Ok(ClearMessage::sign(header, state.epoch, padded.to_vec(), keys.signing())?.encode()?)
+}
+
+/// Whether a message of `kind` travels in the clear in this space. This is the one rule by which
+/// this library sends, takes and shows a message: it asks the group, whose policy the record holds
+/// as the GroupContext states it, and the kind the sender signed. What the content looks like is
+/// never asked; content in the other form is refused.
+pub(crate) fn travels(record: &SpaceRecord, kind: &Kind) -> Result<bool> {
+    check_agreement(&record.policy, &record.group)?;
+    Ok(record.group.is_transparent() && travels_clear(kind))
+}
+
+/// The epoch the content of a message of `kind` was framed in, read in the form it has to have
+/// here. This is also the last check before a message leaves: content in the other form fails.
+pub(crate) fn epoch(record: &SpaceRecord, kind: &Kind, content: &[u8]) -> Result<u64> {
+    Ok(if travels(record, kind)? {
+        ClearMessage::decode(content)?.epoch()
+    } else {
+        rtk_mls::Envelope::decode(content)?.epoch
+    })
+}
+
+/// Open a clear message another device sent, with the checks MLS makes of a ciphertext: its
+/// sender holds a leaf of the group in this epoch and signed the message for this space and epoch
+/// with that leaf's key, and it was not taken before.
+pub(crate) fn open(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    header: &SignedHeader,
+    content: &[u8],
+) -> Result<(Vec<u8>, DeviceCertificate)> {
+    let message = ClearMessage::decode(content)?;
+    let state = with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+    let sender = state
+        .members
+        .into_iter()
+        .find(|member| member.device == header.statement.sender_device)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    message.open(header, &sender.device_key)?;
+    if message.epoch() != state.epoch {
+        return Err(Outcome::EpochStale.into());
+    }
+    // Only this epoch's messages can come again, so only they are remembered.
+    let mut key = [space.as_bytes().as_slice(), &state.epoch.to_be_bytes()].concat();
+    if ctx.tx.scan_after::<()>(TAKEN, &key, None, 1)?.is_empty() {
+        ctx.tx.delete_prefix(TAKEN, space.as_bytes())?;
+    }
+    key.extend_from_slice(header.digest()?.as_bytes());
+    if ctx.tx.exists(TAKEN, &key)? {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    ctx.tx.put(TAKEN, &key, &())?;
+    Ok((message.plaintext().to_vec(), sender))
+}
+
+#[cfg(feature = "test-support")]
+impl crate::Endpoint {
+    /// Test support: this device's signature on `policy` as the policy of `space`, whatever it
+    /// says, as a modified client would give it.
+    pub async fn sign_policy_regardless(
+        &self,
+        space: SpaceId,
+        policy: SpacePolicy,
+    ) -> Result<rtk_proto::Signed<crate::space::PolicyStatement>> {
+        self.run(move |ctx| {
+            let mut statement = crate::space::load(ctx.tx, space)?
+                .policy_statement
+                .statement;
+            statement.digest = crate::space::policy_digest(&policy)?;
+            Ok(rtk_proto::Signed::sign(
+                statement,
+                ctx.inner.keys().signing(),
+            )?)
+        })
+        .await
+    }
+
+    /// Test support: seal what `header` commits to under MLS, also where it has to travel in the
+    /// clear, as a modified client would.
+    pub async fn seal_regardless(&self, header: SignedHeader, padded: Vec<u8>) -> Result<Vec<u8>> {
+        self.run(move |ctx| {
+            let keys = ctx.inner.keys();
+            with_mls(ctx, |p, v| {
+                Ok(Group::from_space(header.statement.space).encrypt(
+                    p,
+                    keys.mls(),
+                    &header,
+                    &padded,
+                    v,
+                )?)
+            })
+        })
+        .await
+    }
+}

@@ -110,6 +110,32 @@ pub enum IngestOrigin {
     ImportFromDevice,
 }
 
+/// A creator's statement of a secret's policy issuer (§7.11: "a use policy signed by the
+/// creator"), signed by the device that creates the secret. The issuer's key is made for one
+/// secret, so nothing else says whose it is to a recipient, or to the recipient of a relay, which
+/// receives the secret from someone other than its creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretAuthority {
+    /// The creator.
+    pub creator: PrincipalId,
+    /// Its device that made the secret.
+    pub device: DeviceId,
+    /// The secret.
+    pub handle: SecretHandleId,
+    /// The space it was created in, whose sequencer orders a sequenced budget.
+    pub space: SpaceId,
+    /// How the value reached its first custodian.
+    pub origin: IngestOrigin,
+    /// The capability root every generation's policy is signed under.
+    pub root: [u8; 32],
+}
+
+impl Statement for SecretAuthority {
+    fn statement_class(&self) -> StatementClass {
+        classes::SECRET_AUTHORITY
+    }
+}
+
 /// A recipient custodian a new secret is sealed to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodianRecipient {

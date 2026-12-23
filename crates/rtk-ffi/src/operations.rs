@@ -4,7 +4,7 @@ use rtk_policy::TemplateDocument;
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_sdk::{
     DirectSpace, Endpoint, Identity, Invitation, JoinDecision, JoinOffer, OutboxId,
-    PendingAdmission, SdkError, SpaceKind, Welcome,
+    PendingAdmission, PushPlatform, PushStatus, SdkError, SpaceKind, Welcome,
 };
 use rtk_types::{MessageRef, Outcome, PrincipalId, ProposalId, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,12 @@ pub(crate) enum Request {
     Proposal {
         id: ProposalId,
     },
+    RegisterPush {
+        platform: PushPlatform,
+        token: String,
+    },
+    WithdrawPush {},
+    PushStatus {},
     Pair {},
 }
 
@@ -284,6 +290,26 @@ pub(crate) async fn execute(
                 "refs" => body.refs,
             }
         }
+        Request::RegisterPush { platform, token } => {
+            endpoint.register_push(platform, token.into_bytes()).await?;
+            Value::Null
+        }
+        Request::WithdrawPush {} => {
+            endpoint.withdraw_push().await?;
+            Value::Null
+        }
+        Request::PushStatus {} => match endpoint.push_status().await? {
+            PushStatus::Absent => object! { "state" => "absent" },
+            PushStatus::Pending(platform) => {
+                object! { "state" => "pending", "platform" => platform }
+            }
+            PushStatus::Registered(platform) => {
+                object! { "state" => "registered", "platform" => platform }
+            }
+            PushStatus::Refused(platform, outcome) => {
+                object! { "state" => "refused", "platform" => platform, "outcome" => outcome }
+            }
+        },
         Request::Acknowledge { message } => {
             endpoint.acknowledge(message).await?;
             Value::Null

@@ -8,7 +8,7 @@
 //! registration is logged and never stops the pass, the daemon or another registration.
 use crate::{
     Error, Result,
-    bound_use::{BoundUses, UseGate},
+    bound_use::{BoundUses, UseGate, usable},
     custody::CustodianPeer,
     ops::DispatchContext,
     secret_state,
@@ -157,7 +157,7 @@ async fn deliver<G: Gate + 'static>(
         .config()
         .credential
         .ok_or_else(|| Error::refused(Outcome::CapabilityAbsent, "notify credential handle"))?;
-    let (profile, origin) = profile(&secret_state::load(&context.state_dir, handle)?, "notify")?;
+    let (profile, origin) = profile(&usable(context, handle)?, "notify")?;
     let sender = Sender::new(
         runtime.endpoint().clone(),
         client,
@@ -195,7 +195,7 @@ async fn deliver<G: Gate + 'static>(
 /// The creator-fixed routing facts of a platform credential: the exact values its policy
 /// allows for the `notify` use, and the origin it may reach.
 pub(crate) fn profile(
-    record: &secret_state::Record,
+    record: &secret_state::Usable,
     use_name: &str,
 ) -> Result<(Profile, rtk_net::Origin)> {
     let name = format!("{CLAUSE}{use_name}");
@@ -305,7 +305,7 @@ impl<G: Gate> SecretUse<G> {
         for (handle, ledgers) in due {
             let told = async {
                 let runtime = self.context.endpoint()?;
-                let record = secret_state::load(&self.context.state_dir, handle)?;
+                let record = usable(&self.context, handle)?;
                 crate::ops::secret::queue_ledgers(runtime.endpoint(), record.space, &ledgers).await
             };
             if let Err(error) = told.await {
@@ -342,7 +342,7 @@ impl<G: Gate> SecretUse<G> {
         wanted: &BoundUse,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
-    ) -> Result<(UseCall, secret_state::Record)> {
+    ) -> Result<(UseCall, secret_state::Usable)> {
         self.uses
             .call(
                 &self.context,
@@ -404,7 +404,7 @@ impl<G: Gate> SecretUse<G> {
         verdict: bool,
     ) -> Result<()> {
         let runtime = self.context.endpoint()?;
-        let record = secret_state::load(&self.context.state_dir, ledger.statement.handle)?;
+        let record = usable(&self.context, ledger.statement.handle)?;
         if verdict {
             return crate::ops::secret::queue_ledger(runtime.endpoint(), record.space, ledger)
                 .await
@@ -471,7 +471,7 @@ fn verifies(name: &str) -> bool {
 }
 /// The clause of `record` that permits `operation` of `adapter`.
 pub(crate) fn permitted<'a>(
-    record: &'a secret_state::Record,
+    record: &'a secret_state::Usable,
     adapter: &str,
     operation: &str,
 ) -> Result<&'a UseClause> {
