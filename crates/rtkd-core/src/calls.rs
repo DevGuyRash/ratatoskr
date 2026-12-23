@@ -1243,10 +1243,7 @@ impl Worker {
                 continue;
             };
             let status = self.endpoint().outbox_status(id).await;
-            if matches!(
-                status,
-                Ok(OutboxStatus::Queued | OutboxStatus::Held(_))
-            ) {
+            if matches!(status, Ok(OutboxStatus::Queued | OutboxStatus::Held(_))) {
                 continue;
             }
             let Some(mut starting) = self.starting.remove(&space) else {
