@@ -5,14 +5,16 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/provisioned.rs"]
+mod provisioned;
 mod support;
 
-use common::{Backend, Env, Stores, write_config_for};
+use common::{Backend, Env};
+use provisioned::provisioned;
 use rtk_api::{dto::*, ops};
 use rtk_types::{EvidenceStatus, Outcome};
-use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
-use std::{path::Path, time::Duration};
-use support::{Daemon, Process, WAIT, completed};
+use std::time::Duration;
+use support::{Daemon, Process, completed};
 
 struct Ids {
     space: rtk_types::SpaceId,
@@ -26,40 +28,14 @@ struct Ids {
 struct World {
     _env: Env,
     _broker: Process,
-    remote: String,
     daemon: Daemon,
     ids: Ids,
-}
-
-async fn keys_released(state: &Path) {
-    let directory = state.join("endpoint");
-    let machine = rtk_crypto::MachineId::detect().unwrap();
-    let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
-    tokio::time::timeout(WAIT, async {
-        loop {
-            match rtk_crypto::FileKeyStore::open(
-                &directory.join("keys.rce"),
-                rtk_crypto::Unlock::MachineKey(&key),
-                &machine,
-            ) {
-                Ok(store) => {
-                    drop(store);
-                    break;
-                }
-                Err(rtk_crypto::KeyStoreError::InUse) => tokio::task::yield_now().await,
-                Err(error) => panic!("endpoint key store: {error}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
 }
 
 async fn world(measured: bool) -> World {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let state = tempfile::tempdir().unwrap();
     let config = if measured {
         format!(
             "[calls]\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
@@ -68,66 +44,45 @@ async fn world(measured: bool) -> World {
     } else {
         String::new()
     };
-    std::fs::write(state.path().join("daemon.toml"), config).unwrap();
-    // The endpoint's identity and the broker that trusts it exist before the daemon runs.
-    let runtime = EndpointRuntime::open(state.path()).await.unwrap();
-    let identity = runtime.endpoint().identity().await.unwrap();
-    let anchor = runtime.broker_anchor().await.unwrap();
-    drop(runtime);
-    keys_released(state.path()).await;
-    let broker_state = env.path("calls-broker");
-    std::fs::create_dir_all(&broker_state).unwrap();
-    std::fs::write(
-        broker_state.join("kt-bootstrap-0.rce"),
-        rtk_codec::to_vec(&rtk_kt::KtEntry {
-            principal: identity.credential.statement.principal_id,
-            devices: vec![identity.certificate.statement],
-            custodian_keys: vec![],
-            credentials: vec![identity.credential.statement.clone()],
-            controller_set: identity.credential.statement.controller_set,
-            attributes: vec![],
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
-        .unwrap()
-        .verifying_key();
-    let config = write_config_for(&env, &broker_state, &Stores::main(&env), &[&anchor], "");
-    let (broker, address, mode) =
-        Process::broker(&config, &env.path("captures"), None, false).await;
-    assert_eq!(mode, "Serving");
-    let provision = RemoteBrokerProvision {
-        endpoint: format!("wss://{address}/v1/ws"),
-        ca: env.ca.cert_der().to_vec(),
-        broker: broker_key,
-        anchor,
-        addresses: vec![address.ip()],
-    };
-    std::fs::write(
-        state.path().join("remote-broker.rce"),
-        rtk_codec::to_vec(&provision).unwrap(),
-    )
-    .unwrap();
-    let daemon = Daemon::resume(state).await;
+    let (daemon, broker, remote) = provisioned(&env, &config).await;
     let up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
-                broker: Some(provision.endpoint.clone()),
+                broker: Some(remote),
                 display_name: None,
             })
             .await,
     );
+    // Calls need a space that requires them of every device (§6.14, §23.4).
+    let space = completed(
+        daemon
+            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                name: "calls".into(),
+                template: "template.team".parse().unwrap(),
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                required_capabilities: vec!["call.sframe".parse().unwrap()],
+                retention: None,
+                policy: None,
+                profile: CryptoProfile::Standard,
+                history_policy: HistoryPolicy::None,
+                archive_custodians: vec![],
+                witnesses: None,
+                kt_max_staleness: None,
+            })
+            .await,
+    )
+    .space;
     let threads = completed(
         daemon
             .call::<ops::ThreadList>(&PageRequest {
-                space: Some(up.solo.space),
+                space: Some(space),
                 ..Default::default()
             })
             .await,
     );
     let ids = Ids {
-        space: up.solo.space,
+        space,
         thread: threads.items[0].thread,
         principal: up.principal,
         device: up.device,
@@ -135,7 +90,6 @@ async fn world(measured: bool) -> World {
     World {
         _env: env,
         _broker: broker,
-        remote: provision.endpoint,
         daemon,
         ids,
     }
@@ -231,17 +185,21 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
     let world = world(true).await;
     // A member holds neither call right by default: the daemon reaches the SDK's decision
     // instead of refusing every call as unreviewed.
-    assert!(matches!(
-        world
-            .daemon
-            .call::<ops::CallStart>(&world.start())
-            .await
-            .reply,
-        Reply::Reported {
-            outcome: Outcome::PolicyDenied,
-            ..
-        }
-    ));
+    let refused = world
+        .daemon
+        .call::<ops::CallStart>(&world.start())
+        .await
+        .reply;
+    assert!(
+        matches!(
+            refused,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
     world.confer_call_rights().await;
     let daemon = &world.daemon;
     let ids = &world.ids;
