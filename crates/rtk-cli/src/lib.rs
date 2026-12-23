@@ -563,15 +563,15 @@ impl DaemonLease {
     /// Start `rtkd run` with a fresh bootstrap token delivered over stdin. The child is killed
     /// automatically if the owning surface is dropped before `shutdown` is awaited.
     pub async fn start(state_dir: impl AsRef<Path>) -> Result<Self, SurfaceError> {
-        Self::start_owned(state_dir, false).await
+        Self::start_owned(state_dir, session::Start::default()).await
     }
 
-    /// As [`Self::start`]; `share` lets this account's other commands use the daemon meanwhile.
+    /// As [`Self::start`], started as `start` says.
     pub async fn start_owned(
         state_dir: impl AsRef<Path>,
-        share: bool,
+        start: session::Start,
     ) -> Result<Self, SurfaceError> {
-        Self::spawn(state_dir.as_ref(), &daemon_binary(), share).await
+        Self::spawn(state_dir.as_ref(), &daemon_binary(), start).await
     }
 
     /// Start an owned daemon using an explicit executable path.
@@ -579,10 +579,19 @@ impl DaemonLease {
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
     ) -> Result<Self, SurfaceError> {
-        Self::spawn(state_dir.as_ref(), binary.as_ref(), false).await
+        Self::spawn(
+            state_dir.as_ref(),
+            binary.as_ref(),
+            session::Start::default(),
+        )
+        .await
     }
 
-    async fn spawn(state_dir: &Path, binary: &Path, share: bool) -> Result<Self, SurfaceError> {
+    async fn spawn(
+        state_dir: &Path,
+        binary: &Path,
+        start: session::Start,
+    ) -> Result<Self, SurfaceError> {
         #[cfg(unix)]
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -614,7 +623,8 @@ impl DaemonLease {
             .args(["run", "--state-dir"])
             .arg(&state_dir)
             .args(["--token-stdin", "--resume-embedded"])
-            .args(share.then_some("--share-token"))
+            .args(start.share.then_some("--share-token"))
+            .args(start.person.then_some("--person"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
@@ -739,6 +749,7 @@ pub struct Invocation {
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
     pub(crate) ticket: Option<ticket::Pending>,
+    pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
     pub(crate) bundle_output: Option<PathBuf>,
@@ -756,6 +767,7 @@ impl Invocation {
             native_open: None,
             native_public_open: None,
             ticket: None,
+            decision: None,
             uploads: Vec::new(),
             passphrase: None,
             bundle_output: None,

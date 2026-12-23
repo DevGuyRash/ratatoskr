@@ -206,10 +206,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
         })
         .await,
     );
-    assert!(
-        !restored.consent,
-        "a looser manifest is not put back in force"
-    );
+    assert!(restored.consent, "what it refused is refused here");
     let held = bob
         .endpoint()
         .consent_manifest(bob.principal())
