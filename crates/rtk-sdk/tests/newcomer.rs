@@ -2146,6 +2146,117 @@ async fn attachments_are_part_of_the_state() {
     t.close(vec![m, d, e]).await;
 }
 
+/// Alice wrote to Bob alone, with a burn, and to everybody, and was cut off. When she hears that Dave
+/// joined, both wait for her to confirm it. The end of the bridge's attachment goes ahead of them, and
+/// so does saying it again, with the queue changed once already. Each text still leaves under the
+/// header it was written for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_goes_ahead_leaves_every_text_with_its_own_header() {
+    let mut t = team(10_331).await;
+    let (bridge, m) = person(&t, 10_333, &[&t.alice, &t.bob]).await;
+    t.with_a_bridge(&bridge).await;
+    let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob, &bridge])
+        .await;
+    let (id, announcement) = t.approved_attachment(&bridge).await;
+    let said = t.send_raw(&t.alice, ATTACHED, announcement).await;
+    t.a.wait_accepted(said, WAIT).await.unwrap();
+    t.attached(&[&t.alice, &t.bob, &bridge], &[id]).await;
+
+    let spare = t.alice_away(10_335).await;
+    let alice = &t.alice.endpoint;
+    let thread = alice.space_info(t.space).await.unwrap().main_thread;
+    let text = |text: &str| {
+        Payload::Text(rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        })
+    };
+    let mut private = Compose::new(t.space, thread, text("for Bob alone, and not for long"));
+    private.audience = rtk_proto::Audience::Principals([t.bob.principal].into());
+    let burn = rtk_proto::HeaderBurnClass {
+        triggers: rtk_proto::BurnClass::new([rtk_proto::BurnTrigger::AfterDuration {
+            after: DurationMs::from_days(2),
+        }]),
+        hide_until_floor: false,
+    };
+    private.burn = Some(burn.clone());
+    let private = alice.send(private).await.unwrap();
+    let open = Compose::new(t.space, thread, text("for everybody"));
+    let open = alice.send(open).await.unwrap();
+
+    let (dave, d) = person(&t, 10_336, &[&t.alice, &t.bob, &bridge]).await;
+    let invitation = t.bob.endpoint.invite(t.space, dave.principal).await;
+    let JoinDecision::Offer(offer) = dave
+        .endpoint
+        .consider_invitation(invitation.unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("Dave's manifest allows the join");
+    };
+    let pending = t.bob.endpoint.admit(*offer).await.unwrap();
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = t.bob.endpoint.welcome(pending).await.unwrap();
+    dave.endpoint.accept_welcome(welcome).await.unwrap();
+    deliver_altered(&t, &t.alice, &[], withhold).await;
+
+    let ended = alice.announce_detached(t.space, id).await.unwrap();
+    t.alice_back(spare).await;
+    t.a.wait_accepted(ended, WAIT).await.unwrap();
+    let everyone = [&t.alice, &t.bob, &bridge, &dave];
+    t.attached(&everyone, &[]).await;
+    let alice = &t.alice.endpoint;
+    let again = alice.announce_detached(t.space, id).await.unwrap();
+    t.a.wait_accepted(again, WAIT).await.unwrap();
+    for waiting in [private, open] {
+        let status = alice.outbox_status(waiting).await.unwrap();
+        assert!(
+            !matches!(
+                status,
+                rtk_sdk::OutboxStatus::Accepted { .. } | rtk_sdk::OutboxStatus::Failed(_)
+            ),
+            "{status:?}"
+        );
+    }
+
+    common::confirm_growth(&t.alice, t.space).await;
+    let mut sent = Vec::new();
+    for waiting in [private, open] {
+        t.a.wait_accepted(waiting, WAIT).await.unwrap();
+        sent.push(alice.sent_ref(waiting).await.unwrap());
+    }
+    assert!(sent[0].seq < sent[1].seq, "in the order they were written");
+    t.caught_up(&everyone).await;
+    let log = t.broker.log(t.space).await;
+    let header = |message: rtk_types::MessageRef| {
+        let item = log
+            .iter()
+            .find(|item| item.annotation.statement.seq == message.seq)
+            .unwrap();
+        let header = &item.header.statement;
+        (header.audience.clone(), header.burn_class.clone())
+    };
+    let to_bob = rtk_proto::Audience::Principals([t.bob.principal].into());
+    assert_eq!(header(sent[0]), (to_bob, burn));
+    assert_eq!(header(sent[1]).0, rtk_proto::Audience::ThreadSubscribers);
+    assert_ne!(header(sent[1]).1, header(sent[0]).1);
+    let read = async |member: &Member, message| {
+        let body = member.endpoint.body(message).await;
+        body.map(|body| body.payload)
+    };
+    assert_eq!(
+        read(&t.bob, sent[0]).await.unwrap(),
+        text("for Bob alone, and not for long")
+    );
+    for member in [&t.bob, &dave] {
+        assert_eq!(read(member, sent[1]).await.unwrap(), text("for everybody"));
+    }
+    assert!(read(&dave, sent[0]).await.is_err(), "it was not for Dave");
+    t.close(vec![m, d]).await;
+}
+
 /// An announcement as it travels, open for a forger to change.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Announced {
@@ -2223,7 +2334,7 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     let (id, genuine) = t.approved_attachment(&bridge).await;
     let genuine: Announced = rtk_codec::from_slice(&genuine).unwrap();
     let given = genuine.approved.approval.approvals[0].clone();
-    let with = |given: Given| {
+    let with = |given: Vec<Given>| {
         rtk_codec::to_vec(&Announced {
             declaration: genuine.declaration.clone(),
             bridge: genuine.bridge,
@@ -2231,7 +2342,7 @@ async fn nobody_takes_an_attachment_no_human_approved() {
                 reach_bound: genuine.approved.reach_bound,
                 approval: Approvals {
                     generation: genuine.approved.approval.generation,
-                    approvals: vec![given],
+                    approvals: given,
                 },
                 relay_certificate: None,
             },
@@ -2280,18 +2391,22 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     for (forged, what) in [
         (unsigned, "somebody else's signature"),
         (slipped, "a device nobody of Bob's admitted"),
-        (machine, "an agent's own approval"),
+        (machine.clone(), "an agent's own approval"),
     ] {
-        let said = t.send_raw(&t.alice, ATTACHED, with(forged)).await;
+        let said = t.send_raw(&t.alice, ATTACHED, with(vec![forged])).await;
         assert!(t.a.wait_accepted(said, WAIT).await.is_err(), "{what}");
         t.attached(&everyone, &[]).await;
     }
 
+    // Beside a genuine approval the agent's changes nothing, whatever its history says.
+    machine.devices.chain.clear();
     let mut reworded = given.clone();
     let mut own = said;
     own.rendered = rtk_proto::RenderedDigest([7; 32]);
     reworded.ceremony.confirmation = Signed::sign(own, &device_key(&t.bob)).unwrap();
-    let said = t.send_raw(&t.alice, ATTACHED, with(reworded)).await;
+    let said = t
+        .send_raw(&t.alice, ATTACHED, with(vec![machine, reworded]))
+        .await;
     t.a.wait_accepted(said, WAIT).await.unwrap();
     t.attached(&everyone, &[id]).await;
     let (dave, d) = person(&t, 10_325, &everyone).await;
