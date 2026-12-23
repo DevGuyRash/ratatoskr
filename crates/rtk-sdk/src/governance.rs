@@ -439,7 +439,7 @@ impl Endpoint {
                     holder,
                     rights: rights.clone(),
                     expires: expiry,
-                    thread,
+                    threads: thread.into_iter().collect(),
                     constraints: constraints.clone(),
                 },
             )?;

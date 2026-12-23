@@ -1071,6 +1071,116 @@ fn import_metadata(up: &UpResult) -> SecretMetadataInput {
     serde_json::from_value(metadata).unwrap()
 }
 
+/// PRD §12.5: a delegate has only the handles its parent named used for it, and gets no further
+/// than its parent does.
+#[tokio::test]
+async fn a_delegate_reaches_the_gate_only_for_the_secrets_it_was_given() {
+    let directory = rtk_testkit::private_tempdir().unwrap();
+    let daemon = Daemon::start(directory.path()).await;
+    let up = up(&daemon).await;
+    let handle = upload(&daemon, import_metadata(&up)).await;
+    let run = serde_json::json!({
+        "command": ["true"],
+        "secrets": [{"environment_name": "API", "handle": handle, "destination": "https://example.org"}],
+        "enforcement": "X0",
+    })
+    .to_string();
+    let Reply::Completed { result: threads } = daemon
+        .client
+        .call::<ops::ThreadList>(
+            &PageRequest {
+                space: Some(up.solo.space),
+                cursor: None,
+                limit: 1,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("threads");
+    };
+    let mut answers = Vec::new();
+    for (rights, secrets) in [
+        (["read", "secret:use"], vec![handle]),
+        (["read", "secret:use"], vec![]),
+        (["read", "read"], vec![]),
+    ] {
+        let Reply::Completed { result } = daemon
+            .client
+            .call::<ops::DelegateCreate>(
+                &DelegateCreateRequest {
+                    principal: None,
+                    class: None,
+                    space: up.solo.space,
+                    threads: vec![threads.items[0].thread],
+                    rights: rights
+                        .map(|right| rtk_policy::Right::new(right).unwrap())
+                        .into(),
+                    secrets,
+                    expiry: SystemClock.now().saturating_add(DurationMs::from_mins(10)),
+                    program: None,
+                },
+                DEADLINE,
+            )
+            .await
+            .unwrap()
+            .reply
+        else {
+            panic!("delegate");
+        };
+        answers.push(
+            as_delegate(
+                &directory.path().join("api/rtkd.sock"),
+                Path::new(&result.credential_file.unwrap()),
+                "/v1/operations/run",
+                &run,
+            )
+            .await["reply"]["outcome"]
+                .clone(),
+        );
+    }
+    // The import still waits for its activation, for the delegate as for everybody else.
+    assert_eq!(
+        answers,
+        ["ceremony-required", "policy-denied", "policy-denied"]
+    );
+    daemon.stop().await;
+}
+
+async fn as_delegate(
+    socket: &Path,
+    credential: &Path,
+    path: &str,
+    body: &str,
+) -> serde_json::Value {
+    use http_body_util::{BodyExt, Full};
+    let credential = rtkd_core::delegates::DelegateCredential::read(credential).unwrap();
+    let mut request = http::Request::post(path)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("authorization", credential.authorization())
+        .body(Full::new(bytes::Bytes::copy_from_slice(body.as_bytes())))
+        .unwrap();
+    credential
+        .signer()
+        .unwrap()
+        .sign(path, request.headers_mut(), body.as_bytes())
+        .unwrap();
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    drop(driver);
+    serde_json::from_slice(&body).unwrap()
+}
+
 #[tokio::test]
 async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     use http_body_util::{BodyExt, Full};

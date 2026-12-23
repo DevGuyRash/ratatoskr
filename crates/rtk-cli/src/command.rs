@@ -1,8 +1,7 @@
 use crate::{
     DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
-    authorization_from_environment, daemon_state_for_socket, expected_uid_from_environment,
-    json_arguments, read_secret_value_with_capacity, render, reported, response_exit_code,
-    socket_from_environment,
+    daemon_state_for_socket, expected_uid_from_environment, json_arguments,
+    read_secret_value_with_capacity, render, reported, response_exit_code, socket_from_environment,
 };
 use bytes::Bytes;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -245,9 +244,10 @@ pub enum Command {
         #[command(subcommand)]
         command: EgressCommand,
     },
+    /// Hand a subagent threads and rights of your own, isolated from you where that is possible.
     Delegate {
         #[command(subcommand)]
-        command: DelegateCommand,
+        command: crate::delegate::DelegateCommand,
     },
     Blob {
         #[command(subcommand)]
@@ -1052,7 +1052,6 @@ simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
 simple_group!(DisclosureCommand { Detail => DisclosureDetail });
 simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
 simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
-simple_group!(DelegateCommand { Create => DelegateCreate, Revoke => DelegateRevoke });
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
@@ -2568,7 +2567,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Disclosure { command } => generic(operation, command.request().1).map(Some),
         Command::Admission { command } => generic(operation, command.request().1).map(Some),
         Command::Egress { command } => generic(operation, command.request().1).map(Some),
-        Command::Delegate { command } => generic(operation, command.request().1).map(Some),
+        Command::Delegate { command } => command.invocation().map(Some),
         Command::Blob { command } => generic(operation, command.request().1).map(Some),
         Command::Evidence(args) => generic(operation, &args).map(Some),
         Command::Summarize(args) => generic(operation, &args).map(Some),
@@ -2781,7 +2780,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Disclosure { command } => command.request().0,
         Command::Admission { command } => command.request().0,
         Command::Egress { command } => command.request().0,
-        Command::Delegate { command } => command.request().0,
+        Command::Delegate { command } => command.operation(),
         Command::Blob { command } => command.request().0,
         Command::Evidence(_) => OperationId::Evidence,
         Command::Summarize(_) => OperationId::Summarize,
@@ -3773,22 +3772,38 @@ where
             }
         }
     } else {
-        authorization_from_environment()
+        None
+    };
+    let configured = match &authorization {
+        Some(authorization) => Ok(Some(SurfaceClient::new(
+            &socket,
+            server_uid,
+            authorization.as_str(),
+        ))),
+        None => SurfaceClient::from_environment(&socket),
+    };
+    let configured = match configured {
+        Ok(client) => client,
+        Err(error) => {
+            let value = reported(operation, error.outcome(), Some("local API credential"));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
     };
     let service_socket = socket.clone();
     let mut lease = None;
     let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-    let client = if let Some(authorization) = authorization {
+    let client = if let Some(client) = configured {
         if cli.agent.is_some() {
             let value = reported(
                 operation,
                 Outcome::Malformed,
-                Some("RTK_API_TOKEN already names the agent this command acts as"),
+                Some("the configured credential already names whom this command acts as"),
             );
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
-        SurfaceClient::new(socket, server_uid, authorization.as_str().to_owned())
+        client
     } else if operation.spec().build_refusal().is_some() {
         SurfaceClient::new(socket, server_uid, "")
     } else {
@@ -3932,6 +3947,24 @@ where
     };
     let mut exit_code = 0;
     for body in bodies {
+        if let Some(program) = invocation.delegate_program.take()
+            && let Ok(rtk_api::dto::Response {
+                reply: Reply::Completed { result },
+                ..
+            }) = serde_json::from_slice(&body)
+        {
+            let (answer, code) =
+                crate::delegate::attend(&client, result, &program, cli.json, call_timeout).await;
+            match answer["reply"]["result"]["output"].as_str() {
+                Some(output) if !cli.json => print!("{output}"),
+                None if !cli.json && answer["reply"]["status"] == "completed" => {}
+                _ => emit_line(render(&answer, cli.json)),
+            }
+            if let Some(lease) = lease {
+                lease.shutdown().await;
+            }
+            return code;
+        }
         let mut value: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(_) => {

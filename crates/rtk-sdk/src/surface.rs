@@ -76,33 +76,9 @@ impl Endpoint {
     /// now. A message whose views are counted (§8.4) shows that it waits, and nothing it carries:
     /// taking a view is [`Endpoint::take_view`].
     pub async fn message_view(&self, message: MessageRef) -> Result<MessageView> {
-        self.run_changed(move |ctx| {
-            let (held, body) = match readable(ctx, message)? {
-                Ok(read) => read,
-                Err(outcome) => return Ok(Err(outcome)),
-            };
-            if views_limited(&held) {
-                let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
-                    matches!(
-                        entry.state,
-                        InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
-                    )
-                });
-                let state = if taken && !crate::dispatch::view_available(ctx, message)? {
-                    MessageStateView::ViewConsumedUnconfirmed
-                } else {
-                    MessageStateView::AwaitingView
-                };
-                return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
-            }
-            let view = sealed_view(ctx, message, &body)?;
-            let mentions = mentions(&view, |target| {
-                crate::mention::held_result(ctx.tx, message, target)
-            })?;
-            held_view(ctx, &held, view, mentions).map(Ok)
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| local_view(ctx, message))
+            .await?
+            .map_err(SdkError::Outcome)
     }
 
     /// Take one permitted view of a `view-once` or `after-n-reads` message (§8.4): the attempt is
@@ -139,6 +115,7 @@ impl Endpoint {
         Ok(MessageView {
             message: held.message,
             author: held.author,
+            on_behalf_of: None,
             thread: held.thread,
             kind: held.kind,
             state: MessageStateView::Archived,
@@ -174,6 +151,7 @@ impl Endpoint {
         Ok(MessageView {
             message: message.message,
             author: message.author,
+            on_behalf_of: None,
             thread: message.thread,
             kind,
             state: MessageStateView::LinkSnapshot,
@@ -204,6 +182,37 @@ impl Endpoint {
             host_readable: None,
         })
     }
+}
+
+/// [`Endpoint::message_view`] inside a transaction. A burn the retention decision makes is kept
+/// only when the caller commits, so a refusal is returned as a value.
+pub(crate) fn local_view(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<MessageView, Outcome>> {
+    let (held, body) = match readable(ctx, message)? {
+        Ok(read) => read,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    if views_limited(&held) {
+        let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
+            matches!(
+                entry.state,
+                InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
+            )
+        });
+        let state = if taken && !crate::dispatch::view_available(ctx, message)? {
+            MessageStateView::ViewConsumedUnconfirmed
+        } else {
+            MessageStateView::AwaitingView
+        };
+        return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
+    }
+    let view = sealed_view(ctx, message, &body)?;
+    let mentions = mentions(&view, |target| {
+        crate::mention::held_result(ctx.tx, message, target)
+    })?;
+    held_view(ctx, &held, view, mentions).map(Ok)
 }
 
 /// The mentions of a view, each with the result `resolve` gives its target.
@@ -316,7 +325,8 @@ fn from_outside(payload: ExternalPayload, told: crate::external::External) -> Co
     }
 }
 
-/// What the signed header and the broker's annotation say, and nothing the body carries.
+/// What the signed header, its author's attribution and the broker's annotation say, and nothing
+/// the body carries.
 fn withheld(
     ctx: &Ctx<'_>,
     held: &MessageRecord,
@@ -325,9 +335,16 @@ fn withheld(
 ) -> Result<MessageView> {
     let header = &held.header.statement;
     let space = crate::space::load(ctx.tx, header.space)?;
+    let delegate = crate::delegate::recorded_attribution(
+        ctx,
+        held.reference().space,
+        header.sender_device,
+        header.idempotency_key,
+    )?;
     Ok(MessageView {
         message: held.reference(),
         author: held.sender,
+        on_behalf_of: delegate.map(|signed| signed.statement.principal),
         thread: header.thread,
         kind: header.kind.clone(),
         state,

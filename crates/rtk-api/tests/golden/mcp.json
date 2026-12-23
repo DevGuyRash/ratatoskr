@@ -25716,7 +25716,7 @@
   },
   {
     "name": "delegate_create",
-    "description": "Create a scoped delegate and separated credential handoff.",
+    "description": "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.",
     "inputSchema": {
       "$defs": {
         "DelegateClass": {
@@ -25730,33 +25730,102 @@
         },
         "DelegateCreateRequest": {
           "additionalProperties": false,
-          "description": "Create a scoped delegate with explicit class; credentials use a separate handoff.",
+          "description": "Hand part of the caller's own authority to a delegate (PRD §12.5). Class `GD` registers a\nremote principal at the gateway. Otherwise the delegate is local: with a program, the daemon\nstarts it in the sandbox and it is D1; where no sandbox can be built, or without a program, it\nis D2 and the caller hands it the credential file.",
           "properties": {
             "class": {
-              "$ref": "#/$defs/DelegateClass"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DelegateClass"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "`GD`, or the local class wanted. The answer states the class the environment earned."
             },
             "expiry": {
               "$ref": "#/$defs/Timestamp"
             },
             "principal": {
-              "$ref": "#/$defs/PrincipalId"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The remote principal, for `GD`. A local delegate is named after its own key."
+            },
+            "program": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DelegateProgram"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "rights": {
+              "description": "Rights the caller holds itself, such as `read`, `send`, `claim` or `secret:use`.",
               "items": {
                 "$ref": "#/$defs/Right"
               },
               "type": "array"
             },
+            "secrets": {
+              "default": [],
+              "description": "Handles a local delegate may ask the caller's gate to use, with `secret:use`.",
+              "items": {
+                "$ref": "#/$defs/SecretHandleId"
+              },
+              "type": "array"
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "threads": {
+              "default": [],
+              "description": "The threads it may act in. A local delegate names at least one, `GD` at most one.",
+              "items": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": "array"
             }
           },
           "required": [
-            "principal",
-            "class",
             "space",
             "rights",
             "expiry"
+          ],
+          "type": "object"
+        },
+        "DelegateProgram": {
+          "additionalProperties": false,
+          "description": "What a local delegate runs, confined: only system files, `rtk`, `rtk-mcp`, its own files and\nthe workspace are there, and the daemon is its only network peer.",
+          "properties": {
+            "command": {
+              "description": "An absolute path or a name in /usr/bin, and its arguments.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "workspace": {
+              "default": null,
+              "description": "A directory it may change, seen as /workspace. Never one that holds the daemon's state.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "command"
           ],
           "type": "object"
         },
@@ -25770,8 +25839,16 @@
           "pattern": "^[A-Za-z0-9:_.*-]+$",
           "type": "string"
         },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "Timestamp": {
@@ -25781,33 +25858,77 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Create a scoped delegate with explicit class; credentials use a separate handoff.",
+      "description": "Hand part of the caller's own authority to a delegate (PRD §12.5). Class `GD` registers a\nremote principal at the gateway. Otherwise the delegate is local: with a program, the daemon\nstarts it in the sandbox and it is D1; where no sandbox can be built, or without a program, it\nis D2 and the caller hands it the credential file.",
       "properties": {
         "class": {
-          "$ref": "#/$defs/DelegateClass"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DelegateClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "`GD`, or the local class wanted. The answer states the class the environment earned."
         },
         "expiry": {
           "$ref": "#/$defs/Timestamp"
         },
         "principal": {
-          "$ref": "#/$defs/PrincipalId"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The remote principal, for `GD`. A local delegate is named after its own key."
+        },
+        "program": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DelegateProgram"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "rights": {
+          "description": "Rights the caller holds itself, such as `read`, `send`, `claim` or `secret:use`.",
           "items": {
             "$ref": "#/$defs/Right"
           },
           "type": "array"
         },
+        "secrets": {
+          "default": [],
+          "description": "Handles a local delegate may ask the caller's gate to use, with `secret:use`.",
+          "items": {
+            "$ref": "#/$defs/SecretHandleId"
+          },
+          "type": "array"
+        },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "threads": {
+          "default": [],
+          "description": "The threads it may act in. A local delegate names at least one, `GD` at most one.",
+          "items": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "principal",
-        "class",
         "space",
         "rights",
         "expiry"
@@ -25819,17 +25940,36 @@
     }
   },
   {
-    "name": "delegate_revoke",
-    "description": "Revoke a delegate and its future actions.",
+    "name": "delegate_list",
+    "description": "List your local delegates with their class, scope and state; a delegate sees itself.",
     "inputSchema": {
       "$defs": {
-        "PrincipalId": {
-          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
-        "PrincipalRequest": {
+        "Empty": {
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.delegate.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "delegate_revoke",
+    "description": "End a delegate: its credential, its connections, its process and what it queued.",
+    "inputSchema": {
+      "$defs": {
+        "DelegateRevokeRequest": {
           "additionalProperties": false,
+          "description": "End a delegate at once: its credential, its connections and, for D1, its process.",
           "properties": {
+            "exited": {
+              "default": false,
+              "description": "It finished by itself, so what it already queued still goes out. Otherwise that is\nrefused too.",
+              "type": "boolean"
+            },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             }
@@ -25838,12 +25978,22 @@
             "principal"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.delegate.revoke/2:request",
+      "$id": "urn:ratatoskr:cli.json.delegate.revoke/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "description": "End a delegate at once: its credential, its connections and, for D1, its process.",
       "properties": {
+        "exited": {
+          "default": false,
+          "description": "It finished by itself, so what it already queued still goes out. Otherwise that is\nrefused too.",
+          "type": "boolean"
+        },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
         }

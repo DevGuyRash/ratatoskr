@@ -167,6 +167,11 @@ The daemon, local API and CLI create, list, inspect, open, revoke and explain L0
     - OAuth itself offers no standard listing, and RFC 7009 revocation needs the token, which the custodian never received.
   - *References:* `.git/review-claude-w2-secrets.md` first review, finding F8; `.git/lane-secrets-report.md` Session 4 "F8: stopped".
 
+## Local delegates
+
+- **No hosted model for a D1 delegate** (PRD §12.5, §17.5). The sandbox's only network peer is the daemon, so a confined delegate runs local programs, `rtk` and `rtk-mcp`, and cannot call a model provider. A route would be a provider credential used through the custodian's proxy. An agent that calls a hosted model runs as D2.
+- **D1 on Linux only** (PRD §17.5). The macOS and Windows constructions are virtual machines that are not built, so every local delegate there is D2 and `delegate.create` says why.
+
 ## rtk-calls
 
 Source reviews: `.git/review-c-calls-audio.md` (resolved; its one accepted coverage gap, the pre-decode size check of `call.offer` frames, went with the unused frame bodies) and `.git/review-newcomer-b-claude.md` (resolved in `.git/lane-callfix-report.md` except as listed here).

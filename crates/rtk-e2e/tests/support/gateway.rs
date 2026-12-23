@@ -368,9 +368,12 @@ async fn gateway_management(backend: Backend) {
     let created = completed(
         daemon
             .call::<ops::DelegateCreate>(&DelegateCreateRequest {
-                principal: delegate,
-                class: DelegateClass::Gd,
+                principal: Some(delegate),
+                class: Some(DelegateClass::Gd),
                 space,
+                threads: Vec::new(),
+                secrets: Vec::new(),
+                program: None,
                 rights: vec![
                     rtk_policy::Right::new("read").unwrap(),
                     rtk_policy::Right::new("send").unwrap(),
@@ -380,7 +383,7 @@ async fn gateway_management(backend: Backend) {
             .await,
     );
     assert_eq!(created.principal, delegate);
-    let handoff = path("delegate-handoffs").join(created.credential_proposal.to_string());
+    let handoff = path("delegate-handoffs").join(created.credential_proposal.unwrap().to_string());
     assert_eq!(
         std::fs::metadata(&handoff).unwrap().permissions().mode() & 0o777,
         0o600
@@ -416,8 +419,9 @@ async fn gateway_management(backend: Backend) {
         vec![delegate]
     );
     let revoked = daemon
-        .call::<ops::DelegateRevoke>(&PrincipalRequest {
+        .call::<ops::DelegateRevoke>(&DelegateRevokeRequest {
             principal: delegate,
+            exited: false,
         })
         .await;
     assert!(matches!(
