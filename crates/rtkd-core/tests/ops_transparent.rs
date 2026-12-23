@@ -12,8 +12,7 @@ use api::completed;
 use rtk_api::{dto::*, ops};
 use rtk_proto::Signed;
 use rtk_types::{
-    Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId,
-    SpaceId, WakeLevel,
+    Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId, SpaceId,
 };
 use support::Fixture;
 
@@ -29,22 +28,13 @@ async fn until(mut check: impl AsyncFnMut() -> bool) {
 }
 
 fn text(space: SpaceId, text: &str, n: u8) -> MessageSendRequest {
-    MessageSendRequest {
-        space,
-        thread: None,
-        text: text.into(),
-        idempotency_key: RequestId::from_bytes([n; 16]),
-        reply_to: None,
-        quote: None,
-        mentions: vec![],
-        refs: vec![],
-        attachments: vec![],
-        wake: WakeLevel::None,
-        wake_targets: vec![],
-        retention: None,
-        burn: None,
-        derivative_policy: None,
-    }
+    serde_json::from_value(serde_json::json!({
+        "space": space, "thread": null, "text": text,
+        "idempotency_key": RequestId::from_bytes([n; 16]),
+        "reply_to": null, "quote": null, "retention": null, "burn": null,
+        "derivative_policy": null,
+    }))
+    .unwrap()
 }
 
 async fn search(

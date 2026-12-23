@@ -14,8 +14,8 @@ use common::{Backend, Env, Https};
 use provisioned::{moderated_team, provisioned};
 use rtk_api::{dto::*, ops};
 use rtk_types::{
-    Confidentiality, ConfidentialityLabel, Discoverability, MessageRef, Outcome, RequestId,
-    SpaceId, WakeLevel,
+    BurnTrigger, Confidentiality, ConfidentialityLabel, Discoverability, DurationMs, MessageRef,
+    Outcome, RequestId, SpaceId,
 };
 use serde_json::{Value, json};
 use support::{Daemon, WAIT, completed};
@@ -65,6 +65,21 @@ async fn rtk(daemon: &Daemon, command: &[&str], arguments: &impl serde::Serializ
     reply["reply"]["result"].clone()
 }
 
+fn key() -> RequestId {
+    let mut key = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+    RequestId::from_bytes(key)
+}
+
+fn message(space: SpaceId, text: &str, burn: Option<BurnTrigger>) -> MessageSendRequest {
+    serde_json::from_value(json!({
+        "space": space, "thread": null, "text": text, "idempotency_key": key(),
+        "reply_to": null, "quote": null, "retention": null,
+        "burn": burn.map(|trigger| vec![trigger]), "derivative_policy": null,
+    }))
+    .unwrap()
+}
+
 struct Forum<'a> {
     daemon: &'a Daemon,
     space: SpaceId,
@@ -73,26 +88,28 @@ struct Forum<'a> {
 
 impl Forum<'_> {
     async fn post(&self, text: &str) -> MessageRef {
-        let mut key = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
-        self.daemon
-            .call::<ops::MessageSend>(&MessageSendRequest {
-                space: self.space,
-                thread: None,
-                text: text.into(),
-                idempotency_key: RequestId::from_bytes(key),
-                reply_to: None,
-                quote: None,
-                mentions: vec![],
-                refs: vec![],
-                attachments: vec![],
-                wake: WakeLevel::None,
-                wake_targets: vec![],
-                retention: None,
-                burn: None,
-                derivative_policy: None,
-            })
+        self.post_burning(text, None).await
+    }
+
+    async fn post_burning(&self, text: &str, burn: Option<BurnTrigger>) -> MessageRef {
+        let message = message(self.space, text, burn);
+        self.daemon.call::<ops::MessageSend>(&message).await;
+        self.found(text).await
+    }
+
+    /// `rtk message edit`, once the edit is sequenced.
+    async fn edit(&self, message: MessageRef, text: &str) -> MessageRef {
+        let edit = json!({"message": message, "text": text, "idempotency_key": key()}).to_string();
+        let (_, reply) = self
+            .daemon
+            .cli(&["message", "edit", "--args", &edit], None)
             .await;
+        assert_ne!(reply["reply"]["outcome"], "policy-denied", "{reply}");
+        self.found(text).await
+    }
+
+    /// The message that says `text`, in this endpoint's own history.
+    async fn found(&self, text: &str) -> MessageRef {
         let search = SearchRequest {
             space: Some(self.space),
             query: text.into(),
@@ -105,8 +122,8 @@ impl Forum<'_> {
             found.is_some()
         })
         .await;
-        let found = found.unwrap();
-        assert_eq!(found.host_readable, Some(true), "a post says who reads it");
+        let found: MessageView = found.unwrap();
+        assert!(found.host_readable.is_some(), "a message says who reads it");
         found.message
     }
 
@@ -225,6 +242,8 @@ async fn a_forum_works_through_the_shipped_programs_and_says_who_reads_it() {
     );
 
     let welcome = forum.post("Welcome to the parser forum").await;
+    let read = rtk(&daemon, &["message", "read"], &json!({"message": welcome})).await;
+    assert_eq!(read["host_readable"], true, "a post says who reads it");
     let question = forum.post("Why is the parser slow on Mondays").await;
     // Listing follows creation once the space's admission key is out.
     until(async || forum.feed("json").await.status == 200).await;
@@ -321,22 +340,7 @@ async fn a_sealed_space_never_becomes_transparent_or_asks_its_host_to_search_it(
     assert_eq!(club.confidentiality, Confidentiality::Sealed);
     let secret = "squirrel gathering at noon";
     daemon
-        .call::<ops::MessageSend>(&MessageSendRequest {
-            space: club.space,
-            thread: None,
-            text: secret.into(),
-            idempotency_key: RequestId::from_bytes([9; 16]),
-            reply_to: None,
-            quote: None,
-            mentions: vec![],
-            refs: vec![],
-            attachments: vec![],
-            wake: WakeLevel::None,
-            wake_targets: vec![],
-            retention: None,
-            burn: None,
-            derivative_policy: None,
-        })
+        .call::<ops::MessageSend>(&message(club.space, secret, None))
         .await;
     let search = SearchRequest {
         space: Some(club.space),
@@ -585,5 +589,65 @@ async fn listing_a_transparent_space_asks_first_and_publishes_nothing_from_befor
         1,
         "a member still finds it"
     );
+    drop((daemon, broker));
+}
+
+/// An edit changes what a message says, not when it burns: one that corrects a typo in "burn in a
+/// few seconds" is gone with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_burns_when_the_message_it_replaces_would_have() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (daemon, broker, remote) = provisioned(&env, "").await;
+    attach(&daemon, &remote).await;
+    let https = https(&env, &remote);
+    let mut places = Vec::new();
+    for (template, confidentiality, discoverability) in [
+        (
+            "template.community",
+            Confidentiality::Sealed,
+            Discoverability::Private,
+        ),
+        (
+            "template.forum",
+            Confidentiality::Transparent,
+            Discoverability::Listed,
+        ),
+    ] {
+        let create = creation("Place", template, confidentiality, discoverability);
+        let view = rtk(&daemon, &["space", "create"], &create).await;
+        let view: SpaceView = serde_json::from_value(view).unwrap();
+        places.push(Forum {
+            daemon: &daemon,
+            space: view.space,
+            https: &https,
+        });
+    }
+    let [sealed, public] = &places[..] else {
+        unreachable!()
+    };
+    until(async || public.feed("json").await.status == 200).await;
+    public.post("to stay").await;
+    let soon = || {
+        Some(BurnTrigger::AfterDuration {
+            after: DurationMs::from_secs(15),
+        })
+    };
+    for place in [sealed, public] {
+        let typo = place.post_burning("the codde is 1234", soon()).await;
+        let corrected = place.edit(typo, "the code is 1234").await;
+        until(async || {
+            let request = MessageRequest { message: corrected };
+            matches!(
+                daemon.call::<ops::MessageRead>(&request).await.reply,
+                Reply::Reported {
+                    outcome: Outcome::TargetBurned,
+                    ..
+                }
+            )
+        })
+        .await;
+    }
+    until(async || public.fed().await == ["to stay"]).await;
+    assert!(public.search("1234", "newest").await.is_empty());
     drop((daemon, broker));
 }

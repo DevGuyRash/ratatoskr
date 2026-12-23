@@ -1114,6 +1114,40 @@ fn derived_depth(
     })
 }
 
+/// When something made now from the message `held` ends at the latest, and how long it is kept at
+/// least: as the message itself, by the clock that began when that was sequenced (§8.8).
+pub(crate) fn limits_of(
+    ctx: &Ctx<'_>,
+    space: &SpaceRecord,
+    held: &receive::MessageRecord,
+) -> Result<(rtk_proto::HeaderBurnClass, rtk_types::RetentionClass)> {
+    let header = &held.header.statement;
+    let sequenced_at = held.annotation.statement.delivered_at;
+    // This device's clock may run behind the sequencer's.
+    let now = ctx.now.max(sequenced_at);
+    let retention = crate::space_management::message_envelope(ctx.tx, space, header)?.retention;
+    let (triggers, retention) = rtk_retention::derivatives::inherit(
+        &[rtk_retention::derivatives::SourceClass {
+            source: held.reference(),
+            sequenced_at,
+            burn: header.burn_class.clone(),
+            retention,
+        }],
+        now,
+    )?;
+    let mut triggers = triggers.triggers().to_vec();
+    if let Some(ceiling) = retention.ceiling() {
+        triggers.push(rtk_types::BurnTrigger::AtTime {
+            at: now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
+        });
+    }
+    let burn = rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(triggers),
+        hide_until_floor: false,
+    };
+    Ok((burn, retention))
+}
+
 /// Prepare a managed quote through the same checks for every composition surface
 /// (PRD §6.7, §8.8). Absolute deadlines prevent an outbox wait from renewing its source.
 pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
@@ -1143,28 +1177,7 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     }
     crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
     let policy = space::load(ctx.tx, compose.space)?;
-    let source_retention =
-        crate::space_management::message_envelope(ctx.tx, &policy, &held.header.statement)?
-            .retention;
-    let (triggers, retention) = rtk_retention::derivatives::inherit(
-        &[rtk_retention::derivatives::SourceClass {
-            source: target,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class,
-            retention: source_retention,
-        }],
-        ctx.now,
-    )?;
-    let mut triggers = triggers.triggers().to_vec();
-    if let Some(ceiling) = retention.ceiling() {
-        triggers.push(rtk_types::BurnTrigger::AtTime {
-            at: ctx.now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
-        });
-    }
-    let inherited = rtk_proto::HeaderBurnClass {
-        triggers: rtk_types::BurnClass::new(triggers),
-        hide_until_floor: false,
-    };
+    let (inherited, retention) = limits_of(ctx, &policy, &held)?;
     let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
     compose.retention = Some(rtk_retention::policy::tighten_retention(
@@ -1418,7 +1431,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
                 return Ok(Err(outcome));
             }
-            let compose = Compose::new(
+            let mut compose = Compose::new(
                 target.space,
                 thread,
                 Payload::Text(TextPayload {
@@ -1426,6 +1439,16 @@ impl Endpoint {
                     supersedes: Some(target),
                 }),
             );
+            // An edit changes what the message says. When it burns, who gets it and what may be
+            // made of it stay what its author chose.
+            let record = space::load(ctx.tx, target.space)?;
+            let (mut burn, retention) = limits_of(ctx, &record, &held)?;
+            let header = &held.header.statement;
+            burn.hide_until_floor = header.burn_class.hide_until_floor;
+            compose.burn = Some(burn);
+            compose.retention = Some(retention);
+            compose.audience = header.audience.clone();
+            compose.derivative_policy = receive::held_body(ctx.tx, &held)?.derivative_policy;
             match submission {
                 Some((key, intent)) => {
                     outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {
