@@ -77,6 +77,10 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a process parses one command from its command line"
+)]
 pub enum Command {
     Up(UpArgs),
     /// Join this machine to somebody else's server with the connection file its operator gave
