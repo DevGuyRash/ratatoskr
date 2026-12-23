@@ -585,6 +585,16 @@ impl Endpoint {
                 Decision::Approved if approve => return Ok(()),
                 Decision::Approved => return take_back(ctx, pending.space, request),
                 Decision::Admitting if approve => return Ok(()),
+                // A device that does not hold the approval ends it through the space, which its
+                // owner and the approver's own other devices may do.
+                Decision::Elsewhere(approver, _) if !approve => {
+                    let me = ctx.principal()?;
+                    let policy = space::load(ctx.tx, pending.space)?.policy;
+                    if approver != me && !policy.holds_at(me, "space:admin", ctx.now) {
+                        return Err(Outcome::CasConflict.into());
+                    }
+                    return permission::end_elsewhere(ctx, pending.space, pending.requester);
+                }
                 Decision::Admitting | Decision::Elsewhere(..) => {
                     return Err(Outcome::CasConflict.into());
                 }
@@ -749,7 +759,10 @@ impl Endpoint {
                             if let Some(recipient) = requester {
                                 let given = permission::Which::Exchange(request);
                                 permission::end(ctx, flow.progress.space, given)?;
-                                let next = AfterSend::Failed(outcome);
+                                let next = match status {
+                                    JoinStatus::NotAdmitted => AfterSend::Declined,
+                                    _ => AfterSend::Failed(outcome),
+                                };
                                 // Nobody came by the link, so its ticket is free for somebody
                                 // else, unless it was used up already.
                                 flow.phase = match (flow.link, &flow.phase) {

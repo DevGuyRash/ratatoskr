@@ -701,13 +701,21 @@ impl Endpoint {
 
     /// Withdraw what this device sent `recipient` about `space`: nothing it answers from now on is
     /// admitted. `cas-conflict` once its admission is under way.
+    /// Where this device sent nothing, it ends what this principal's other devices sent, and with
+    /// `space:admin` what anybody did, as soon as that is sequenced.
     pub async fn withdraw_invitation(&self, space: SpaceId, recipient: PrincipalId) -> Result<()> {
         self.run_changed(move |ctx| {
             let sent = ctx
                 .tx
                 .get::<Sent>(SENT, &sent_key(space, recipient))?
-                .filter(|sent| !matches!(sent.phase, Phase::Close(Next::Forget)) && sent.open())
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                .filter(|sent| !matches!(sent.phase, Phase::Close(Next::Forget)) && sent.open());
+            let Some(sent) = sent else {
+                // Another device may have invited them.
+                if !is_member(ctx, space)? {
+                    return Err(Outcome::NotFound.into());
+                }
+                return permission::end_elsewhere(ctx, space, recipient);
+            };
             if !matches!(
                 sent.phase,
                 Phase::Seal(_) | Phase::Submit(_) | Phase::Answer | Phase::Close(_)
@@ -1051,6 +1059,24 @@ impl Endpoint {
             };
             return self
                 .settle_introduction(joined.at(Phase::Close(Next::Again)))
+                .await;
+        }
+        // What was asked ended here: the other side is not left with a question nobody waits for.
+        let (invitation, asks) = (
+            sent.invitation,
+            matches!(
+                sent.phase,
+                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer
+            ),
+        );
+        if asks
+            && !self
+                .run(move |ctx| permission::is_open(ctx, space, recipient, &invitation))
+                .await?
+        {
+            let over = sent.ended(Outcome::NotAdmitted);
+            return self
+                .settle_introduction(sent.at(Phase::Close(Next::Report(over))))
                 .await;
         }
         let next = match &sent.phase {

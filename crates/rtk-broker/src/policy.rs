@@ -231,7 +231,7 @@ impl SpacePolicy {
             .collect()
     }
 
-    /// Whether a control of `principal` may have changed what members may do. Nobody else's can have,
+    /// Whether a control of `principal` may have changed what members may do, or whom they may let in. Nobody else's can have,
     /// whatever its header says. The space's owner issues its members' authority whatever rights it
     /// keeps itself.
     pub fn may_change_authority(&self, principal: PrincipalId) -> bool {
@@ -242,6 +242,9 @@ impl SpacePolicy {
                 rights::ROLE_EDIT,
                 rights::ROLE_CREATE,
                 rights::GRANT_ISSUE,
+                // Whoever lets people in may also end what another device of theirs permitted.
+                rights::INVITE,
+                rights::ADMIT,
             ]
             .iter()
             .any(|right| holds(&held, right))
