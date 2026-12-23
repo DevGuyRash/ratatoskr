@@ -120,8 +120,8 @@ pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::BrokerKeys;
 pub use kt::KtLog;
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
-    operator_statement,
+    KT_KEY_NAME, KT_ORIGIN, RESTORE_MARKER, is_restored, launch, launch_with_enrollment,
+    launch_with_metadata, operator_statement,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;

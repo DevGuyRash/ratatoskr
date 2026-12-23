@@ -103,7 +103,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     };
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\nmember_operated_log = true\nembedded = true\n\
+         [state]\ndir = {path}\nmember_operated_log = true\n\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          {journal}\n\
          [trust]\nanchors = [\"trust.rce\"]\n\

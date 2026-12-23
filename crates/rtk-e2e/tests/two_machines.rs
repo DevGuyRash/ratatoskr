@@ -3,6 +3,9 @@
 //! §19, §20.1): what `docs/operations.md` tells an operator to type, typed. Each machine is its own
 //! state directory and working directory. This test writes no state file itself: everything on a
 //! machine was made there by a command or carried to it as a person would carry it.
+#[path = "support/second_device.rs"]
+mod second_device;
+
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -879,5 +882,41 @@ fn a_machine_that_was_off_for_a_night_reads_and_writes_in_the_morning() {
     for daemon in [ada_daemon, bob_daemon, cleo_daemon] {
         daemon.stop();
     }
+    running.stop();
+}
+
+/// Two machines share a team space (§6.15). Whoever creates it keeps their controller keys on a
+/// device of their own (§25 F1), and the organization's authority, on the server, says so.
+#[test]
+fn a_team_space_spans_two_machines() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let create = ["space", "create", "--name", "Team"];
+    let refused = ada.rtk(&create);
+    assert_eq!(
+        refused["reply"]["outcome"], "separation-required",
+        "{refused}"
+    );
+
+    let phone = second_device::SecondDevice::new(&ada.disk.path().join("phone"), None);
+    let invitation = ada.done(&["enroll", "--add-device"]);
+    let admit = phone.join(&rtkd(), &invitation);
+    let admitted = ada.done(&admit.each_ref().map(String::as_str));
+    phone.finish(&rtkd(), &admitted);
+    // The authority reads of the device and declares its class in its own time.
+    let team = ada.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
+    ada.done(&["invite", &team, &bob_id]);
+    let ask = json!({ "space": team }).to_string();
+    bob.wait_for(&["space", "get", "--args", &ask], |space| {
+        space["space"].is_string().then_some(())
+    });
+    say(&ada, &team, "hello team");
+    hears(&bob, "hello team");
+    say(&bob, &team, "hello from the second machine");
+    hears(&ada, "hello from the second machine");
+    ada_daemon.stop();
+    bob_daemon.stop();
     running.stop();
 }
