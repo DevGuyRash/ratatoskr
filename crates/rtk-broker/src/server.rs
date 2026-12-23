@@ -376,8 +376,8 @@ fn frame_response(frame: &Frame) -> Response<Body> {
     }
 }
 
-/// Why a request body was not read: too large, or it stalled (nothing arrived within the idle
-/// deadline) or the broker is shutting down.
+/// Why a request body was not read: it is too large, or it never arrived whole (nothing came within
+/// the idle deadline, the upload broke off or was no valid body, or the broker is shutting down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BodyRefused {
     TooLarge,
@@ -442,7 +442,10 @@ async fn read_parts<P, J>(
                     append(data);
                 }
             }
-            Some(Err(_)) => return Err(BodyRefused::TooLarge),
+            Some(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                return Err(BodyRefused::TooLarge);
+            }
+            Some(Err(_)) => return Err(BodyRefused::Stalled),
         }
     }
 }
@@ -1600,7 +1603,14 @@ where
     let body = if post {
         match read_body(&shared, request.into_body(), shared.limits.max_body_bytes).await {
             Ok(body) => body,
-            Err(_) => return closing(not_found()),
+            Err(BodyRefused::TooLarge) => return closing(not_found()),
+            // Nobody looked at anything yet, so this is no word on the link, whatever its ID.
+            Err(BodyRefused::Stalled) => {
+                return closing(overloaded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                ));
+            }
         }
     } else {
         Bytes::new()
@@ -1615,13 +1625,16 @@ where
         client,
         authority: crate::context::authority(&shared),
     };
+    // The share of the pool is each address's own for each link: nobody without the link's
+    // credential can use up what its holder needs, or tell from it that a link is in use.
+    let place = format!("{ip}/{id}");
     // A stalled link service, or an answer that is long in coming, never holds the request past
     // shutdown. What a `POST` brought may have been taken by then.
     let mut answer = tokio::select! {
         answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
-            .run(id.as_bytes(), service.serve(fetch)) => answer,
+            .run(place.as_bytes(), service.serve(fetch)) => answer,
         () = shared.cancel.cancelled() => Ok(match posted {
             true => service.interrupted(),
             false => LinkAnswer::NotFound,
@@ -1658,14 +1671,12 @@ where
             );
             response
         }
-        Ok(LinkAnswer::Busy) => overloaded(
+        // An error is the pool's: the service was not asked.
+        Ok(LinkAnswer::Busy) | Err(_) => overloaded(
             StatusCode::SERVICE_UNAVAILABLE,
             rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
         ),
-        Err(BrokerError::Overloaded { retry_after }) => {
-            overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
-        }
-        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) | Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) => not_found(),
     }
 }
 
