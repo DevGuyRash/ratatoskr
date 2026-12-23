@@ -105,6 +105,11 @@ impl Endpoint {
                 held.conformance == conformance
                     && held.certificate.statement.custodian_key == custodian_key
                     && held.certificate.statement.custodian_class == class
+                    // A certificate of a device key that was rotated since proves nothing now.
+                    && held
+                        .certificate
+                        .verify(&ctx.inner.keys().signing().verifying_key())
+                        .is_ok()
             }) {
                 return Ok(());
             }

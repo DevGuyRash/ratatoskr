@@ -17,9 +17,10 @@ use rtk_identity::{
     CustodyBasis, DeviceClasses, IdentityAuthorityKeyCertificate, IdentityRecord, OrgRoot,
 };
 use rtk_policy::MemberDeclaration;
-use rtk_proto::{ControllerSet, Signed};
+use rtk_proto::{ControllerSet, CustodianKeyCertificate, Signed};
 use rtk_types::{
-    ControllerSeparation, DeviceId, DurationMs, Generation, Outcome, PrincipalId, Timestamp,
+    ControllerSeparation, CustodianClass, DeviceId, DurationMs, Generation, Outcome, PrincipalId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -50,6 +51,9 @@ pub struct IssuedPosture {
     /// The classes the device publishes itself (§12.6), under its own signature. The authority
     /// cannot know them: its `declaration` names the weakest of each, and readers take these.
     pub stated: Option<Signed<DeviceClasses>>,
+    /// The device's certificate of its custodian, whose class `declaration` repeats (§25 F2). It is
+    /// the device's word: the authority read it and proved nothing about it.
+    pub custodian: Option<Signed<CustodianKeyCertificate>>,
 }
 /// `declaration` with the classes its device published, where they verify with `key`, the
 /// device's key now. Without them it keeps the weakest.
@@ -67,6 +71,14 @@ pub(crate) fn with_stated(
         declaration.unmediated_paths = classes.unmediated_paths.clone();
         declaration.wake_tier = classes.wake_tier;
     }
+    declaration.custodian = issued
+        .custodian
+        .as_ref()
+        .and_then(|certificate| certificate.verify(key).ok())
+        .filter(|certificate| certificate.device == device)
+        .map_or(CustodianClass::Sc3, |certificate| {
+            certificate.custodian_class
+        });
     declaration
 }
 impl MemberPosture {
@@ -88,15 +100,14 @@ impl MemberPosture {
             .iter()
             .map(rtk_identity::KeyCustodyClass::info)
             .collect();
+        let custodian = records
+            .custodians
+            .get(&device)
+            .map(|custodian| custodian.certificate.clone());
         let declaration = MemberDeclaration {
             controller_separation: rtk_identity::controller_set_class(&infos, set.use_threshold())
                 .unwrap_or(ControllerSeparation::Cc3),
-            custodian: records
-                .custodians
-                .get(&device)
-                .map_or(rtk_types::CustodianClass::Sc3, |custodian| {
-                    custodian.certificate.statement.custodian_class
-                }),
+            custodian: custodian_class(custodian.as_ref()),
             ..Default::default()
         };
         let issued = IssuedPosture {
@@ -106,6 +117,7 @@ impl MemberPosture {
             stated: records
                 .latest(device)
                 .and_then(|standing| standing.classes.clone()),
+            custodian,
         };
         let controllers: Vec<_> = infos
             .into_iter()
@@ -122,6 +134,7 @@ impl MemberPosture {
                     held.controller_set == issued.controller_set
                         && held.basis == issued.basis
                         && held.stated == issued.stated
+                        && held.custodian == issued.custodian
                 })
                 && now < held.at.saturating_add(RENEWAL)
         }) {
@@ -189,10 +202,16 @@ pub(crate) fn set_of(
         None => facts.credential.statement.controller_set.clone(),
     })
 }
+fn custodian_class(certificate: Option<&Signed<CustodianKeyCertificate>>) -> CustodianClass {
+    certificate.map_or(CustodianClass::Sc3, |certificate| {
+        certificate.statement.custodian_class
+    })
+}
 /// Whether each class an authority declared is the one its stated basis gives.
 pub(crate) fn bases_match(posture: &MemberPosture) -> bool {
     posture.issued.as_ref().is_none_or(|issued| {
-        issued.basis.len() == posture.controllers.len()
+        posture.declaration.custodian == custodian_class(issued.custodian.as_ref())
+            && issued.basis.len() == posture.controllers.len()
             && issued
                 .basis
                 .iter()

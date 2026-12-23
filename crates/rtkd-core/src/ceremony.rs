@@ -57,6 +57,15 @@ pub(crate) async fn confirm_in_shell(
     decline: bool,
 ) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
     use rtk_crypto::KeyStore;
+    // Whoever calls an installed service has its operator's credential, which their agents hold
+    // too (§17.5): this shell is nobody's own channel there.
+    #[cfg(target_os = "linux")]
+    if runtime.installed_custodian().is_some() {
+        return Err(crate::Error::refused(
+            Outcome::SeparationRequired,
+            "on a system install the person decides on their own device: use `rtkd device confirm` there",
+        ));
+    }
     let identity = runtime
         .endpoint()
         .identity()
