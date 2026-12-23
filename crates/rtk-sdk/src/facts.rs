@@ -1500,6 +1500,21 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
     fresh_authority_marks(tx, now).map(drop)
 }
 
+/// Whether the broker's revocations and burns held here have used up half of the time they count
+/// for: whoever stays ready to act reads them again then.
+pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
+    let marks = marks(tx)?;
+    let young = |head: Option<(FeedHead, Timestamp)>, bound: rtk_types::DurationMs| {
+        head.is_some_and(|(_, at)| {
+            at <= now && now.saturating_since(at).as_millis() <= bound.as_millis() / 2
+        })
+    };
+    Ok(!young(
+        marks.revocation,
+        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+    ) || !young(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS))
+}
+
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.

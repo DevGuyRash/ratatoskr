@@ -3,12 +3,15 @@
 
 use crate::{DaemonLease, SurfaceClient, SurfaceError};
 use rtk_types::{HasOutcome as _, Outcome};
+use rtkd_core::supervisor::START_PATIENCE;
 use std::{path::Path, time::Duration};
 
 /// How often a shared daemon is started before its failure stands, and how long the daemon that
 /// may hold the installation is waited for in between.
 const STARTS: usize = 3;
 const HANDOVER: Duration = Duration::from_secs(3);
+/// How long a daemon that is up and shares its access with nobody is given to end.
+const UNSHARED: Duration = Duration::from_secs(30);
 
 /// The agent of the installation a caller acts as.
 #[derive(Clone, Copy, Debug)]
@@ -52,11 +55,7 @@ pub async fn connect(
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
     let (client, lease) = match (running(state).await, start) {
         (Some(client), _) => (client, None),
-        (None, Some(start)) if start.share => start_shared(state, start).await?,
-        (None, Some(start)) => {
-            let lease = DaemonLease::start_owned(state, start).await?;
-            (lease.client().clone(), Some(lease))
-        }
+        (None, Some(start)) => start_or_join(state, start).await?,
         (None, None) => return Err(SurfaceError::NoDaemon),
     };
     let Some(agent) = agent else {
@@ -80,32 +79,78 @@ pub async fn connect(
     }
 }
 
-/// Start a daemon for the whole installation, or join the one another program starts meanwhile.
-/// A daemon also fails to start while the one before it is still stopping.
-async fn start_shared(
+/// Whether a daemon holds the installation at `state`: it keeps these files locked from early in
+/// its start until it ends.
+fn held(state: &Path) -> bool {
+    ["endpoint", "custodian"].iter().any(|part| {
+        match std::fs::File::open(state.join(part).join("keys.rce.lock")) {
+            Ok(file) => matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            // Windows opens no file that another process holds alone.
+            Err(error) => cfg!(windows) && error.kind() != std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
+/// Start a daemon, or join the one another program started, which may still be on its way. A
+/// daemon also fails to start while the one before it is still stopping.
+async fn start_or_join(
     state: &Path,
     start: Start,
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
     let mut starts = 0;
+    let begun = std::time::Instant::now();
     loop {
+        // Two daemons cannot have one installation: the one that is there is waited for.
+        if held(state) {
+            let socket = state.join("api").join("rtkd.sock");
+            let other = async {
+                let mut answers: Option<std::time::Instant> = None;
+                while held(state) {
+                    if let Some(client) = running(state).await {
+                        return Ok(Some(client));
+                    }
+                    // One that serves a single command ends soon. One that stays and shares its
+                    // access with nobody is not for this command.
+                    if answers.is_none() && rtk_ipc::connect_stream(&socket).await.is_ok() {
+                        answers = Some(std::time::Instant::now());
+                    }
+                    if answers.is_some_and(|since| since.elapsed() > UNSHARED)
+                        || begun.elapsed() > START_PATIENCE
+                    {
+                        return Err(SurfaceError::DaemonEnded);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(None)
+            };
+            let other = crate::patiently("Another daemon has this installation", other).await;
+            if let Some(client) = other? {
+                return Ok((client, None));
+            }
+        }
         match DaemonLease::start_owned(state, start).await {
             Ok(lease) => return Ok((lease.client().clone(), Some(lease))),
             Err(SurfaceError::DaemonEnded) => starts += 1,
             Err(error) => return Err(error),
         }
+        // Another one may have come first and not hold the installation yet.
         let joined = tokio::time::timeout(HANDOVER, async {
             loop {
                 if let Some(client) = running(state).await {
-                    return client;
+                    return Some(client);
+                }
+                if held(state) {
+                    return None;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await;
         match joined {
-            Ok(client) => return Ok((client, None)),
-            Err(_) if starts < STARTS => {}
-            Err(_) => return Err(SurfaceError::DaemonEnded),
+            Ok(Some(client)) => return Ok((client, None)),
+            Ok(None) if begun.elapsed() < START_PATIENCE => {}
+            Err(_) if start.share && starts < STARTS => {}
+            _ => return Err(SurfaceError::DaemonEnded),
         }
     }
 }
