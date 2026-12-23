@@ -22,14 +22,12 @@ fn websocket_broker_configuration_accepts_the_shipped_session_path() {
 }
 
 #[test]
-fn call_provisioning_has_no_default_measurement_and_refuses_unusable_values() {
-    // B4 sets the participant cap from a measurement, so none is assumed.
+fn call_provisioning_has_no_defaults_and_refuses_unusable_values() {
+    // B4 sets the participant cap from a measurement, and only the operator knows which address
+    // the other members reach: neither is assumed.
     let defaults = DaemonConfig::from_toml("").unwrap();
     assert_eq!(defaults.calls().measured_downlink_bps, None);
-    assert_eq!(
-        defaults.calls().bind_ip,
-        std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST)
-    );
+    assert_eq!(defaults.calls().bind_ip, None);
     let toml = "[calls]\nbind_ip=\"192.0.2.7\"\nmeasured_downlink_bps=160000\ncomponent_directory=\"/usr/libexec/rtk\"\n";
     let config = DaemonConfig::from_toml(toml).unwrap();
     assert_eq!(config.calls().measured_downlink_bps, Some(160_000));

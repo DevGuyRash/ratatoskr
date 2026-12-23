@@ -156,11 +156,13 @@ pub fn responses() -> BTreeMap<String, Value> {
         rows.insert(name.into(), json!({"operation":name,"schema":spec.schema_id(),"reply":{"status":"completed","result":result}}));
     }
     for (name, result) in [
-        ("call.audio_write", json!({})),
+        ("call.audio_write", json!({"voice":{"state":"muted"}})),
         ("call.audio_read", json!({"frames":[]})),
         (
             "call.media_status",
-            json!({"call":{"announcement":example_message(),"participants":[],"active":true,"hidden_speaking":true,"assurance":"unreviewed"},"connected":false,"held":null,"participant_cap":3,"speaking_policy_generation":0,"recorders":[],"recording_directory":null,"recording_frames":0}),
+            json!({"call":rows["call.join"]["reply"]["result"],"connected":false,"held":"ceremony-required",
+                "voice":{"state":"held","outcome":"ceremony-required","proposal":rtk_types::ProposalId::from_bytes([0;16])},
+                "participant_cap":3,"speaking_policy_generation":0,"recording_directory":null,"recording_frames":0}),
         ),
     ] {
         let spec = rtk_api::operation(name).unwrap();

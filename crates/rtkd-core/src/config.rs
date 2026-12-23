@@ -205,28 +205,22 @@ fn operational_settings<'de, D: serde::Deserializer<'de>>(
 pub(crate) const CALL_STREAM_BPS: u64 = 80_000;
 
 /// Call-component network provisioning (PRD §6.14, B4). The bandwidth is the operator's
-/// measured usable downlink, never a participant's conformance claim; there is no default.
+/// measured usable downlink, never a participant's conformance claim. The address is the one this
+/// host's call sockets bind and its calls announce: only the operator knows which one the other
+/// members reach, and loopback serves calls on this host alone. Neither has a default.
 /// Components are found beside `rtkd` unless `component_directory` names another install.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CallConfig {
-    pub bind_ip: std::net::IpAddr,
+    pub bind_ip: Option<std::net::IpAddr>,
     pub measured_downlink_bps: Option<u64>,
     pub component_directory: Option<PathBuf>,
 }
-impl Default for CallConfig {
-    fn default() -> Self {
-        Self {
-            bind_ip: std::net::Ipv4Addr::LOCALHOST.into(),
-            measured_downlink_bps: None,
-            component_directory: None,
-        }
-    }
-}
 impl CallConfig {
     fn validate(&self) -> Result<()> {
-        if self.bind_ip.is_unspecified()
-            || self.bind_ip.is_multicast()
+        if self
+            .bind_ip
+            .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
             || self
                 .measured_downlink_bps
                 .is_some_and(|b| b < CALL_STREAM_BPS)

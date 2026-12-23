@@ -23,7 +23,6 @@ test-support = []
 
 [dependencies]
 rtk-types.workspace = true
-rtk-wake.workspace = true
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-env.workspace = true
