@@ -522,7 +522,7 @@ impl<T> Bridge<T> {
     }
     pub async fn accept_welcome(&self, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
         self.endpoint
-            .meet_members(&welcome, &*self.client)
+            .meet_members(&welcome, &*self.client, self.kt.as_ref())
             .await
             .map_err(mapped)?;
         self.endpoint.accept_welcome(welcome).await.map_err(mapped)

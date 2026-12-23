@@ -300,8 +300,9 @@ async fn a_strangers_card_counts_only_with_its_devices_in_the_log() {
 }
 
 /// A member who learned who the others are in the space introduces them to somebody it brings in.
-/// One of them announced a device that nobody published, and the credential of another has run out:
-/// neither keeps people who never met them from joining.
+/// One of them announced a device that nobody published, the credential of another has run out, a
+/// third is changing its device's key, and a fourth removed a device: none of that keeps people who
+/// never met them from joining, and nobody takes the removed device for one of the fourth's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_member_closes_a_space_to_people_who_never_met_it() {
     let pki = common::system_pki();
@@ -310,6 +311,8 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     let bob = Member::enroll(&pki, 9782, PrincipalKind::Human).await;
     let mut dave = Member::enroll(&pki, 9783, PrincipalKind::Human).await;
     let carol = Member::enroll(&pki, 9784, PrincipalKind::Human).await;
+    let erin = Member::enroll(&pki, 9785, PrincipalKind::Human).await;
+    let frank = Member::enroll(&pki, 9786, PrincipalKind::Human).await;
     let runs_out = pki
         .now()
         .saturating_add(rtk_types::DurationMs::from_secs(20));
@@ -318,6 +321,8 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     dave.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
     introduce(&alice, &bob).await;
     introduce(&alice, &dave).await;
+    introduce(&alice, &erin).await;
+    introduce(&alice, &frank).await;
     introduce(&bob, &carol).await;
     let mut clients = Vec::new();
     for member in [&alice, &bob, &dave, &carol] {
@@ -331,11 +336,74 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         .await
         .unwrap();
     join(&pki, &alice, &clients[0], &bob, space).await;
-    join(&pki, &alice, &clients[0], &dave, space).await;
+    for member in [&dave, &erin, &frank] {
+        join(&pki, &alice, &clients[0], member, space).await;
+    }
     eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().members.len() == 3
+        bob.endpoint.space_info(space).await.unwrap().members.len() == 5
     })
     .await;
+
+    let key = |seed| {
+        let mut rng = rtk_crypto::SeededRng::from_u64(seed);
+        rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device)
+    };
+    let own_key = |member: &Member| {
+        use rtk_crypto::KeyStore;
+        member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap()
+    };
+    // Erin's spaces do not all have her new key yet, so the log still names the old one.
+    let mut rotating = erin.facts.clone();
+    rotating.rotations.push(rtk_sdk::KeyRotationRecord {
+        after_certificates: 1,
+        rotation: rtk_identity::DeviceKeyRotation::sign(
+            erin.device,
+            &own_key(&erin),
+            key(1).verifying_key(),
+            pki.now(),
+        )
+        .unwrap(),
+    });
+    bob.endpoint.record_principal(rotating).await.unwrap();
+    // Frank's second device is in the log. It certified a third, which is not, and was removed.
+    let device = |n, by: &rtk_crypto::SigningKey, admitted_by| {
+        let certificate = rtk_proto::DeviceCertificate {
+            device: rtk_types::DeviceId::from_bytes([n; 16]),
+            device_key: key(n.into()).verifying_key(),
+            admitted_by: rtk_proto::Admitter::Device(admitted_by),
+            ..frank.facts.chain[0].certificate.statement.clone()
+        };
+        rtk_sdk::ChainEntry {
+            certificate: rtk_proto::Signed::sign(certificate, by).unwrap(),
+            signer: by.verifying_key(),
+        }
+    };
+    let second = device(102, &own_key(&frank), frank.device);
+    let removed = second.certificate.statement.device;
+    let third = device(103, &key(102), removed);
+    let mut cleared = frank.facts.clone();
+    cleared
+        .kt
+        .push(pki.kt(second.certificate.statement.clone()));
+    cleared.chain.extend([second, third]);
+    cleared.removals.push(rtk_sdk::DeviceRemoval {
+        after_certificates: 3,
+        removal: rtk_proto::Signed::sign(
+            rtk_identity::DeviceSetRemoval {
+                principal: frank.principal,
+                device: removed,
+                removed_at: pki.now(),
+            },
+            &own_key(&frank),
+        )
+        .unwrap(),
+        signer: own_key(&frank).verifying_key(),
+    });
+    bob.endpoint.record_principal(cleared).await.unwrap();
 
     let unpublished = alice
         .endpoint
@@ -358,10 +426,19 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
 
     common::confirm_growth(&bob, space).await;
     join(&pki, &bob, &clients[1], &carol, space).await;
-    for member in [&alice, &dave] {
+    for member in [&alice, &dave, &erin, &frank] {
         let known = carol.endpoint.identity_facts(member.principal).await;
         assert_eq!(known.unwrap().chain, member.facts.chain);
     }
+    let known = carol.endpoint.identity_facts(erin.principal).await.unwrap();
+    assert_eq!(known.rotations.len(), 1);
+    assert!(
+        bob.endpoint
+            .introduction_holds(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     says(&carol, &clients[3], space, &alice, "from the newcomer").await;
     says(&alice, &clients[0], space, &carol, "from a member").await;
 }
@@ -454,6 +531,98 @@ async fn a_lookup_witnessed_again_replaces_the_older_one_of_a_quiet_log() {
     alice.endpoint.admit(offer).await.unwrap();
 }
 
+/// Whoever invites shows an old word of the log's on its own device, which may have been removed
+/// since. While the log does not answer, an invitation from it is not considered, however often
+/// that is tried, and the requester reads what it waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_waits_until_the_log_vouches_for_who_sent_it() {
+    let world = world().await;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let alice = &world.alice;
+    let certificate = alice.endpoint.identity().await.unwrap().certificate;
+    let earlier = rtk_types::Timestamp::from_millis(world.pki.now().as_millis() - 50 * 60_000);
+    let mut facts = alice
+        .endpoint
+        .identity_facts(alice.principal)
+        .await
+        .unwrap();
+    facts.kt = vec![world.pki.kt_entry_at(
+        rtk_kt::KtEntry {
+            principal: alice.principal,
+            devices: vec![certificate.statement],
+            custodian_keys: Vec::new(),
+            credentials: Vec::new(),
+            controller_set: None,
+            attributes: Vec::new(),
+        },
+        earlier,
+    )];
+    alice.endpoint.record_principal(facts).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        let upkeep = alice.endpoint.maintain_admission_keys(&world.client).await;
+        upkeep.is_ok() && alice.endpoint.admission_public_key(space).await.is_ok()
+    })
+    .await;
+    let key = alice.endpoint.admission_public_key(space).await.unwrap();
+    let carol = Member::enroll(&world.pki, 9791, PrincipalKind::Human).await;
+    let client = session(&world, &carol).await;
+    let request = RequestId::from_bytes([8; 16]);
+    let submission = carol
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, "may I?".into())
+        .await
+        .unwrap();
+    carol
+        .endpoint
+        .queue_join_submission(submission)
+        .await
+        .unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        !alice
+            .endpoint
+            .join_requests(space)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    alice
+        .endpoint
+        .queue_join_decision(request, true)
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .drive_pending_joins(&world.client)
+        .await
+        .unwrap();
+
+    // This broker keeps another log than the one everybody here pins, so it proves nothing.
+    let log = rtk_sdk::KtSource {
+        network: world.holder(),
+        broker: world.origin(),
+    };
+    for attempt in 0..4 {
+        carol
+            .endpoint
+            .drive_joins(&client, Some(&log))
+            .await
+            .unwrap();
+        let progress = carol.endpoint.join_progress(request).await.unwrap();
+        let progress = progress.unwrap();
+        assert_eq!(progress.status, JoinStatus::Pending);
+        let waiting = progress.waiting.unwrap_or_default();
+        assert!(
+            waiting.contains("the device that invites"),
+            "{attempt}: {waiting:?}"
+        );
+        assert!(carol.endpoint.airlock().await.unwrap().is_empty());
+    }
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
 /// W2 (PRD §15.3) has 300 members in a space. Somebody who never met one of them joins it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "adds 300 members one by one; run with --ignored"]
@@ -527,7 +696,7 @@ async fn a_stranger_joins_300_members() {
     );
     carol
         .endpoint
-        .meet_members(&welcome, &client)
+        .meet_members(&welcome, &client, None)
         .await
         .unwrap();
     carol.endpoint.accept_welcome(welcome).await.unwrap();

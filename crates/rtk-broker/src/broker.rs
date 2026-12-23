@@ -549,6 +549,7 @@ where
             shared.clone(),
             sessions.clone(),
         ));
+        shared.tracker.spawn(crate::blob::run(shared.clone()));
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
         for _ in 0..PUSH_WORKERS.get() {
             shared

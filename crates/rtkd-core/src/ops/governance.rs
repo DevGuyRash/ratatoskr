@@ -1156,6 +1156,7 @@ fn exchange_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
         },
         result: None,
         accepted: progress.status == JoinStatus::Admitted,
+        waiting: progress.waiting,
     }
 }
 

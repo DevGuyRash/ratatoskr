@@ -321,8 +321,9 @@ impl PrincipalFacts {
     }
 
     /// The last state of this history, as its number of certificates and the time of its last
-    /// change after them, whose active devices the newest lookup lists and include `devices`. The
-    /// signatures were checked when the facts were recorded.
+    /// change after them, whose active devices the newest lookup lists and include `devices`. One
+    /// from before a removal held here would call a device active that is not (§4.7). The signatures
+    /// were checked when the facts were recorded.
     fn longest_shown(&self, devices: &[DeviceCertificate]) -> Option<(usize, Option<Timestamp>)> {
         let listed = &self.newest_lookup()?.lookup.entry.devices;
         let removals = self.removals.iter().map(|change| {
@@ -338,18 +339,28 @@ impl PrincipalFacts {
         let mut changes: Vec<_> = removals.chain(rotations).collect();
         changes.sort_by_key(|(at, ..)| *at);
         let mut changes = changes.into_iter().peekable();
-        let mut active: std::collections::BTreeMap<DeviceId, DeviceCertificate> =
-            std::collections::BTreeMap::new();
-        let shown = |active: &std::collections::BTreeMap<DeviceId, DeviceCertificate>| {
-            active.values().all(|device| listed.contains(device))
-                && devices
-                    .iter()
-                    .all(|device| active.get(&device.device) == Some(device))
+        // Each active device with its certificate as admitted and as each rotation left it: a leaf
+        // and the log may stand at different ones while a rotation goes round ([`listed_device`]).
+        type Active = std::collections::BTreeMap<DeviceId, Vec<DeviceCertificate>>;
+        let mut active = Active::new();
+        let removed: BTreeSet<DeviceId> = self
+            .removals
+            .iter()
+            .map(|change| change.removal.statement.device)
+            .collect();
+        let shown = |active: &Active| {
+            active.iter().all(|(device, held)| {
+                !removed.contains(device) && held.iter().any(|held| listed.contains(held))
+            }) && devices.iter().all(|leaf| {
+                active
+                    .get(&leaf.device)
+                    .is_some_and(|held| held.contains(leaf))
+            })
         };
         let mut last = None;
         for (index, entry) in self.chain.iter().enumerate() {
             let certificate = &entry.certificate.statement;
-            active.insert(certificate.device, certificate.clone());
+            active.insert(certificate.device, vec![certificate.clone()]);
             if shown(&active) {
                 last = Some((index + 1, None));
             }
@@ -361,9 +372,12 @@ impl PrincipalFacts {
                         active.remove(&device);
                     }
                     Some(key) => {
-                        if let Some(certificate) = active.get_mut(&device) {
-                            certificate.device_key = key;
-                            certificate.admitted_by = rtk_proto::Admitter::Device(device);
+                        if let Some(held) = active.get_mut(&device) {
+                            held.push(DeviceCertificate {
+                                device_key: key,
+                                admitted_by: rtk_proto::Admitter::Device(device),
+                                ..held[0].clone()
+                            });
                         }
                     }
                 }
@@ -397,27 +411,34 @@ impl PrincipalFacts {
         now: Timestamp,
         trust: &TrustAnchors,
     ) -> Result<bool> {
-        let current = |facts: &Self| -> Result<Vec<DeviceCertificate>> {
-            let set = facts.device_set_with_trust(tx, now, trust)?;
-            Ok(set
-                .active_devices()
-                .filter_map(|device| set.device(device))
-                .map(rtk_identity::Device::current_certificate)
-                .collect())
+        let known = match held {
+            Some(held) => {
+                let set = held.device_set_with_trust(tx, now, trust)?;
+                set.active_devices()
+                    .filter_map(|device| set.device(device))
+                    .map(rtk_identity::Device::current_certificate)
+                    .collect()
+            }
+            None => Vec::new(),
         };
-        let known = held.map(current).transpose()?.unwrap_or_default();
         let newest = held
             .into_iter()
             .chain([self])
             .filter_map(Self::newest_lookup)
             .max_by_key(|proof| proof.lookup.head.size);
-        Ok(current(self)?.iter().all(|certificate| {
-            known.contains(certificate)
-                || newest.is_some_and(|proof| proof.lookup.entry.devices.contains(certificate))
-        }))
+        let set = self.device_set_with_trust(tx, now, trust)?;
+        Ok(set
+            .active_devices()
+            .filter_map(|device| set.device(device))
+            .all(|device| {
+                known.contains(&device.current_certificate())
+                    || newest.is_some_and(|proof| {
+                        listed_device(self, device, &proof.lookup.entry.devices)
+                    })
+            }))
     }
 
-    /// Whether the newest lookup lists `device` as it is now.
+    /// Whether the newest lookup lists `device`.
     pub(crate) fn lists(
         &self,
         tx: &Tx<'_>,
@@ -427,10 +448,16 @@ impl PrincipalFacts {
     ) -> Result<bool> {
         let set = self.device_set_with_trust(tx, now, trust)?;
         Ok(set.device(device).is_some_and(|device| {
-            let current = device.current_certificate();
             self.newest_lookup()
-                .is_some_and(|proof| proof.lookup.entry.devices.contains(&current))
+                .is_some_and(|proof| listed_device(self, device, &proof.lookup.entry.devices))
         }))
+    }
+
+    /// Whether the newest lookup is recent enough for an admission to rest on (§4.3 check (b)).
+    pub(crate) fn log_recent(&self, now: Timestamp, trust: &TrustAnchors) -> bool {
+        self.newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&trust.kt, now))
+            .is_some_and(|at| now.saturating_since(at) <= rtk_types::defaults::KT_MAX_STALENESS)
     }
 
     /// Whether the newest lookup stays fresh for half of what admissions allow, and shows every
@@ -1314,6 +1341,19 @@ pub(crate) fn device_key(
         .filter(|device| device.is_active())
         .map(|device| device.current_key())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+}
+
+/// Whether `listed`, from the log, names `device` with a key it has or had. A rotated key reaches the
+/// leaves of its spaces first and the log last (§4.5), and the rotations held here are signed from
+/// each key to the next, so the log's word on one of them is its word on the device.
+fn listed_device(
+    facts: &PrincipalFacts,
+    device: &rtk_identity::Device,
+    listed: &[DeviceCertificate],
+) -> bool {
+    listed.iter().any(|listed| {
+        listed.device == device.certificate().device && held_certificate(facts, device, listed)
+    })
 }
 
 /// Whether `cert` is `device`'s certificate as admitted, or as one of its key rotations left it.
