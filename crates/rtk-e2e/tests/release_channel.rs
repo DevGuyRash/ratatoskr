@@ -369,6 +369,27 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         &path("gateway.rce"),
     );
 
+    // A signer can see in a channel file whom it makes an installation trust.
+    let shown = |channel: &str| {
+        String::from_utf8(run(&["release", "show", "--channel", &path(channel)]).unwrap()).unwrap()
+    };
+    let words = shown("channel.rce");
+    for party in ["s1", "s2", "s3"] {
+        let key: rtk_crypto::VerifyingKey =
+            serde_json::from_slice(&std::fs::read(path(&format!("{party}.key"))).unwrap()).unwrap();
+        assert!(words.contains(&data_encoding::HEXLOWER.encode(&key.to_bytes())));
+    }
+    for part in [
+        origin,
+        &endpoint,
+        "Signers: 2 of these 3",
+        "\"w1\"",
+        "\"w2\"",
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert_ne!(words, shown("gateway.rce"));
+
     let sign_in = |party: &str, version: &str, channel: &str, signers: &str| {
         let artifact = path(&format!("package{version}"));
         std::fs::write(&artifact, format!("package bytes {version}")).unwrap();

@@ -130,6 +130,11 @@ pub enum Step {
         #[arg(long)]
         trust_output: Option<PathBuf>,
     },
+    /// Print a channel file in words, to compare with the copy you keep.
+    Show {
+        #[arg(long)]
+        channel: PathBuf,
+    },
     /// Log a release the signers signed, or witness the current one again, and write what
     /// installations fetch.
     Publish {
@@ -272,6 +277,10 @@ pub fn run(step: Step) -> Result<()> {
                 addresses,
             })?;
             std::fs::write(output, channel)?;
+            Ok(())
+        }
+        Step::Show { channel } => {
+            print!("{}", desk::describe_channel(&channel)?);
             Ok(())
         }
         Step::Publish {

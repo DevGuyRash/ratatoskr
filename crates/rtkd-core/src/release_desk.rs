@@ -236,6 +236,72 @@ pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
     rtk_codec::to_vec(configuration).map_err(domain)
 }
 
+/// A channel file in words, for a person to compare with the copy they keep: who pins it trusts
+/// exactly these keys. Values that a party chose are quoted, so that none can imitate a line.
+pub fn describe_channel(channel: &Path) -> Result<String> {
+    use std::fmt::Write;
+    let channel: ReleaseConfiguration = read(channel)?;
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let trust = &channel.trust;
+    let mut text = String::new();
+    // Writing to a string cannot fail.
+    let _ = writeln!(text, "Log: {:?}", trust.origin);
+    let _ = writeln!(text, "Log key: {}", hex(&trust.log_key.to_bytes()));
+    let _ = writeln!(
+        text,
+        "Signers: {} of these {}, generation {}",
+        trust.signers.threshold,
+        trust.signers.keys.len(),
+        trust.signers.generation
+    );
+    for key in &trust.signers.keys {
+        let _ = writeln!(text, "  {}", hex(&key.to_bytes()));
+    }
+    let _ = writeln!(
+        text,
+        "Witnesses: {} of these {}, within {} hours",
+        trust.witnesses.k,
+        trust.witnesses.witnesses.len(),
+        trust.max_staleness.as_millis() / 3_600_000
+    );
+    for witness in &trust.witnesses.witnesses {
+        let _ = writeln!(
+            text,
+            "  {:?} {} at {:?}, operated by {:?}, {:?}",
+            witness.name,
+            hex(&witness.public_key.to_bytes()),
+            witness.cosigning_endpoint,
+            witness.declared_operator,
+            witness.independence,
+        );
+    }
+    let _ = writeln!(text, "Log operator: {:?}", trust.witnesses.host_operator);
+    let _ = writeln!(text, "Served at: {:?}", channel.endpoint);
+    for address in &channel.addresses {
+        let _ = writeln!(text, "  at address {address}");
+    }
+    for ca in &channel.ca {
+        let _ = writeln!(
+            text,
+            "  under CA certificate {}",
+            hex(&rtk_crypto::sha256(ca))
+        );
+    }
+    let _ = match &channel.installer_artifact {
+        Some(artifact) if artifact.digest == [0; 32] => {
+            writeln!(text, "Accepts nothing older than: {}", artifact.version + 1)
+        }
+        Some(artifact) => writeln!(
+            text,
+            "Updates: version {} with digest {}",
+            artifact.version,
+            hex(&artifact.digest)
+        ),
+        None => writeln!(text, "Accepts any version at first"),
+    };
+    Ok(text)
+}
+
 /// What a publication put in the output directory.
 #[derive(Debug, Serialize)]
 pub struct Published {

@@ -58,12 +58,14 @@ Build the Linux packages on the oldest distribution they should run on. A packag
 
 ## Release a version
 
-1. Set the version in the root `Cargo.toml`, commit and tag it.
-2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`, before the tag. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. `ratatoskr` needs `ratatoskr.rce` and `rtk-gateway.rce`; every other component needs its own.
+1. Set the version in the root `Cargo.toml`.
+2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. `ratatoskr` needs `ratatoskr.rce` and `rtk-gateway.rce`; every other component needs its own.
 
    A channel that updates a program in place, as for the `rtkd` of a user install, must also name the program that is there: add `--installed-program FILE`. It cannot be part of the package, and is published beside it. `--trust-output` writes the trust that `rtk install --system` pins.
-3. Run the release workflow for the tag. It runs every gate, builds the programs, rebuilds them from a copy elsewhere, compares, and keeps the packages for 30 days.
-4. **Each signer builds the packages themselves**, at the tag, on their own machine, with the toolchain the repository pins:
+3. **Each signer reads every channel file** with `rtkd release show --channel FILE` and compares it, line by line, with the copy they kept from the last release. Only the line that names the version may differ. A channel file decides whom new installations trust, and the packages carry it, so a wrong one that everybody signs hands them over. For the first release, the signers compare the keys and witnesses by voice or in person with the parties they belong to.
+4. Commit everything, tag that commit, and tell the signers its full hash. Each checks that `git rev-parse HEAD` prints that hash and that it contains the files they read. A tag alone can be moved.
+5. Run the release workflow for the tag. It runs every gate, builds the programs, rebuilds them from a copy elsewhere, compares, and keeps the packages for 30 days.
+6. **Each signer builds the packages themselves**, at that commit, on their own machine, with the toolchain the repository pins:
 
    ```sh
    cargo xtask auditable
@@ -71,9 +73,9 @@ Build the Linux packages on the oldest distribution they should run on. A packag
    ```
 
    They compare `packages/packages.json` with the workflow's. If a digest differs, nobody signs until the reason is known. If all agree, they sign their own copy, with the version that file lists: `rtkd release sign --state-dir DIR --channel release/channels/PLATFORM/NAME.rce --artifact FILE --version N > NAME.sig`.
-5. For SC-2 on Linux, one signer runs the `system_install` proof on the exact `rtkd` ([how](../crates/rtk-e2e/tests/system_install.rs)) and shares its result. Each signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF`, the later ones with the first one's `--issued-at`. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3.
-6. The log operator publishes each package: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
-7. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
+7. For SC-2 on Linux, one signer runs the `system_install` proof on the exact `rtkd` ([how](../crates/rtk-e2e/tests/system_install.rs)) and shares its result. Each signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF`, the later ones with the first one's `--issued-at`. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3.
+8. The log operator publishes each package: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
+9. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
 
 **Run `rtkd release publish` again without a package at least every twelve hours for each line.** Installations refuse a witnessed head older than the channel allows, at most 24 hours. The same command also finishes a release that was interrupted or found too few witnesses.
 
