@@ -282,7 +282,6 @@ pub use backup::{
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
-pub use who::{Name, Who};
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
     EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,
@@ -382,4 +381,5 @@ pub use space::{
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;
+pub use who::{Name, Who};
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

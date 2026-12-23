@@ -339,6 +339,29 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     })
     .await;
     a.close().await;
+
+    // Somebody whose only device is the one its agents run on can go on too: in its own shell, and it
+    // says so.
+    let held = alice.endpoint.posture(alice.device).await.unwrap().unwrap();
+    let mut posture = held.statement;
+    posture.generation = rtk_types::Generation(posture.generation.0 + 1);
+    posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for controller in &mut posture.controllers {
+        controller.separation = rtk_types::ControllerSeparation::Cc3;
+        controller.on_agent_host = true;
+    }
+    let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+    alice.endpoint.record_posture(posture).await.unwrap();
+    let proposal = alice.endpoint.propose_acknowledgment(of).await.unwrap();
+    let mut shell = common::confirmed(&alice, proposal).await.statement;
+    shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let shell = rtk_proto::Signed::sign(shell, &key).unwrap();
+    let label = alice.endpoint.confirm_recovery(proposal, shell).await;
+    assert_eq!(
+        label.unwrap(),
+        rtk_sdk::CeremonyLabel::WithoutSeparatedConfirmation
+    );
+    assert!(!alice.endpoint.broker_regressed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
