@@ -48,6 +48,7 @@
 pub mod calls;
 
 pub mod public_fetch;
+mod push;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
 pub use rtk_retention::derivatives::excerpt_digest;
 
@@ -118,6 +119,9 @@ mod consent_review;
 mod contacts;
 mod contradiction;
 mod coordination;
+mod credential_renewal;
+mod custodian_kt;
+mod declaration;
 mod delegate;
 mod derivation;
 mod device_rotation;
@@ -163,6 +167,7 @@ mod identity_ticket;
 mod introduction;
 mod join;
 mod join_flow;
+mod join_packages;
 mod space_archive;
 pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
 pub use introduction::Introduction;
@@ -218,6 +223,7 @@ pub use surface::HistoricalMessage;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
+mod secret_consent;
 pub mod secret_gate;
 mod space;
 pub mod space_management;
@@ -258,6 +264,7 @@ pub use client::{
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
+pub use declaration::IssuedPosture;
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
@@ -301,6 +308,7 @@ pub use ops::{
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
+pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
 pub use quiet_hours::QuietHoursView;
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
@@ -327,6 +335,7 @@ pub use rtk_broker::quorum::QuorumTarget;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,

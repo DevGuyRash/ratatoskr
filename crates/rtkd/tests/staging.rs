@@ -22,13 +22,16 @@ fn staged_units_use_the_target_executable_and_reject_relative_paths() {
         "{}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    for role in ["run", "custodian"] {
+    for (role, command) in [
+        ("run", "run --service"),
+        ("custodian", "custodian --service endpoint"),
+    ] {
         let unit =
             std::fs::read_to_string(stage.join(format!("systemd/system/rtkd-{role}.service")))
                 .unwrap();
         assert!(
             unit.lines()
-                .any(|line| line.starts_with(&format!("ExecStart=/opt/ratatoskr/rtkd {role}")))
+                .any(|line| line == format!("ExecStart=/opt/ratatoskr/rtkd {command}"))
         );
     }
 }

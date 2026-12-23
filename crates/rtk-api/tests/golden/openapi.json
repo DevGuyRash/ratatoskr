@@ -3317,6 +3317,27 @@
         ],
         "type": "object"
       },
+      "ControllerCustodyView": {
+        "description": "Where one controller key is and on whose word.",
+        "properties": {
+          "basis": {
+            "description": "What the class rests on, in words.",
+            "type": "string"
+          },
+          "key": {
+            "$ref": "#/components/schemas/ControllerKeyId"
+          },
+          "separation": {
+            "$ref": "#/components/schemas/ControllerSeparation"
+          }
+        },
+        "required": [
+          "key",
+          "separation",
+          "basis"
+        ],
+        "type": "object"
+      },
       "ControllerKeyId": {
         "description": "Lowercase hexadecimal text for the protocol's 32-byte ControllerKeyId.",
         "pattern": "^[0-9a-f]{64}$",
@@ -3385,6 +3406,14 @@
           "controller_set": {
             "$ref": "#/components/schemas/Rce",
             "description": "Canonical RCE artifact: ControllerSet. Signatures and authority are verified by the executor."
+          },
+          "custody": {
+            "default": [],
+            "description": "Where each key of the set is, as signed in the principal's identity journal (§12.9).",
+            "items": {
+              "$ref": "#/components/schemas/ControllerCustodyView"
+            },
+            "type": "array"
           },
           "pending": {
             "items": {
@@ -4082,6 +4111,44 @@
           },
           {
             "additionalProperties": false,
+            "description": "On the daemon's machine: the text to carry to the person's second device\n(`rtkd device join`), which will hold the principal's controller keys (§12.9).",
+            "properties": {
+              "step": {
+                "const": "invite-device",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the daemon's machine: link the second device that answered, change the controllers to\nthe keys made on it and destroy the ones here. The result has the text to carry back.",
+            "properties": {
+              "answer": {
+                "description": "The text the second device answered.",
+                "type": "string"
+              },
+              "code": {
+                "description": "The code the second device shows, typed by the person who compared it.",
+                "type": "string"
+              },
+              "step": {
+                "const": "admit-device",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "answer",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "On the new device: answer the invitation with this device's key. Compare the returned\ncode with the one the inviting device shows.",
             "properties": {
               "invitation": {
@@ -4496,6 +4563,13 @@
           "device": {
             "$ref": "#/components/schemas/DeviceId"
           },
+          "handover": {
+            "description": "Text the person carries to the other device. It holds no private key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "invitation": {
             "anyOf": [
               {
@@ -4506,6 +4580,13 @@
               }
             ],
             "description": "Canonical RCE artifact: LinkInvitation, to show the new device."
+          },
+          "note": {
+            "description": "What this step left the principal's controllers at, in words.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "offer": {
             "anyOf": [
@@ -32603,7 +32684,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.controller.get/2"
+                          "const": "cli.json.controller.get/3"
                         }
                       }
                     }
@@ -32628,7 +32709,7 @@
         },
         "summary": "Read public controller keys, thresholds and pending proposals.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.controller.get/2",
+        "x-rtk-json-capability": "cli.json.controller.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36377,7 +36458,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.enroll/4"
+                          "const": "cli.json.enroll/5"
                         }
                       }
                     }
@@ -36400,9 +36481,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
+        "summary": "Prepare enrollment, begin or poll a headless device code, link a new device out of band, or move the controllers to a person's second device.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.enroll/4",
+        "x-rtk-json-capability": "cli.json.enroll/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

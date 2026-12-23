@@ -48,7 +48,9 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let key = device.certificate.statement.device_key;
         // Assurance is recomputed from authenticated org posture, never from a stored label.
         let org = member.credential.statement.org;
-        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
+        // A locally enforced egress policy is the org's to declare (§7.5): what the device says of
+        // its own class does not establish one.
+        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
             &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),

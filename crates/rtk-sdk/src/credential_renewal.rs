@@ -1,0 +1,211 @@
+//! Renewed principal credentials (§4.1, §4.7).
+//!
+//! A credential lasts [`rtk_identity::CREDENTIAL_LIFETIME`]. The org's identity authority renews
+//! it once a third of that is left and journals the renewal for the principal. The principal's
+//! devices and the members of its spaces read that journal anyway, and each takes the renewal on
+//! after checking that it says exactly what the credential it holds says, for longer.
+//!
+//! The authority decides from the principal's journal, which it has just read, whom it renews: a
+//! principal a re-issuance ended or one without an active device is left to lapse, and the broker
+//! refuses to journal a renewal for one that is revoked.
+
+use rtk_crypto::SigningKey;
+use rtk_identity::{CredentialRenewal, IdentityEvent, IdentityRecord, renewal_due, renews};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
+
+use crate::endpoint::{Ctx, IDENTITY};
+use crate::store::kind;
+use crate::{BrokerClient, Endpoint, Result, SdkError};
+
+/// The renewal of this device's own credential that its principal's journal does not hold yet.
+const UNJOURNALED: &[u8] = b"credential-renewal-unjournaled";
+
+/// Take on `renewal` where it renews the credential held for its principal; `false` where it
+/// changes nothing or does not check.
+fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {
+    let next = &renewal.credential.statement;
+    let principal = next.principal_id;
+    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(false);
+    };
+    if !renews(&facts.credential.statement, next) {
+        return Ok(false);
+    }
+    facts.credential = renewal.credential.clone();
+    facts.authority = renewal.authority.clone();
+    if let Err(outcome) = crate::receive::verdict(crate::facts::record(
+        ctx.tx,
+        &ctx.inner.trust,
+        ctx.now,
+        facts,
+    ))? {
+        tracing::info!(target: "rtk_sdk", %principal, %outcome, "a renewed credential did not check");
+        return Ok(false);
+    }
+    if ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
+        let mut identity = ctx.identity()?;
+        if identity.certificate.statement.principal == principal {
+            identity.credential = renewal.credential.clone();
+            identity.authority = renewal.authority.clone();
+            ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Take on the renewals the journal held here for `principal` carries. One that could not be
+/// checked when it arrived, because a change of the org's root had not, counts once it can.
+pub(crate) fn settle(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let own = principal == ctx.principal()?;
+    for notice in crate::identity_journal::entries_of(ctx.tx, principal, own)? {
+        if let Ok(Some(IdentityEvent::Record(IdentityRecord::Renewal(renewal)))) =
+            IdentityEvent::from_authority(&notice.event)
+        {
+            adopt(ctx, &renewal)?;
+        }
+    }
+    Ok(())
+}
+
+/// Settle the renewals of `principal` if the credential held for it is due for one.
+pub(crate) fn settle_due(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    if crate::facts::load(ctx.tx, principal)?
+        .is_some_and(|facts| renewal_due(facts.credential.statement.expiry, ctx.now))
+    {
+        settle(ctx, principal)?;
+    }
+    Ok(())
+}
+
+/// Whether the identity authority may renew `principal`, from what its journal says here.
+fn renewable(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+        return Ok(false);
+    }
+    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(false);
+    };
+    let removed: std::collections::BTreeSet<_> = facts
+        .removals
+        .iter()
+        .map(|removal| removal.removal.statement.device)
+        .collect();
+    Ok(facts
+        .chain
+        .iter()
+        .any(|entry| !removed.contains(&entry.certificate.statement.device)))
+}
+
+impl Endpoint {
+    /// When this device's own credential, and the certificate of the authority key behind it,
+    /// expire: whichever is first.
+    pub async fn credential_expiry(&self) -> Result<Timestamp> {
+        self.run(|ctx| {
+            let identity = ctx.identity()?;
+            Ok(identity
+                .credential
+                .statement
+                .expiry
+                .min(identity.authority.expiry))
+        })
+        .await
+    }
+
+    /// As the founder of this endpoint's org, holding its `root` and its identity-authority key:
+    /// renew the authority's certificate and this principal's credential when either is due.
+    /// Refused when this device was removed from its principal, or a re-issuance ended it. The
+    /// renewal is journaled for the principal by [`Self::journal_renewal`].
+    pub async fn renew_founder(&self, root: SigningKey, authority: SigningKey) -> Result<bool> {
+        self.run_changed(move |ctx| {
+            let identity = ctx.identity()?;
+            let held = &identity.credential.statement;
+            if !renewal_due(held.expiry, ctx.now)
+                && !renewal_due(identity.authority.expiry, ctx.now)
+            {
+                return Ok(false);
+            }
+            let live = crate::trust::root(ctx, held.org)?;
+            let removed = crate::facts::load(ctx.tx, held.principal_id)?.is_none_or(|facts| {
+                facts
+                    .removals
+                    .iter()
+                    .any(|removal| removal.removal.statement.device == ctx.inner.device)
+            });
+            if live.key() != root.verifying_key()
+                || live.is_compromised()
+                || identity.authority.key != authority.verifying_key()
+                || removed
+                || !renewable(ctx, held.principal_id)?
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let certificate = if renewal_due(identity.authority.expiry, ctx.now) {
+                identity.authority.renewed(&root, ctx.now)?
+            } else {
+                identity.authority.clone()
+            };
+            let renewal = CredentialRenewal::sign(held, certificate, &authority, ctx.now)?;
+            if !adopt(ctx, &renewal)? {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            ctx.tx.put(kind::SINGLETON, UNJOURNALED, &renewal)?;
+            tracing::info!(target: "rtk_sdk", "own credential renewed");
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Journal the renewal [`Self::renew_founder`] made for this principal, so its other devices
+    /// and the members of its spaces take it on.
+    pub async fn journal_renewal(&self, client: &BrokerClient) -> Result<()> {
+        let Some(renewal) = self
+            .run(|ctx| {
+                ctx.tx
+                    .get::<CredentialRenewal>(kind::SINGLETON, UNJOURNALED)
+            })
+            .await?
+        else {
+            return Ok(());
+        };
+        self.submit_identity_record(client, IdentityRecord::Renewal(renewal.clone()))
+            .await?;
+        self.run(move |ctx| {
+            if ctx
+                .tx
+                .get::<CredentialRenewal>(kind::SINGLETON, UNJOURNALED)?
+                == Some(renewal)
+            {
+                ctx.tx.delete(kind::SINGLETON, UNJOURNALED)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// As the identity authority of another principal, whose journal it has just read: the
+    /// renewal of that principal's credential, when it is due and the principal is in good
+    /// standing.
+    pub async fn renewal_for(
+        &self,
+        principal: PrincipalId,
+        authority: SigningKey,
+    ) -> Result<Option<IdentityRecord>> {
+        self.run(move |ctx| {
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let held = &facts.credential.statement;
+            if !renewal_due(held.expiry, ctx.now) || !renewable(ctx, principal)? {
+                return Ok(None);
+            }
+            let certificate = ctx.identity()?.authority;
+            match CredentialRenewal::sign(held, certificate, &authority, ctx.now) {
+                Ok(renewal) => Ok(Some(IdentityRecord::Renewal(renewal))),
+                Err(error) => {
+                    tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a credential could not be renewed");
+                    Ok(None)
+                }
+            }
+        })
+        .await
+    }
+}

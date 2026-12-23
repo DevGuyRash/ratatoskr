@@ -1,0 +1,292 @@
+#![cfg(unix)]
+//! An installation has to keep working (PRD §4.1, §4.7): what certifies it lasts 30 days and is
+//! renewed. These tests move one clock through the real daemon, client and broker code. The
+//! broker is a standalone one whose operator never touches it again: its pinned trust holds the
+//! authority certificate of the first day throughout, and it is restarted with that same file.
+
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_sdk::local_broker::{self, LocalSequencer};
+use rtk_types::{DurationMs, PrincipalId, Timestamp};
+use rtkd_core::config::ConsentConfig;
+use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(60);
+
+fn days(days: u64) -> DurationMs {
+    DurationMs::from_days(days)
+}
+
+/// One maintenance round of `runtime`, as `rtkd run` makes them.
+async fn maintain(runtime: &EndpointRuntime, founder: &EndpointRuntime) -> rtkd_core::Result<()> {
+    rtkd_core::identity::maintenance_round(runtime, founder, &ConsentConfig::default()).await
+}
+
+async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = std::time::Instant::now() + WAIT;
+    while !check().await {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The founder of an org, its broker, and one more agent of the installation.
+struct Installation {
+    state: tempfile::TempDir,
+    clock: ManualClock,
+    founder: Arc<EndpointRuntime>,
+    agent: Arc<EndpointRuntime>,
+    broker: LocalSequencer,
+    address: String,
+}
+
+async fn open(state: &Path, clock: &ManualClock) -> Arc<EndpointRuntime> {
+    // The key store is exclusive: what held it before lets go of it in its own time.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        match EndpointRuntime::open_at(state, &EnrollAs::Agent, Arc::new(clock.clone())).await {
+            Ok(runtime) => return Arc::new(runtime),
+            Err(error) => assert!(std::time::Instant::now() < deadline, "{error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn serve(directory: &Path, clock: &ManualClock, port: u16) -> LocalSequencer {
+    let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
+        vec![std::fs::read(directory.join("tls.der")).unwrap().into()],
+        zeroize::Zeroizing::new(std::fs::read(directory.join("tls-key.der")).unwrap()),
+    )
+    .unwrap();
+    local_broker::listen(
+        directory,
+        &tls,
+        None,
+        Arc::new(clock.clone()),
+        ([127, 0, 0, 1], port).into(),
+    )
+    .await
+    .unwrap()
+}
+
+impl Installation {
+    async fn new() -> Self {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        let clock = ManualClock::new(SystemClock.now());
+        let founder = open(state.path(), &clock).await;
+        let directory = state.path().join("broker");
+        let anchor = founder.broker_anchor().await.unwrap();
+        local_broker::prepare(&directory, anchor.clone(), 34999).unwrap();
+        local_broker::provision_endpoint(&directory, founder.endpoint())
+            .await
+            .unwrap();
+        let broker = serve(&directory, &clock, 0).await;
+        let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
+        let provision = RemoteBrokerProvision {
+            endpoint: address.clone(),
+            ca: std::fs::read(directory.join("tls.der")).unwrap(),
+            broker: local_broker::key(&directory).unwrap(),
+            anchor,
+            addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        };
+        std::fs::write(
+            state.path().join("remote-broker.rce"),
+            rtk_codec::to_vec(&provision).unwrap(),
+        )
+        .unwrap();
+        founder.start_remote_broker(&address).await.unwrap();
+        let agent = Arc::new(
+            EndpointRuntime::open_agent(&Self::agent_dir(state.path()), &founder)
+                .await
+                .unwrap(),
+        );
+        agent.attach_with(&founder).await.unwrap();
+        Self {
+            state,
+            clock,
+            founder,
+            agent,
+            broker,
+            address,
+        }
+    }
+
+    fn agent_dir(state: &Path) -> PathBuf {
+        state.join("agents").join("second")
+    }
+
+    /// One maintenance round of each daemon, as `rtkd run` makes them, once each is connected.
+    async fn round(&self) {
+        for runtime in [&self.founder, &self.agent, &self.founder, &self.agent] {
+            until("a maintenance round", async || {
+                maintain(runtime, &self.founder).await.is_ok()
+            })
+            .await;
+        }
+    }
+
+    /// The machine was off: the daemon and the broker stop, `off` passes, and both start.
+    async fn off(self, off: DurationMs) -> Self {
+        let Self {
+            state,
+            clock,
+            founder,
+            agent,
+            broker,
+            address,
+        } = self;
+        let port = broker.local_addr().port();
+        drop((founder, agent));
+        broker.shutdown().await;
+        clock.advance(off);
+        let broker = serve(&state.path().join("broker"), &clock, port).await;
+        let founder = open(state.path(), &clock).await;
+        founder.start_remote_broker(&address).await.unwrap();
+        let agent = Arc::new(
+            EndpointRuntime::open_agent(&Self::agent_dir(state.path()), &founder)
+                .await
+                .unwrap(),
+        );
+        agent.attach_with(&founder).await.unwrap();
+        Self {
+            state,
+            clock,
+            founder,
+            agent,
+            broker,
+            address,
+        }
+    }
+
+    /// Both principals work with the broker and see one another certified for long enough.
+    async fn works(&self) {
+        let now = self.clock.now();
+        for runtime in [&self.founder, &self.agent] {
+            until("an authenticated request", async || {
+                let client = runtime.sequencer().await.unwrap();
+                client.register_endpoint_state().await.is_ok()
+            })
+            .await;
+            let expiry = runtime.endpoint().credential_expiry().await.unwrap();
+            assert!(expiry > now, "certified until {expiry:?}, now {now:?}");
+        }
+    }
+
+    async fn expiry_of(&self, principal: PrincipalId) -> Timestamp {
+        let facts = self
+            .founder
+            .endpoint()
+            .identity_facts(principal)
+            .await
+            .unwrap();
+        facts.credential.statement.expiry
+    }
+
+    async fn close(self) {
+        drop((self.founder, self.agent));
+        self.broker.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installation_that_runs_keeps_working_for_more_than_a_year() {
+    let home = Installation::new().await;
+    let first = home.founder.endpoint().identity().await.unwrap();
+    let start = home.clock.now();
+    let mut renewals = 0;
+    let mut last = first.credential.statement.expiry;
+    while home.clock.now().saturating_since(start) < days(400) {
+        home.clock.advance(days(8));
+        home.round().await;
+        home.works().await;
+        for principal in [home.founder.principal(), home.agent.principal()] {
+            // Never less than a week ahead, so a week without the authority breaks nothing.
+            assert!(home.expiry_of(principal).await > home.clock.now().saturating_add(days(7)));
+        }
+        let expiry = home.founder.endpoint().credential_expiry().await.unwrap();
+        renewals += u32::from(expiry > last);
+        last = expiry;
+    }
+    assert!((15..=25).contains(&renewals), "{renewals} renewals");
+    // A renewal moves the expiry and nothing else.
+    let now = home.founder.endpoint().identity().await.unwrap();
+    assert_eq!(now.certificate, first.certificate);
+    let mut same = now.credential.statement.clone();
+    same.expiry = first.credential.statement.expiry;
+    assert_eq!(same, first.credential.statement);
+    assert_eq!(now.authority.key, first.authority.key);
+    home.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installation_that_was_off_for_months_comes_back_by_itself() {
+    let mut home = Installation::new().await;
+    for off in [31, 60, 100, 400] {
+        home = home.off(days(off)).await;
+        home.round().await;
+        home.works().await;
+        assert!(home.expiry_of(home.agent.principal()).await > home.clock.now());
+    }
+    home.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_week_without_the_authority_breaks_nothing_and_a_longer_absence_heals() {
+    let home = Installation::new().await;
+    // The worst day to lose the authority: the last one before a renewal is due.
+    home.clock.advance(days(19));
+    home.round().await;
+    for _ in 0..8 {
+        home.clock.advance(days(1));
+        until("the agent goes on without the authority", async || {
+            maintain(&home.agent, &home.founder).await.is_ok()
+        })
+        .await;
+        home.works().await;
+    }
+    // Now the credential lapses. The agent is refused until the authority is back, and then
+    // reads its renewal with the lapsed one: nobody has to enroll it again.
+    home.clock.advance(days(14));
+    let lapsed = home.agent.endpoint().credential_expiry().await.unwrap();
+    assert!(lapsed < home.clock.now());
+    assert!(maintain(&home.agent, &home.founder).await.is_err());
+    home.round().await;
+    home.works().await;
+    home.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_principal_is_left_to_lapse() {
+    let home = Installation::new().await;
+    let revoked = home.agent.principal();
+    let before = home.expiry_of(revoked).await;
+    let client = home.agent.sequencer().await.unwrap();
+    let _: rtk_broker::wire::AuthorityAck = client
+        .request(
+            &rtk_broker::wire::RevokeSubmit {
+                id: rtk_proto::RevocationId::from_bytes([7; 16]),
+                target: rtk_proto::RevocationTarget::Principal(revoked),
+                compromised_since: None,
+                requested_at: home.clock.now(),
+            },
+            WAIT,
+        )
+        .await
+        .unwrap();
+    home.clock.advance(days(21));
+    until("the founder's round", async || {
+        maintain(&home.founder, &home.founder).await.is_ok()
+    })
+    .await;
+    assert_eq!(home.expiry_of(revoked).await, before);
+    assert!(home.expiry_of(home.founder.principal()).await > before);
+    // The device still holds its key and an unexpired credential, and gets nothing for them.
+    assert!(maintain(&home.agent, &home.founder).await.is_err());
+    assert_eq!(
+        home.agent.endpoint().credential_expiry().await.unwrap(),
+        before
+    );
+    home.close().await;
+}

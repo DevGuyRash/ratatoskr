@@ -1675,6 +1675,39 @@ fn pass_through_policy(
     (p, clause)
 }
 
+/// §17.5, §25 F2: a confined cell lifts nothing while the custodian's own construction is not
+/// established. A session opened before serves no use then, and serves again once it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confined_cell_serves_no_use_while_the_construction_is_in_doubt() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 10, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &clause,
+        Some(grant(&creator, &p, &clause, env.now())),
+        params(&[]),
+    )
+    .await;
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    custodian.establish_conformance(false);
+    assert_ne!(session.request(&fake.origin, "/resource").await, 200);
+    assert_eq!(fake.seen().len(), 1, "the value went nowhere");
+    custodian.establish_conformance(true);
+    assert_eq!(session.request(&fake.origin, "/resource").await, 200);
+    session.tasks.shutdown().await;
+}
+
 /// §7.11 steps 5–7 and scrubbing, §17.5 (the endpoint never receives a value): a confined
 /// tool's stdout and stderr leave custody only through its live session, scrubbed with an echo
 /// recorded, and only as part of a credential use the custodian admitted there. Its rate is
@@ -3432,7 +3465,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     )
     .unwrap();
     let statement = client.conformance().await.unwrap();
-    assert_eq!(statement.statement.earned, rtk_types::CustodianClass::Sc1);
+    assert_eq!(
+        statement.statement.earned_once_published,
+        rtk_types::CustodianClass::Sc1
+    );
     assert!(!statement.statement.attested);
     let args = params(&[
         ("iss", text("remote-issuer")),

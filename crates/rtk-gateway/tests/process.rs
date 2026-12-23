@@ -284,6 +284,8 @@ async fn scenario(mut env: Env) {
                 authorities: vec![pki.authority_cert.clone()],
                 namespace: None,
                 probationary: false,
+                generation: 0,
+                signers: None,
             }]),
             ..Default::default()
         })
@@ -726,6 +728,8 @@ async fn scenario(mut env: Env) {
             },
             token_file: path("delegate.token"),
         }],
+        release_trust: None,
+        examinations: Vec::new(),
     };
     private(&path("bearer.token"), &bearer_token.0);
     let no_claim_token = member

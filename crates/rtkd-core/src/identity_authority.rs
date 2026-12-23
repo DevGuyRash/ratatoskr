@@ -11,34 +11,69 @@ use rtk_store::{JournalStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+/// The signed configuration of the local authority.
+const CONFIGURATION: &str = "configuration.rce";
+
 pub(crate) type LocalAuthority = Authority<SqlitePrimaryStore, SqliteJournalStore, FileKeyStore>;
 
 pub(crate) async fn open(
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Result<(Arc<LocalAuthority>, Arc<SigningKey>)> {
+) -> Result<(Arc<LocalAuthority>, Option<Arc<SigningKey>>)> {
     if state_dir.join("remote-broker.rce").try_exists()? {
         return Err(Error::refused(
             Outcome::TargetUnavailable,
             "remote identity authority",
         ));
     }
-    // One authority owns the stores, compute pool and writer lock for this runtime. The
-    // OnceCell also serializes first use so concurrent calls cannot race initialization.
-    let (authority, controller) = runtime
-        .identity_authority
-        .get_or_try_init(|| async {
-            let (authority, controller) = open_local(runtime, state_dir).await?;
-            Ok::<_, Error>((Arc::new(authority), Arc::new(controller)))
-        })
-        .await?;
-    Ok((authority.clone(), controller.clone()))
+    // One authority owns the stores, compute pool and writer lock for this runtime. The lock
+    // also serializes first use so concurrent calls cannot race initialization. It is opened
+    // again once the certificate it signs under was renewed (§4.1).
+    let certificate = runtime
+        .endpoint()
+        .identity()
+        .await
+        .map_err(domain)?
+        .authority;
+    let mut open = runtime.identity_authority.lock().await;
+    if let Some((authority, controller)) = open.as_ref()
+        && authority.configuration().authority == certificate
+    {
+        return Ok((authority.clone(), controller.clone()));
+    }
+    *open = None;
+    let (authority, controller) = open_local(runtime, state_dir).await?;
+    let opened = (Arc::new(authority), controller.map(Arc::new));
+    *open = Some(opened.clone());
+    Ok(opened)
+}
+
+/// Keep `config` beside the authority's stores.
+fn save(directory: &Path, config: &Signed<OrgConfiguration>) -> Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&rtk_codec::to_vec(config).map_err(domain)?)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(CONFIGURATION))
+        .map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+/// Have this daemon's own org adopt its principal, where it is its own org: the command is signed
+/// with a controller key, which is about to be destroyed here (§12.9).
+pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
+    let state = runtime.state_directory().to_owned();
+    if state.join("remote-broker.rce").try_exists()? {
+        return Ok(());
+    }
+    open(runtime, &state).await.map(|_| ())
 }
 
 async fn open_local(
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Result<(LocalAuthority, SigningKey)> {
+) -> Result<(LocalAuthority, Option<SigningKey>)> {
     let directory = state_dir.join("identity-authority");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;
@@ -46,10 +81,15 @@ async fn open_local(
         .signing_key("daemon-org-root")
         .map_err(domain)?
         .ok_or_else(|| Error::denied("local authority root"))?;
-    let controller = keys
-        .signing_key("daemon-working-controller")
-        .map_err(domain)?
-        .ok_or_else(|| Error::denied("local authority controller"))?;
+    // Absent once the principal's controllers are on another device: the authority is configured
+    // and has adopted the principal by then.
+    let [working, recovery] = crate::second_device::CONTROLLER_KEYS;
+    let controller = keys.signing_key(working).map_err(domain)?;
+    let operator = || {
+        controller
+            .as_ref()
+            .ok_or_else(|| Error::denied("local authority controller"))
+    };
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     let org = identity.credential.statement.org;
     let mut root = rtk_identity::OrgRoot::new(org, root_key.verifying_key());
@@ -70,8 +110,7 @@ async fn open_local(
         .local_authority_seeds()
         .await
         .map_err(domain)?;
-    let config_path = directory.join("configuration.rce");
-    let config: Signed<OrgConfiguration> = match std::fs::read(&config_path) {
+    let config: Signed<OrgConfiguration> = match std::fs::read(directory.join(CONFIGURATION)) {
         Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(domain)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let config = Signed::sign(
@@ -79,11 +118,11 @@ async fn open_local(
                     version: 1,
                     org,
                     namespace: "local.invalid".into(),
-                    operators: vec![controller.verifying_key()],
+                    operators: vec![operator()?.verifying_key()],
                     feed_readers: vec![],
                     security_owners: vec![runtime.principal()],
                     org_recovery_controller: keys
-                        .signing_key("daemon-recovery-controller")
+                        .signing_key(recovery)
                         .map_err(domain)?
                         .ok_or_else(|| Error::denied("local recovery controller"))?
                         .verifying_key(),
@@ -101,16 +140,26 @@ async fn open_local(
                 &root_key,
             )
             .map_err(domain)?;
-            let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-            use std::io::Write;
-            file.write_all(&rtk_codec::to_vec(&config).map_err(domain)?)?;
-            file.as_file().sync_all()?;
-            file.persist_noclobber(&config_path)
-                .map_err(|error| error.error)?;
-            rtk_crypto::private_fs::sync_directory(&directory)?;
+            save(&directory, &config)?;
             config
         }
         Err(error) => return Err(error.into()),
+    };
+    // The root renewed the certificate of the key this authority signs with (§4.1).
+    let config = if identity.authority.renews(&config.statement.authority) {
+        let renewed = Signed::sign(
+            OrgConfiguration {
+                version: config.statement.version.saturating_add(1),
+                authority: identity.authority.clone(),
+                ..config.statement
+            },
+            &root_key,
+        )
+        .map_err(domain)?;
+        save(&directory, &renewed)?;
+        renewed
+    } else {
+        config
     };
     let primary = Arc::new(SqlitePrimaryStore::open(directory.join("primary.db")).map_err(domain)?);
     let journal = Arc::new(SqliteJournalStore::open(directory.join("journal.db")).map_err(domain)?);
@@ -146,7 +195,27 @@ async fn open_local(
     .await
     .map_err(domain)?;
     let needs_adoption = match authority.principal(runtime.principal()).await {
-        Ok(_) => false,
+        Ok(record) => {
+            let held = &record.enrollment.credential.statement;
+            if rtk_identity::renews(held, &identity.credential.statement) {
+                // The handle lives here alone, so the renewal is said again with it.
+                let mut next = identity.credential.statement.clone();
+                next.handle.clone_from(&held.handle);
+                let signer = runtime
+                    .identity_keys()?
+                    .signing_key(crate::endpoint::AUTHORITY_KEY)
+                    .map_err(domain)?
+                    .ok_or_else(|| Error::denied("local identity authority"))?;
+                authority
+                    .record_renewal(rtk_identity::CredentialRenewal {
+                        credential: Signed::sign(next, &signer).map_err(domain)?,
+                        authority: identity.authority.clone(),
+                    })
+                    .await
+                    .map_err(domain)?;
+            }
+            false
+        }
         Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotAdmitted => true,
         Err(error) => return Err(domain(error)),
     };
@@ -156,10 +225,30 @@ async fn open_local(
             .identity_facts(runtime.principal())
             .await
             .map_err(domain)?;
+        // Each device a code admitted, with the rotation that spent the code.
+        let recoveries = facts
+            .chain
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.certificate.statement.admitted_by,
+                    rtk_proto::Admitter::RecoverySigner(_)
+                )
+            })
+            .zip(&facts.recovery_changes)
+            .map(|(entry, change)| rtk_authority::Recovery {
+                signer: entry.signer,
+                admission: rtk_identity::RecoveryAdmission {
+                    certificate: entry.certificate.clone(),
+                    rotation: change.rotation.clone(),
+                    device_signature: change.device_signature,
+                },
+            })
+            .collect::<Vec<_>>();
         authority
             .adopt_principal(command(
                 &authority,
-                &controller,
+                operator()?,
                 PrincipalRecord {
                     authority_certificate: identity.authority,
                     enrollment: rtk_authority::EnrollmentResult {
@@ -167,7 +256,12 @@ async fn open_local(
                         certificate: identity.certificate,
                         admitted_by_label: None,
                     },
-                    recovery_key: facts.recovery_key,
+                    recovery_key: recoveries
+                        .last()
+                        .map(|recovery| recovery.admission.rotation.statement.new_key)
+                        .or(facts.recovery_key),
+                    recovery_binding: facts.recovery_binding,
+                    recoveries,
                     revoked: false,
                     revoked_devices: Default::default(),
                     reissued_from: None,
@@ -235,6 +329,12 @@ pub(crate) async fn handle(
         ));
     }
     let (authority, controller) = open(runtime, state_dir).await?;
+    let controller = controller.ok_or_else(|| {
+        Error::refused(
+            Outcome::SeparationRequired,
+            "this principal's controllers are on another device, and a handle needs their signature",
+        )
+    })?;
     let controllers = runtime
         .endpoint()
         .principal_controller_set(principal)

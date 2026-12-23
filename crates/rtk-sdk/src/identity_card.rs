@@ -11,7 +11,7 @@ use crate::endpoint::Ctx;
 use crate::facts::{self, PrincipalFacts};
 use crate::{MemberPosture, Result};
 use rtk_proto::Signed;
-use rtk_types::{HasOutcome, Outcome, PrincipalId};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -60,16 +60,21 @@ impl IdentityCard {
         self.facts.principal()
     }
 
-    /// Check the card and keep what it proves.
-    pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
+    /// Check the card and keep what it proves. Its credential is judged at `at`: now, or when the
+    /// item that presents it was sequenced, however late this endpoint reads that.
+    fn learn_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
         let principal = self.principal();
         let known = facts::load(ctx.tx, principal)?.is_some();
         if !known {
             self.in_log(ctx)?;
         }
-        match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, self.facts) {
-            // Facts no newer than those held prove nothing more, which is no fault of theirs.
-            Err(error) if known && error.outcome() == Outcome::PolicyInputStale => {}
+        let shown = self.facts.kt.clone();
+        match facts::record_at(ctx.tx, &ctx.inner.trust, ctx.now, at, self.facts) {
+            // Facts no newer than those held prove nothing more, which is no fault of theirs. Their
+            // lookups do: they show the devices as they were when the card was made.
+            Err(error) if known && error.outcome() == Outcome::PolicyInputStale => {
+                facts::add_lookups(ctx, principal, shown)?;
+            }
             result => result?,
         }
         for posture in self.postures {
@@ -87,7 +92,7 @@ impl IdentityCard {
     fn in_log(&self, ctx: &Ctx<'_>) -> Result<()> {
         let set = self
             .facts
-            .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
         let shown = set
             .active_devices()
             .filter_map(|device| set.device(device))
@@ -103,11 +108,16 @@ impl IdentityCard {
         Ok(())
     }
 
-    /// [`learn`](Self::learn) of somebody the receiver can do without: a card that does not hold
+    /// [`learn_at`](Self::learn_at) of somebody the receiver can do without: a card that does not hold
     /// refuses nobody, and whoever needs those facts judges by what it has, or waits.
     pub(crate) fn take(self, ctx: &Ctx<'_>) -> Result<()> {
+        self.take_at(ctx, ctx.now)
+    }
+
+    /// [`take`](Self::take) a card presented in an item sequenced at `at`.
+    pub(crate) fn take_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
         let principal = self.principal();
-        if let Err(outcome) = crate::receive::verdict(self.learn(ctx))? {
+        if let Err(outcome) = crate::receive::verdict(self.learn_at(ctx, at))? {
             tracing::debug!(%principal, %outcome, "identity card not recorded");
         }
         Ok(())

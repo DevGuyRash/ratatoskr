@@ -1302,15 +1302,18 @@ where
     };
     if let Some((authority, device, entry)) = reply.admission {
         let org = authority.org;
-        if !shared.anchor(org).is_some_and(|anchor| {
-            anchor.authorities.contains(&authority)
-                && authority
-                    .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
-                    .is_ok()
-        }) || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
+        let trust = crate::org_root::trust(&shared, org).await;
+        if !trust
+            .as_ref()
+            .ok()
+            .and_then(|trust| trust.current().ok())
+            .is_some_and(|(root, authorities)| {
+                authorities.contains(&authority) && authority.verify(root, shared.now()).is_ok()
+            })
+            || shared
+                .is_revoked(entry.principal, device)
+                .await
+                .unwrap_or(true)
             || shared.journals.mode() != crate::ServingMode::Serving
         {
             return not_found();
@@ -1318,10 +1321,19 @@ where
         let kt = shared.kt.clone();
         let now = shared.now();
         let publication = crate::space::run_compute(shared, move || {
-            // None requires absence under the KT lock. A racing retry may have
-            // published the very same admission before this attempt.
+            // An entry the authority changed since follows the one held, compared under the KT
+            // lock; none held requires absence. A racing retry may have published the very same
+            // entry before this attempt.
             let principal = entry.principal;
-            match kt.publish(org, None, entry.clone(), now) {
+            let held = kt.entry(principal);
+            if held.as_ref() == Some(&entry) {
+                return Ok(());
+            }
+            let previous = held
+                .as_ref()
+                .map(crate::wire::kt_entry_digest)
+                .transpose()?;
+            match kt.publish(org, previous, entry.clone(), now) {
                 Ok(_) => Ok(()),
                 Err(BrokerError::Refused(Outcome::CasConflict))
                     if kt.entry(principal).as_ref() == Some(&entry) =>
@@ -1546,22 +1558,25 @@ where
         client,
         authority: crate::context::authority(&shared),
     };
-    let served = async {
-        let mut answer = shared
+    // A stalled link service, or an answer that is long in coming, never holds the request past
+    // shutdown.
+    let mut answer = tokio::select! {
+        answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
-            .run(id.as_bytes(), service.serve(fetch))
-            .await?;
-        while let LinkAnswer::Later(later) = answer {
-            answer = later.await;
-        }
-        Ok::<_, BrokerError>(answer)
-    };
-    // A stalled link service never holds the request past shutdown.
-    let answer = tokio::select! {
-        answer = served => answer,
+            .run(id.as_bytes(), service.serve(fetch)) => answer,
         () = shared.cancel.cancelled() => return closing(not_found()),
     };
+    while let Ok(LinkAnswer::Later {
+        answer: later,
+        meanwhile,
+    }) = answer
+    {
+        answer = Ok(tokio::select! {
+            answer = later => answer,
+            () = shared.cancel.cancelled() => LinkAnswer::Served(meanwhile),
+        });
+    }
     match answer {
         Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
@@ -1590,7 +1605,7 @@ where
         Err(BrokerError::Overloaded { retry_after }) => {
             overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
         }
-        Ok(LinkAnswer::NotFound | LinkAnswer::Later(_)) | Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) | Err(_) => not_found(),
     }
 }
 

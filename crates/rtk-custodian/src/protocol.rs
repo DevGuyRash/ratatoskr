@@ -293,6 +293,10 @@ pub struct AcceptFacts {
     /// For an import from another device: the creator's separate activation ceremony (CI-3′),
     /// confirmed on its confirming device over [`crate::ingest::activation_digest`].
     pub activation: Option<DeviceActivation>,
+    /// For a secret received from someone else: the root of the tokens this recipient mints for
+    /// its own uses. `None` when the creator's own endpoint hands over its secret.
+    #[serde(default)]
+    pub recipient_root: Option<CapabilityRoot>,
 }
 
 /// The activation ceremony that makes an import from another device usable.
@@ -304,9 +308,11 @@ pub struct DeviceActivation {
     pub device_key: VerifyingKey,
 }
 
-/// Effective authority and other domain decisions the gate supplies with each use. The gate can
-/// only lose availability by lying here: policy, budgets, ledgers and passports are the
-/// custodian's own checks (§7.11 zero-trust table, "breached gate").
+/// Effective authority and other domain decisions the gate supplies with each use. For a use the
+/// gate can only lose availability by lying here: policy, budgets, ledgers and passports are the
+/// custodian's own checks (§7.11 zero-trust table, "breached gate"). A relay is different: whom
+/// the value is sealed to is the gate's word too ([`RelayCall`]), so a custodian that must hold
+/// against its gate makes none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFacts {
     /// §14.3: the durable rtk-delivery reservation for this provider call. The gate owns its
@@ -322,7 +328,8 @@ pub struct GateFacts {
     pub approvals_satisfied: bool,
     /// No andon is engaged in scope (§14.5).
     pub andon_clear: bool,
-    /// The revocation feed's revoked token identifiers.
+    /// What the authority feed and the identity journals revoked: token identifiers, and the
+    /// identifiers of the revoked principals and devices among those a secret descends from.
     pub revoked: Vec<Vec<u8>>,
     /// When that feed was current.
     pub revocation_as_of: Timestamp,
@@ -406,7 +413,9 @@ pub struct UseAnswer {
     pub before_call: bool,
 }
 
-/// `secret.relay`.
+/// `secret.relay`. The recipient's custodian key, class, role and consent are what the gate read
+/// from KT and the recipient; the custodian cannot check them, and one that claims SC-2 relays
+/// nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
     /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
@@ -432,8 +441,6 @@ pub struct RelayCall {
     pub recipient_enforcement: EnforcementClass,
     /// The recipient is an agent principal.
     pub recipient_is_agent: bool,
-    /// The sequenced register's signed winner for the transferred uses.
-    pub register: Option<Signed<RegisterWin>>,
 }
 
 /// A reveal (§7.11 `reveal`, §20.1): the creator's policy must permit it, and the recipient's
@@ -471,16 +478,12 @@ pub struct RevealCall {
     pub device_key: VerifyingKey,
 }
 
-/// The child policy a relay asks for and its token, attenuated by the relayer's endpoint
-/// through rtk-policy. The custodian checks the child is the parent intersected with the
-/// narrowing; it never widens.
+/// The child policy a relay asks for. The custodian checks that it is the parent intersected with
+/// the narrowing, and carries the creator's own signature of the root policy on to the recipient.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayNarrowing {
     /// The child's policy metadata.
     pub child: UsePolicy,
-    /// The child's capability token.
-    #[serde(with = "serde_bytes")]
-    pub token: Vec<u8>,
 }
 
 /// One sequenced position of the space for the private spend-register proof: its sequencing
@@ -604,6 +607,22 @@ pub enum GateCall {
     RecordGrant(Box<UseCall>),
     /// `secret.relay`.
     Relay(Box<RelayCall>),
+    /// A sequenced secret's relay before its transfer (§7.11: "first reserves the transferred
+    /// number of uses in the register"): every check of the relay, then the signed reservation of
+    /// the transferred uses, to publish in the creating space. `Done` when it already won.
+    ReserveRelay(Box<RelayCall>),
+    /// Apply the next gap-free page of the space for a relay's reservation, named by its child
+    /// policy's digest; an empty page reports the progress.
+    ReplayRelay {
+        /// The relayed secret.
+        handle: SecretHandleId,
+        /// The child policy's digest.
+        child: [u8; 32],
+        /// The sequence being proved.
+        terminal: Seq,
+        /// The space's next positions.
+        items: Vec<ReserveProofItem>,
+    },
     /// A ceremony-confirmed reveal to the confirming device's key.
     Reveal(Box<RevealCall>),
     /// Revoke a secret: no further uses here.
@@ -693,4 +712,8 @@ pub struct CustodianIdentity {
     pub custodian_key: X25519Public,
     /// The key that signs the custodian's statements.
     pub statement_key: VerifyingKey,
+    /// The keys it rotated away from, newest first (§4.5): policies may still name one, and
+    /// nothing is sealed to it.
+    #[serde(default)]
+    pub earlier: Vec<X25519Public>,
 }

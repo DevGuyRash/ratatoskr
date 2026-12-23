@@ -27,7 +27,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rtk_crypto::{OsRng, VerifyingKey};
-use rtk_identity::OrgRoot;
 use rtk_proto::{
     AttemptAppend, BrokerChallenge, CapabilityOffer, CapabilitySelection, ClientHello, Cursor,
     CursorEnd, CursorRead, Denial, Frame, FrameBatch, HttpRequestProof, Overloaded, Receipts,
@@ -149,6 +148,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
             op,
             wire::ops::AUTHORITY_HEADS
                 | wire::ops::PRINCIPAL_AUTHORITY_HEADS
+                | wire::ops::ORG_ROOT_READ
                 | wire::ops::IDENTITY_LOG
                 | wire::ops::PEER_DIRECTORY
                 | wire::ops::KT_READ
@@ -429,6 +429,9 @@ impl Sessions {
             Ok(statement.clone())
         })
         .await?;
+        if let Some(authority) = &prove.authority {
+            shared.renew_authority(decode(authority)?).await?;
+        }
         let credential = verify_credential(shared, &prove.credential, now).await?;
         if credential.principal_id != certificate.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -468,6 +471,13 @@ impl Sessions {
             .expires
             .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms)))
             .min(credential.expiry);
+        // The credential presented has lapsed and the log carries its renewal: the device gets
+        // the time to read it, and comes back with it.
+        let expires = if prove.credential.statement == credential {
+            expires
+        } else {
+            expires.min(now.saturating_add(RENEWAL_SESSION))
+        };
         if expires <= now {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
@@ -770,6 +780,16 @@ impl Sessions {
     }
 }
 
+/// How long a session lasts that a device opened with a lapsed credential its identity authority
+/// has renewed in the log: enough to read the renewal from the principal's journal.
+const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
+
+/// Verify a credential under the pinned root of its org and a currently certified authority key.
+///
+/// A credential that has lapsed counts as the one the hosted log carries in its place, when the
+/// org's authority renewed it there (§4.1): the entry was checked under a current authority key
+/// when it was published. The device must still be listed in that same entry, and neither it nor
+/// its principal may be revoked, which the callers check for every credential alike.
 pub(crate) async fn verify_credential<P, J>(
     shared: &Shared<P, J>,
     credential: &Signed<rtk_proto::PrincipalCredential>,
@@ -779,25 +799,34 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let anchor = shared
-        .anchor(credential.statement.org)
-        .cloned()
-        .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = crate::org_root::trust(shared, credential.statement.org).await?;
+    let kt = shared.kt.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
-        let mut root = OrgRoot::new(anchor.org, anchor.root);
-        if let Some(namespace) = &anchor.namespace {
-            root.pin_namespace(namespace)
-                .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?;
-        }
-        for authority in &anchor.authorities {
+        let held = &credential.statement;
+        let listed = kt
+            .entry(held.principal_id)
+            .into_iter()
+            .flat_map(|entry| entry.credentials)
+            .find(|listed| listed == held || rtk_identity::renews(held, listed));
+        let (root, authorities) = trust.known(listed.is_some())?;
+        for authority in authorities {
             if let Ok(verified) =
-                rtk_identity::verify_principal_credential(&credential, authority, &root, now)
+                rtk_identity::verify_principal_credential(&credential, authority, root, now)
             {
                 return Ok(verified);
             }
         }
-        Err(BrokerError::refused(Outcome::NotAdmitted))
+        listed
+            .filter(|listed| {
+                listed != held
+                    && now >= listed.issued_at
+                    && now < listed.expiry
+                    && authorities
+                        .iter()
+                        .any(|authority| credential.verify(&authority.key).is_ok())
+            })
+            .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))
     })
     .await
 }
@@ -829,7 +858,12 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
-    let anchor = shared.anchor(credential.org).cloned();
+    let trust = match crate::org_root::trust(shared, credential.org).await {
+        Ok(trust) => Some(trust),
+        // A proxied device's org is its home broker's to pin.
+        Err(_) if vouched => None,
+        Err(error) => return Err(error),
+    };
     let certificate = certificate.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
@@ -846,6 +880,7 @@ where
             return Err(refused());
         }
         let listed = entry.is_some() || vouched;
+        let trusted = || trust.as_ref().ok_or_else(refused)?.known(entry.is_some());
         match statement.admitted_by {
             rtk_proto::Admitter::OrgEnrollment(org) => {
                 // The org's enrollment service admits only its own agents and services.
@@ -857,13 +892,11 @@ where
                 {
                     return Err(refused());
                 }
-                let anchor = anchor.as_ref().ok_or_else(refused)?;
-                let root = OrgRoot::new(org, anchor.root);
-                anchor
-                    .authorities
+                let (root, authorities) = trusted()?;
+                authorities
                     .iter()
                     .any(|authority| {
-                        authority.verify(&root, now).is_ok()
+                        authority.verify(root, now).is_ok()
                             && certificate.verify(&authority.key).is_ok()
                     })
                     .then_some(())
@@ -896,17 +929,15 @@ where
                             .as_ref()
                             .and_then(|e| e.sponsored_admission())
                             .ok_or_else(refused)?;
-                        let anchor = anchor.as_ref().ok_or_else(refused)?;
-                        let root = OrgRoot::new(credential.org, anchor.root);
-                        anchor
-                            .authorities
+                        let (root, authorities) = trusted()?;
+                        authorities
                             .iter()
                             .any(|authority| {
                                 rtk_identity::DeviceSet::from_sponsored(
                                     certificate.clone(),
                                     proof,
                                     authority,
-                                    &root,
+                                    root,
                                     now,
                                     credential.kind,
                                     None,
@@ -2091,13 +2122,18 @@ where
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            shared
-                .push
-                .register(caller.device, register.platform, &register.token)
-                .map_err(BrokerError::refused)?;
-            shared
-                .push_registrations
-                .insert(caller.device, register.platform);
+            if register.token.is_empty() {
+                shared.push_registrations.remove(caller.device);
+                shared.push.withdraw(caller.device, register.platform);
+            } else {
+                shared
+                    .push
+                    .register(caller.device, register.platform, &register.token)
+                    .map_err(BrokerError::refused)?;
+                shared
+                    .push_registrations
+                    .insert(caller.device, register.platform);
+            }
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2553,6 +2589,17 @@ where
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_SUBMIT) => {
+            let ack = crate::org_root::submit(shared, frame.open()?).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_READ) => {
+            let read: wire::OrgRootRead = frame.open()?;
+            Ok(vec![Frame::wrap(
+                0,
+                &crate::org_root::read(shared, read.org).await?,
+            )?])
+        }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
             let publish: wire::CardPublish = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
@@ -2680,7 +2727,17 @@ where
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
     federation
-        .forward(peer, space, session, frame, probationary)
+        .forward(
+            peer,
+            space,
+            session,
+            frame,
+            probationary,
+            crate::org_root::trust(shared, session.caller.org)
+                .await?
+                .authorities()
+                .to_vec(),
+        )
         .await
 }
 

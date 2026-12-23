@@ -83,6 +83,8 @@ mod links;
 mod member_hook;
 pub mod metadata;
 pub mod mls;
+mod object_store;
+mod org_root;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;

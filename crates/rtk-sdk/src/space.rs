@@ -1614,7 +1614,7 @@ impl Endpoint {
                 };
                 if facts::load(ctx.tx, peer)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                     .active_devices()
                     .next()
                     .is_none()
@@ -2575,19 +2575,8 @@ pub(crate) fn invite_requested(
     intent: Signed<crate::JoinIntent>,
 ) -> Result<Signed<Invitation>> {
     crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
-    // Whoever approves a request into a host-confidential space first compares a short code with
-    // the requester, in a ceremony (§13.9, §21.2). This build has none for join requests, so it
-    // approves none there. A host-independent admission rule needs no person to compare (§13.2).
-    let policy = load(ctx.tx, space)?.policy;
-    let org = facts::load(ctx.tx, invitee)?.map(|facts| facts.credential.statement.org);
-    let me = ctx.principal()?;
-    let by_rule = org.is_some_and(|org| crate::auto_admit::permits(&policy, me, org));
-    if !by_rule
-        && (policy.policy.min_label == ConfidentialityLabel::HostConfidential
-            || view(ctx, space)?.label == ConfidentialityLabel::HostConfidential)
-    {
-        return Err(Outcome::CapabilityAbsent.into());
-    }
+    let record = load(ctx.tx, space)?;
+    crate::auto_admit::judge_request(ctx, &record, invitee, &record.policy)?;
     invite_with_intent(ctx, space, invitee, Some(intent), false)
 }
 /// The right under which this device readmits a restored device of `returning` (§4.6 step 4).
@@ -3067,7 +3056,7 @@ pub(crate) fn join_offer(
     let key_package = match requested {
         Some(package) => package,
         None => with_mls(ctx, |p, v| {
-            let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+            let kp = KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?;
             Ok((kp.encode()?, kp.reference()))
         })?,
     };
@@ -3241,7 +3230,7 @@ fn accept_from_airlock(
     let me = ctx.principal()?;
     let devices = facts::load(ctx.tx, me)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     crate::ceremony::complete(
         &proposal,
         &confirmation,
@@ -3351,11 +3340,19 @@ pub(crate) fn check_admission(
     let entry = candidate_facts
         .entry(candidate.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let kt = candidate_facts.kt_evidence(
-        candidate.device,
+    // What was sequenced is judged as things stood then, by every member and however late one reads
+    // it: the commit counted for the others, and only the root of an org is asked how it stands now.
+    let candidate_set = candidate_facts
+        .clone()
+        .device_set_naming(tx, at, trust, candidate)?;
+    let certificate = candidate_set
+        .device(candidate.device)
+        .map(rtk_identity::Device::current_certificate)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let (kt, evident) = candidate_facts.kt_evidence_at(
+        &certificate,
         &crate::space_management::admission_trust(&trust.kt, record)?,
-        trust,
-        now,
+        (now, at),
         record.policy.kt_max_staleness,
     )?;
     let committer_facts = facts::load(tx, committer.principal)?
@@ -3386,19 +3383,14 @@ pub(crate) fn check_admission(
     }
     // A committer whose principal is inside a recovery window, or whose recovered device was
     // vetoed, holds no `invite` or `admit` until the window closes (§4.6).
-    if crate::identity_journal::withheld_from(
-        tx,
-        trust,
-        now,
-        committer.principal,
-        committer.device,
-    )? {
+    if crate::identity_journal::withheld_from(tx, trust, at, committer.principal, committer.device)?
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     // An org whose root is compromised has its admissions treated as stale until it is
     // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
     for facts in [&candidate_facts, &committer_facts] {
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+        facts::standing_at(tx, trust, facts, now, at)?;
     }
     let join_consent = rtk_identity::VerifiedJoinConsent::verify(
         consent,
@@ -3412,7 +3404,7 @@ pub(crate) fn check_admission(
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
-        device_set: candidate_facts.device_set_with_trust(now, trust)?,
+        device_set: candidate_set,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
         // The deployment's own log may have no witnesses for the space to require (§7.6).
@@ -3423,8 +3415,10 @@ pub(crate) fn check_admission(
         },
         policy_generation: authorization.statement.policy_generation,
         committer: authorization,
-        committer_device_set: committer_facts.device_set_with_trust(now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
+        committer_device_set: committer_facts
+            .clone()
+            .device_set_naming(tx, at, trust, committer)?,
         committer_device_key: committer.device_key,
         label: record.policy.label,
         lock: admission_lock(&record.group),
@@ -3447,14 +3441,14 @@ pub(crate) fn check_admission(
         candidate,
         record.space,
         &record.policy,
-        now,
+        at,
     )?;
     let mut policy = policy.clone();
     if let Some(intent) = tx.get::<Signed<crate::JoinIntent>>(
         "approved-join-intent",
         &rtk_codec::to_vec(&(record.space, key_package_ref))?,
     )? {
-        crate::join::verify_intent(tx, now, trust, &intent, record.space, candidate.principal)?;
+        crate::join::verify_intent(tx, at, trust, &intent, record.space, candidate.principal)?;
         if intent.statement.device != candidate.device
             || (record.policy.template == SpaceTemplate::Community
                 && request.committer.statement.right == AdmissionRight::Invite)
@@ -3478,7 +3472,7 @@ pub(crate) fn check_admission(
             .approved_joins
             .insert((candidate.principal, key_package_ref.0));
     }
-    rtk_identity::validate_add_commit(&request, &policy, now)?;
+    rtk_identity::validate_add_commit(&request, &policy, evident)?;
     Ok(())
 }
 
@@ -3619,6 +3613,13 @@ fn admit_device(
         if intent.statement.device != offer.certificate.statement.device {
             return Err(Outcome::PolicyDenied.into());
         }
+        // The invitation may have waited for days; it carries the policy it was approved under.
+        crate::auto_admit::judge_request(
+            ctx,
+            &record,
+            candidate.principal,
+            &offer.invitation.statement.policy,
+        )?;
     }
     // The floor for that right (§25 F1): this device holds itself to it, and presents the posture the
     // members judge it by.
@@ -3678,7 +3679,7 @@ fn admit_device(
             ctx.inner.keys().signing(),
         )?,
     };
-    facts::record_committer_admission(ctx, admission.committer.clone())?;
+    facts::record_committer_admission(ctx, ctx.now, admission.committer.clone())?;
     if let Some(intent) = &admission.join_intent {
         ctx.tx.put(
             "approved-join-intent",
@@ -3985,6 +3986,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
+    crate::join_packages::joined(ctx, space)?;
     // Every sender chain continues from the committer's checkpoint at the commit; a device in
     // the roster without a head there has not sent yet and starts at genesis.
     crate::space_archive::joined(ctx, space, &welcome.checkpoint.statement.chain_heads)?;
@@ -4539,18 +4541,19 @@ pub(crate) fn check_admission_data(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    data.committer.verify(&facts::device_key(
+    let keys = facts::device_keys_at(
         ctx.tx,
-        ctx.now,
+        at,
         &ctx.inner.trust,
         claim.committer_principal,
         sender,
-    )?)?;
+    )?;
+    facts::verify_with_one(&data.committer, &keys)?;
     let held = load(ctx.tx, space)?;
     if let Some(intent) = &data.join_intent {
         crate::join::verify_intent(
             ctx.tx,
-            ctx.now,
+            at,
             &ctx.inner.trust,
             intent,
             space,
@@ -4600,14 +4603,14 @@ pub(crate) fn check_admission_data(
         certificate,
         space,
         &held.policy,
-        ctx.now,
+        at,
     )?;
     // The committer says who the newcomer is. That is checked here like any other source's word.
     if let Some(card) = &data.candidate {
         if card.principal() != certificate.principal {
             return Err(Outcome::PolicyDenied.into());
         }
-        card.clone().take(ctx)?;
+        card.clone().take_at(ctx, at)?;
     }
     let candidate = facts::load(ctx.tx, certificate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -4639,7 +4642,7 @@ pub(crate) fn record_admission_data(
     {
         return Ok(());
     }
-    facts::record_committer_admission(ctx, data.committer.clone())?;
+    facts::record_committer_admission(ctx, at, data.committer.clone())?;
     if let Some(d) = &data.egress {
         let key = [
             space.as_bytes().as_slice(),

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rtk_env::Clock;
+use rtk_identity::IdentityAuthorityKeyCertificate;
 use rtk_policy::{BrokerConsentFilter, OperationRegistry};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
@@ -60,6 +61,9 @@ pub(crate) struct Shared<P, J> {
     pub(crate) push_registrations: crate::push::Registrations,
     pub(crate) limiter: RateLimiter,
     pub(crate) trust: Vec<TrustAnchor>,
+    /// Pinned identity-authority certificates as their org root renewed them, by key, from the
+    /// sessions that presented them (§4.1).
+    pub(crate) renewed: Mutex<HashMap<[u8; 32], IdentityAuthorityKeyCertificate>>,
     pub(crate) tracker: TaskTracker,
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
@@ -219,6 +223,49 @@ where
     /// The trust anchor of `org`, if pinned.
     pub(crate) fn anchor(&self, org: OrgId) -> Option<&TrustAnchor> {
         self.trust.iter().find(|anchor| anchor.org == org)
+    }
+
+    /// The renewals of `org`'s identity-authority certificates this broker was shown. Which of them
+    /// count is for [`crate::org_root::trust`] to say.
+    pub(crate) fn renewals(&self, org: OrgId) -> Vec<IdentityAuthorityKeyCertificate> {
+        let renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
+        renewed
+            .values()
+            .filter(|certificate| certificate.org == org)
+            .cloned()
+            .collect()
+    }
+
+    /// Take a presented certificate that renews one in force: the same key, certified by the root
+    /// in force for longer. Any other changes nothing, so a key the operator did not pin, or took
+    /// out of the pinned trust, never comes in this way, and neither does anything while the root
+    /// is declared compromised.
+    pub(crate) async fn renew_authority(
+        &self,
+        presented: IdentityAuthorityKeyCertificate,
+    ) -> BrokerResult<()> {
+        let Ok(trust) = crate::org_root::trust(self, presented.org).await else {
+            return Ok(());
+        };
+        let now = self.now();
+        let checked = presented.clone();
+        let renews = crate::space::run_compute(self, move || {
+            let Ok((root, authorities)) = trust.current() else {
+                return Ok(false);
+            };
+            Ok(!authorities.contains(&checked)
+                && authorities.iter().any(|held| checked.renews(held))
+                && checked.verify(root, now).is_ok())
+        })
+        .await?;
+        if renews {
+            // One certificate per key: a later one, or one a changed root signed, takes its place.
+            self.renewed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(presented.key.to_bytes(), presented);
+        }
+        Ok(())
     }
 
     /// Org-level probation and independently certified enrollment-link probation both apply.

@@ -552,8 +552,13 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     // before the floor is refused before anything is sealed (§8.3).
     let mut burn_class = match &compose.burn {
         Some(burn) => burn.clone(),
-        // The space's own state is not content: a member that reads it late needs it all the same.
-        None if crate::state_control::of(&compose.payload).is_some() => HeaderBurnClass::default(),
+        // What maintains the space is not content: a member that reads it late needs it all the
+        // same.
+        None if crate::state_control::of(&compose.payload).is_some()
+            || !carries_content(&compose.payload)? =>
+        {
+            HeaderBurnClass::default()
+        }
         None => record.policy.default_burn.clone(),
     };
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
@@ -1045,9 +1050,12 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() {
         return Ok(());
     }
-    if let Some(entry) = next_open(ctx, &record)? {
-        prepare_entry(ctx, &mut record, entry)?;
-    }
+    // Every outbound pass comes here for every space: one with nothing to send must not make the
+    // pass a durable commit.
+    let Some(entry) = next_open(ctx, &record)? else {
+        return Ok(());
+    };
+    prepare_entry(ctx, &mut record, entry)?;
     space::store(ctx.tx, &record)
 }
 
@@ -1461,7 +1469,19 @@ pub(crate) fn sendable(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let rotating = crate::device_rotation::under_way(ctx.tx)?;
     for space in space::all(ctx.tx)? {
+        // Most spaces have nothing to do in most passes. Each step below reads the space's whole
+        // record again, so tell those apart first.
+        if !rotating
+            && !space.erasure_pending
+            && !ctx
+                .tx
+                .any_with_prefix(kind::OUTBOX_OPEN, space.space.as_bytes())?
+            && !crate::space_management::anyone_leaving(ctx.tx, space.space)?
+        {
+            continue;
+        }
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;

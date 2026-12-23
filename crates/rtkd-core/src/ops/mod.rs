@@ -34,6 +34,8 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+mod custodian;
+mod org_root;
 mod recovery;
 mod reminder;
 mod reports;
@@ -79,6 +81,32 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// The classes in force now. A system install verifies its custodian's construction afresh
+    /// (§17.5), so damage, or a repair, shows at the next question.
+    pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
+        #[cfg(target_os = "linux")]
+        if let Some(CustodianPeer::Service(peer)) = &self.custodian {
+            let veiled = self
+                .classes
+                .unavailable
+                .iter()
+                .any(|capability| capability.to_string() == "secret.veiled");
+            match peer.classes(veiled).await {
+                Ok(classes) => return classes,
+                Err(error) => tracing::warn!(%error, "installed custodian classes"),
+            }
+        }
+        let mut classes = self.classes.clone();
+        if let Some(custodian) = &self.custodian {
+            if let Some(class) = custodian.published_class() {
+                classes.custodian = class;
+            }
+            if let Some(reason) = custodian.withheld() {
+                classes.s2_guidance = Some(reason.to_owned());
+            }
+        }
+        classes
+    }
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, driver) in drivers {
@@ -110,7 +138,7 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move {
                 let client = endpoint.sequencer().await.ok()?;
-                Some((client, endpoint.kt_reader().await.ok()))
+                Some((client, async move { endpoint.kt_reader().await.ok() }))
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
@@ -200,11 +228,14 @@ pub async fn dispatch_with_caller(
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
+                | OperationId::GatewayInstall
+                | OperationId::GatewayExamine
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::CustodianRotate
                 | OperationId::BackupCreate
                 | OperationId::BackupRestore
                 | OperationId::BackupRead
@@ -395,6 +426,8 @@ pub async fn dispatch_with_caller(
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
+        CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
+        OrgRootGet | OrgRootApply => org_root::dispatch(operation, request, context).await,
         KeyList | KeyBind | KeyRevoke => key::dispatch(operation, request, context).await,
         HandleIssue | HandleRename | HandleResolve => {
             handle::dispatch(operation, request, context).await
@@ -512,9 +545,8 @@ pub async fn dispatch_with_caller(
         }
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
-            gateway::dispatch(request, context).await
-        }
+        GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop
+        | DelegateCreate | DelegateRevoke => gateway::dispatch(request, context).await,
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
         | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {

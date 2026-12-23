@@ -1,0 +1,142 @@
+//! Keeping an installation certified (PRD §4.1, §4.7).
+//!
+//! The daemon that founded an org holds its root and its identity-authority key. It renews the
+//! authority's certificate and its own credential when it opens, before it attaches to a broker,
+//! and again in every maintenance round; there it also renews the principals it certified, its
+//! further agents among them. A daemon that belongs to another org renews nothing: it reads what
+//! that org's authority journals for it.
+
+use crate::endpoint::EndpointRuntime;
+use crate::ops::domain;
+use crate::{Error, Result};
+use rtk_crypto::KeyStore;
+use rtk_types::Outcome;
+
+/// Renew this daemon's authority certificate and credential if it founded their org and one of
+/// them is due. `true` when it did.
+pub async fn renew_own(runtime: &EndpointRuntime) -> Result<bool> {
+    let (Ok(keys), Ok(identity)) = (runtime.identity_keys(), runtime.endpoint().identity().await)
+    else {
+        return Ok(false);
+    };
+    let authority = keys
+        .signing_key(crate::endpoint::AUTHORITY_KEY)
+        .map_err(domain)?
+        .filter(|key| key.verifying_key() == identity.authority.key);
+    let Some(authority) = authority else {
+        return Ok(false);
+    };
+    let root = keys
+        .signing_key(crate::endpoint::ROOT_KEY)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "org root key"))?;
+    let renewed = runtime
+        .endpoint()
+        .renew_founder(root, authority)
+        .await
+        .map_err(domain)?;
+    if renewed {
+        runtime.save_bootstrap(runtime.endpoint().identity().await.map_err(domain)?)?;
+    }
+    Ok(renewed)
+}
+
+/// Take on the renewal the org's authority journaled for this daemon's principal while it was
+/// away, if its own credential is due: whatever runs next is refused with a lapsed one.
+pub(crate) async fn catch_up(
+    runtime: &EndpointRuntime,
+    client: &rtk_sdk::BrokerClient,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let expiry = endpoint.credential_expiry().await.map_err(domain)?;
+    if rtk_identity::renewal_due(expiry, endpoint.now()) {
+        endpoint.sync_identity(client).await.map_err(domain)?;
+    }
+    Ok(())
+}
+
+/// How long before it lapses a credential that was not renewed is shown to a person. A renewal is
+/// due two days earlier, so nobody is told of one that is merely about to happen.
+const VISIBLE: rtk_types::DurationMs = rtk_types::DurationMs::from_days(8);
+
+const OWN_LAPSED: &str = "the credential of this installation has expired and it could not renew it: the root key of its organization is missing here, was replaced, or was declared compromised";
+const MEMBER_LAPSED: &str = "the credential of this identity has expired: the identity authority of its organization has to renew it, so ask whoever runs that to start it. This daemon then takes the renewal by itself, and nothing has to be enrolled again";
+const OWN_OVERDUE: &str = "this installation has not been able to renew its own credential: the root key of its organization is missing here, was replaced, or was declared compromised";
+const MEMBER_OVERDUE: &str = "the identity authority of its organization has not renewed it: ask whoever runs that to start it";
+
+/// Whether the authority key that certifies this daemon's principal is kept here.
+async fn founded_here(runtime: &EndpointRuntime) -> bool {
+    let Ok(identity) = runtime.endpoint().identity().await else {
+        return false;
+    };
+    crate::identity::founded_org(runtime, identity.credential.statement.org)
+        .await
+        .unwrap_or(false)
+}
+
+const REVIEW: &str = "it accepts no new conversations, invitations or requests by itself after that, until a person reviews what it accepts: `rtk consent review`, with `--agent NAME` for a further agent";
+
+/// What this daemon's principal works with, should have been renewed by now and was not.
+pub(crate) async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
+    let endpoint = runtime.endpoint();
+    let review = endpoint.consent_review_needed().await.ok().flatten();
+    let review = review.map(|expires| rtk_api::dto::Expiring {
+        principal: runtime.principal(),
+        what: rtk_api::dto::ExpiringThing::ConsentReview,
+        expires,
+        lapsed: expires <= endpoint.now(),
+        remedy: REVIEW.into(),
+    });
+    overdue_credential(runtime)
+        .await
+        .into_iter()
+        .chain(review)
+        .collect()
+}
+
+async fn overdue_credential(runtime: &EndpointRuntime) -> Option<rtk_api::dto::Expiring> {
+    let expires = runtime.endpoint().credential_expiry().await.ok()?;
+    let now = runtime.endpoint().now();
+    if expires > now.saturating_add(VISIBLE) {
+        return None;
+    }
+    let lapsed = expires <= now;
+    let remedy = match (founded_here(runtime).await, lapsed) {
+        (true, true) => OWN_LAPSED,
+        (true, false) => OWN_OVERDUE,
+        (false, true) => MEMBER_LAPSED,
+        (false, false) => MEMBER_OVERDUE,
+    };
+    Some(rtk_api::dto::Expiring {
+        principal: runtime.principal(),
+        what: rtk_api::dto::ExpiringThing::Credential,
+        expires,
+        lapsed,
+        remedy: remedy.into(),
+    })
+}
+
+/// Why no broker session could be established: a lapsed credential, where that is the reason, in
+/// words that say what helps.
+pub(crate) async fn session_refusal(
+    runtime: &EndpointRuntime,
+    error: rtk_sdk::SdkError,
+    context: &'static str,
+) -> Error {
+    let lapsed = runtime
+        .endpoint()
+        .credential_expiry()
+        .await
+        .is_ok_and(|expires| expires <= runtime.endpoint().now());
+    if !lapsed {
+        return crate::endpoint::assembly(error, context);
+    }
+    Error::refused(
+        Outcome::PolicyInputStale,
+        if founded_here(runtime).await {
+            OWN_LAPSED
+        } else {
+            MEMBER_LAPSED
+        },
+    )
+}
