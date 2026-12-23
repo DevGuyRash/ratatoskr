@@ -441,6 +441,7 @@ pub async fn dispatch_with_caller(
         | SpaceInvite
         | SpaceRemove
         | SpaceFork
+        | SpaceSearch
         | SpacePolicySetEnvelope
         | SpaceLegalHoldApply
         | Dm
@@ -451,8 +452,8 @@ pub async fn dispatch_with_caller(
             thread::dispatch(operation, request, context).await
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
+        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
+        | ProgressSend | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
         | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,

@@ -1237,7 +1237,7 @@ pub(crate) fn prepare_entry(
     header.content_commitment =
         rtk_crypto::commit(&body.franking_key, &header.commitment_input()?, &encoded);
     let signed = sign_and_link(ctx, record, header)?;
-    let mls = encrypt(ctx, space, &signed, &padded)?;
+    let mls = crate::transparent::frame(ctx, space, &signed, &padded)?;
     let generation = ctx.next_generation()?;
     entry.state = EntryState::Prepared {
         header: signed,
@@ -1246,18 +1246,6 @@ pub(crate) fn prepare_entry(
     };
     store(ctx.tx, &entry)?;
     Ok(true)
-}
-
-fn encrypt(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    header: &SignedHeader,
-    padded: &[u8],
-) -> Result<Vec<u8>> {
-    let group = Group::from_space(space);
-    let keys = ctx.inner.keys();
-    let signer = keys.mls();
-    with_mls(ctx, |p, v| Ok(group.encrypt(p, signer, header, padded, v)?))
 }
 
 /// A definite epoch refusal invalidates only the ciphertext. A second commit
@@ -1318,6 +1306,10 @@ pub(crate) fn for_release(
     else {
         return Ok(None);
     };
+    if matches!(entry.kind, EntryKind::Message) {
+        let record = space::load(ctx.tx, entry.space)?;
+        crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
+    }
     Ok(Some(SendMessage {
         header,
         mls,
@@ -1326,16 +1318,16 @@ pub(crate) fn for_release(
 }
 
 fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
-    let EntryState::Prepared { mls, .. } = &entry.state else {
+    let EntryState::Prepared { mls, header, .. } = &entry.state else {
         return Ok(());
     };
     let epoch = with_mls(ctx, |p, v| {
         Ok(Group::from_space(entry.space).info(p, v)?.epoch)
     })?;
-    if rtk_mls::Envelope::decode(mls)?.epoch == epoch {
+    let record = space::load(ctx.tx, entry.space)?;
+    if crate::transparent::epoch(&record, &header.statement.kind, mls)? == epoch {
         return Ok(());
     }
-    let record = space::load(ctx.tx, entry.space)?;
     let plaintext = pending_body(ctx.tx, entry)?;
     let body = crate::store::stored_body(&plaintext)?;
     let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
@@ -1351,7 +1343,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
             return Err(Outcome::HeaderMismatch.into());
         }
         padded.resize(signed_len, 0);
-        *mls = encrypt(ctx, entry.space, header, &padded)?;
+        *mls = crate::transparent::frame(ctx, entry.space, header, &padded)?;
         *generation = ctx.next_generation()?;
     }
     store(ctx.tx, entry)

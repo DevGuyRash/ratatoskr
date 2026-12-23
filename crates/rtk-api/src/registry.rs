@@ -240,7 +240,7 @@ impl OperationSpec {
                     F::DecryptFailed,
                 ]);
             }
-            SpaceInventory | DisclosureDetail | Evidence | Explain => {
+            SpaceInventory | DisclosureDetail | Evidence | Explain | SpaceSearch => {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
@@ -682,6 +682,7 @@ catalogue! {
     SpaceInvite: "space.invite", 2, MemberRequest => ProposalView, Identity, false, "Propose an invitation to a known principal.";
     SpaceRemove: "space.remove", 2, MemberRequest => Committed, Identity, false, "Remove a principal under membership policy.";
     SpaceFork: "space.fork", 7, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
     ThreadCreate: "thread.create", 2, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
     ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
     ThreadFollow: "thread.follow", 2, ThreadRequest => Empty, Write, false, "Follow a thread for local delivery.";
@@ -708,6 +709,7 @@ catalogue! {
     MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 3, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
     MessageSearch: "message.search", 4, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
+    MessageModerate: "message.moderate", 1, MessageModerateRequest => Empty, Write, false, "As a moderator the broker's operator named, hide a post of a transparent space from its search and feed, or show it again.";
     AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";
     Inbox: "inbox", 4, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries with their typed content. A message with limited views is listed without it, as awaiting-view.";
     InboxWatch: "inbox.watch", 4, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";

@@ -52,6 +52,8 @@ pub struct HistoricalMessage {
     pub thread: rtk_types::ThreadId,
     pub kind: rtk_types::Kind,
     pub at: rtk_types::Timestamp,
+    /// Whether the space's host can read it, where this endpoint knows (§3.5).
+    pub host_readable: Option<bool>,
     pub body: SealedBodyView,
 }
 
@@ -91,7 +93,7 @@ impl Endpoint {
                 } else {
                     MessageStateView::AwaitingView
                 };
-                return Ok(Ok(withheld(&held, state, body.lineage.trust_floor.into())));
+                return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
             }
             let view = sealed_view(ctx, message, &body)?;
             let mentions = mentions(&view, |target| {
@@ -154,6 +156,7 @@ impl Endpoint {
             supersedes,
             superseded_by: None,
             at: held.at,
+            host_readable: held.host_readable,
         })
     }
 
@@ -200,6 +203,7 @@ impl Endpoint {
             supersedes,
             superseded_by: None,
             at: message.at,
+            host_readable: None,
         })
     }
 }
@@ -274,7 +278,7 @@ pub(crate) fn held_view(
         attachments: attachments(view.attachments),
         supersedes,
         superseded_by,
-        ..withheld(held, state, view.lineage.trust_floor.into())
+        ..withheld(ctx, held, state, view.lineage.trust_floor.into())?
     })
 }
 
@@ -303,9 +307,15 @@ fn from_outside(payload: ExternalPayload, told: crate::external::External) -> Co
 }
 
 /// What the signed header and the broker's annotation say, and nothing the body carries.
-fn withheld(held: &MessageRecord, state: MessageStateView, trust: TrustFloorView) -> MessageView {
+fn withheld(
+    ctx: &Ctx<'_>,
+    held: &MessageRecord,
+    state: MessageStateView,
+    trust: TrustFloorView,
+) -> Result<MessageView> {
     let header = &held.header.statement;
-    MessageView {
+    let space = crate::space::load(ctx.tx, header.space)?;
+    Ok(MessageView {
         message: held.reference(),
         author: held.sender,
         thread: header.thread,
@@ -324,7 +334,8 @@ fn withheld(held: &MessageRecord, state: MessageStateView, trust: TrustFloorView
         supersedes: None,
         superseded_by: None,
         at: held.annotation.statement.delivered_at,
-    }
+        host_readable: Some(crate::transparent::travels(&space, &header.kind)?),
+    })
 }
 
 fn attachments(held: Vec<crate::AttachmentInfo>) -> Vec<dto::AttachmentInfo> {

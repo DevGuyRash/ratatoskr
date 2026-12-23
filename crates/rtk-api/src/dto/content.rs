@@ -51,6 +51,10 @@ pub struct MessageView {
     pub superseded_by: Option<MessageRef>,
     #[schemars(with = "Via<Timestamp>")]
     pub at: Timestamp,
+    /// Whether the space's host can read this message, because it was sent in a transparent space
+    /// (PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a
+    /// restored message of a space it has not joined again.
+    pub host_readable: Option<bool>,
 }
 
 /// What this endpoint established about the message.

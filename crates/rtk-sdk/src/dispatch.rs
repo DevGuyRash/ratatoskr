@@ -533,7 +533,11 @@ fn revalidate_at(
         &aad,
         &plaintext,
     )
-    .map_err(|_| damaged())?;
+    .map_err(|_| damaged())?
+    .in_the_clear(crate::transparent::travels(
+        record,
+        &held.header.statement.kind,
+    )?);
     if executing {
         receive::validate_opened_execution(ctx, record, opened, &sender)
     } else {

@@ -7683,6 +7683,7 @@
               "seq": 9,
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7721,6 +7722,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7745,6 +7747,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -7831,6 +7834,7 @@
               "seq": 9,
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7869,6 +7873,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -7893,6 +7898,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -8106,6 +8112,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -8166,6 +8173,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -8237,6 +8245,7 @@
           "mentions": [],
           "supersedes": null,
           "superseded_by": null,
+          "host_readable": false,
           "provenance": null
         },
         "edited": null
@@ -8400,7 +8409,7 @@
           "seq": 9,
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
-        "provenance": null
+        "host_readable": true, "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
@@ -8446,6 +8455,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           },
           {
@@ -8476,6 +8486,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": "asserted by the member that brought it in, not by its author"
           }
         ],
@@ -8559,6 +8570,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -9298,6 +9310,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         },
@@ -10418,7 +10431,7 @@
             "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "org": null,
             "introduction": true,
-            "direct": true,
+            "direct": true, "confidentiality": "sealed",
             "note": "hello",
             "until": 5000,
             "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -10496,6 +10509,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -10586,6 +10600,7 @@
             "mentions": [],
             "supersedes": null,
             "superseded_by": null,
+            "host_readable": false,
             "provenance": null
           }
         ],
@@ -10621,5 +10636,40 @@
       "status": "completed"
     },
     "schema": "cli.json.gateway.examine/1"
+  },
+  "space.search": {
+    "operation": "space.search",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "text": "completed surface response",
+            "at": 1000,
+            "reactions": {
+              "thanks": 2
+            }
+          }
+        ],
+        "next_cursor": "7"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.search/1"
+  },
+  "message.moderate": {
+    "operation": "message.moderate",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.message.moderate/1"
   }
 }

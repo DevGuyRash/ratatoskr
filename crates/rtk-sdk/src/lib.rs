@@ -140,6 +140,7 @@ pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
+mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
@@ -194,6 +195,7 @@ mod reminder;
 pub use reminder::{Reminder, ReminderId};
 mod outbound;
 mod outbox;
+mod posts;
 mod posture;
 mod preflight;
 pub use preflight::{SendPreview, SendPreviewInput};
@@ -305,6 +307,7 @@ pub use ops::{
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
+pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
@@ -330,6 +333,7 @@ pub use reputation::{
     ReputationView, SignalId, SignalKind,
 };
 pub use rtk_broker::quorum::QuorumTarget;
+pub use rtk_broker::wire::PostOrder;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;

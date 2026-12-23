@@ -127,14 +127,19 @@ pub(crate) enum Command {
     Send {
         caller: Caller,
         message: SendMessage,
-        content: Content,
         /// A parent sequenced by another broker, already proven.
         parent: Option<ParentAncestry>,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
     },
-    /// A Listed transparent space's feed source: its recent posts.
-    Feed {
-        reply: oneshot::Sender<BrokerResult<Feed>>,
+    /// What `caller`, or anyone, may read of a transparent space here.
+    Reading {
+        caller: Option<Caller>,
+        reply: oneshot::Sender<BrokerResult<crate::posts::Reading>>,
+    },
+    ModeratePost {
+        caller: Caller,
+        moderation: crate::wire::PostModeration,
+        reply: oneshot::Sender<BrokerResult<()>>,
     },
     /// Whether the space exists here (this broker sequences it).
     Exists {
@@ -235,26 +240,6 @@ pub(crate) enum Command {
     /// The lease coordinator lost this space's lease: stop sequencing.
     LeaseLost,
 }
-
-/// What a sent message carries.
-pub(crate) enum Content {
-    /// MLS ciphertext, with its cleartext framing (a sealed space).
-    Sealed(Envelope),
-    /// A post in the clear with the franking key opening its commitment (a transparent space).
-    Post {
-        text: String,
-        franking_key: [u8; 32],
-    },
-}
-
-/// A feed's source: the space's card and its most recent posts, newest first.
-pub(crate) struct Feed {
-    pub(crate) card: Option<rtk_proto::Signed<rtk_proto::Card>>,
-    pub(crate) posts: Vec<(Seq, Timestamp, rtk_proto::SignedHeader, String)>,
-}
-
-/// The most posts a feed shows.
-const FEED_POSTS: usize = 50;
 
 /// A subscription's starting point: the subscriber's place in the roster, and the space's
 /// burn decisions its queued frames are checked against.
@@ -510,7 +495,8 @@ fn refuse(command: Command, error: BrokerError) {
         Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
         Command::Create { reply, .. } => drop(reply.send(Err(error))),
         Command::Send { reply, .. } | Command::Commit { reply, .. } => drop(reply.send(Err(error))),
-        Command::Feed { reply } => drop(reply.send(Err(error))),
+        Command::Reading { reply, .. } => drop(reply.send(Err(error))),
+        Command::ModeratePost { reply, .. } => drop(reply.send(Err(error))),
         Command::Exists { reply } => drop(reply.send(false)),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
@@ -1029,6 +1015,7 @@ where
             | Command::Receipts { caller, .. }
             | Command::Policy { caller, .. }
             | Command::Burn { caller, .. }
+            | Command::ModeratePost { caller, .. }
             | Command::JoinRequest { caller, .. }
             | Command::Readmitters { caller, .. }
             | Command::BridgeHandoff { caller, .. }
@@ -1202,16 +1189,23 @@ where
             Command::Send {
                 caller,
                 message,
-                content,
                 parent,
                 reply,
             } => {
-                let result = self.send(caller, message, content, parent).await;
+                let result = self.send(caller, message, parent).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
-            Command::Feed { reply } => {
-                let _ = reply.send(self.feed().await);
+            Command::Reading { caller, reply } => {
+                let _ = reply.send(self.reading(caller.as_ref()).await);
+            }
+            Command::ModeratePost {
+                caller,
+                moderation,
+                reply,
+            } => {
+                let result = self.moderate_post(&caller, moderation).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::Exists { reply } => {
                 let _ = reply.send(self.exists());
@@ -1749,7 +1743,6 @@ where
         &mut self,
         caller: Caller,
         message: SendMessage,
-        content: Content,
         proven_parent: Option<ParentAncestry>,
     ) -> BrokerResult<SendAccepted> {
         self.member_write(&caller).await?;
@@ -1759,6 +1752,7 @@ where
         let digest = message.header.digest()?;
         let now = self.now();
         let retention_next = self.retention_deadline(&header, now)?;
+        let (epoch, body) = self.read_content(&caller, &message).await?;
         // An operator-installed policy sees the public header and nothing else (§16.1). It runs
         // before the transaction opens, on the compute pool, so that a slow policy never holds
         // the store's writer. It judges every submission, including the retry of one the broker
@@ -1788,16 +1782,6 @@ where
             }
             return self.accepted(prior.seq, true).await;
         }
-        // A transparent space is broker-readable: its messages are posts in the clear, never
-        // ciphertext; a sealed space takes only ciphertext (§6.2).
-        let transparent = self.policy.confidentiality == rtk_types::Confidentiality::Transparent;
-        let (epoch, post) = match content {
-            Content::Sealed(envelope) if !transparent => (envelope.epoch, None),
-            Content::Post { text, franking_key } if transparent => {
-                (state.epoch, Some((text, franking_key)))
-            }
-            _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
-        };
         crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
@@ -1883,13 +1867,17 @@ where
             epoch,
             grants,
             wake,
-            post,
+            post: None,
         });
         let item = txn.append_ciphertext(dedup, record.encode()?).await?;
         if item.seq != acceptance.seq {
             return Err(BrokerError::Failed(
                 "store sequence diverged from the sequencer",
             ));
+        }
+        if let Some(body) = &body {
+            crate::posts::sequenced(&mut txn, acceptance.seq, digest, caller.principal, body)
+                .await?;
         }
         let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
@@ -1934,6 +1922,32 @@ where
         let reply = self.accepted_from(acceptance.seq, lease.generation, &record, false);
         self.publish(acceptance.seq, lease.generation, record).await;
         reply
+    }
+
+    /// Read as much of a message's content as its form lets the broker read: the epoch it was
+    /// written in, and its body where it travels in the clear. Which form it has to have is the
+    /// space's policy and the header's kind to say, never the content; one in the other form is
+    /// refused.
+    async fn read_content(
+        &self,
+        caller: &Caller,
+        message: &SendMessage,
+    ) -> BrokerResult<(u64, Option<rtk_proto::SealedBody>)> {
+        if self.policy.reads(&message.header.statement.kind) {
+            let key = caller.key;
+            let message = message.clone();
+            return run_compute(&self.shared, move || {
+                let clear = rtk_proto::ClearMessage::decode(&message.mls)?;
+                let body = clear.open(&message.header, &key)?;
+                Ok((clear.epoch(), Some(body)))
+            })
+            .await;
+        }
+        let envelope = crate::session::envelope_of(&message.header, &message.mls)?;
+        if envelope.content_type == ContentType::Commit {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
+        Ok((envelope.epoch, None))
     }
 
     async fn settle_budget(
@@ -2153,47 +2167,72 @@ where
         })
     }
 
-    /// A Listed transparent space's most recent posts (§17.5); every other space, existing or
-    /// not, gets the uniform not-found, so a feed never carries sealed content.
-    async fn feed(&self) -> BrokerResult<Feed> {
-        if !self.exists()
-            || self.policy.visibility != Discoverability::Listed
-            || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
+    /// What `caller` may read of this space at the broker: anyone, a Listed transparent space; a
+    /// member, any transparent space from where it joined (§7.3). Every other space, existing or
+    /// not, gets the uniform not-found.
+    async fn reading(&self, caller: Option<&Caller>) -> BrokerResult<crate::posts::Reading> {
+        if !self.exists() || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
         {
             return Err(BrokerError::not_found());
         }
-        let window = self.shared.limits.catch_up_page.max(FEED_POSTS) as u64 * 4;
-        let mut from = Seq(self.state.next_seq.0.saturating_sub(window).max(1));
-        let mut posts = Vec::new();
-        while from < self.state.next_seq {
-            let items = self
+        let listed = self.policy.visibility == Discoverability::Listed;
+        let mut member = None;
+        if let Some(caller) = caller
+            // One that left still catches up to where it left, and searches no more.
+            && let Ok(entry) = self.reader(caller, self.state.next_seq)
+            && holds(&self.policy.rights_of(entry.principal), rights::READ)
+            && !self
                 .shared
-                .journals
-                .primary
-                .read_space_from(self.space, from, self.shared.limits.catch_up_page)
-                .await?;
-            let Some(last) = items.last().map(|item| item.seq) else {
-                break;
-            };
-            for item in items {
-                if let LogRecord::Message(MessageRecord {
-                    header,
-                    accepted_at,
-                    post: Some((text, _)),
-                    ..
-                }) = LogRecord::decode(&item.ciphertext)?
-                {
-                    posts.push((item.seq, accepted_at, header, text));
-                }
-            }
-            from = Seq(last.0 + 1);
+                .is_revoked(caller.principal, caller.device)
+                .await?
+        {
+            member = Some(entry);
         }
-        posts.reverse();
-        posts.truncate(FEED_POSTS);
-        Ok(Feed {
+        let since = match member {
+            _ if listed => Seq(1),
+            Some(entry) => entry.joined_at,
+            None => return Err(BrokerError::not_found()),
+        };
+        Ok(crate::posts::Reading {
+            listed,
             card: self.policy.card.clone(),
-            posts,
+            member: member.map(|entry| entry.principal),
+            since,
+            next: self.state.next_seq,
         })
+    }
+
+    /// The operator's moderation of what the broker shows of a transparent space. Everyone else,
+    /// and a post that is not there, gets the uniform not-found.
+    async fn moderate_post(
+        &mut self,
+        caller: &Caller,
+        moderation: crate::wire::PostModeration,
+    ) -> BrokerResult<()> {
+        self.shared.journals.require_not_fail_closed()?;
+        if !self.exists()
+            || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
+            || !self.shared.moderators.contains(&caller.principal)
+            || self
+                .shared
+                .is_revoked(caller.principal, caller.device)
+                .await?
+        {
+            return Err(BrokerError::not_found());
+        }
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        crate::posts::moderate(&mut txn, moderation.post, moderation.hidden).await?;
+        txn.commit().await?;
+        tracing::info!(
+            space = %self.space,
+            seq = moderation.post.seq.0,
+            moderator = %caller.principal,
+            hidden = moderation.hidden,
+            "a moderator changed what this broker shows"
+        );
+        Ok(())
     }
 
     /// Check a request's ancestry and hop count against the broker's request records (§6.4) and
@@ -3834,16 +3873,6 @@ where
         if request.statement.requester != caller.device || target.space != self.space {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        let role_rights = self.policy.rights_of(caller.principal);
-        authorize(
-            &shared.registry,
-            caller.principal,
-            &role_rights,
-            rights::BURN,
-            self.space,
-            None,
-            now,
-        )?;
         let items = shared
             .journals
             .primary
@@ -3854,6 +3883,29 @@ where
             .find(|item| item.seq == target.seq)
             .map(|item| LogRecord::decode(&item.ciphertext).map(|record| (item.generation, record)))
             .transpose()?;
+        // An author holds `burn` for its own messages, from any of its devices (§6.10).
+        let own = found
+            .as_ref()
+            .and_then(|(_, record)| record.sender())
+            .is_some_and(|sender| {
+                sender == caller.device
+                    || self
+                        .roster
+                        .members
+                        .get(&sender)
+                        .is_some_and(|entry| entry.principal == caller.principal)
+            });
+        if !own {
+            authorize(
+                &shared.registry,
+                caller.principal,
+                &self.policy.rights_of(caller.principal),
+                rights::BURN,
+                self.space,
+                None,
+                now,
+            )?;
+        }
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {

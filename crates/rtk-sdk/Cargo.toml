@@ -90,6 +90,10 @@ http-body-util.workspace = true
 workspace = true
 
 [[test]]
+name = "transparent"
+required-features = ["test-support"]
+
+[[test]]
 name = "newcomer"
 required-features = ["test-support"]
 
