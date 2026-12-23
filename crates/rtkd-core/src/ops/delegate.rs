@@ -239,7 +239,7 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                         return Err(Error::refused(Outcome::NotFound, "reply target"));
                     }
                     delegated
-                        .reply(scope.space, thread, target, input.text)
+                        .reply(scope.space, thread, target, input.text, input.automatic)
                         .await
                 }
                 None => delegated.send_text(scope.space, thread, input.text).await,
