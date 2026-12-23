@@ -310,15 +310,16 @@ impl Endpoint {
             crate::identity_bindings::import(ctx, metadata.bindings)?;
             for artifacts in metadata.verification {
                 // A comparison counts only for a peer of a space this device is in again; the
-                // others are made again when it rejoins. It is as old as the backup, so it does
-                // not pass for a recent one where the space asks for that (`verified-within`).
+                // others are made again when it rejoins. When it was made only
+                // the backup says, which proves nothing (§7.9), so it never passes for a recent one
+                // where the space asks for that (`verified-within`).
                 if crate::space::find(ctx.tx, artifacts.checkpoint.statement.space)?
                     .is_some_and(|record| record.is_operational())
                 {
                     let observed = crate::receive::verdict(crate::verification::observe(
                         ctx,
                         artifacts,
-                        metadata.at,
+                        Timestamp::from_millis(0),
                     ))?;
                     if let Err(outcome) = observed {
                         tracing::debug!(%outcome, "backed-up comparison not restored");
@@ -462,10 +463,11 @@ fn restore_contacts(
     Ok(restored)
 }
 
-/// Bring back what the backed-up consent manifest restricts, on an endpoint that holds none, as a
-/// replacement device does (§7.9, §12.9). The backup is no evidence that its allowances still
-/// stand, or that the controller ever gave them: anyone who knows the public recovery key can make
-/// one. A manifest held here already is at least as recent, and stays.
+/// Add what the backed-up consent manifest restricts to the one in force here, if any (§7.9,
+/// §12.9): somebody the controller had blocked stays blocked on a replacement device, whatever
+/// manifest that one started with. What the backup allowed is not restored. It is no evidence that
+/// an allowance still stands, or that the controller ever gave it: anyone who knows the public
+/// recovery key can make a backup.
 fn restore_consent(
     ctx: &mut crate::endpoint::Ctx<'_>,
     manifest: Option<rtk_proto::ConsentManifest>,
@@ -477,16 +479,16 @@ fn restore_consent(
         return Ok(false);
     }
     let (held, _) = crate::ops::consent_config(ctx.tx)?;
-    if let Some(held) = held {
-        return Ok(held == manifest);
-    }
     let seen = crate::consent::highest_published(ctx, manifest.principal)?;
-    let restored = rtk_policy::restrictions_of(&manifest, seen, ctx.now)?;
-    ctx.tx.put(
-        crate::store::kind::SINGLETON,
-        b"consent-manifest",
-        &restored,
-    )?;
+    let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, seen, ctx.now)?;
+    if let Some(restored) = restored {
+        crate::governance::publish_narrowing(ctx, held.as_ref(), &restored)?;
+        ctx.tx.put(
+            crate::store::kind::SINGLETON,
+            b"consent-manifest",
+            &restored,
+        )?;
+    }
     Ok(true)
 }
 
