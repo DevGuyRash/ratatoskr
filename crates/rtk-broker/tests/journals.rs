@@ -505,8 +505,8 @@ async fn evidence_gap(env: Env) {
 /// device the principal began on, on its administrator's word.
 async fn decided_removal(env: Env) {
     use rtk_identity::{
-        ControllerHolding, DeviceStanding, HostMark, IdentityEvent, IdentityRecord,
-        render_device_removal,
+        ControllerHolding, ControllerRecovery, DeviceStanding, HostMark, IdentityEvent,
+        IdentityRecord, RecoveredControllers, RecoveryAnnouncement, render_device_removal,
     };
     use rtk_proto::{
         Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
@@ -539,13 +539,26 @@ async fn decided_removal(env: Env) {
             &device.key,
         );
     }
-    let controllers = [(); 2].map(|()| {
+    // The recovery code brought this one, in the place of another that was lost (§4.6).
+    let code = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
+    let mut returned = admitted();
+    returned.certificate = certificate(
+        principal,
+        returned.device,
+        &returned.key,
+        Admitter::RecoverySigner(principal),
+        &code,
+    );
+    let controllers = [(); 3].map(|()| {
         rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller)
     });
     let mut entry = kt_entry_of(
         principal,
         &founder.credential,
-        &[&founder, &phone, &tablet, &further].map(|device| &device.certificate),
+        &[&founder, &phone, &tablet, &further, &returned].map(|device| &device.certificate),
     );
     entry.controller_set = Some(
         ControllerSet::new(
@@ -560,44 +573,59 @@ async fn decided_removal(env: Env) {
         .unwrap(),
     );
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
-    let publication = env.org.sign_as_authority(KtPublication {
-        org: env.org.id,
-        entry,
-        previous: None,
-        journal: 0,
-        issued_at: now(),
-    });
-    let reply = session.call(&KtPublish { publication }).await;
-    open_or_refusal::<KtPublished>(&reply).unwrap();
-    for (device, machine, agents, key) in [
-        (&founder, "server", true, None),
-        (&phone, "phone", false, Some(&controllers[0])),
-        (&tablet, "tablet", false, Some(&controllers[1])),
-        (&further, "server", true, None),
-    ] {
-        let standing = DeviceStanding {
-            principal,
-            device: device.device,
-            host: HostMark::new(principal, Some(machine.as_bytes()), Some(b"boot")),
-            serves_agents: agents,
-            controllers: key
-                .iter()
-                .map(|key| {
-                    Signed::sign(
-                        ControllerHolding {
-                            principal,
-                            device: device.device,
-                            key: key.verifying_key(),
-                        },
-                        *key,
-                    )
-                    .unwrap()
-                })
-                .collect(),
-            classes: None,
-            at: now(),
+    let stated =
+        |device: &Identity, machine: &str, agents, key: Option<&rtk_crypto::SigningKey>| {
+            let holding = |key: &rtk_crypto::SigningKey| {
+                let holding = ControllerHolding {
+                    principal,
+                    device: device.device,
+                    key: key.verifying_key(),
+                };
+                Signed::sign(holding, key).unwrap()
+            };
+            let standing = DeviceStanding {
+                principal,
+                device: device.device,
+                host: HostMark::new(principal, Some(machine.as_bytes()), Some(b"boot")),
+                serves_agents: agents,
+                controllers: key.into_iter().map(holding).collect(),
+                classes: None,
+                at: now(),
+            };
+            Signed::sign(standing, &device.key).unwrap()
         };
-        let record = IdentityRecord::DeviceStanding(Signed::sign(standing, &device.key).unwrap());
+    let named = ControllerRecovery {
+        principal,
+        device: returned.device,
+        set: ControllerSet::new(
+            1,
+            vec![KeyMaterial::Ed25519(controllers[2].verifying_key())],
+            1,
+            1,
+        )
+        .unwrap(),
+        at: now(),
+    };
+    let announced =
+        RecoveryAnnouncement::recovered_with(&returned.certificate.statement, named.set.clone());
+    let recovery = IdentityRecord::Recovery {
+        announcement: Signed::sign(announced, &returned.key).unwrap(),
+        authority: None,
+        certificate: Some(returned.certificate.clone()),
+        controllers: Some(RecoveredControllers {
+            named: Signed::sign(named, &code).unwrap(),
+            standing: stated(&returned, "new phone", false, Some(&controllers[2])),
+        }),
+    };
+    // The daemon the principal began on states itself before anything else is journaled.
+    let standing = IdentityRecord::DeviceStanding;
+    for record in [
+        standing(stated(&founder, "server", true, None)),
+        recovery,
+        standing(stated(&phone, "phone", false, Some(&controllers[0]))),
+        standing(stated(&tablet, "tablet", false, Some(&controllers[1]))),
+        standing(stated(&further, "server", true, None)),
+    ] {
         let event = IdentityEvent::Record(record).to_authority().unwrap();
         let reply = session
             .call(&IdentitySubmit {
@@ -607,6 +635,15 @@ async fn decided_removal(env: Env) {
             .await;
         open_or_refusal::<IdentityReceipt>(&reply).unwrap();
     }
+    let publication = env.org.sign_as_authority(KtPublication {
+        org: env.org.id,
+        entry,
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    let reply = session.call(&KtPublish { publication }).await;
+    open_or_refusal::<KtPublished>(&reply).unwrap();
 
     let revocation = |device: &Identity| RevokeSubmit {
         id: RevocationId::from_bytes(random16()),
@@ -662,6 +699,16 @@ async fn decided_removal(env: Env) {
     }
     let still = Client::connect(broker.addr, &env.ca, &phone).await;
     still.close().await;
+    // The device a recovery brought is protected in the same way.
+    let reply = stolen.call(&revocation(&returned)).await;
+    assert_eq!(refused(&reply), Outcome::SeparationRequired);
+    let reply = stolen
+        .call(&DecidedRemoval {
+            revocation: revocation(&returned),
+            ground: RemovalGround::Administrator,
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::SeparationRequired);
 
     // The person agreed on the phone: whoever carries that may record it.
     let reply = stolen
@@ -671,13 +718,16 @@ async fn decided_removal(env: Env) {
         })
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
-    let reply = session
-        .call(&DecidedRemoval {
-            revocation: revocation(&tablet),
-            ground: RemovalGround::Administrator,
-        })
-        .await;
-    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    // Neither did the founding device admit these two. It speaks for the administrator all the same.
+    for device in [&tablet, &returned] {
+        let reply = session
+            .call(&DecidedRemoval {
+                revocation: revocation(device),
+                ground: RemovalGround::Administrator,
+            })
+            .await;
+        open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    }
     // A device that holds no controller goes as before.
     let reply = session.call(&revocation(&further)).await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
