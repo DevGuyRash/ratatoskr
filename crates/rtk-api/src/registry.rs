@@ -296,6 +296,13 @@ impl OperationSpec {
             // authentication gates (§7.9).
             result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);
         }
+        if self.id == BackupRestore {
+            // The backup lapsed, or the key does not open it.
+            result.extend([F::TargetBurned, F::DecryptFailed]);
+        }
+        if self.id == BackupCreate {
+            result.extend([F::TargetBurned, F::NotVisible]);
+        }
         if self.id == IntroductionSend {
             result.push(F::NotVisible);
         }
@@ -650,7 +657,14 @@ catalogue! {
     TemplateList: "template.list", 2, PageRequest => Page<TemplateView>, Read, false, "List available space templates.";
     TemplateGet: "template.get", 2, TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
     TemplateApply: "template.apply", 4, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
-    Dm: "dm", 4, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent using a target or a linked bridged pair.";
+    Dm: "dm", 5, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent using a target or a linked bridged pair; the invitation reaches the peer's airlock sealed to its devices.";
+    AirlockList: "airlock.list", 1, Empty => AirlockView, Read, false, "List the invitations waiting for this principal's controller, whose notes are untrusted, and the introductions it sent.";
+    AirlockDecline: "airlock.decline", 1, SpaceRequest => Empty, Write, false, "Burn a held invitation; its sender learns nothing more.";
+    ArchiveRead: "archive.read", 1, ArchiveReadRequest => ArchiveView, Read, false, "Read this endpoint's archive of a space whose history policy is archive.";
+    ArchiveRotate: "archive.rotate", 1, SpaceRequest => ArchiveEpochView, Write, false, "Rotate this endpoint's archive epoch: re-wrap the surviving message keys and destroy the old epoch key.";
+    BackupCreate: "backup.create", 1, BackupCreateRequest => BackupView, Write, false, "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.";
+    BackupRestore: "backup.restore", 1, BackupRestoreRequest => BackupRestoreView, Identity, false, "Restore a backup of this principal; its spaces are rejoined, never restored.";
+    BackupRead: "backup.read", 1, BackupReadRequest => BackupHistoryView, Read, false, "Read the history restored from a backup until the backup expires.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";

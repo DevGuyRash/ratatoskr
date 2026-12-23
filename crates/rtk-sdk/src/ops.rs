@@ -481,14 +481,6 @@ pub(crate) fn apply_sequenced(
             crate::delegate::CONTROL => {
                 crate::delegate::receive(ctx, record.space, sender, bytes)?;
             }
-            crate::rejoin::READMISSION_CONTROL if !history_only => {
-                crate::rejoin::record_readmission(
-                    ctx,
-                    record.space,
-                    header.statement.sender_device,
-                    bytes,
-                )?;
-            }
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 // A projection that is not newer than the one held is refused alike at every
                 // member, the author's own devices included: a void effect, not a fault. Another
@@ -524,6 +516,20 @@ pub(crate) fn apply_sequenced(
             }
             crate::reporting::CONTROL if !history_only => {
                 crate::reporting::apply(ctx, record.space, sender, bytes)?;
+            }
+            crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
+                crate::space_archive::receive_request(
+                    ctx,
+                    record,
+                    annotation.statement.seq,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::space_archive::PAGE_CONTROL if !own && !history_only => {
+                let device = header.statement.sender_device;
+                crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
             "rtk-sdk.disclosure" => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;

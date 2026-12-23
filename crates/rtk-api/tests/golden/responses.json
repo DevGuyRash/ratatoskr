@@ -732,7 +732,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/4"
+    "schema": "cli.json.dm/5"
   },
   "enroll": {
     "operation": "enroll",
@@ -9053,5 +9053,176 @@
       "status": "completed"
     },
     "schema": "cli.json.reminder.list/1"
+  },
+  "airlock.list": {
+    "operation": "airlock.list",
+    "reply": {
+      "result": {
+        "held": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "org": null,
+            "introduction": true,
+            "direct": true,
+            "note": "hello",
+            "until": 5000,
+            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "sent": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "until": 5000,
+            "accepted": false,
+            "outcome": "declined-by-recipient-policy"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.airlock.list/1"
+  },
+  "airlock.decline": {
+    "operation": "airlock.decline",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.airlock.decline/1"
+  },
+  "archive.read": {
+    "operation": "archive.read",
+    "reply": {
+      "result": {
+        "custodians": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "retention": 86400000,
+        "custodian": false,
+        "epoch": 1,
+        "complete": true,
+        "owed": 0,
+        "omitted": 3,
+        "unanswered": [],
+        "messages": [
+          {
+            "at": 1000,
+            "attachments": [
+              {
+                "index": 0,
+                "media_type": "text/plain",
+                "name": "report.txt",
+                "size": 3
+              }
+            ],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "text",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [
+              "AgZrZXlfaWQBAQEBAQEBAQEBAQEBAQEBBnNlYWxlZAICAw=="
+            ],
+            "reply_to": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "secret": null,
+            "text": "completed surface response",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.archive.read/1"
+  },
+  "archive.rotate": {
+    "operation": "archive.rotate",
+    "reply": {
+      "result": {
+        "epoch": 2
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.archive.rotate/1"
+  },
+  "backup.create": {
+    "operation": "backup.create",
+    "reply": {
+      "result": {
+        "backup": {
+          "upload": "00000000000000000000000000000000",
+          "size": 3,
+          "complete": true
+        },
+        "expires": 5000,
+        "notices": [
+          "notice"
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.create/1"
+  },
+  "backup.restore": {
+    "operation": "backup.restore",
+    "reply": {
+      "result": {
+        "contacts": 2,
+        "consent": true,
+        "messages": 1,
+        "expires": 5000
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.restore/1"
+  },
+  "backup.read": {
+    "operation": "backup.read",
+    "reply": {
+      "result": {
+        "messages": [
+          {
+            "at": 1000,
+            "attachments": [
+              {
+                "index": 0,
+                "media_type": "text/plain",
+                "name": "report.txt",
+                "size": 3
+              }
+            ],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "text",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [
+              "AgZrZXlfaWQBAQEBAQEBAQEBAQEBAQEBBnNlYWxlZAICAw=="
+            ],
+            "reply_to": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "secret": null,
+            "text": "completed surface response",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.read/1"
   }
 }

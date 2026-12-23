@@ -322,6 +322,10 @@ pub(crate) fn receive_join_notice(
     request: RequestId,
     sealed: &[u8],
 ) -> Result<()> {
+    // A member device restored from a snapshot asks its readmitter for a fresh leaf (§4.6).
+    if crate::rejoin::receive_rejoin_notice(ctx, space, requester, request, sealed)? {
+        return Ok(());
+    }
     let record = crate::space::load(ctx.tx, space)?;
     let holder = record.policy.holds(ctx.principal()?, "invite")
         || record.policy.holds(ctx.principal()?, "admit");

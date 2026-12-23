@@ -4,12 +4,14 @@ mod common;
 mod diagnostics;
 mod extensions;
 mod governance;
+mod history;
 mod integrations;
 mod messaging;
 pub use common::*;
 pub use diagnostics::*;
 pub use extensions::*;
 pub use governance::*;
+pub use history::*;
 pub use integrations::*;
 pub use messaging::*;
 

@@ -19,15 +19,27 @@ fn io(error: std::io::Error) -> SdkError {
 
 /// Load the broker's durable identity before opening the endpoint's trust configuration.
 pub fn key(directory: &Path) -> Result<VerifyingKey> {
+    Ok(keys(directory)?.verifying_key())
+}
+
+/// The key transparency this broker hosts, for its own members to pin (§5.1, §7.6). Nobody else
+/// observes the log, so it counts no witness: spaces on it are at most `sealed`.
+pub fn kt_trust(directory: &Path) -> Result<crate::KtTrust> {
+    let keys = keys(directory)?;
+    Ok(crate::KtTrust {
+        origin: rtk_broker::KT_ORIGIN.into(),
+        log_key: keys.transparency_key(),
+        vrf: keys.transparency_vrf(),
+        witnesses: keys.member_operated_witnesses().map_err(domain)?,
+    })
+}
+
+fn keys(directory: &Path) -> Result<rtk_broker::BrokerKeys> {
     #[cfg(windows)]
     rtk_crypto::private_fs::directory(directory).map_err(io)?;
     #[cfg(not(windows))]
     std::fs::create_dir_all(directory).map_err(io)?;
-    Ok(
-        rtk_broker::BrokerKeys::load_or_create(directory, "rtk.broker.kt")
-            .map_err(domain)?
-            .verifying_key(),
-    )
+    rtk_broker::BrokerKeys::load_or_create(directory, rtk_broker::KT_KEY_NAME).map_err(domain)
 }
 
 /// Prepare a private, persistent TLS identity and the ordinary broker configuration. The
@@ -62,7 +74,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     );
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\n\
+         [state]\ndir = {path}\nmember_operated_log = true\n\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          [journal.authority]\nbackend = \"sqlite\"\npath = \"authority.db\"\n\
          [journal.evidence]\nbackend = \"sqlite\"\npath = \"evidence.db\"\n\
@@ -163,8 +175,7 @@ pub async fn listen(
     address: std::net::SocketAddr,
 ) -> Result<LocalSequencer> {
     let config = rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).map_err(domain)?;
-    let keys =
-        rtk_broker::BrokerKeys::load_or_create(directory, "rtk.broker.kt").map_err(domain)?;
+    let keys = keys(directory)?;
     let leases = rtk_broker::Leases::single(keys.broker_id());
     let anchor: TrustAnchor =
         rtk_codec::from_slice(&std::fs::read(directory.join("trust.rce")).map_err(io)?)?;
@@ -182,7 +193,8 @@ pub async fn listen(
         directory.to_owned(),
     )
     .trust(vec![anchor])
-    .kt_origin("rtk.broker/kt/1")
+    .kt_origin(rtk_broker::KT_ORIGIN)
+    .member_operated_log(config.state.member_operated_log)
     .start()
     .await
     .map_err(domain)
@@ -284,6 +296,15 @@ pub(crate) fn initial_policy(
             .get_mut("owner")
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
+    }
+    // Both principals of a direct space hold `invite` and `admit`, for each other's devices and
+    // their readmission (§4.6, §6.11).
+    if matches!(record.policy.kind, crate::SpaceKind::Direct { .. }) {
+        policy
+            .roles
+            .get_mut("member")
+            .ok_or(Outcome::PolicyDenied)?
+            .extend(crate::space::rights(&["invite", "admit"]));
     }
     // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
     // intersects these broker rights with the stricter MLS policy.

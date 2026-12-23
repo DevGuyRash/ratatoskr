@@ -789,6 +789,39 @@ fn verify_records(
         .collect()
 }
 
+/// One of this principal's stored bindings, for a backup (§7.9): the statements and evidence a
+/// restoring endpoint verifies again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBinding {
+    id: [u8; 32],
+    record: BindingRecord,
+}
+
+/// This principal's installed bindings that verify.
+pub(crate) fn export(ctx: &Ctx<'_>) -> Result<Vec<StoredBinding>> {
+    Ok(verified(ctx, ctx.principal()?)?
+        .into_iter()
+        .map(|(id, record, _)| StoredBinding { id, record })
+        .collect())
+}
+
+/// Keep the backed-up bindings this endpoint does not hold and can verify itself. Their status
+/// since the backup comes from the principal's journal, as for every device.
+pub(crate) fn import(ctx: &Ctx<'_>, bindings: Vec<StoredBinding>) -> Result<()> {
+    let principal = ctx.principal()?;
+    for binding in bindings {
+        if ctx.tx.exists(kind::BINDING, &binding.id)? {
+            continue;
+        }
+        ctx.tx.put(kind::BINDING, &binding.id, &binding.record)?;
+        let verified = crate::receive::verdict(verified(ctx, principal))?;
+        if !verified.is_ok_and(|held| held.iter().any(|(id, _, _)| *id == binding.id)) {
+            ctx.tx.delete(kind::BINDING, &binding.id)?;
+        }
+    }
+    Ok(())
+}
+
 /// The role bindings of `principal` this endpoint can verify: its own principal's installed
 /// bindings, and those of a principal it is the org identity authority of, installed from that
 /// principal's journal. Any other principal's external controller keys verify only through

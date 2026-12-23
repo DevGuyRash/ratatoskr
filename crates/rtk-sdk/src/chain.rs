@@ -113,6 +113,13 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
         position,
         link: statement.prev_link.next(position, header)?,
     };
+    crate::space_archive::sequenced(
+        ctx.tx,
+        statement.space,
+        seq,
+        statement.sender_device,
+        position,
+    )?;
     ctx.tx.put(kind::SENDER_CHAIN, &key, &next)
 }
 
