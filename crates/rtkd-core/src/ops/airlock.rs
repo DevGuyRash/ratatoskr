@@ -70,12 +70,14 @@ const IDLE_BEATS: u32 = 10;
 impl DispatchContext {
     /// Where what `endpoint` just sent `peer` about `space` stands. Where both are served by this
     /// daemon, what the peer's consent decides is known at once and waited for: unless it asks
-    /// its controller, or takes longer than a caller should be kept.
+    /// its controller, or takes longer than a caller should be kept. Another machine takes a few
+    /// seconds, and nothing tells its silence from a person who thinks: it is given `elsewhere`.
     pub(super) async fn decided(
         &self,
         endpoint: &EndpointRuntime,
         peer: rtk_types::PrincipalId,
         space: rtk_types::SpaceId,
+        elsewhere: Duration,
     ) -> Result<SentIntroduction> {
         let look = async || {
             let sent = endpoint.endpoint().sent_introductions().await;
@@ -85,26 +87,60 @@ impl DispatchContext {
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "invitation"))
         };
         self.lifecycle.introductions.notify_one();
-        let Some(local) = self.agents.local(peer).await else {
-            return look().await;
+        let local = self.agents.local(peer).await;
+        let (pause, limit) = match &local {
+            Some(_) => (Duration::from_millis(100), Duration::from_secs(20)),
+            None => (Duration::from_secs(1), elsewhere),
         };
         let decided = async {
             loop {
                 let sent = look().await?;
-                let held = local.endpoint().airlock().await.map_err(domain)?;
+                let held = match &local {
+                    Some(local) => local.endpoint().airlock().await.map_err(domain)?,
+                    None => Vec::new(),
+                };
                 if sent.status != IntroductionStatus::Pending
                     || held.iter().any(|item| item.space == space)
                 {
                     return Ok(sent);
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(pause).await;
                 self.lifecycle.introductions.notify_one();
             }
         };
-        match tokio::time::timeout(Duration::from_secs(20), decided).await {
+        match tokio::time::timeout(limit, decided).await {
             Ok(sent) => sent,
             Err(_) => look().await,
         }
+    }
+
+    /// Wait for the conversation `peer` started and this principal accepted to open here.
+    pub(super) async fn opened(
+        &self,
+        endpoint: &EndpointRuntime,
+        peer: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let opened = async {
+            while endpoint
+                .endpoint()
+                .direct_space(peer)
+                .await
+                .map_err(domain)?
+                .is_none()
+            {
+                self.lifecycle.introductions.notify_one();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(20), opened)
+            .await
+            .map_err(|_| {
+                Error::refused(
+                    Outcome::TimedOut,
+                    "the conversation they started is still opening: ask again, or start another with --new",
+                )
+            })?
     }
 
     /// Send, receive and answer introductions for the owner and managed agents.

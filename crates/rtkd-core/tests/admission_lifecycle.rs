@@ -82,6 +82,7 @@ async fn lifecycle(visibility: Discoverability) {
                 witnesses: None,
                 kt_max_staleness: None,
                 verified_within: None,
+                goes_public: false,
                 register_writers: None,
             })
             .await,

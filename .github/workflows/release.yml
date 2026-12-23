@@ -1,0 +1,97 @@
+# Builds the packages of one release. Manual dispatch only, and it holds no key: the release
+# signers rebuild and sign on their own machines, and the log's operator publishes from theirs
+# (docs/RELEASING.md).
+# Every runner is ephemeral and unprivileged and prepared as xtask/README.md describes for CI.
+# JSON flow syntax is valid YAML and lets xtask test the workflow without adding a YAML parser.
+# Action pins: actions/checkout v4.2.2; actions/upload-artifact v4.6.2.
+{
+  "name": "Ratatoskr release packages",
+  "on": {
+    "workflow_dispatch": {}
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "release-${{ github.ref }}",
+    "cancel-in-progress": false
+  },
+  "jobs": {
+    "packages": {
+      "if": "github.ref_type == 'tag'",
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "platform": [
+            "linux-x86_64",
+            "linux-aarch64",
+            "macos-x86_64",
+            "macos-aarch64",
+            "windows-x86_64",
+            "windows-aarch64"
+          ]
+        }
+      },
+      "runs-on": [
+        "self-hosted",
+        "ratatoskr-release-${{ matrix.platform }}"
+      ],
+      "timeout-minutes": 360,
+      "defaults": {
+        "run": {
+          "shell": "bash"
+        }
+      },
+      "env": {
+        "RTK_ALLOW_SKIP_PG": "0",
+        "CARGO_TARGET_DIR": "target",
+        "RUSTUP_AUTO_INSTALL": "0"
+      },
+      "steps": [
+        {
+          "name": "Check out the tag with complete history",
+          "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+          "with": {
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Require the release channels these packages pin",
+          "run": "set -euo pipefail\ntest -d 'release/channels/${{ matrix.platform }}' || { echo 'no release channel files for this platform; see docs/RELEASING.md' >&2; exit 1; }\n"
+        },
+        {
+          "name": "Fetch locked dependencies and refresh advisory databases",
+          "run": "set -euo pipefail\ncargo fetch --locked\ncargo deny fetch db\nadvisory_dir=\"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\nif [[ -d \"$advisory_dir/.git\" ]]; then\n  git -C \"$advisory_dir\" pull --ff-only\nelse\n  git clone --depth=1 https://github.com/RustSec/advisory-db.git \"$advisory_dir\"\nfi\n"
+        },
+        {
+          "name": "Run every gate and build the audited programs",
+          "run": "cargo xtask ci"
+        },
+        {
+          "name": "Rebuild elsewhere and compare",
+          "run": "cargo xtask reproduce target/xtask-auditable/release"
+        },
+        {
+          "name": "Package the programs",
+          "run": "cargo xtask package target/xtask-auditable/release target/packages 'release/channels/${{ matrix.platform }}'"
+        },
+        {
+          "name": "Archive the sources, once",
+          "if": "matrix.platform == 'linux-x86_64'",
+          "run": "cargo xtask release-archive target/source-staging target/packages/ratatoskr-third-party-sources.tar"
+        },
+        {
+          "name": "Keep the packages for the signers",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "packages-${{ matrix.platform }}",
+            "path": "target/packages/*\ntarget/xtask-results/*-evidence.json",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        }
+      ]
+    }
+  }
+}

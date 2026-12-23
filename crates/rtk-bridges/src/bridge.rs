@@ -131,11 +131,11 @@ impl<T> Bridge<T> {
             .principal)
     }
     /// Whether the principal an account is linked to has a device of their own to decide on.
-    pub(crate) async fn can_decide(&self, link: &crate::identity::LinkedAccount) -> bool {
+    pub(crate) async fn can_decide(&self, link: &crate::identity::LinkedAccount) -> Result<bool> {
         self.endpoint
-            .has_enrolled_device(link.principal)
+            .has_confirming_device(link.principal)
             .await
-            .unwrap_or(false)
+            .map_err(mapped)
     }
 
     /// Attachments this bridge holds, adopted and not yet detached.

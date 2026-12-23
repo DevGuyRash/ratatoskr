@@ -18,7 +18,7 @@ pub(crate) struct InstalledLink {
     declaration: Declaration,
     delegated: DelegatedEndpoint,
     assistant: Option<Assistant>,
-    services: Vec<String>,
+    services: Vec<crate::DelegateService>,
 }
 impl Gateway {
     /// Trusted creation/import path. NewLink can only come from rtk-links' validated,
@@ -28,7 +28,7 @@ impl Gateway {
         link: NewLink,
         context: DelegateContext,
         assistant: Option<Assistant>,
-        services: Vec<String>,
+        services: Vec<crate::DelegateService>,
         private: EndpointStore,
         broker_key: rtk_sdk::services::crypto::VerifyingKey,
     ) -> Result<LinkId> {

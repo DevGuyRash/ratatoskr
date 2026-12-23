@@ -5,8 +5,8 @@ use rtk_adapters::briefing::{HOOK_LIMIT, Occasion};
 use rtk_api::dto;
 use rtk_types::WakeTier;
 
-/// The wakes one hook takes at most: about what its briefing has room for.
-const MAX_HOOK_WAKES: usize = 16;
+/// The wakes one hook takes at most: what its briefing has room to name.
+const MAX_HOOK_WAKES: usize = 8;
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -92,9 +92,10 @@ async fn hook(
     let wakes = endpoint.take_wakes(MAX_HOOK_WAKES).await.map_err(domain)?;
     if wakes.is_empty() {
         let unread = endpoint.unread(1).await.map_err(domain)?;
-        let new = !unread.messages.is_empty();
-        let earlier = input.event == dto::HookEvent::SessionStart && unread.presented > 0;
-        if stopping || !(new || earlier) {
+        // A session that starts hears of everything unread; a prompt only of what is new.
+        let any = !unread.messages.is_empty() || unread.presented > 0;
+        let earlier = input.event == dto::HookEvent::SessionStart && any;
+        if stopping || !(unread.fresh || earlier) {
             return nothing();
         }
     }

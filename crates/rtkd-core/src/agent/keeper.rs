@@ -32,7 +32,7 @@ mod linux {
     use super::*;
     use crate::platform::{AgentPlacement, ClassContext, classify, probe_host};
     use crate::sandbox::{SandboxChild, SandboxLauncher, SandboxRequest, ToolBootstrap};
-    use rtk_adapters::activation::RunClass;
+    use rtk_adapters::activation::{GivenBriefing, RunClass};
     use rtk_types::EnforcementClass;
     use std::{
         collections::BTreeMap,
@@ -54,6 +54,23 @@ mod linux {
     pub(super) struct Cell {
         child: SandboxChild,
         class: RunClass,
+        briefing: Option<GivenBriefing<UnixStream>>,
+    }
+
+    /// The half of the gate the briefing goes through. Its end is the agent's end of input.
+    struct Input(UnixStream);
+    impl Write for Input {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl Drop for Input {
+        fn drop(&mut self) {
+            let _ = self.0.shutdown(Shutdown::Write);
+        }
     }
     impl Confined for Cell {
         fn class(&self) -> RunClass {
@@ -67,6 +84,9 @@ mod linux {
         }
         fn terminate(&mut self) {
             let _ = self.child.terminate();
+        }
+        fn left_unread(&mut self) -> bool {
+            self.briefing.take().is_none_or(GivenBriefing::left_unread)
         }
     }
 
@@ -94,6 +114,7 @@ mod linux {
         let host = probe_host(&launcher)?;
         let (mut gate, cell_gate) = UnixStream::pair()?;
         gate.set_read_timeout(Some(WAIT))?;
+        let agent_end = cell_gate.try_clone()?;
         let mut child = launcher.launch_proxy(request, cell_gate)?;
         let listener = crate::descriptor::receive(&gate)?;
         let report = classify(
@@ -129,11 +150,12 @@ mod linux {
         let mut output = gate.try_clone()?;
         // What the agent prints can repeat sealed content; it is kept nowhere.
         std::thread::spawn(move || io::copy(&mut output, &mut io::sink()));
-        std::thread::spawn(move || {
-            let _ = gate.write_all(briefing.as_bytes());
-            let _ = gate.shutdown(Shutdown::Write);
-        });
-        Ok(Cell { child, class })
+        let briefing = GivenBriefing::write(Input(gate), agent_end, briefing);
+        Ok(Cell {
+            child,
+            class,
+            briefing: Some(briefing),
+        })
     }
 
     /// The program's file: an absolute path, or a name found on the operator's `PATH`.

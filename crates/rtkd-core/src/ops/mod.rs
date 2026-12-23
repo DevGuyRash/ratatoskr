@@ -182,6 +182,32 @@ pub fn domain(error: impl HasOutcome) -> Error {
     }
 }
 
+/// What a person is told who has no device to decide on.
+pub(crate) const NEEDS_DEVICE: &str = "You decide this on a device of yours that your agents cannot reach, and you have none. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, then repeat this.";
+
+/// The refusal of a decision this principal has no device to make on (PRD §20.1): it says what they
+/// need, where a proposal's ID would be one they can do nothing with.
+pub(crate) async fn needs_device(
+    operation: OperationId,
+    runtime: &EndpointRuntime,
+) -> Result<Option<Value>> {
+    if runtime
+        .endpoint()
+        .has_confirming_device(runtime.principal())
+        .await
+        .map_err(domain)?
+    {
+        return Ok(None);
+    }
+    crate::api::reported(
+        operation,
+        Outcome::SeparationRequired,
+        None,
+        Some(NEEDS_DEVICE),
+    )
+    .map(Some)
+}
+
 /// Route an exhaustive typed request to exactly one family module.
 pub async fn dispatch(
     operation: OperationId,
@@ -454,12 +480,14 @@ pub async fn dispatch_with_caller(
         | SpaceUpdate
         | SpaceAutoAdmit
         | SpaceLeave
+        | SpaceClose
         | SpaceInvite
         | SpaceInviteWithdraw
         | SpaceRemove
         | SpaceFork
         | SpaceSearch
         | SpacePolicySetEnvelope
+        | SpacePolicySetPadding
         | SpaceLegalHoldApply
         | Dm
         | TemplateList
@@ -468,10 +496,12 @@ pub async fn dispatch_with_caller(
         ThreadCreate | ThreadList | ThreadFollow | ThreadUnfollow => {
             thread::dispatch(operation, request, context).await
         }
-        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
-        | ProgressSend | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
-        | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
+        MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageReshare
+        | MessageSearch | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack
+        | ReactionSend | ProgressSend | IntroductionSend | Burn | BurnOwnCopy | Checkpoint
+        | ApprovalList | ApprovalPropose | ApprovalRevoke => {
+            Box::pin(message::dispatch(operation, request, context)).await
+        }
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
         BackupCreate | BackupRestore | BackupRead => {
@@ -668,5 +698,10 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             }
         },
         verification: verification_view(info),
+        size_buckets: info.size_buckets.clone(),
+        closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
+            by: closed.closer,
+            at: closed.at,
+        }),
     }
 }

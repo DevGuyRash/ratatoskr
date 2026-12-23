@@ -195,6 +195,8 @@ pub struct StateConfig {
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
+    /// It is the operator's own word: a device in it that came with a recovery code is listed although
+    /// this broker announced that recovery to nobody (§4.6).
     #[serde(default)]
     pub bootstrap_kt: Vec<PathBuf>,
     /// The members of its spaces operate this broker, and its KT log has no independent
@@ -558,6 +560,8 @@ pub struct RateLimits {
     /// A member's requests to be readmitted after a restore (§4.6): one for each of its spaces, so
     /// they do not count as a stranger's join requests.
     pub readmissions: Rate,
+    /// Revocations of secrets a member asks for in its spaces (§7.11), per identity.
+    pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
     /// Directory searches, per caller.
@@ -592,6 +596,7 @@ impl Default for RateLimits {
             introductions: Rate::new(20, 3_600_000),
             introductions_in_org: Rate::new(600, 3_600_000),
             readmissions: Rate::new(600, 3_600_000),
+            secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
             directory_searches: Rate::new(60, 60_000),
             space_searches: Rate::new(600, 60_000),

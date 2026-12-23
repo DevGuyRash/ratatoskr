@@ -61,6 +61,13 @@ async fn run(
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     let extensions = runtime.extensions()?;
+    // Stopping one's own extension waits for nobody.
+    if let Request::ExtRemove(input) = &request {
+        let instance = extensions
+            .remove(endpoint, runtime.sequencer(), input.space, &input.namespace)
+            .await?;
+        return crate::api::completed(operation, dto::ExtensionRemoval { instance });
+    }
     let client = runtime.sequencer().await?;
     match request {
         Request::ExtAuthorize(input) => {
@@ -105,18 +112,6 @@ async fn run(
                 )
                 .await?;
             crate::api::completed(operation, installation(installed))
-        }
-        Request::ExtRemove(input) => {
-            let instance = extensions
-                .remove(
-                    endpoint,
-                    &client,
-                    runtime.principal(),
-                    input.space,
-                    &input.namespace,
-                )
-                .await?;
-            crate::api::completed(operation, dto::ExtensionRemoval { instance })
         }
         Request::ExtGrant(input) => {
             let name = crate::extension::grant_name(&capability(&input.capability))

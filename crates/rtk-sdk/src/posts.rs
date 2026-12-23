@@ -2,14 +2,17 @@
 //! it shows, from the endpoint's side.
 //!
 //! What the broker finds is not believed. Each post carries what its author signed, and the
-//! endpoint checks it before it shows it: a post it can tell to be false fails the search. The
-//! broker can still leave posts out, and its counts of reactions are its own.
+//! endpoint names the author only where it could check that. A post that is not even what its own
+//! header says fails the search. The broker can still leave posts out, and its counts of reactions
+//! are its own.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use rtk_broker::wire::{FoundPost, PostModeration, PostOrder, SpaceSearch, SpaceSearchResults};
-use rtk_proto::{ClearMessage, ReactionToken, SealedBody};
+use rtk_broker::wire::{
+    FoundPost, PostModeration, PostOrder, ShownPost, SpaceSearch, SpaceSearchResults,
+};
+use rtk_proto::{ClearMessage, ReactionToken};
 use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, Seq, SpaceId, ThreadId, Timestamp};
 
 use crate::endpoint::Ctx;
@@ -25,8 +28,10 @@ pub struct Post {
     pub thread: ThreadId,
     /// The device that sent it.
     pub device: DeviceId,
-    /// Its author, once the device's signatures verified under a key this endpoint authenticated;
-    /// `None` for a device it knows nothing about.
+    /// Its author, once the device's signatures verified under a key this endpoint authenticated.
+    /// `None` for a device it knows nothing about, or not that it changed its key, and for a post
+    /// whose signed form names members to a reader who is none: who wrote the post, and that it
+    /// says this, is then only the broker's word.
     pub author: Option<PrincipalId>,
     /// Its text.
     pub text: String,
@@ -59,9 +64,11 @@ impl BrokerClient {
         limit: u32,
     ) -> Result<FoundPosts> {
         self.endpoint
-            .run(move |ctx| match space::find(ctx.tx, space)? {
-                Some(record) if !record.group.is_transparent() => Err(Outcome::PolicyDenied.into()),
-                _ => Ok(()),
+            .run(move |ctx| {
+                if space::known_sealed(ctx, space)? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(())
             })
             .await?;
         let search = SpaceSearch {
@@ -99,9 +106,32 @@ impl BrokerClient {
 /// Check a found post against what its author and the broker signed. `None` when this endpoint
 /// knows that it burned, or it has no text to show.
 fn check(ctx: &Ctx<'_>, space: SpaceId, found: FoundPost) -> Result<Option<Post>> {
-    let header = &found.post.header;
+    let post = match found.post {
+        ShownPost::Signed(post) => post,
+        ShownPost::Told {
+            message,
+            thread,
+            device,
+            text,
+            at,
+        } => {
+            if message.space != space {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            return Ok(Some(Post {
+                message,
+                thread,
+                device,
+                author: None,
+                text,
+                at,
+                reactions: found.reactions,
+            }));
+        }
+    };
+    let header = &post.header;
     let statement = &header.statement;
-    let annotation = found.post.annotation.verify(&ctx.inner.trust.broker)?;
+    let annotation = post.annotation.verify(&ctx.inner.trust.broker)?;
     let message = annotation.message_ref();
     if message.space != space
         || statement.space != space
@@ -109,19 +139,17 @@ fn check(ctx: &Ctx<'_>, space: SpaceId, found: FoundPost) -> Result<Option<Post>
     {
         return Err(Outcome::HeaderMismatch.into());
     }
-    let clear = ClearMessage::decode(&found.post.mls)?;
-    let author = facts::principal_of(ctx.tx, statement.sender_device)?;
-    let body = match author {
-        Some(_) => {
-            // The device may have rotated its key since (§4.5).
-            let key = crate::evidence::historical_signer(ctx, statement.sender_device, header)?;
-            clear.open(header, &key)?
+    let clear = ClearMessage::decode(&post.mls)?;
+    let body = clear.body(header)?;
+    let mut author = facts::principal_of(ctx.tx, statement.sender_device)?;
+    if author.is_some() {
+        // The device may have rotated its key since, and this endpoint may not know (§4.5).
+        let signer = crate::evidence::historical_signer(ctx, statement.sender_device, header);
+        let key = crate::receive::verdict(signer)?;
+        if !key.is_ok_and(|key| clear.open(header, &key).is_ok()) {
+            author = None;
         }
-        None if rtk_proto::travels_clear(&statement.kind) => {
-            SealedBody::from_plaintext(clear.plaintext())?
-        }
-        None => return Err(Outcome::HeaderMismatch.into()),
-    };
+    }
     if clear.epoch() != annotation.epoch {
         return Err(Outcome::HeaderMismatch.into());
     }

@@ -16,13 +16,17 @@
 //! under `RTK_ALLOW_SKIP_PG=1`; see [`results::unproven`] and the crate README.
 #![forbid(unsafe_code)]
 
+pub mod claims;
 pub mod deps;
 pub mod evidence;
 pub mod forbid_unsafe;
 pub mod inventory;
 pub mod license;
 pub mod minimal;
+pub mod notices;
+pub mod package;
 pub mod provenance;
+pub mod reproduce;
 pub mod results;
 pub mod sans_io;
 pub mod secrets;

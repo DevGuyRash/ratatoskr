@@ -841,6 +841,48 @@ async fn edits_supersede_only_their_authors_text_and_locators_follow_them() {
         p.bob.endpoint.superseded_by(first).await.unwrap(),
         Some(edit.seq)
     );
+    // It burns when the message it replaces would have.
+    let mut compose = rtk_sdk::Compose::new(
+        p.space,
+        p.thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "gone in an houre".into(),
+            supersedes: None,
+        }),
+    );
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([
+            rtk_types::BurnTrigger::AfterNReads { n: 3 },
+            rtk_types::BurnTrigger::AfterDuration {
+                after: DurationMs::from_hours(1),
+            },
+        ]),
+        hide_until_floor: false,
+    });
+    let id = p.alice.endpoint.send(compose).await.unwrap();
+    let timed = p.delivered(&p.alice, id, &p.bob).await;
+    let sent = p.bob.endpoint.history_entry(timed).await.unwrap().unwrap();
+    let id = p
+        .alice
+        .endpoint
+        .edit(timed, p.thread, "gone in an hour".into())
+        .await
+        .unwrap();
+    let edited = p.delivered(&p.alice, id, &p.bob).await;
+    let trace = p.bob.endpoint.message_trace(edited).await.unwrap();
+    let reads = rtk_types::BurnTrigger::AfterNReads { n: 3 };
+    assert!(trace.burn.triggers.triggers().contains(&reads));
+    let ends = sent.at.saturating_add(DurationMs::from_hours(1));
+    assert!(
+        trace
+            .burn
+            .triggers
+            .triggers()
+            .iter()
+            .any(|trigger| matches!(trigger, rtk_types::BurnTrigger::AtTime { at } if *at <= ends)),
+        "{:?}",
+        trace.burn
+    );
     // Only the author edits, and only text.
     assert_eq!(
         p.bob
@@ -1432,6 +1474,52 @@ async fn automatic_replies_stop_at_the_depth_cap() {
         .reply(target, p.thread, "enough".into(), None)
         .await
         .unwrap();
+    p.close().await;
+}
+
+/// Two agents that answer each other by editing what they said stop as well (§6.7 rule 6), at the
+/// cap and before it. Correcting a message nobody answered is no turn, however often.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_that_answer_by_editing_stop_too() {
+    let p = Pair::agents(219).await;
+    for member in [&p.alice, &p.bob] {
+        let limits = rtk_types::OperationalDefaults {
+            max_auto_reply_depth: 4,
+            ..Default::default()
+        };
+        let configured = member.endpoint.configure_operational_defaults(limits);
+        configured.await.unwrap();
+    }
+    let first = p.text(&p.alice, &p.bob, "ping").await;
+    for draft in 0..6 {
+        let id = p
+            .alice
+            .endpoint
+            .edit(first, p.thread, format!("ping, draft {draft}"))
+            .await
+            .unwrap();
+        p.delivered(&p.alice, id, &p.bob).await;
+    }
+    let id = p.bob.endpoint.reply(first, p.thread, "pong".into(), None);
+    let answer = p.delivered(&p.bob, id.await.unwrap(), &p.alice).await;
+    // Alice edits what Bob answered, Bob edits his answer, and so on.
+    let mut turns = 1;
+    let refused = loop {
+        let (from, to, own) = if turns % 2 == 1 {
+            (&p.alice, &p.bob, first)
+        } else {
+            (&p.bob, &p.alice, answer)
+        };
+        let text = format!("turn {turns}");
+        match from.endpoint.edit(own, p.thread, text).await {
+            Ok(id) => p.delivered(from, id, to).await,
+            Err(error) => break error,
+        };
+        turns += 1;
+        assert!(turns <= 4, "the agents never stop");
+    };
+    assert_eq!(turns, 4);
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     p.close().await;
 }
 

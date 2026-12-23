@@ -7,7 +7,10 @@ use rtk_sdk::services::{
         Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
     },
     proto::BridgeMode,
-    types::{CustodianClass, DelegateClass, DurationMs, Generation, HasOutcome, Outcome, SpaceId},
+    types::{
+        CustodianClass, DelegateClass, DurationMs, Generation, HasOutcome, OperatingParty, Outcome,
+        SpaceId,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +19,26 @@ use std::{
 
 /// A declaration is renewed well before members would call it stale after a day.
 const RENEW: DurationMs = DurationMs::from_hours(12);
-const WAIT: Duration = Duration::from_secs(30);
+/// How long a new delegate waits until its space's sequence has the declaration that names it.
+const ANNOUNCE: Duration = Duration::from_secs(20);
+/// How long the upkeep waits for one space. What is still on its way is waited for again at the
+/// next turn, and not queued a second time.
+const TURN: Duration = Duration::from_secs(5);
+
+/// A declaration on its way to the members of a space.
+pub(crate) struct Queued {
+    id: rtk_sdk::OutboxId,
+    generation: Generation,
+    told: Told,
+}
+/// What the members of a space are told about this gateway.
+#[derive(Clone, PartialEq)]
+struct Told {
+    destinations: Vec<Destination>,
+    unknown: Vec<String>,
+    host: BTreeSet<OperatingParty>,
+}
+pub(crate) type Declarations = tokio::sync::Mutex<BTreeMap<SpaceId, Queued>>;
 
 fn destination(name: String, kind: DestinationKind, placement: Placement) -> Result<Destination> {
     let mut value = Destination {
@@ -69,11 +91,11 @@ fn destinations<'a>(
         )?);
         for service in &delegate.services {
             values.push(destination(
-                service.clone(),
+                service.name.clone(),
                 DestinationKind::FetchService,
                 Placement::Service {
-                    operator: None,
-                    infrastructure: None,
+                    operator: service.operator.clone(),
+                    infrastructure: service.infrastructure.clone(),
                 },
             )?);
         }
@@ -107,41 +129,61 @@ impl Gateway {
     /// last told something else, told it under an older policy, or told it long ago. One space's
     /// refusal does not hold up the others; the first is returned.
     pub(crate) async fn publish_inventory(&self) -> Result<()> {
+        let mut queued = self.declarations.lock().await;
         let registrations = self.auth.registrations().await?;
-        self.publish(&registrations, &self.spaces().await?).await
-    }
-
-    /// Tell the members of its space about a delegate that is about to get its credential.
-    pub(crate) async fn announce(&self, delegate: &DelegateRegistration) -> Result<()> {
-        let mut registrations = self.auth.registrations().await?;
-        registrations.push(delegate.clone());
-        self.publish(&registrations, &[delegate.space]).await
-    }
-
-    async fn publish(
-        &self,
-        registrations: &[DelegateRegistration],
-        spaces: &[SpaceId],
-    ) -> Result<()> {
         let host = self.endpoint.broker_operating_parties().await?;
         let mut failure = None;
-        for &space in spaces {
-            let wanted = destinations(
-                &self.declaration,
-                registrations.iter().filter(|item| item.space == space),
-            )?;
-            if let Err(error) = self.publish_space(space, wanted, host.clone()).await {
+        for space in self.spaces().await? {
+            let told = self.told(&registrations, space, host.clone())?;
+            if let Err(error) = self.publish(&mut queued, space, told, TURN).await {
                 failure.get_or_insert(error);
             }
         }
         failure.map_or(Ok(()), Err)
     }
 
-    async fn publish_space(
+    /// Let `delegate` in: the members of its space are told about it first (§7.10), and no list
+    /// without it goes out before it is registered.
+    pub(crate) async fn admit_delegate(
         &self,
+        delegate: DelegateRegistration,
+        token: rtk_sdk::services::policy::CapabilityToken,
+    ) -> Result<()> {
+        let mut queued = self.declarations.lock().await;
+        let mut registrations = self.auth.registrations().await?;
+        registrations.push(delegate.clone());
+        let host = self.endpoint.broker_operating_parties().await?;
+        let told = self.told(&registrations, delegate.space, host)?;
+        self.publish(&mut queued, delegate.space, told, ANNOUNCE)
+            .await?;
+        self.auth.register(delegate, token).await
+    }
+
+    fn told(
+        &self,
+        registrations: &[DelegateRegistration],
         space: SpaceId,
-        wanted: Vec<Destination>,
-        host: BTreeSet<rtk_sdk::services::types::OperatingParty>,
+        host: BTreeSet<OperatingParty>,
+    ) -> Result<Told> {
+        let here = || registrations.iter().filter(|item| item.space == space);
+        // The unnamed ones are said to be unknown: silence would read as nobody (§7.5).
+        let unnamed = here().any(|delegate| delegate.services.is_empty());
+        Ok(Told {
+            destinations: destinations(&self.declaration, here())?,
+            unknown: unnamed
+                .then(|| rtk_sdk::GATEWAY_UNNAMED_SERVICES.to_owned())
+                .into_iter()
+                .collect(),
+            host,
+        })
+    }
+
+    async fn publish(
+        &self,
+        queued: &mut BTreeMap<SpaceId, Queued>,
+        space: SpaceId,
+        told: Told,
+        wait: Duration,
     ) -> Result<()> {
         let generation = self.endpoint.space_info(space).await?.policy_generation;
         let now = self.endpoint.now();
@@ -151,22 +193,74 @@ impl Gateway {
             .await?
             .into_iter()
             .any(|inventory| {
-                let told = &inventory.declaration.statement;
-                told.device == self.declaration.device
-                    && told.policy_generation == generation
-                    && told.destinations == wanted
-                    && inventory.host_parties == host
-                    && now.saturating_since(told.issued_at) < RENEW
+                let held = &inventory.declaration.statement;
+                held.device == self.declaration.device
+                    && held.policy_generation == generation
+                    && held.destinations == told.destinations
+                    && held.unknown_paths == told.unknown
+                    && inventory.host_parties == told.host
+                    && now.saturating_since(held.issued_at) < RENEW
             });
         if current {
+            queued.remove(&space);
             return Ok(());
         }
-        let id = self
-            .endpoint
-            .publish_gateway_inventory(space, wanted, host)
-            .await?;
-        self.broker.wait_accepted(id, WAIT).await?;
+        let under_way = match queued.get(&space) {
+            Some(sent) if sent.generation == generation && sent.told == told => matches!(
+                self.endpoint.outbox_status(sent.id).await,
+                Ok(rtk_sdk::OutboxStatus::Queued | rtk_sdk::OutboxStatus::Held(_))
+            )
+            .then_some(sent.id),
+            _ => None,
+        };
+        let id = match under_way {
+            Some(id) => id,
+            None => {
+                let id = self
+                    .endpoint
+                    .publish_gateway_paths(
+                        space,
+                        told.destinations.clone(),
+                        told.unknown.clone(),
+                        told.host.clone(),
+                    )
+                    .await?;
+                queued.insert(
+                    space,
+                    Queued {
+                        id,
+                        generation,
+                        told,
+                    },
+                );
+                id
+            }
+        };
+        self.broker.wait_accepted(id, wait).await?;
         self.broker.register_endpoint_state().await?;
+        Ok(())
+    }
+
+    /// Leave every space that keeps out a gateway which runs where this one does now (§3.4 path 4,
+    /// §13.6). A gateway that its operator moved to the host's side, or whose host changed hands,
+    /// goes before it serves and does not wait to be removed.
+    pub(crate) async fn leave_unfit_spaces(&self) -> Result<()> {
+        let host = self.endpoint.broker_operating_parties().await?;
+        for space in self.spaces().await? {
+            let placement = self.declaration.placement();
+            if self
+                .endpoint
+                .must_leave_for_placement(space, placement, host.clone())
+                .await?
+            {
+                self.endpoint.request_space_leave(space).await?;
+                self.broker.flush();
+                crate::session::report(
+                    "left a space that keeps out a gateway on the host's side",
+                    &Outcome::NotAdmitted,
+                );
+            }
+        }
         Ok(())
     }
 

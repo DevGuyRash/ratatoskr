@@ -82,6 +82,7 @@ pub mod services {
 }
 
 mod acceptance;
+mod acknowledgment;
 mod activation;
 pub use activation::{
     ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
@@ -97,7 +98,7 @@ mod attachment;
 mod auto_admit;
 pub use auto_admit::AutoAdmitRule;
 mod availability;
-pub use availability::{MemberAvailability, QuietHours};
+pub use availability::{Availability, MemberAvailability, QuietHoursShown};
 mod authority;
 mod backup;
 mod bridge_approval;
@@ -124,6 +125,7 @@ mod consent_review;
 mod contacts;
 mod contradiction;
 mod coordination;
+mod credential_renewal;
 mod custodian_kt;
 mod declaration;
 mod delegate;
@@ -144,7 +146,7 @@ mod extension;
 pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
-pub use link_enroll::{EnrollSpec, LinkEnrollment};
+pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
 mod facts;
 mod transparency;
@@ -159,7 +161,7 @@ mod governance;
 pub mod identity_ops;
 pub mod installation;
 mod runtime_facts;
-pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GatewayInventory};
+pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GATEWAY_UNNAMED_SERVICES, GatewayInventory};
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handling;
@@ -177,6 +179,7 @@ mod identity_ticket;
 mod introduction;
 mod join;
 mod join_flow;
+mod join_packages;
 mod space_archive;
 pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
 mod join_link;
@@ -230,6 +233,9 @@ mod rejoin;
 mod reporting;
 mod reputation;
 mod request;
+mod request_close;
+mod reshare;
+pub use reshare::Provenance;
 mod request_lifecycle;
 mod safety;
 mod search;
@@ -245,6 +251,8 @@ mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
 mod space;
+mod space_close;
+pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
 mod trust;
@@ -285,7 +293,9 @@ pub use client::{
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
 pub use declaration::IssuedPosture;
-pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
+pub use delegate::{
+    DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,
+};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
@@ -304,7 +314,7 @@ pub use facts::{
     PrincipalFacts, RecoveryBinding, RecoveryChange,
 };
 #[cfg(feature = "gateway")]
-pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
+pub use gateway_read::{GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use governance::{
     ControllerWrite, GrantIssuance, GrantRecord, Replacement, RoleEdit, RoleMutation, RoleRecord,
     RoleWrite,
@@ -332,7 +342,7 @@ pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
-pub use quiet_hours::{BrokerQuietHours, QuietHoursView};
+pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
@@ -358,11 +368,12 @@ pub use rtk_broker::wire::PostOrder;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
-pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretNotice, SecretRecipient};
+pub use secret_gate::SecretStanding;
 pub use space::{
-    AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
-    PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,
-    SpacePosition, SpaceState, Welcome,
+    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
+    MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
+    SpacePolicy, SpacePosition, SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;

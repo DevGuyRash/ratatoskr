@@ -112,7 +112,7 @@ fn host(arguments: &[&str]) {
         std::fs::rename(share.join("base.tar"), &base).unwrap();
         std::fs::write(&builds, digests).unwrap();
     }
-    // Each guest has five gigabytes: two at a time.
+    // Each guest has four gigabytes: two at a time.
     let waiting = std::sync::Mutex::new(parts.into_iter());
     let next = || waiting.lock().unwrap().next();
     let finished: Vec<_> = std::thread::scope(|scope| {

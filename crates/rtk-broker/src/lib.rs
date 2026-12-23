@@ -49,10 +49,12 @@ pub mod burn_feed;
 pub mod retention_policy;
 pub mod witnessing;
 
+mod acknowledgment;
 mod authority;
 pub mod blob;
 mod broker;
 pub mod budget;
+mod closure;
 pub mod config;
 mod context;
 mod delivery_outcome;

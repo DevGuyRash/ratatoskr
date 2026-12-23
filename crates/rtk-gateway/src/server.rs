@@ -48,6 +48,11 @@ pub struct Gateway {
     pub(crate) pool: Arc<rtk_sdk::services::crypto::ComputePool>,
     /// Where the transparency log and the host's operator statement are read.
     pub(crate) observer: rtk_sdk::KtSource,
+    /// What this gateway is telling the members of each space about itself. Held while a delegate
+    /// is announced and registered, so that no list without it goes out in between.
+    pub(crate) declarations: crate::inventory::Declarations,
+    /// Wakes the upkeep when the members have something new to be told.
+    pub(crate) changed: tokio::sync::Notify,
 }
 impl Gateway {
     #[allow(clippy::too_many_arguments)] // concrete runtime owners and verified deployment inputs
@@ -86,6 +91,8 @@ impl Gateway {
             custodian,
             pool,
             observer,
+            declarations: Default::default(),
+            changed: Default::default(),
             links: Default::default(),
         };
         Ok(gateway)
@@ -93,10 +100,11 @@ impl Gateway {
     /// Who receives what a delegate with these services reads, as its ledger entry names them.
     pub(crate) async fn disclosure(
         &self,
-        services: &[String],
+        services: &[crate::DelegateService],
     ) -> Result<rtk_sdk::GatewayRecipients> {
         let host = self.endpoint.broker_operating_parties().await?;
-        Ok(self.declaration.disclosure(&host, services.to_vec()))
+        let names = services.iter().map(|service| service.name.clone());
+        Ok(self.declaration.disclosure(&host, names.collect()))
     }
     pub fn auth(&self) -> &AuthStore {
         &self.auth
@@ -413,7 +421,11 @@ impl Gateway {
                     .generation
                     .unwrap_or(rtk_sdk::services::types::Generation(1));
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
-                let info = endpoint.request_info(args.space, args.request).await?;
+                // What it may not see answers like what does not exist (§13.9).
+                let info = endpoint
+                    .request_info(args.space, args.request)
+                    .await
+                    .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
@@ -498,7 +510,8 @@ impl Gateway {
                 let endpoint = self.endpoint.delegate(auth.context(idempotency)?);
                 let info = endpoint
                     .request_info(args.space, args.result.request)
-                    .await?;
+                    .await
+                    .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {
                     return Err(Outcome::NotFound.into());
                 }
@@ -544,16 +557,20 @@ impl Gateway {
         named: Option<ThreadId>,
         reply_to: Option<rtk_sdk::services::types::MessageRef>,
     ) -> Result<ThreadId> {
-        let thread = match (named, reply_to) {
-            (Some(thread), _) => thread,
-            (None, Some(target)) => {
+        let answered = match reply_to {
+            Some(target) => Some(
                 self.endpoint
                     .history_entry(target)
                     .await?
-                    .ok_or(Outcome::NotFound)?
-                    .thread
-            }
-            (None, None) => match registration.threads.first() {
+                    .map(|entry| entry.thread)
+                    .filter(|thread| registration.threads.contains(thread))
+                    .ok_or(Outcome::NotFound)?,
+            ),
+            None => None,
+        };
+        let thread = match named.or(answered) {
+            Some(thread) => thread,
+            None => match registration.threads.first() {
                 Some(thread) if registration.threads.len() == 1 => *thread,
                 _ => {
                     return Err(Error::new(
@@ -718,6 +735,7 @@ impl Gateway {
             Some("initialize") => {
                 serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"rtk-gateway","version":env!("CARGO_PKG_VERSION")}})
             }
+            Some("ping") => serde_json::json!({}),
             Some("notifications/initialized") => {
                 return Ok(response(202, "application/json", Vec::new()));
             }

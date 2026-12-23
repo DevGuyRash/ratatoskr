@@ -202,9 +202,9 @@ async fn preflight_endpoint(
             thread: send.thread,
             wake: send.wake,
             wake_targets: send.wake_targets.into_iter().collect(),
-            burn: send.burn.map(|triggers| rtk_proto::HeaderBurnClass {
-                triggers: rtk_types::BurnClass::new(triggers),
-                hide_until_floor: false,
+            burn: send.burn.map(|burn| rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(burn.triggers),
+                hide_until_floor: burn.hide_until_floor,
             }),
             quote,
         })

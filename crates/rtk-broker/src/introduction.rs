@@ -42,6 +42,8 @@ struct Introduction {
     answer: Option<ByteBuf>,
     welcome: Option<ByteBuf>,
     ended: bool,
+    /// The recipient said that it took the Welcome.
+    joined: bool,
     /// The digest of the Welcome that was handed over: repeating it stays accepted after the end.
     welcomed: Option<[u8; 32]>,
 }
@@ -226,7 +228,7 @@ where
         | IntroductionStep::Answer(bytes)
         | IntroductionStep::Refuse(bytes)
         | IntroductionStep::Welcome(bytes) => Some(bytes),
-        IntroductionStep::End => None,
+        IntroductionStep::Joined | IntroductionStep::End => None,
     };
     if bytes.is_some_and(|b| b.is_empty() || b.len() > step_limit(shared.limits.max_frame_bytes)) {
         return Err(BrokerError::refused(Outcome::Malformed));
@@ -321,6 +323,7 @@ where
                 answer: None,
                 welcome: None,
                 ended: false,
+                joined: false,
                 welcomed: None,
             }
         }
@@ -356,6 +359,20 @@ where
                     }
                     held.welcomed = Some(rtk_crypto::sha256(&bytes));
                     held.welcome = Some(bytes);
+                }
+                IntroductionStep::Joined if recipient && held.joined => return Ok(()),
+                IntroductionStep::Joined if recipient && !held.ended && held.welcome.is_some() => {
+                    held.introduction = None;
+                    held.answer = None;
+                    held.welcome = None;
+                    held.ended = true;
+                    held.joined = true;
+                }
+                IntroductionStep::End if held.ended => return Ok(()),
+                // It was added before it could say no: its sender has to hear that it refuses the
+                // Welcome, or the device stays in the group (§4.3).
+                IntroductionStep::End if recipient && held.welcomed.is_some() => {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
                 }
                 IntroductionStep::End => {
                     held.introduction = None;
@@ -444,5 +461,6 @@ where
         answer: held.answer.filter(|_| !recipient),
         welcome: held.welcome.filter(|_| recipient),
         ended: held.ended,
+        joined: held.joined,
     })
 }
