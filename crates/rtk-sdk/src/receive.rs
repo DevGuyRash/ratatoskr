@@ -231,6 +231,7 @@ pub(crate) fn queue_report(ctx: &mut Ctx<'_>, report: &DeliveryReport) -> Result
     }
     if let Some(denial) = &report.denial {
         queue_denial(ctx.tx, denial.message, denial.outcome.clone())?;
+        crate::reputation::bounced(ctx, denial.message, &denial.outcome)?;
     }
     Ok(())
 }
@@ -547,13 +548,20 @@ pub(crate) fn dispatch_consent(
         ..Default::default()
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating, shortening and unshortening a link are the creator's own acts on its own
-    // endpoint, which is also the executor: the operator's allow-list for dispatch (§12.9)
-    // includes them, while a published rule of the principal's own that denies them still does.
-    if sender == ctx.principal()?
-        && (crate::links::is_creation(op)
-            || matches!(op, crate::links::SHORTEN | crate::links::UNSHORTEN))
-    {
+    // Creating, shortening and unshortening a link, creating or using a secret and backing up
+    // custody are the principal's own acts on its own endpoint, which is also the executor: the
+    // operator's allow-list for dispatch (§12.9) includes them, while a published rule of the
+    // principal's own that denies one still does.
+    let own_act = crate::links::is_creation(op)
+        || [
+            crate::links::SHORTEN,
+            crate::links::UNSHORTEN,
+            "secret.create",
+            "secret.use",
+            crate::BACKUP_OPERATION,
+        ]
+        .contains(&op);
+    if sender == ctx.principal()? && own_act {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;
@@ -777,7 +785,8 @@ pub(crate) fn operation_authority_constraints(
     // that principal. No principal-level authority is inferred from a failed candidate.
     let mut holders = vec![holder];
     if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
-        let device_set = principal_facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        let device_set =
+            principal_facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
         for key in device_set.active_device_keys() {
             if !holders.contains(&key) {
                 holders.push(key);
@@ -1213,6 +1222,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 .flatten();
             let history_only = freshness == Some(Outcome::BundleStale);
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
+            ctx.unjudged.set(false);
             let report = match process_delivery(ctx, *deliver, history_only) {
                 Ok(Processed::Done(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
@@ -1255,6 +1265,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     return Err(error);
                 }
             };
+            if ctx.unjudged.take() {
+                crate::newcomer::missed(ctx, message.space, message.seq)?;
+            }
             queue_report(ctx, &report)?;
             reports.push(report);
             follow_chain(ctx, &annotation, &header, before)?;
@@ -1300,6 +1313,24 @@ fn sender_signed(
         None => crate::device_rotation::leaf_key(ctx, header.statement.space, device)?,
     };
     Ok(key.is_some_and(|key| header.verify(&key).is_ok()))
+}
+
+/// This device goes on without having read what `header` announces. If that may have been a control
+/// for it, it may have been one of the space's own state, which others hold ([`Ctx::unjudged`]): its
+/// name is sealed, so any control counts. A header its sender did not sign says nothing reliable.
+fn unread(ctx: &mut Ctx<'_>, header: &SignedHeader) -> Result<()> {
+    let device = header.statement.sender_device;
+    let sender = facts::principal_of(ctx.tx, device)?.unwrap_or(PrincipalId::from_bytes([0; 16]));
+    let for_me = match &header.statement.audience {
+        rtk_proto::Audience::ThreadSubscribers => true,
+        rtk_proto::Audience::Principals(named) => named.contains(&ctx.principal()?),
+    };
+    if !sender_signed(ctx, header, sender, device, None)?
+        || (header.statement.kind == rtk_types::Kind::Control && for_me)
+    {
+        ctx.unjudged.set(true);
+    }
+    Ok(())
 }
 
 /// Follow the sender chain of another device across an item whose header is authentic: signed
@@ -1407,6 +1438,11 @@ fn header_only(
     if header.statement.op_class == OpClass::Membership {
         return Ok(Processed::Wait);
     }
+    // The space's state is sent without a burn trigger, so what carries one and burned was none.
+    let burned = facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some();
+    if !burned || header.statement.burn_class == rtk_proto::HeaderBurnClass::default() {
+        unread(ctx, header)?;
+    }
     let device = header.statement.sender_device;
     let sender =
         facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -1415,7 +1451,7 @@ fn header_only(
         return Err(Outcome::SignatureInvalid.into());
     }
     let me = ctx.principal()?;
-    let status = if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
+    let status = if burned {
         MessageStatus::Burned
     } else if !crate::ops::addressed(ctx.tx, record, &header.statement, me)? {
         MessageStatus::NotAddressed
@@ -1446,15 +1482,6 @@ fn header_only(
             return Err(Outcome::NotAdmitted.into());
         }
         crate::safety::record_header(ctx, header, annotation, sender)?;
-    }
-    if header.statement.kind == rtk_types::Kind::Control
-        && match &header.statement.audience {
-            rtk_proto::Audience::ThreadSubscribers => true,
-            rtk_proto::Audience::Principals(named) => named.contains(&me),
-        }
-    {
-        // Its name is sealed: it may have been one of the space's own state.
-        crate::newcomer::missed(ctx, message.space, message.seq)?;
     }
     Ok(Processed::Done(DeliveryReport {
         message,
@@ -1870,6 +1897,9 @@ fn foreign_delivery(
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
                 space::contradict_with(ctx, space_id, "invalid-commit")?;
             }
+            if !commit {
+                unread(ctx, &header)?;
+            }
             // The header's device is unauthenticated until MLS verifies it; the denial row
             // names whoever the roster says holds it.
             let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
@@ -1899,6 +1929,12 @@ fn foreign_delivery(
     ) {
         Ok(opened) => opened,
         Err(error) => {
+            // A body its sender sealed under this header and that does not decode does so nowhere.
+            if header.verify(&sender.device_key).is_err()
+                || header.aad().is_ok_and(|expected| expected != aad)
+            {
+                ctx.unjudged.set(true);
+            }
             return Ok(Processed::Done(deny(
                 ctx,
                 &annotation,
@@ -1999,6 +2035,7 @@ fn foreign_delivery(
         )?));
     }
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
+    ctx.unjudged.set(false);
     receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal, history_only)?;
     Ok(Processed::Done(DeliveryReport {

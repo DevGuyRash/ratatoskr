@@ -34,8 +34,14 @@ pub(crate) async fn shown(
 /// The code a person copies to name what they read: eight characters of its digest.
 #[cfg(any(unix, windows))]
 pub(crate) fn short_code(digest: &[u8; 32]) -> String {
+    code(&digest[..5])
+}
+
+/// Bytes as a person copies them.
+#[cfg(any(unix, windows))]
+pub(crate) fn code(bytes: &[u8]) -> String {
     data_encoding::BASE32_NOPAD
-        .encode(&digest[..5])
+        .encode(bytes)
         .to_ascii_lowercase()
 }
 

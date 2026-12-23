@@ -7,9 +7,28 @@ use rtk_testkit::{
     credential_api::CredentialApi,
 };
 use rtk_types::*;
-use std::{io::Write, process::Command, time::Duration};
-#[path = "secret_devices.rs"]
-mod devices;
+use std::{io::Write, time::Duration};
+#[path = "second_device.rs"]
+mod second_device;
+use second_device::SecondDevice;
+
+/// Signing keys the fixture keeps to play forged or misdirected ceremony inputs.
+pub struct Keys {
+    pub importing_device: rtk_crypto::SigningKey,
+    pub confirming_device: rtk_crypto::SigningKey,
+    pub controller: rtk_crypto::SigningKey,
+    pub recovery_controller: rtk_crypto::SigningKey,
+}
+
+/// The identity a daemon's first start makes in `state`.
+async fn enrolled(state: &std::path::Path) -> rtkd_core::endpoint::PublicBootstrap {
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let identity = runtime.endpoint().identity().await.unwrap();
+    let anchor = runtime.broker_anchor().await.unwrap();
+    rtkd_core::endpoint::PublicBootstrap { identity, anchor }
+}
 
 pub struct Fixture {
     pub daemon: Daemon,
@@ -20,10 +39,12 @@ pub struct Fixture {
     pub other: CredentialApi,
     pub up: UpResult,
     pub binary: std::path::PathBuf,
-    pub keys: devices::Keys,
+    pub keys: Keys,
     /// The importing (daemon) device and the separately enrolled confirming device.
     pub importing: DeviceId,
     pub confirming: DeviceId,
+    /// The confirming device, on its own machine; its state is in `second`.
+    pub phone: SecondDevice,
     /// The remote broker the daemon connects to with `up`.
     pub remote: String,
 }
@@ -84,26 +105,17 @@ impl Fixture {
             .map(|index| {
                 tokio::spawn(async move {
                     let state = tempfile::tempdir().unwrap();
-                    let second = tempfile::tempdir().unwrap();
-                    let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
-                    (index, state, second, bootstrap, keys)
+                    let bootstrap = enrolled(state.path()).await;
+                    let key = second_device::device_key(state.path());
+                    (index, state, bootstrap, key)
                 })
             })
             .buffered(4);
         while let Some(enrolled) = enrollments.next().await {
-            let (index, state, second, bootstrap, keys) = enrolled.unwrap();
-            let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
-                &std::fs::read(second.path().join("endpoint-bootstrap.rce")).unwrap(),
-            )
-            .unwrap()
-            .identity
-            .certificate
-            .statement;
-            let importing = bootstrap.identity.certificate.statement.device;
-            let confirming = cert.device;
+            let (index, state, bootstrap, key) = enrolled.unwrap();
             let entry = rtk_kt::KtEntry {
                 principal: bootstrap.identity.credential.statement.principal_id,
-                devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
+                devices: vec![bootstrap.identity.certificate.statement.clone()],
                 custodian_keys: Vec::new(),
                 credentials: vec![bootstrap.identity.credential.statement.clone()],
                 controller_set: bootstrap
@@ -120,7 +132,7 @@ impl Fixture {
             )
             .unwrap();
             anchors.push(bootstrap.anchor);
-            endpoints.push((state, second, keys, importing, confirming));
+            endpoints.push((state, key));
         }
         let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
             .unwrap()
@@ -145,7 +157,7 @@ impl Fixture {
         let ca = env.ca.cert_der().to_vec();
         let mut owner = Some((env, broker));
         let mut ready = Vec::new();
-        for ((canary, anchor), (state, second, keys, importing, confirming)) in
+        for ((canary, anchor), (state, importing_device)) in
             canaries.iter().zip(anchors).zip(endpoints)
         {
             let (env, broker) = match owner.take() {
@@ -167,13 +179,11 @@ impl Fixture {
                 anchor,
                 addresses: vec![address.ip()],
             };
-            for directory in [state.path(), second.path()] {
-                std::fs::write(
-                    directory.join("remote-broker.rce"),
-                    rtk_codec::to_vec(&remote).unwrap(),
-                )
-                .unwrap();
-            }
+            std::fs::write(
+                state.path().join("remote-broker.rce"),
+                rtk_codec::to_vec(&remote).unwrap(),
+            )
+            .unwrap();
             let postgres = if let Some(pg) = &env.pg {
                 let db = pg.cluster.create_database().await;
                 Some(pg.conninfo(&db))
@@ -204,9 +214,38 @@ impl Fixture {
                     })
                     .await,
             );
+            // The person's own device, on another machine, takes the controllers over.
+            let second = tempfile::tempdir().unwrap();
+            let phone = SecondDevice::new(&second.path().join("device"), None);
+            let step = async |arguments: Vec<String>| {
+                let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+                let (_, reply) = daemon.cli(&arguments, None).await;
+                assert_eq!(reply["reply"]["status"], "completed", "{reply}");
+                reply["reply"]["result"].clone()
+            };
+            let invitation = step(vec!["enroll".into(), "--add-device".into()]).await;
+            let admitted = step(phone.join(&binary, &invitation).to_vec()).await;
+            phone.finish(&binary, &admitted);
+            let [confirming_device, controller, recovery_controller] = phone.keys();
+            let keys = Keys {
+                importing_device,
+                confirming_device,
+                controller,
+                recovery_controller,
+            };
+            let importing = up.device;
+            let confirming = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
+                &std::fs::read(phone.state.join("endpoint-bootstrap.rce")).unwrap(),
+            )
+            .unwrap()
+            .identity
+            .certificate
+            .statement
+            .device;
             ready.push(Self {
                 daemon,
                 second,
+                phone,
                 env,
                 broker,
                 api,
@@ -229,7 +268,8 @@ impl Fixture {
             rtk_proto::ControllerStatement {
                 principal: self.up.principal,
                 body: rtk_proto::ControllerStatementBody::ControllerChange {
-                    base_version: 1,
+                    // Each of its two keys was replaced once.
+                    base_version: 3,
                     change: rtk_proto::ControllerSetChange::SetThresholds {
                         use_threshold: 2,
                         change_threshold: 2,
@@ -335,50 +375,9 @@ impl Fixture {
     #[allow(dead_code)]
     pub async fn release_signer(&mut self) -> rtk_crypto::SigningKey {
         drop(self.daemon.process.take());
-        let key = devices::release_signer(self.daemon.state.path());
+        let key = second_device::release_signer(self.daemon.state.path());
         self.restart(None).await;
         key
-    }
-    /// F1 (§12.9): the org's signed posture for each of the principal's devices, its controllers
-    /// at CC-1 and off the agent host, as the deployment authority would record it; a team
-    /// template's floor rights need it.
-    pub async fn record_postures(&mut self) {
-        // The org root is read while neither the daemon nor this process holds the key store.
-        drop(self.daemon.process.take());
-        let root = devices::org_root(self.daemon.state.path());
-        let (runtime, client) = self.offline().await;
-        let identity = runtime.endpoint().identity().await.unwrap();
-        let set = identity.credential.statement.controller_set.unwrap();
-        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-        for device in [self.importing, self.confirming] {
-            let posture = rtk_proto::Signed::sign(
-                rtk_sdk::MemberPosture {
-                    principal: self.up.principal,
-                    device,
-                    generation: Generation(1),
-                    at: now,
-                    expires: now.saturating_add(DurationMs::from_days(1)),
-                    declaration: rtk_policy::MemberDeclaration {
-                        controller_separation: ControllerSeparation::Cc1,
-                        ..Default::default()
-                    },
-                    controllers: set
-                        .keys()
-                        .iter()
-                        .cloned()
-                        .map(|key| rtk_sdk::ControllerLocation {
-                            key,
-                            separation: ControllerSeparation::Cc1,
-                            on_agent_host: false,
-                        })
-                        .collect(),
-                },
-                &root,
-            )
-            .unwrap();
-            runtime.endpoint().record_posture(posture).await.unwrap();
-        }
-        self.online(runtime, client).await;
     }
     /// As `space`'s creator, publish and sequence an authority revision for itself that adds
     /// `rights`.
@@ -436,13 +435,10 @@ impl Fixture {
         .await
         .expect("the authority revision is applied");
     }
-    /// The confirming device also holds the recovery controller, so it signs with both keys.
-    pub fn confirming_device_holds_both_controllers(&self) {
-        devices::hold_controller(
-            self.second.path(),
-            "daemon-recovery-controller",
-            &self.keys.recovery_controller,
-        );
+    /// The confirming device lost the second controller key, or holds it again.
+    pub fn confirming_device_holds_both_controllers(&self, both: bool) {
+        self.phone
+            .hold_recovery(both.then_some(&self.keys.recovery_controller));
     }
     pub async fn import(&self, canary: &Canary) -> (SecretHandleId, rtk_proto::Proposal) {
         self.import_with(canary, |_| {}).await
@@ -642,7 +638,7 @@ impl Fixture {
         metadata["declared_entropy_bits"] = 256.into();
         metadata["policy"]["budget"] = serde_json::json!({"mode":"partitioned","uses":2,"slices":[{"recipient":self.up.principal,"size":2}]});
         metadata["policy"]["expiry"] = serde_json::json!(
-            rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(10))
+            rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_days(90))
         );
         metadata["policy"]["q_l"] = 16.into();
         metadata["policy"]["require_charged"] = false.into();
@@ -670,16 +666,17 @@ impl Fixture {
         self.proposal(&response).await
     }
     pub async fn confirm(&self, proposal: &rtk_proto::Proposal) -> ConfirmRequest {
-        let binary = self.binary.clone();
-        let state = self.second.path().to_owned();
+        let command = self.phone.command(
+            &self.binary,
+            &[
+                "secret-confirm",
+                "--state-dir",
+                self.phone.state.to_str().unwrap(),
+            ],
+        );
         let captures = self.daemon.state.path().join("captures");
         let proposal = proposal.clone();
         tokio::task::spawn_blocking(move || {
-            let mut command = Command::new(binary);
-            command
-                .args(["secret-confirm", "--state-dir"])
-                .arg(state)
-                .env_clear();
             let mut process = Process::spawn(command, &captures, "confirming-device");
             let mut stdin = process.child.stdin.take().unwrap();
             let bytes = rtk_codec::to_vec(&proposal).unwrap();
@@ -714,10 +711,18 @@ impl Fixture {
                 policy.uses.iter().any(|clause| clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4))
             );
+            // The human is shown how long the credential will really live, as a date.
+            assert!(
+                rendered["rendered"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("until {} (about", policy.expires.rfc3339())),
+                "{rendered}"
+            );
             // The test plays the human: it types back the code this device printed. A real
             // human compares the code shown on both sides (§20.1); the digest is checked below.
             stdin
-                .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+                .write_all(format!("CONFIRM {}\n", rendered["code"].as_str().unwrap()).as_bytes())
                 .unwrap();
             drop(stdin);
             assert!(
@@ -990,7 +995,8 @@ pub fn scan_endpoint(scanner: &CanaryScanner, pid: u32) {
     assert!(mappings > 10, "scan covers heap, stacks and image mappings");
 }
 
-/// The confirming device's reveal session (`rtkd secret-confirm --reveal`): it hands out the
+/// The confirming device's reveal session (`rtkd device reveal`), given what `rtk secret reveal`
+/// prints, as a person carries it over: it hands out the
 /// key it generated, confirms the reveal proposal made for that key, and finally shows the value
 /// sealed to it. Its captures live in the confirming device's own directory, apart from the
 /// importing daemon's.
@@ -1001,11 +1007,15 @@ pub struct RevealDevice {
 }
 impl RevealDevice {
     pub fn start(fixture: &Fixture) -> Self {
-        let mut command = Command::new(&fixture.binary);
-        command
-            .args(["secret-confirm", "--reveal", "--state-dir"])
-            .arg(fixture.second.path())
-            .env_clear();
+        let command = fixture.phone.command(
+            &fixture.binary,
+            &[
+                "device",
+                "reveal",
+                "--state-dir",
+                fixture.phone.state.to_str().unwrap(),
+            ],
+        );
         let mut process = Process::spawn(
             command,
             &fixture.second.path().join("captures"),
@@ -1045,12 +1055,10 @@ impl RevealDevice {
             .try_into()
             .unwrap()
     }
-    fn send<T: serde::Serialize>(&mut self, value: &T) {
-        let bytes = rtk_codec::to_vec(value).unwrap();
-        self.stdin
-            .write_all(&(bytes.len() as u32).to_be_bytes())
-            .unwrap();
-        self.stdin.write_all(&bytes).unwrap();
+    fn send<T: serde::Serialize + serde::de::DeserializeOwned>(&mut self, field: &str, value: &T) {
+        let artifact = serde_json::json!({ field: Rce::new(value).unwrap() });
+        let line = serde_json::json!({"reply": {"status": "completed", "result": artifact}});
+        writeln!(self.stdin, "{line}").unwrap();
         self.stdin.flush().unwrap();
     }
     /// Show the device the proposal, play the human typing back the rendered code, and return
@@ -1059,10 +1067,10 @@ impl RevealDevice {
         &mut self,
         proposal: &rtk_proto::Proposal,
     ) -> (serde_json::Value, ConfirmRequest) {
-        self.send(proposal);
+        self.send("proposal", proposal);
         let rendered = self.line();
         self.stdin
-            .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+            .write_all(format!("CONFIRM {}\n", rendered["code"].as_str().unwrap()).as_bytes())
             .unwrap();
         self.stdin.flush().unwrap();
         let request = serde_json::from_value(self.line()).unwrap();
@@ -1071,7 +1079,7 @@ impl RevealDevice {
     /// Hand the device a proposal, then stay silent with its input still open. Returns how long
     /// the device waited after rendering it before it gave up, and its diagnostics.
     pub fn lapse(mut self, proposal: &rtk_proto::Proposal) -> (Duration, String) {
-        self.send(proposal);
+        self.send("proposal", proposal);
         self.line();
         let rendered = std::time::Instant::now();
         loop {
@@ -1091,7 +1099,7 @@ impl RevealDevice {
     }
     /// Hand the device the sealed value; it opens and shows it on its own output.
     pub fn show(mut self, sealed: &rtk_proto::SecretEnvelope) -> serde_json::Value {
-        self.send(sealed);
+        self.send("sealed", sealed);
         let shown = self.line();
         assert!(self.process.child.wait().unwrap().success());
         shown

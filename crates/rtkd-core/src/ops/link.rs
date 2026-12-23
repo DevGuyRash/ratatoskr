@@ -15,8 +15,8 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let url = if input.web {
                 let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-                let origin = match config.broker_endpoint() {
-                    Some(origin) => Some(origin.to_owned()),
+                let origin = match endpoint.remote_broker(&config)? {
+                    Some(origin) => Some(origin),
                     None => endpoint.embedded_broker_origin().await?,
                 };
                 origin
@@ -216,8 +216,8 @@ pub(super) async fn dispatch(
 /// The HTTPS origin of the attached sequencer, which serves the link pages.
 async fn broker_origin(endpoint: &EndpointRuntime, context: &DispatchContext) -> Result<String> {
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let origin = match config.broker_endpoint() {
-        Some(origin) => origin.to_owned(),
+    let origin = match endpoint.remote_broker(&config)? {
+        Some(origin) => origin,
         None => endpoint
             .embedded_broker_origin()
             .await?
@@ -295,7 +295,7 @@ fn link_view(
 /// whatever the custody.
 fn shortener_of(
     input: &rtk_api::dto::LinkCreateRequest,
-    context: &DispatchContext,
+    classes: &rtk_api::dto::ClassReport,
 ) -> Result<Option<rtk_sdk::links::ShortenSpec>> {
     let Some(shortener) = &input.shortener else {
         return Ok(None);
@@ -308,8 +308,8 @@ fn shortener_of(
         tags: shortener.tags.clone(),
     };
     spec.check(input.level, input.verb).map_err(domain)?;
-    if context.classes.custodian == rtk_types::CustodianClass::Sc3
-        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+    if classes.custodian == rtk_types::CustodianClass::Sc3
+        || classes.enforcement == rtk_types::EnforcementClass::X0
     {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -331,7 +331,7 @@ async fn create(
             "a creation approval is given through its ceremony",
         ));
     }
-    let shortener = shortener_of(&input, context)?;
+    let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,

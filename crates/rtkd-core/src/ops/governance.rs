@@ -87,6 +87,20 @@ pub(super) async fn dispatch(
                     controller_set: rtk_api::dto::Rce::new(&controller_set)
                         .map_err(|_| Error::malformed("controller set"))?,
                     pending,
+                    custody: endpoint
+                        .endpoint()
+                        .controller_custody(endpoint.principal(), endpoint.device())
+                        .await
+                        .map_err(domain)?
+                        .into_iter()
+                        .map(|key| {
+                            Ok(rtk_api::dto::ControllerCustodyView {
+                                key: key.key.id().map_err(domain)?.into(),
+                                separation: key.basis.separation(),
+                                basis: key.basis.label(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                 },
             )
         }
@@ -310,6 +324,7 @@ pub(super) async fn dispatch(
                         .map(|(role, version)| rtk_api::dto::HeldRoleView { role, version })
                         .collect(),
                     grants: view.grants.into_iter().map(grant_view).collect(),
+                    stated: stated(view.rules),
                     decision: view.decision.map(|(operation, outcome)| {
                         rtk_api::dto::AuthorityDecisionView {
                             operation,
@@ -320,6 +335,20 @@ pub(super) async fn dispatch(
                     }),
                 },
             )
+        }
+        (OperationId::AuthoritySet, Request::AuthoritySet(input)) => {
+            let queued = endpoint
+                .endpoint()
+                .change_authority(
+                    input.space,
+                    input.principal,
+                    input.if_generation,
+                    move |rules, now| state(rules, input.authority, now),
+                )
+                .await
+                .map_err(domain)?;
+            align_sequencer(&endpoint, input.space, Some(queued)).await;
+            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::GrantIssue, Request::GrantIssue(input)) => {
             let holder = if input.principal == endpoint.principal() {
@@ -410,6 +439,23 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(views, &input)?)
         }
         (OperationId::Join, Request::Join(input)) => join(&endpoint, input).await,
+        (OperationId::JoinList, Request::JoinList(input)) => {
+            let requests = endpoint
+                .endpoint()
+                .join_requests(input.space)
+                .await
+                .map_err(domain)?;
+            let items = requests.into_iter().map(join_request_view).collect();
+            crate::api::completed(operation, super::thread::page(items, &input)?)
+        }
+        (OperationId::JoinGet, Request::JoinGet(input)) => {
+            let request = endpoint
+                .endpoint()
+                .join_request(input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, join_request_view(request))
+        }
         (OperationId::JoinApprove, Request::JoinApprove(input)) => {
             join_approve(&endpoint, input).await
         }
@@ -592,6 +638,63 @@ async fn role_write(
         .map_err(domain)?;
     align_sequencer(endpoint, space, Some(queued)).await;
     crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+}
+
+/// Make `rules` say what `authority` states. The rest of the snapshot stays.
+fn state(
+    rules: &mut rtk_sdk::AuthorityRules,
+    authority: rtk_api::dto::MemberAuthority,
+    now: rtk_types::Timestamp,
+) {
+    rules.restrictions.denied_rights = authority.withheld_rights.into_iter().collect();
+    rules.restrictions.denied_operations = authority.withheld_operations.into_iter().collect();
+    rules.minimums = rtk_policy::SpaceMinimums::default();
+    for minimum in authority.minimum_enforcement {
+        rules.minimums.require(minimum.right, minimum.enforcement);
+    }
+    rules.host_exports = authority.host_exports;
+    rules.export_grants = authority
+        .exports
+        .into_iter()
+        .map(|export| rtk_sdk::ExportGrant {
+            right: export.right,
+            source_thread: export.thread,
+            destination: export.destination,
+            audience: export.audience.into_iter().collect(),
+            issued_at: now,
+            expiry: export.expiry,
+        })
+        .collect();
+    rules.contained_secret_uses = authority.contained_secret_uses.into_iter().collect();
+}
+
+/// The inverse of [`state`]: what the snapshot says now.
+fn stated(rules: rtk_sdk::AuthorityRules) -> rtk_api::dto::MemberAuthority {
+    rtk_api::dto::MemberAuthority {
+        withheld_rights: rules.restrictions.denied_rights.into_iter().collect(),
+        withheld_operations: rules.restrictions.denied_operations.into_iter().collect(),
+        minimum_enforcement: rules
+            .minimums
+            .requirements()
+            .map(|(right, enforcement)| rtk_api::dto::RightMinimum {
+                right: right.clone(),
+                enforcement,
+            })
+            .collect(),
+        host_exports: rules.host_exports,
+        exports: rules
+            .export_grants
+            .into_iter()
+            .map(|grant| rtk_api::dto::ExportPermission {
+                right: grant.right,
+                thread: grant.source_thread,
+                destination: grant.destination,
+                audience: grant.audience.into_iter().collect(),
+                expiry: grant.expiry,
+            })
+            .collect(),
+        contained_secret_uses: rules.contained_secret_uses.into_iter().collect(),
+    }
 }
 
 /// Bring the rights the sequencer enforces in line with a change of authority once it is
@@ -779,7 +882,11 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
     let request = rtk_types::RequestId::from_bytes(bytes);
     let client = endpoint.sequencer().await?;
     let key = client
-        .space_join_key(endpoint.endpoint(), input.space)
+        .space_join_key(
+            endpoint.endpoint(),
+            input.space,
+            endpoint.kt_reader().await.ok().as_ref(),
+        )
         .await
         .map_err(domain)?;
     let sealed = endpoint
@@ -793,6 +900,48 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
         .await
         .map_err(domain)?;
     crate::api::completed(OperationId::Join, join_view(progress))
+}
+
+fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinRequestView {
+    use rtk_api::dto::RequesterKind;
+    use rtk_labels::inventory::Placement;
+    rtk_api::dto::JoinRequestView {
+        request: request.request,
+        space: request.space,
+        requester: request.requester,
+        org: request.org,
+        device: request.device,
+        client_class: request.client_class,
+        principal_kind: match request.kind {
+            rtk_proto::PrincipalKind::Human => RequesterKind::Human,
+            rtk_proto::PrincipalKind::Agent => RequesterKind::Agent,
+            rtk_proto::PrincipalKind::Service => RequesterKind::Service,
+            rtk_proto::PrincipalKind::ExtensionHost => RequesterKind::ExtensionHost,
+        },
+        key_custody: request.key_custody.to_string(),
+        destinations: request
+            .destinations
+            .into_iter()
+            .map(|(declared, host_operated)| {
+                let (endpoint_local, operator, infrastructure) = match &declared.placement {
+                    Placement::EndpointLocal => (true, None, None),
+                    Placement::Service {
+                        operator,
+                        infrastructure,
+                    } => (false, operator.clone(), infrastructure.clone()),
+                };
+                rtk_api::dto::DeclaredDestination {
+                    destination: declared.display_name(),
+                    endpoint_local,
+                    host_operated,
+                    operator: operator.map(|party| party.as_str().to_owned()),
+                    infrastructure: infrastructure.map(|party| party.as_str().to_owned()),
+                }
+            })
+            .collect(),
+        untrusted_note: request.note,
+        expires: request.expires,
+    }
 }
 
 fn join_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {

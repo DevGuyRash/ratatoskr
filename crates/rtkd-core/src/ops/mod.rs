@@ -34,6 +34,8 @@ pub mod notification;
 pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
+mod custodian;
+mod org_root;
 mod reminder;
 pub mod request;
 pub mod secret;
@@ -77,6 +79,23 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// The classes in force now. A system install verifies its custodian's construction afresh
+    /// (§17.5), so damage, or a repair, shows at the next question.
+    pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
+        #[cfg(target_os = "linux")]
+        if let Some(CustodianPeer::Service(peer)) = &self.custodian {
+            let veiled = self
+                .classes
+                .unavailable
+                .iter()
+                .any(|capability| capability.to_string() == "secret.veiled");
+            match peer.classes(veiled).await {
+                Ok(classes) => return classes,
+                Err(error) => tracing::warn!(%error, "installed custodian classes"),
+            }
+        }
+        self.classes.clone()
+    }
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, driver) in drivers {
@@ -93,9 +112,12 @@ impl DispatchContext {
         }
     }
     pub async fn resume_joins(&self) {
-        let Ok(endpoint) = self.endpoint() else {
-            return;
-        };
+        if let Ok(endpoint) = self.endpoint() {
+            self.resume_joins_of(endpoint).await;
+        }
+    }
+    /// Keep the join exchanges of `endpoint` moving while this daemon runs.
+    pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
         if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
             return;
@@ -103,7 +125,10 @@ impl DispatchContext {
         let device = endpoint.device();
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
-            async move { endpoint.sequencer().await.ok() }
+            async move {
+                let client = endpoint.sequencer().await.ok()?;
+                Some((client, endpoint.kt_reader().await.ok()))
+            }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             crate::link_duties::run(Arc::new(self.for_owned_task())),
@@ -197,6 +222,7 @@ pub async fn dispatch_with_caller(
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::CustodianRotate
                 | OperationId::BackupCreate
                 | OperationId::BackupRestore
                 | OperationId::BackupRead
@@ -378,9 +404,14 @@ pub async fn dispatch_with_caller(
         DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
             directory::dispatch(operation, request, context).await
         }
+        AvailabilityDeclare | AvailabilityList => {
+            directory::availability(operation, request, context).await
+        }
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
+        CustodianGet | CustodianRotate => custodian::dispatch(operation, request, context).await,
+        OrgRootGet | OrgRootApply => org_root::dispatch(operation, request, context).await,
         KeyList | KeyBind | KeyRevoke => key::dispatch(operation, request, context).await,
         HandleIssue | HandleRename | HandleResolve => {
             handle::dispatch(operation, request, context).await
@@ -389,6 +420,7 @@ pub async fn dispatch_with_caller(
         | SpaceList
         | SpaceGet
         | SpaceUpdate
+        | SpaceAutoAdmit
         | SpaceLeave
         | SpaceInvite
         | SpaceRemove
@@ -455,6 +487,7 @@ pub async fn dispatch_with_caller(
         RoleList
         | RoleGet
         | AuthorityGet
+        | AuthoritySet
         | RoleCreate
         | RoleEdit
         | RoleReplaceAuthority
@@ -479,6 +512,8 @@ pub async fn dispatch_with_caller(
         | ProposalGet
         | Join
         | JoinApprove
+        | JoinList
+        | JoinGet
         | Andon
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste

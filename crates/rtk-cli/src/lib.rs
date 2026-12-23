@@ -715,7 +715,7 @@ impl DaemonLease {
     }
 }
 
-fn daemon_binary() -> PathBuf {
+pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
     }

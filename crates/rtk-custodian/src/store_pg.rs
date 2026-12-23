@@ -216,7 +216,8 @@ pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Resu
     if let Some(seeds) = &write.seeds {
         client
             .execute(
-                "INSERT INTO custodian_seeds (id, wrapped) VALUES (1, $1)",
+                "INSERT INTO custodian_seeds (id, wrapped) VALUES (1, $1)
+                 ON CONFLICT (id) DO UPDATE SET wrapped = excluded.wrapped",
                 &[seeds],
             )
             .await

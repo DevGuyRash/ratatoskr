@@ -497,7 +497,7 @@ pub(crate) fn judge(
         let Some(approver) = facts::load(ctx.tx, approval.principal)? else {
             continue;
         };
-        let Ok(devices) = approver.device_set_with_trust(ctx.now, &ctx.inner.trust) else {
+        let Ok(devices) = approver.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust) else {
             continue;
         };
         let Some(device) = devices

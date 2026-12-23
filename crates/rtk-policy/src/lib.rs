@@ -22,6 +22,7 @@ mod error;
 mod links;
 mod operation;
 mod roles;
+mod statement;
 mod templates;
 mod token;
 mod withdrawal;
@@ -36,6 +37,8 @@ pub use authority::{
     ROLE_DOCUMENT, ReadGrant, Right, RoleDocument, ScopedGrant, SpaceMinimums, effective_authority,
     proposal_digest, proposal_id,
 };
+/// The holder key [`CapabilityToken::attenuate_to`] takes, and its algorithm.
+pub use biscuit_auth::{PrivateKey, builder::Algorithm};
 pub use consent::{
     AgentConsentPolicy, BrokerConsentFilter, ConsentProjection, ConsentResult, ConsentWorld,
     DerivativeExportDecision, DerivativeKind, ProjectionStore, PublishedConsent, RuleRef,
@@ -61,6 +64,7 @@ pub use roles::{
     InFlightAuthority, MAX_ROLE_REASON, ReplacementAuthority, RoleChangeEffect, RoleEditKind,
     RoleEditRecord, RoleState, apply_role_edit_verified, replace_authority, role_edit_record,
 };
+pub use statement::render_statement;
 pub use templates::{
     ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,
     TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,

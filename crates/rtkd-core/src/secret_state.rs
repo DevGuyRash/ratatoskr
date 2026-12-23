@@ -263,20 +263,22 @@ pub(crate) fn issuer(keys: &FileKeyStore, record: &Record) -> Result<rtk_policy:
     }
     Ok(issuer)
 }
-pub(crate) fn credential(
-    keys: &FileKeyStore,
-    record: &Record,
+/// The capability token of a confirmed use policy for `holder`. The policy states its own expiry,
+/// which the creator confirmed and §7.11 does not cap; every token minted from it stays within
+/// the capability-token lifetime (§3.9), so a custodian cut off from its creator serves nothing
+/// past that hour. Every token of a secret, for a use, a reveal or its bundle, is minted here.
+fn token(
+    policy: &UsePolicy,
+    issuer: &rtk_policy::CapabilityIssuer,
     holder: [u8; 32],
     now: Timestamp,
 ) -> Result<Vec<u8>> {
-    let issuer = issuer(keys, record)?;
     let credential = PolicyCredential::mint(
-        record.policy.clone(),
-        &issuer,
+        policy.clone(),
+        issuer,
         holder,
         now,
-        record
-            .policy
+        policy
             .expires
             .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME)),
         &mut OsRng,
@@ -284,30 +286,29 @@ pub(crate) fn credential(
     .map_err(super::custody::domain)?;
     Ok(credential.token().to_bytes())
 }
-/// The creator-signed policy bundle a new secret is sealed under: the policy and its token,
-/// valid until the policy expires (§7.11 "use policy").
-pub(crate) fn policy_bundle(
+/// The fresh token one use, or one reveal, of an unexpired policy presents.
+pub(crate) fn credential(
     keys: &FileKeyStore,
     record: &Record,
+    holder: [u8; 32],
     now: Timestamp,
 ) -> Result<Vec<u8>> {
-    let issuer = issuer(keys, record)?;
+    token(&record.policy, &issuer(keys, record)?, holder, now)
+}
+/// The creator-signed policy bundle a secret is sealed under: the policy and a token that
+/// authenticates it to the custodian (§7.11 "use policy"). No one holds that token's key.
+pub(crate) fn policy_bundle(
+    policy: &UsePolicy,
+    issuer: &rtk_policy::CapabilityIssuer,
+    now: Timestamp,
+) -> Result<Vec<u8>> {
     let mut holder = [0u8; 32];
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
-    let credential = PolicyCredential::mint(
-        record.policy.clone(),
-        &issuer,
-        holder,
-        now,
-        record.policy.expires,
-        &mut OsRng,
-    )
-    .map_err(super::custody::domain)?;
     rtk_custodian::PolicyBundle {
-        policy: record.policy.clone(),
+        policy: policy.clone(),
         root: None,
         relays: Vec::new(),
-        token: credential.token().to_bytes(),
+        token: token(policy, issuer, holder, now)?,
         grant: None,
     }
     .encode()

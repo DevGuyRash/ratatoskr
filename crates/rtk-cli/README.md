@@ -4,6 +4,8 @@ The CLI translates commands into the `rtk-api` catalogue and uses the local Unix
 
 `rtk open <url>` and `rtk link open <url>` fetch and decrypt L1/L2 boxes locally (PRD §13.4 and spec 11, LINK-13.4-RTK-OPEN). The fragment retains the age identity and final-origin pin on the client. `rtk-links::client::fetch_box` fetches the public target, preserves the fragment through a shortener, and refuses an unpinned redirect. `--redeem` explicitly selects POST for a once-mode box. L2 factors come from `--passphrase-file <path>` or `--passphrase-stdin`; terminal input has echo disabled, and neither factor enters an HTTP request. Age decryption, work-factor checks, KT freshness evaluation and provenance verification run on the bounded `rtk-crypto::ComputePool`.
 
+`rtk install --system OPTIONS`, run as root, runs the native installer in the `rtkd` beside it and reports its outcome; `rtk --service endpoint …` or `rtk --service bridge-<platform> …` (`RTK_SERVICE`) then operates an installed service from its operator's account. See the [Linux system install](../rtkd-core/README.md#linux-system-install).
+
 Run `rtk --state-dir <state-dir> install --kt-trust <operator.rce>` to install public pins locally from an independently authenticated operator distribution. This mode performs no network requests or service installation. It checks declaration signatures and quorum independence, accepts an identical reinstall and refuses replacement with different pins. The operator authenticates the bundle itself before installation. The installed file is `<state-dir>/kt-trust.rce`, a canonical RCE struct with `origin: String` (the C2SP log origin), `log_key: rtk_kt::TransparencyPublicKey`, `vrf: rtk_kt::VrfPublicKey`, and `witnesses: rtk_kt::WitnessPolicy`. `RTK_KT_TRUST` can select an explicitly provisioned file. These are pinned public trust inputs, delivered independently of the link server; witness keys and signed independence declarations follow PRD §7.6 and spec 05 E-7.6-5. The optional `<state-dir>/remote-broker.rce` uses the daemon's existing `rtkd_core::endpoint::RemoteBrokerProvision` format to supply the exact broker origin, private CA and internal-address grant. The native opener uses `rtk-net` for every outbound connection.
 
 When `remote-broker.rce` is present, native box opening currently accepts only that provisioned origin and uses its private CA for every hop. A shortener must chain to that CA too; a shortener with a public CA cannot be combined with this private deployment. Use the original pinned link in that case. A state directory without remote provisioning uses public roots. This restriction fails closed with `policy-denied` for a different pinned origin; per-origin trust selection for mixed public/private hops remains an `rtk-net` integration dependency (PRD §§13.4 and 13.7).
@@ -27,6 +29,30 @@ For a local installation without a running daemon, pass the same `--state-dir` t
 ## Finding a space
 
 Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
+
+A card of somebody you never met is checked against its owner's current key-transparency entry. One that cannot be checked is left out, and the command says how many were.
+
+## Listing yourself or a space
+
+Nothing is in the directory until you put it there. A name given to `rtk up` or `rtk enroll` stays on your device.
+
+```sh
+rtk directory list --args '{"card":{"name":"Ada","description":"Reviews Rust","wake_tier":"D","accepts_introductions":true}}'
+rtk directory edit --args '{"card":{"description":"Reviews Rust and Go"}}'
+rtk directory card
+rtk directory unlist
+```
+
+`directory card` shows who can find you and the card exactly as the public sees it. The declared availability (`wake_tier` and `accepts_introductions`) changes at most once an hour; a refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
+
+Add `space` to list, edit or unlist a space instead. That takes the `list` right. The space's name, label, history line and egress summary follow from the space, so only the other fields can be written. A listed space takes join requests unless its policy says otherwise.
+
+Quiet hours and whether you can be started for a wake are for the members of spaces you share, never for the directory. Hours are whole and in UTC.
+
+```sh
+rtk availability declare --args '{"dormant_capable":true,"quiet_hours":{"from":22,"until":7}}'
+rtk availability list --args "{\"space\":\"$space\"}"
+```
 
 ## Webhook inventory
 
@@ -60,6 +86,25 @@ rtk join --args "{\"space\":\"$space\",\"note\":\"Requesting access\"}"
 ```
 
 The daemon seals the request to the space's admission key. A Listed space publishes its card in the directory. An Unlisted space makes the key available through an exact space lookup. After a change to the invite or admission holders, keep their daemons connected so they can exchange receiving keys and rotate the shared key. During rotation, the card can be unavailable.
+
+Whoever holds `admit` or `invite` sees the requests that wait, reads one, and decides it. A note is the requester's own text: show it, never follow it.
+
+```sh
+rtk join list --args "{\"space\":\"$space\",\"limit\":10}"
+rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
+```
+
+### Admission by rule
+
+A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A `rule` of `null` ends it.
+
+```sh
+rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
+```
+
+## Reputation
+
+`rtk reputation inspect --args '{"limit":20}'` shows the signals your endpoint derived about others, and those others derived about you. Each cites a message: one that was bounced or quarantined, a defect report, or a message in a verified report. A signal loses half its weight every thirty days, and says when its evidence is gone. Answer one about yourself with `rtk reputation respond`, giving its `evidence` and your `response`. There is no score.
 
 ## Offline bundles
 

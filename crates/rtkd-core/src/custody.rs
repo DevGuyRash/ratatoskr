@@ -16,6 +16,10 @@ use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
 use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+mod service;
+#[cfg(target_os = "linux")]
+pub use service::{ServicePeer, run_service};
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
@@ -23,7 +27,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
 const MAX_CREATORS: usize = 32;
@@ -132,9 +137,9 @@ pub(crate) struct Restores {
     staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
     directory: PathBuf,
     keys: Arc<FileKeyStore>,
-    /// A PostgreSQL store is not replaced by a restore.
-    sqlite: bool,
-    restart: tokio_util::sync::CancellationToken,
+    /// A PostgreSQL store is not replaced by a restore, nor are the keys of an installed custodian.
+    replaceable: bool,
+    restart: CancellationToken,
 }
 impl Restores {
     /// Hold `backup` for a restore, in place of any staged before.
@@ -142,7 +147,7 @@ impl Restores {
         &self,
         backup: rtk_proto::CustodyBackup,
     ) -> std::result::Result<rtk_types::RequestId, Outcome> {
-        if !self.sqlite {
+        if !self.replaceable {
             return Err(Outcome::CapabilityAbsent);
         }
         let mut id = [0; 16];
@@ -394,19 +399,21 @@ pub struct PinnedDestination {
 }
 pub(crate) fn network_provision(state: &Path) -> Result<Option<NetworkProvision>> {
     match std::fs::read(state.join("custodian-network.rce")) {
-        Ok(bytes) => rtk_codec::from_slice_with_limits(
-            &bytes,
-            rtk_codec::Limits {
-                max_size: 64 * 1024,
-                max_depth: 16,
-                max_seq_len: 65536,
-            },
-        )
-        .map(Some)
-        .map_err(|_| Error::malformed("custodian network provision")),
+        Ok(bytes) => decode_network_provision(&bytes).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+pub(crate) fn decode_network_provision(bytes: &[u8]) -> Result<NetworkProvision> {
+    rtk_codec::from_slice_with_limits(
+        bytes,
+        rtk_codec::Limits {
+            max_size: 64 * 1024,
+            max_depth: 16,
+            max_seq_len: 65536,
+        },
+    )
+    .map_err(|_| Error::malformed("custodian network provision"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -449,6 +456,10 @@ enum Command {
     },
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     Proxy(crate::secret_proxy::ProxyRequest),
+    /// Make the custodian key that will follow the one in force (§4.5).
+    NextKey,
+    /// Put it in force, on the certifying device's word.
+    RotateKey(Box<rtk_custodian::KeyRotation>),
     /// The age recipient deposits of one secret drop box are sealed to (§13.5).
     DropBoxRecipient {
         drop_box: [u8; 32],
@@ -495,6 +506,7 @@ enum Answer {
             Vec<(SecretHandleId, rtk_types::SpaceId)>,
         )>,
     ),
+    NextKey(rtk_crypto::X25519Public),
     Gate(Box<GateAnswer>),
     Creator(PathBuf),
     Ingest(Box<rtk_custodian::protocol::IngestAnswer>),
@@ -527,6 +539,10 @@ fn decode<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
 pub enum CustodianPeer {
     /// The custodian child this daemon supervises.
     Local(RoleHandle),
+    /// The custodian a system install runs as its own service under a dedicated user (§17.5
+    /// "Linux, system install": SC-2 while that construction verifies).
+    #[cfg(target_os = "linux")]
+    Service(Arc<ServicePeer>),
     /// A remote custodian (§17.5 "Any platform, remote custodian": SC-1), reached only through
     /// its mutually authenticated use API.
     #[cfg(feature = "remote-custodian")]
@@ -536,18 +552,37 @@ impl CustodianPeer {
     /// Whether this custodian ingests from a local creator: only one on this host does
     /// (§17.5: a remote custodian's ingest stays on its own host).
     pub fn ingests_locally(&self) -> Result<()> {
-        self.local().map(|_| ())
-    }
-    /// The supervised child, for what only a custodian on this host can do: ingest from a local
-    /// creator, confined cells and the egress proxy. A remote custodian takes gate calls only.
-    fn local(&self) -> Result<&RoleHandle> {
         match self {
-            Self::Local(handle) => Ok(handle),
+            Self::Local(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => Ok(()),
             #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Err(Error::refused(
                 Outcome::CapabilityAbsent,
                 "a remote custodian takes gate calls only; its ingest and cells stay on its own host",
             )),
+        }
+    }
+    /// One command to the custodian on this host, for what only it can do: ingest from a local
+    /// creator, confined cells and the egress proxy. A remote custodian takes gate calls only.
+    async fn command(&self, frame: Vec<u8>) -> Result<Vec<u8>> {
+        // The frame can end with a credential seed.
+        let mut frame = Zeroizing::new(frame);
+        self.ingests_locally()?;
+        match self {
+            Self::Local(handle) => handle.call(std::mem::take(&mut *frame)).await,
+            #[cfg(target_os = "linux")]
+            Self::Service(peer) => peer.call(&frame).await,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Err(Error::malformed("custodian command")),
+        }
+    }
+    /// The user this host's custodian runs as: what every connection to it must find.
+    fn uid(&self) -> u32 {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Service(peer) => peer.custodian_uid(),
+            _ => rtk_ipc::current_user_id(),
         }
     }
     pub async fn activate(
@@ -560,8 +595,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::Activate {
+                .command(encode(&Command::Activate {
                     creator,
                     handle,
                     confirmation,
@@ -588,8 +622,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::Exchange {
+                .command(encode(&Command::Exchange {
                     creator,
                     request,
                     target,
@@ -607,8 +640,7 @@ impl CustodianPeer {
     pub async fn drop_box_recipient(&self, drop_box: [u8; 32]) -> Result<String> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::DropBoxRecipient { drop_box })?)
+                .command(encode(&Command::DropBoxRecipient { drop_box })?)
                 .await?,
         )? {
             Answer::Recipient(recipient) => Ok(recipient),
@@ -628,8 +660,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::ImportDeposit {
+                .command(encode(&Command::ImportDeposit {
                     creator,
                     request,
                     drop_box,
@@ -653,8 +684,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::Generate {
+                .command(encode(&Command::Generate {
                     creator,
                     request,
                     spec,
@@ -677,8 +707,7 @@ impl CustodianPeer {
         child.evidence()?;
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::IsolatedCell {
+                .command(encode(&Command::IsolatedCell {
                     principal,
                     key,
                     valid_until,
@@ -704,8 +733,7 @@ impl CustodianPeer {
     ) -> Result<rtk_types::SecretHandle> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::AcceptInCell {
+                .command(encode(&Command::AcceptInCell {
                     payload,
                     facts,
                     cell,
@@ -737,14 +765,32 @@ impl CustodianPeer {
         // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
         let mut bytes = Zeroizing::new(encode(&Command::Proxy(request))?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.local()?.call(std::mem::take(&mut *bytes)).await?)? {
+        match decode(&self.command(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => {
-                crate::secret_proxy::ProxyConnection::connect(&socket, token, listener, output)
-                    .await
+                crate::secret_proxy::ProxyConnection::connect(
+                    &socket,
+                    self.uid(),
+                    token,
+                    listener,
+                    output,
+                )
+                .await
             }
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian proxy")),
             _ => Err(Error::malformed("custodian proxy reply")),
         }
+    }
+    /// Whether this custodian exports its keys and secrets, or takes on others', for the caller of
+    /// this daemon's API. An installed one does neither: the custodian refuses it itself.
+    pub fn exports_custody(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Self::Service(_) = self {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "an installed custodian exports and replaces no keys until a recovery key of the principal's own is bound to them",
+            ));
+        }
+        Ok(())
     }
     /// The custodian's opt-in backup of its keys and held secrets, sealed to `recovery`, with
     /// the secrets in it and their spaces (§7.9, §7.11 "Backups").
@@ -758,8 +804,7 @@ impl CustodianPeer {
     )> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::Backup {
+                .command(encode(&Command::Backup {
                     recovery,
                     declaration,
                 })?)
@@ -770,12 +815,46 @@ impl CustodianPeer {
             _ => Err(Error::malformed("custody backup reply")),
         }
     }
+    /// Rotate this custodian's key (§4.5): it makes the next one, `endpoint`'s device certifies
+    /// it, and the custodian seals everything it holds again to it and destroys the old one.
+    /// Repeating it after a lost answer rotates once more, which loses nothing.
+    pub async fn rotate(&self, endpoint: &rtk_sdk::Endpoint) -> Result<CustodianInfo> {
+        let refused = |outcome| Error::refused(outcome, "custodian key rotation");
+        let present = self.describe().await?;
+        let next = match decode(&self.command(encode(&Command::NextKey)?).await?)? {
+            Answer::NextKey(next) => next,
+            Answer::Refused(outcome) => return Err(refused(outcome)),
+            _ => return Err(Error::malformed("next custodian key reply")),
+        };
+        let [old, new] = endpoint
+            .certify_rotation(
+                present.identity.custodian_key,
+                next,
+                present.conformance.statement.earned_once_published,
+            )
+            .await
+            .map_err(domain)?;
+        let rotation = rtk_custodian::KeyRotation {
+            old,
+            new,
+            device_key: endpoint.device_key(),
+        };
+        match decode(
+            &self
+                .command(encode(&Command::RotateKey(Box::new(rotation)))?)
+                .await?,
+        )? {
+            Answer::Description(info) => Ok(*info),
+            Answer::Refused(outcome) => Err(refused(outcome)),
+            _ => Err(Error::malformed("custodian key rotation reply")),
+        }
+    }
     pub async fn describe(&self) -> Result<CustodianInfo> {
         #[cfg(feature = "remote-custodian")]
         if let Self::Remote(remote) = self {
             return remote.describe().await;
         }
-        match decode(&self.local()?.call(encode(&Command::Describe)?).await?)? {
+        match decode(&self.command(encode(&Command::Describe)?).await?)? {
             Answer::Description(info) => Ok(*info),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian description")),
             _ => Err(Error::malformed("custodian description reply")),
@@ -788,8 +867,7 @@ impl CustodianPeer {
         }
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::Gate(Box::new(request)))?)
+                .command(encode(&Command::Gate(Box::new(request)))?)
                 .await?,
         )? {
             Answer::Gate(answer) => Ok(*answer),
@@ -825,8 +903,13 @@ impl CustodianPeer {
             Command::Creator(principal)
         })?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.local()?.call(std::mem::take(&mut *bytes)).await?)? {
-            Answer::Creator(socket) => Ok(CreatorConnection { socket, token }),
+        match decode(&self.command(std::mem::take(&mut *bytes)).await?)? {
+            Answer::Creator(socket) => Ok(CreatorConnection {
+                socket,
+                token,
+                uid: self.uid(),
+                hands_off: matches!(self, Self::Local(_)),
+            }),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "creator lease")),
             _ => Err(Error::malformed("creator lease reply")),
         }
@@ -924,8 +1007,19 @@ impl RemoteCustodian {
 pub struct CreatorConnection {
     socket: PathBuf,
     token: ClientToken,
+    uid: u32,
+    hands_off: bool,
 }
 impl CreatorConnection {
+    /// The custodian's user, which a connection to the socket must find.
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid
+    }
+    /// Whether this process leaves the token beside the socket for the creator. A system
+    /// install's custodian leaves it there itself: the directory is its own.
+    pub(crate) fn hands_off(&self) -> bool {
+        self.hands_off
+    }
     pub fn socket(&self) -> &Path {
         &self.socket
     }
@@ -1017,24 +1111,31 @@ fn signed_cell_init(custodian: &Path) -> Result<[u8; 32]> {
     Ok(digest)
 }
 
-/// The managed custodian body, invoked only after synchronous role bootstrap in `main`.
-pub async fn run(mut context: RoleContext) -> Result<()> {
-    let state = context
-        .state_directory
-        .as_ref()
-        .ok_or_else(|| Error::malformed("custodian state directory"))?;
+/// An opened custodian and what its command loop serves beside it.
+struct Opened {
+    custodian: Custodian,
+    info: CustodianInfo,
+    restores: Restores,
+}
+
+/// Open the custodian whose state is in `state`. `conformance` states what this installation's
+/// construction earns, given the digest of the running executable. `installed` is the T-CELL of a
+/// system install. `restart` ends the role, for a restore the next start adopts.
+async fn open_role(
+    state: &Path,
+    installed: Option<CellBackend>,
+    conformance: impl FnOnce([u8; 32]) -> ConformanceInput,
+    restart: CancellationToken,
+) -> Result<Opened> {
     let provision = network_provision(state)?;
-    let directory = context
-        .state_directory
-        .as_ref()
-        .ok_or_else(|| Error::malformed("custodian state directory"))?
-        .join("custodian");
+    let directory = state.join("custodian");
     let compute = pool()?;
     let store_directory = directory.clone();
     let (keys, build_digest) = compute
         .submit(move || {
             let keys = key_store(&store_directory)?;
-            let digest = rtk_crypto::sha256(&std::fs::read(std::env::current_exe()?)?);
+            let digest =
+                crate::process::file_digest(std::fs::File::open(std::env::current_exe()?)?)?;
             Ok::<_, Error>((keys, digest))
         })
         .map_err(domain)?
@@ -1096,8 +1197,389 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
             }
         }
     };
-    let conformance = ConformanceInput {
-        issued_at: clock.now(),
+    let conformance = conformance(build_digest);
+    let sqlite = matches!(store, StoreConfig::Sqlite(_));
+    let custodian = open_custodian(
+        CustodianConfig {
+            deployment_keys: None,
+            verifier: None,
+            store,
+            key_store: keys.clone(),
+            clock: clock.clone(),
+            network: Some(rtk_custodian::NetworkConfig {
+                policy: network_policy,
+                dns: Arc::new(rtk_net::SystemDns::new().map_err(|error| {
+                    Error::refused(error.outcome(), "this host's name resolution settings")
+                })?),
+                roots,
+                clock,
+            }),
+            compute,
+            conformance,
+            cells: installed.unwrap_or_else(|| cells(&directory)),
+            rng: Box::new(rand_core::OsRng),
+            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            reviewed_adapters: Default::default(),
+        },
+        &directory,
+    )
+    .await?;
+    let restores = Restores {
+        staged: Default::default(),
+        directory: directory.clone(),
+        keys,
+        replaceable: sqlite,
+        restart,
+    };
+    Ok(Opened {
+        info: describe(&custodian)?,
+        custodian,
+        restores,
+    })
+}
+
+fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
+    Ok(CustodianInfo {
+        identity: custodian.identity(),
+        conformance: custodian.statement().map_err(domain)?,
+        t_cell: custodian.t_cell(),
+        cell_cores: custodian.cell_cores(),
+    })
+}
+
+/// The commands a custodian on this host answers, over whichever authenticated channel its
+/// client has: the supervisor's private stream, or a system install's control socket.
+struct Calls {
+    custodian: Custodian,
+    /// What the custodian says of itself. Only a key rotation changes it.
+    info: std::sync::RwLock<Arc<CustodianInfo>>,
+    codes: StagedCodes,
+    restores: Restores,
+    runtime_directory: PathBuf,
+    /// The user the gate runs as, and the one a local creator streams a value as.
+    gate_uid: u32,
+    creator_uid: u32,
+    /// The gate's credential on a creator's listener.
+    tokens: TokenRegistry,
+    token: ClientToken,
+    /// Whether this is a system install's custodian. It leaves a creator's token beside its socket,
+    /// because the client cannot write to its directory, and it neither exports nor replaces its
+    /// keys: what asks for either may be an agent of the operator's account, which SC-2 is
+    /// against, and no recovery key is bound to the principal yet (§7.9, §17.5).
+    #[cfg(target_os = "linux")]
+    installed: bool,
+    cancellation: CancellationToken,
+    sessions: TaskTracker,
+    failed: mpsc::UnboundedSender<Error>,
+}
+impl Calls {
+    /// Own a creator's or proxy's session until it ends, and report one that failed.
+    fn session(&self, session: impl Future<Output = Result<()>> + Send + 'static) {
+        let failed = self.failed.clone();
+        self.sessions.spawn(async move {
+            if let Err(error) = session.await {
+                let _ = failed.send(error);
+            }
+        });
+    }
+    async fn stop(&self) {
+        self.cancellation.cancel();
+        self.sessions.close();
+        self.sessions.wait().await;
+    }
+
+    fn info(&self) -> Arc<CustodianInfo> {
+        self.info
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
+        Ok(match decode::<Command>(bytes) {
+            Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
+            Ok(Command::NextKey) => match self.custodian.next_key().await {
+                Ok(next) => Answer::NextKey(next),
+                Err(error) => Answer::Refused(error.outcome),
+            },
+            Ok(Command::RotateKey(rotation)) => match self.custodian.rotate_key(&rotation).await {
+                Ok(_) => {
+                    let info = describe(&self.custodian)?;
+                    *self
+                        .info
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Arc::new(info.clone());
+                    Answer::Description(Box::new(info))
+                }
+                Err(error) => {
+                    tracing::warn!(target: "rtk_service", %error, "the custodian key was not rotated");
+                    Answer::Refused(error.outcome)
+                }
+            },
+            Ok(Command::Gate(call)) => Answer::Gate(Box::new(
+                rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
+            )),
+            Ok(Command::Activate {
+                creator,
+                handle,
+                confirmation,
+                device_key,
+                grants,
+            }) => Answer::Ingest(Box::new(
+                self.custodian
+                    .activate(&creator, handle, &confirmation, &device_key, &grants)
+                    .await,
+            )),
+            Ok(Command::DropBoxRecipient { drop_box }) => {
+                match self.custodian.drop_box_recipient(&drop_box) {
+                    Ok(recipient) => Answer::Recipient(recipient),
+                    Err(error) => Answer::Refused(error.outcome),
+                }
+            }
+            Ok(Command::ImportDeposit {
+                creator,
+                request,
+                drop_box,
+                depositor,
+                ciphertext,
+            }) => Answer::Ingest(Box::new(
+                self.custodian
+                    .import_deposit(&creator, request, &drop_box, depositor, &ciphertext)
+                    .await,
+            )),
+            Ok(Command::Generate {
+                creator,
+                request,
+                spec,
+            }) => Answer::Ingest(Box::new(
+                self.custodian.generate(&creator, request, spec).await,
+            )),
+            Ok(Command::Exchange {
+                creator,
+                request,
+                target,
+                attempt,
+                ext_key,
+            }) => {
+                let staged = match rtk_custodian::PolicyBundle::decode(&request.policy) {
+                    Ok(bundle) => self.codes.take(bundle.policy.handle).await,
+                    Err(_) => None,
+                };
+                let (code, code_verifier) = staged.map_or_else(
+                    || (String::new().into(), None),
+                    |staged| {
+                        (
+                            staged.code.as_str().into(),
+                            staged.verifier.map(|verifier| verifier.as_str().into()),
+                        )
+                    },
+                );
+                Answer::Ingest(Box::new(
+                    self.custodian
+                        .exchange(
+                            &creator,
+                            request,
+                            rtk_custodian::protocol::ExchangeSpec {
+                                token_url: target.token_url,
+                                client_id: target.client_id,
+                                code,
+                                redirect_uri: target.redirect_uri,
+                                code_verifier,
+                                twin: None,
+                                attempt_id: attempt,
+                                ext_key,
+                            },
+                        )
+                        .await,
+                ))
+            }
+            #[cfg(target_os = "linux")]
+            Ok(Command::Backup { .. }) if self.installed => {
+                Answer::Refused(Outcome::CapabilityAbsent)
+            }
+            Ok(Command::Backup {
+                recovery,
+                declaration,
+            }) => match self.custodian.backup_custody(recovery, &declaration).await {
+                Ok(backup) => Answer::Backup(Box::new(backup)),
+                Err(error) => Answer::Refused(error.outcome),
+            },
+            #[cfg(target_os = "linux")]
+            Ok(Command::IsolatedCell {
+                principal,
+                key,
+                valid_until,
+            }) => Answer::Gate(Box::new(
+                self.custodian
+                    .register_isolated_execution(principal, key, valid_until, 0)
+                    .await
+                    .map_or_else(
+                        |error| GateAnswer::Refused(error.outcome()),
+                        |(cell, attestation)| GateAnswer::Cell { cell, attestation },
+                    ),
+            )),
+            #[cfg(target_os = "linux")]
+            Ok(Command::AcceptInCell {
+                payload,
+                facts,
+                cell,
+            }) => Answer::Gate(Box::new(
+                self.custodian
+                    .accept_in_cell(payload, facts, cell)
+                    .await
+                    .map_or_else(
+                        |error| GateAnswer::Refused(error.outcome()),
+                        GateAnswer::Accepted,
+                    ),
+            )),
+            _ => {
+                // The credential seed is a raw suffix, deliberately outside serialized DTOs.
+                let Some((command, seed)) = bytes.split_last_chunk::<32>() else {
+                    return Ok(Answer::Refused(Outcome::Malformed));
+                };
+                self.open_session(decode::<Command>(command), Zeroizing::new(*seed))
+                    .await?
+            }
+        })
+    }
+
+    async fn open_session(
+        &self,
+        command: Result<Command>,
+        seed: Zeroizing<[u8; 32]>,
+    ) -> Result<Answer> {
+        let room = self.sessions.len() < MAX_CREATORS;
+        Ok(match command {
+            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+            Ok(Command::Proxy(request)) if room => {
+                let (tokens, _) = token_from_entropy(seed)?;
+                let directory = tempfile::Builder::new()
+                    .prefix("proxy-")
+                    .tempdir_in(&self.runtime_directory)?;
+                let socket = directory.path().join("control.sock");
+                let server = crate::secret_proxy::ProxyServer::bind(
+                    &socket,
+                    self.gate_uid,
+                    tokens,
+                    self.custodian.clone(),
+                    request,
+                )
+                .await?;
+                let cancel = self.cancellation.child_token();
+                self.session(async move {
+                    let result = server.run(cancel.cancelled()).await;
+                    drop(directory);
+                    result
+                });
+                Answer::Creator(socket)
+            }
+            Ok(Command::HttpCreator(principal)) if room => {
+                let (tokens, token) = token_from_entropy(seed)?;
+                let directory = tempfile::Builder::new()
+                    .prefix("creator-")
+                    .tempdir_in(&self.runtime_directory)?;
+                let socket = directory.path().join("ingest.sock");
+                let cancel = self.cancellation.child_token();
+                let server = crate::ingest_http::HttpIngest::bind(
+                    &socket,
+                    crate::ingest_http::Users {
+                        gate: self.gate_uid,
+                        creator: self.creator_uid,
+                    },
+                    tokens,
+                    principal,
+                    self.custodian.clone(),
+                    self.codes.clone(),
+                    self.restores.clone(),
+                    cancel.clone(),
+                )
+                .await?;
+                #[cfg(target_os = "linux")]
+                if self.installed {
+                    service::hand_off(&socket, &token)?;
+                }
+                self.session(async move {
+                    let result = server.run(CREATOR_LEASE).await;
+                    cancel.cancel();
+                    drop((directory, token));
+                    result
+                });
+                Answer::Creator(socket)
+            }
+            // This listener serves one user, so a system install's creator uses the HTTP one.
+            Ok(Command::Creator(principal)) if room && self.gate_uid == self.creator_uid => {
+                let (tokens, token) = token_from_entropy(seed)?;
+                let directory = tempfile::Builder::new()
+                    .prefix("creator-")
+                    .tempdir_in(&self.runtime_directory)?;
+                let socket = directory.path().join("ingest.sock");
+                let internal_gate = directory.path().join("gate.sock");
+                let bindings = CreatorTokens::default();
+                bindings.bind(token.id(), principal);
+                let (ready, waiter) = oneshot::channel();
+                let gate_token = self.token.clone();
+                let config = ServeConfig {
+                    ingest_socket: socket.clone(),
+                    use_socket: internal_gate.clone(),
+                    ingest_uid: self.creator_uid,
+                    ingest_tokens: tokens.clone(),
+                    gate_uid: self.gate_uid,
+                    gate_tokens: self.tokens.clone(),
+                    creators: bindings,
+                };
+                let custodian = self.custodian.clone();
+                let cancel = self.cancellation.child_token();
+                self.session(async move {
+                    let server = rtk_custodian::serve::serve(custodian, config, async {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {},
+                            _ = tokio::time::sleep(CREATOR_LEASE) => {},
+                        }
+                    });
+                    tokio::pin!(server);
+                    let readiness = async {
+                        while rtk_custodian::serve::gate(
+                            &internal_gate,
+                            &gate_token,
+                            &GateCall::Conformance,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    };
+                    tokio::select! {
+                        result = &mut server => result.map_err(domain)?,
+                        () = readiness => {
+                            let _ = ready.send(());
+                            server.await.map_err(domain)?;
+                        }
+                    }
+                    drop(directory);
+                    Ok(())
+                });
+                // The listener is ready before its socket is published. No value frame enters
+                // this control channel.
+                waiter
+                    .await
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "creator listener"))?;
+                Answer::Creator(socket)
+            }
+            Ok(Command::Creator(_)) if room => Answer::Refused(Outcome::CapabilityAbsent),
+            Ok(Command::Creator(_) | Command::HttpCreator(_)) => {
+                Answer::Refused(Outcome::Overloaded)
+            }
+            _ => Answer::Refused(Outcome::Malformed),
+        })
+    }
+}
+
+/// What a user install's custodian states: it runs as the agents' own user (§17.5).
+fn user_install(build_digest: [u8; 32]) -> ConformanceInput {
+    ConformanceInput {
+        issued_at: SystemClock.now(),
         facts: Conformance {
             claimed: CustodianClass::Sc3,
             signed_build_statement: true,
@@ -1110,308 +1592,47 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         },
         build_digest,
         constructions: vec!["none".into()],
+    }
+}
+
+/// The managed custodian body, invoked only after synchronous role bootstrap in `main`.
+pub async fn run(mut context: RoleContext) -> Result<()> {
+    let state = context
+        .state_directory
+        .clone()
+        .ok_or_else(|| Error::malformed("custodian state directory"))?;
+    let Opened {
+        custodian,
+        info,
+        restores,
+    } = open_role(&state, None, user_install, context.cancellation.clone()).await?;
+    let (failed, mut failures) = mpsc::unbounded_channel();
+    let calls = Calls {
+        custodian: custodian.clone(),
+        info: std::sync::RwLock::new(Arc::new(info)),
+        codes: StagedCodes::default(),
+        restores,
+        runtime_directory: context.runtime_directory.clone(),
+        gate_uid: context.supervisor_uid,
+        creator_uid: context.supervisor_uid,
+        tokens: context.tokens.clone(),
+        token: context.token.clone(),
+        #[cfg(target_os = "linux")]
+        installed: false,
+        cancellation: context.cancellation.clone(),
+        sessions: TaskTracker::new(),
+        failed,
     };
-    let sqlite = matches!(store, StoreConfig::Sqlite(_));
-    let custodian = open_custodian(
-        CustodianConfig {
-            deployment_keys: None,
-            verifier: None,
-            store,
-            key_store: keys.clone(),
-            clock: clock.clone(),
-            network: Some(rtk_custodian::NetworkConfig {
-                policy: network_policy,
-                dns: Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-                roots,
-                clock,
-            }),
-            compute,
-            conformance,
-            cells: cells(&directory),
-            rng: Box::new(rand_core::OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-            reviewed_adapters: Default::default(),
-        },
-        &directory,
-    )
-    .await?;
-    let restores = Restores {
-        staged: Default::default(),
-        directory: directory.clone(),
-        keys,
-        sqlite,
-        restart: context.cancellation.clone(),
-    };
-    let info = CustodianInfo {
-        identity: custodian.identity(),
-        conformance: custodian.statement().map_err(domain)?,
-        t_cell: custodian.t_cell(),
-        cell_cores: custodian.cell_cores(),
-    };
-    let gate = context.runtime_directory.join("gate.sock");
-    let unused_ingest = context.runtime_directory.join("reserved-ingest.sock");
-    let stop_service = context.cancellation.clone();
-    let serve = rtk_custodian::serve::serve(
-        custodian.clone(),
-        ServeConfig {
-            ingest_socket: unused_ingest,
-            use_socket: gate.clone(),
-            ingest_uid: context.supervisor_uid,
-            ingest_tokens: TokenRegistry::new(),
-            gate_uid: context.supervisor_uid,
-            gate_tokens: context.tokens.clone(),
-            creators: CreatorTokens::default(),
-        },
-        stop_service.cancelled(),
-    );
-    tokio::pin!(serve);
-    let ready = async {
-        loop {
-            if let Ok(answer) =
-                rtk_custodian::serve::gate(&gate, &context.token, &GateCall::Conformance).await
-            {
-                if matches!(answer, GateAnswer::Conformance(_)) {
-                    return Ok(());
-                }
-                return Err(Error::refused(Outcome::Failed, "custodian gate readiness"));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::select! { result = &mut serve => return result.map_err(domain), result = ready => result? }
     context.ready()?;
-    let mut creators = JoinSet::new();
-    let codes = StagedCodes::default();
     let result = {
         let work = async {
             loop {
                 let bytes = tokio::select! {
                     _ = context.cancellation.cancelled() => break,
-                    Some(result) = creators.join_next(), if !creators.is_empty() => { result.map_err(|_| Error::refused(Outcome::Failed, "creator server task"))??; continue; },
+                    Some(error) = failures.recv() => return Err(error),
                     bytes = context.channel.recv() => Zeroizing::new(bytes?),
                 };
-                let command = decode::<Command>(&bytes);
-                let answer = match command {
-                    Ok(Command::Describe) => Answer::Description(Box::new(info.clone())),
-                    Ok(Command::Gate(call)) => Answer::Gate(Box::new(
-                        rtk_custodian::serve::gate(&gate, &context.token, &call)
-                            .await
-                            .map_err(domain)?,
-                    )),
-                    Ok(Command::Activate {
-                        creator,
-                        handle,
-                        confirmation,
-                        device_key,
-                        grants,
-                    }) => Answer::Ingest(Box::new(
-                        custodian
-                            .activate(&creator, handle, &confirmation, &device_key, &grants)
-                            .await,
-                    )),
-                    Ok(Command::DropBoxRecipient { drop_box }) => {
-                        match custodian.drop_box_recipient(&drop_box) {
-                            Ok(recipient) => Answer::Recipient(recipient),
-                            Err(error) => Answer::Refused(error.outcome),
-                        }
-                    }
-                    Ok(Command::ImportDeposit {
-                        creator,
-                        request,
-                        drop_box,
-                        depositor,
-                        ciphertext,
-                    }) => Answer::Ingest(Box::new(
-                        custodian
-                            .import_deposit(&creator, request, &drop_box, depositor, &ciphertext)
-                            .await,
-                    )),
-                    Ok(Command::Generate {
-                        creator,
-                        request,
-                        spec,
-                    }) => {
-                        Answer::Ingest(Box::new(custodian.generate(&creator, request, spec).await))
-                    }
-                    Ok(Command::Exchange {
-                        creator,
-                        request,
-                        target,
-                        attempt,
-                        ext_key,
-                    }) => {
-                        let staged = match rtk_custodian::PolicyBundle::decode(&request.policy) {
-                            Ok(bundle) => codes.take(bundle.policy.handle).await,
-                            Err(_) => None,
-                        };
-                        let (code, code_verifier) = staged.map_or_else(
-                            || (String::new().into(), None),
-                            |staged| {
-                                (
-                                    staged.code.as_str().into(),
-                                    staged.verifier.map(|verifier| verifier.as_str().into()),
-                                )
-                            },
-                        );
-                        Answer::Ingest(Box::new(
-                            custodian
-                                .exchange(
-                                    &creator,
-                                    request,
-                                    rtk_custodian::protocol::ExchangeSpec {
-                                        token_url: target.token_url,
-                                        client_id: target.client_id,
-                                        code,
-                                        redirect_uri: target.redirect_uri,
-                                        code_verifier,
-                                        twin: None,
-                                        attempt_id: attempt,
-                                        ext_key,
-                                    },
-                                )
-                                .await,
-                        ))
-                    }
-                    Ok(Command::Backup {
-                        recovery,
-                        declaration,
-                    }) => match custodian.backup_custody(recovery, &declaration).await {
-                        Ok(backup) => Answer::Backup(Box::new(backup)),
-                        Err(error) => Answer::Refused(error.outcome),
-                    },
-                    #[cfg(target_os = "linux")]
-                    Ok(Command::IsolatedCell {
-                        principal,
-                        key,
-                        valid_until,
-                    }) => Answer::Gate(Box::new(
-                        custodian
-                            .register_isolated_execution(principal, key, valid_until, 0)
-                            .await
-                            .map_or_else(
-                                |error| GateAnswer::Refused(error.outcome()),
-                                |(cell, attestation)| GateAnswer::Cell { cell, attestation },
-                            ),
-                    )),
-                    #[cfg(target_os = "linux")]
-                    Ok(Command::AcceptInCell {
-                        payload,
-                        facts,
-                        cell,
-                    }) => Answer::Gate(Box::new(
-                        custodian
-                            .accept_in_cell(payload, facts, cell)
-                            .await
-                            .map_or_else(
-                                |error| GateAnswer::Refused(error.outcome()),
-                                GateAnswer::Accepted,
-                            ),
-                    )),
-                    _ => {
-                        // The credential seed is a raw suffix, deliberately outside serialized DTOs.
-                        let split = bytes.len().saturating_sub(32);
-                        let command = decode::<Command>(&bytes[..split]);
-                        let http = matches!(&command, Ok(Command::HttpCreator(_)));
-                        match command {
-                            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-                            Ok(Command::Proxy(request))
-                                if bytes.len() >= 32 && creators.len() < MAX_CREATORS =>
-                            {
-                                let mut seed = Zeroizing::new([0; 32]);
-                                seed.copy_from_slice(&bytes[split..]);
-                                let (tokens, _) = token_from_entropy(seed)?;
-                                let directory = tempfile::Builder::new()
-                                    .prefix("proxy-")
-                                    .tempdir_in(&context.runtime_directory)?;
-                                let socket = directory.path().join("control.sock");
-                                let server = crate::secret_proxy::ProxyServer::bind(
-                                    &socket,
-                                    context.supervisor_uid,
-                                    tokens,
-                                    custodian.clone(),
-                                    request,
-                                )
-                                .await?;
-                                let cancel = context.cancellation.child_token();
-                                creators.spawn(async move {
-                                    let result = server.run(cancel.cancelled()).await;
-                                    drop(directory);
-                                    result
-                                });
-                                Answer::Creator(socket)
-                            }
-                            Ok(Command::Creator(principal) | Command::HttpCreator(principal))
-                                if bytes.len() >= 32 && creators.len() < MAX_CREATORS =>
-                            {
-                                let mut seed = Zeroizing::new([0; 32]);
-                                seed.copy_from_slice(&bytes[split..]);
-                                let (tokens, token) = token_from_entropy(seed)?;
-                                let directory = tempfile::Builder::new()
-                                    .prefix("creator-")
-                                    .tempdir_in(&context.runtime_directory)?;
-                                let socket = directory.path().join("ingest.sock");
-                                if http {
-                                    let cancel = context.cancellation.child_token();
-                                    let server = crate::ingest_http::HttpIngest::bind(
-                                        &socket,
-                                        context.supervisor_uid,
-                                        tokens,
-                                        principal,
-                                        custodian.clone(),
-                                        codes.clone(),
-                                        restores.clone(),
-                                        cancel.clone(),
-                                    )
-                                    .await?;
-                                    creators.spawn(async move {
-                                        let result = server.run(CREATOR_LEASE).await;
-                                        cancel.cancel();
-                                        drop(directory);
-                                        result
-                                    });
-                                    context
-                                        .channel
-                                        .send(&encode(&Answer::Creator(socket))?)
-                                        .await?;
-                                    continue;
-                                }
-                                let internal_gate = directory.path().join("gate.sock");
-                                let bindings = CreatorTokens::default();
-                                bindings.bind(token.id(), principal);
-                                let (ready, waiter) = oneshot::channel();
-                                let gate_token = context.token.clone();
-                                let config = ServeConfig {
-                                    ingest_socket: socket.clone(),
-                                    use_socket: internal_gate.clone(),
-                                    ingest_uid: context.supervisor_uid,
-                                    ingest_tokens: tokens.clone(),
-                                    gate_uid: context.supervisor_uid,
-                                    gate_tokens: context.tokens.clone(),
-                                    creators: bindings,
-                                };
-                                let custodian = custodian.clone();
-                                let cancel = context.cancellation.child_token();
-                                creators.spawn(async move {
-                                let server = rtk_custodian::serve::serve(custodian, config, async { tokio::select! { _ = cancel.cancelled() => {}, _ = tokio::time::sleep(CREATOR_LEASE) => {} } });
-                                tokio::pin!(server);
-                                let readiness = async { loop { if rtk_custodian::serve::gate(&internal_gate, &gate_token, &GateCall::Conformance).await.is_ok() { break; } tokio::time::sleep(Duration::from_millis(10)).await; } };
-                                tokio::select! { result = &mut server => result.map_err(domain)?, _ = readiness => { let _ = ready.send(()); server.await.map_err(domain)?; } }
-                                drop(directory); Ok::<_, Error>(())
-                            });
-                                // Creator tasks are independent of the main gate server and ready before
-                                // their socket is published. No value frame enters this control channel.
-                                waiter.await.map_err(|_| {
-                                    Error::refused(Outcome::TargetUnavailable, "creator listener")
-                                })?;
-                                Answer::Creator(socket)
-                            }
-                            Ok(Command::Creator(_) | Command::HttpCreator(_)) => {
-                                Answer::Refused(Outcome::Overloaded)
-                            }
-                            _ => Answer::Refused(Outcome::Malformed),
-                        }
-                    }
-                };
+                let answer = calls.answer(&bytes).await?;
                 context.channel.send(&encode(&answer)?).await?;
             }
             Ok::<_, Error>(())
@@ -1422,11 +1643,9 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         tokio::pin!(monitor);
         tokio::select! {
             result = &mut work => result,
-            result = &mut serve => result.map_err(domain),
             () = &mut monitor => Ok(()),
         }
     };
-    context.cancellation.cancel();
-    while creators.join_next().await.is_some() {}
+    calls.stop().await;
     result
 }

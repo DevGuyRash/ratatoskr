@@ -27,7 +27,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rtk_crypto::{OsRng, VerifyingKey};
-use rtk_identity::OrgRoot;
 use rtk_proto::{
     AttemptAppend, BrokerChallenge, CapabilityOffer, CapabilitySelection, ClientHello, Cursor,
     CursorEnd, CursorRead, Denial, Frame, FrameBatch, HttpRequestProof, Overloaded, Receipts,
@@ -147,6 +146,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
             op,
             wire::ops::AUTHORITY_HEADS
                 | wire::ops::PRINCIPAL_AUTHORITY_HEADS
+                | wire::ops::ORG_ROOT_READ
                 | wire::ops::IDENTITY_LOG
                 | wire::ops::PEER_DIRECTORY
                 | wire::ops::KT_READ
@@ -777,20 +777,17 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let anchor = shared
-        .anchor(credential.statement.org)
-        .cloned()
-        .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = crate::org_root::trust(shared, credential.statement.org).await?;
+    let kt = shared.kt.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
-        let mut root = OrgRoot::new(anchor.org, anchor.root);
-        if let Some(namespace) = &anchor.namespace {
-            root.pin_namespace(namespace)
-                .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?;
-        }
-        for authority in &anchor.authorities {
+        let known = kt
+            .entry(credential.statement.principal_id)
+            .is_some_and(|entry| entry.credentials.contains(&credential.statement));
+        let (root, authorities) = trust.known(known)?;
+        for authority in authorities {
             if let Ok(verified) =
-                rtk_identity::verify_principal_credential(&credential, authority, &root, now)
+                rtk_identity::verify_principal_credential(&credential, authority, root, now)
             {
                 return Ok(verified);
             }
@@ -827,7 +824,12 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
-    let anchor = shared.anchor(credential.org).cloned();
+    let trust = match crate::org_root::trust(shared, credential.org).await {
+        Ok(trust) => Some(trust),
+        // A proxied device's org is its home broker's to pin.
+        Err(_) if vouched => None,
+        Err(error) => return Err(error),
+    };
     let certificate = certificate.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
@@ -844,6 +846,7 @@ where
             return Err(refused());
         }
         let listed = entry.is_some() || vouched;
+        let trusted = || trust.as_ref().ok_or_else(refused)?.known(entry.is_some());
         match statement.admitted_by {
             rtk_proto::Admitter::OrgEnrollment(org) => {
                 // The org's enrollment service admits only its own agents and services.
@@ -855,13 +858,11 @@ where
                 {
                     return Err(refused());
                 }
-                let anchor = anchor.as_ref().ok_or_else(refused)?;
-                let root = OrgRoot::new(org, anchor.root);
-                anchor
-                    .authorities
+                let (root, authorities) = trusted()?;
+                authorities
                     .iter()
                     .any(|authority| {
-                        authority.verify(&root, now).is_ok()
+                        authority.verify(root, now).is_ok()
                             && certificate.verify(&authority.key).is_ok()
                     })
                     .then_some(())
@@ -894,17 +895,15 @@ where
                             .as_ref()
                             .and_then(|e| e.sponsored_admission())
                             .ok_or_else(refused)?;
-                        let anchor = anchor.as_ref().ok_or_else(refused)?;
-                        let root = OrgRoot::new(credential.org, anchor.root);
-                        anchor
-                            .authorities
+                        let (root, authorities) = trusted()?;
+                        authorities
                             .iter()
                             .any(|authority| {
                                 rtk_identity::DeviceSet::from_sponsored(
                                     certificate.clone(),
                                     proof,
                                     authority,
-                                    &root,
+                                    root,
                                     now,
                                     credential.kind,
                                     None,
@@ -1159,7 +1158,12 @@ impl Outbox {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        if self.spaces.contains_key(&cursor.space) {
+        // A device that was removed and added again subscribes anew.
+        if self
+            .spaces
+            .get(&cursor.space)
+            .is_some_and(|sub| !sub.removed)
+        {
             return Ok(());
         }
         // Refused before anything is subscribed, so a refusal leaves nothing to undo.
@@ -1169,6 +1173,7 @@ impl Outbox {
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: session.caller.clone(),
+                after: cursor.after,
                 subscriber: Subscriber {
                     session: session.id,
                     tx: self.tx.clone(),
@@ -1369,7 +1374,7 @@ impl Outbox {
         let last = items.last().map(|item| item.seq);
         let recipient = sub.recipient;
         let phase = sub.catch_up;
-        let wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
+        let mut wanted: Vec<(Seq, rtk_types::Generation, LogRecord, ViewClass)> = records
             .into_iter()
             .filter_map(|(seq, generation, record)| {
                 let authority = matches!(&record, LogRecord::Notice(n) if n.notice.is_authority());
@@ -1386,6 +1391,10 @@ impl Outbox {
             .iter()
             .find(|(_, _, record, _)| removes(record, recipient.device))
             .map(|(seq, ..)| *seq);
+        // What follows the removal in the same page is not for it.
+        if let Some(removal) = removed_at {
+            wanted.retain(|(seq, ..)| *seq <= removal);
+        }
         let keys = shared.keys.clone();
         let frames = if wanted.is_empty() {
             Vec::new()
@@ -2399,7 +2408,10 @@ where
             // who holds `bridge:attach` need not administer the space, and an administrator
             // without it cannot attach. Admission of the bridge has its own checks.
             let rights = member_of(shared, &caller, input.space).await?;
-            if !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH) {
+            // A probationary identity attaches none, whatever its role says (§13.3).
+            if caller.probationary
+                || !crate::policy::holds(&rights, crate::policy::rights::BRIDGE_ATTACH)
+            {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let authority = crate::context::authority(shared);
@@ -2523,6 +2535,17 @@ where
             let submit: wire::PrincipalStatusSubmit = frame.open()?;
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_SUBMIT) => {
+            let ack = crate::org_root::submit(shared, frame.open()?).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_READ) => {
+            let read: wire::OrgRootRead = frame.open()?;
+            Ok(vec![Frame::wrap(
+                0,
+                &crate::org_root::read(shared, read.org).await?,
+            )?])
         }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
             let publish: wire::CardPublish = frame.open()?;
@@ -3034,6 +3057,7 @@ where
     let caller_owned = caller.clone();
     let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
+        after: read.after,
         reply,
     })
     .await?;
@@ -3133,6 +3157,7 @@ where
     ask(retry, handle(shared, denial.message.space), |reply| {
         Command::Member {
             caller: caller_owned,
+            after: denial.message.seq,
             reply,
         }
     })

@@ -93,6 +93,7 @@ mod relay;
 #[cfg(feature = "remote-custodian")]
 pub mod remote;
 pub mod reveal;
+mod rotation;
 pub mod routing;
 pub mod scrub;
 pub mod serve;
@@ -114,5 +115,6 @@ pub use envelope::{LeakGrant, PolicyBundle};
 pub use error::{Error, Result};
 pub use lifecycle::Explanation;
 pub use net::NetworkConfig;
+pub use rotation::KeyRotation;
 pub use state::{CellAttestationRecord, CellKind, LedgerEvent, UseLedgerEntry};
 pub use store::StoreConfig;

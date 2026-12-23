@@ -58,15 +58,6 @@ pub struct TrustAnchors {
     pub release_signers: Vec<VerifyingKey>,
 }
 
-impl TrustAnchors {
-    pub(crate) fn root(&self, org: rtk_types::OrgId) -> Result<&OrgRoot> {
-        self.org_roots
-            .iter()
-            .find(|root| root.org() == org)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
-    }
-}
-
 /// This device's installed identity: its certificate, who signed it, and its principal's
 /// credential with the identity-authority key that issued it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +167,10 @@ pub(crate) struct Ctx<'a> {
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
     pub delegate: Option<Arc<crate::DelegateContext>>,
+    /// Set where this endpoint passes over what may be a control of a space's state for a reason of
+    /// its own: it could not read it, or does not know the key it was signed with. Other members may
+    /// have applied it.
+    pub unjudged: std::cell::Cell<bool>,
 }
 
 impl Ctx<'_> {
@@ -987,6 +982,7 @@ impl Inner {
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,
+                unjudged: std::cell::Cell::new(false),
             };
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.

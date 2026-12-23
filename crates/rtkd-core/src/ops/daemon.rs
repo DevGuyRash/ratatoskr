@@ -101,10 +101,16 @@ pub(super) async fn dispatch(
             status(operation, &context).await
         }
         (OperationId::Install, Request::Install(input)) => {
-            if input.system && !cfg!(target_os = "linux") {
-                return Err(Error::absent(
-                    "system service installation on this platform",
-                ));
+            if input.system {
+                // Service identities need the administrator's consent, which a running daemon,
+                // under the user's own account, cannot give (§17.5).
+                return Err(if cfg!(target_os = "linux") {
+                    Error::denied(
+                        "a system install needs root: run `rtk install --system` with the signed distribution as root",
+                    )
+                } else {
+                    Error::absent("system service installation on this platform")
+                });
             }
             let executable = std::env::current_exe()?;
             let signers = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?
@@ -138,31 +144,17 @@ pub(super) async fn dispatch(
                 signers,
             )
             .await?;
-            if input.system {
-                let plan = crate::service::SystemInstall::generate(
-                    &crate::service::SystemInstallRequest {
-                        executable,
-                        roles: vec![ProcessRole::Run, ProcessRole::Custodian],
-                    },
-                )?;
-                // A non-root invocation fails before writes. Privileged activation remains
-                // an explicit OS-consented invocation of the native installer.
-                tokio::task::spawn_blocking(move || plan.apply(std::path::Path::new("/")))
-                    .await
-                    .map_err(|_| Error::refused(Outcome::Failed, "system installation"))??;
-            } else {
-                let directory = context.state_dir.join("bin");
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    rtk_ipc::ensure_secure_socket_dir(&directory)?;
-                    install_binary(&directory, "rtkd", &source_bytes)?;
-                    if let Some(cell_init) = cell_init {
-                        install_binary(&directory, CELL_INIT, &cell_init)?;
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|_| Error::refused(Outcome::Failed, "user installation"))??;
-            }
+            let directory = context.state_dir.join("bin");
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                rtk_ipc::ensure_secure_socket_dir(&directory)?;
+                install_binary(&directory, "rtkd", &source_bytes)?;
+                if let Some(cell_init) = cell_init {
+                    install_binary(&directory, CELL_INIT, &cell_init)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "user installation"))??;
             crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::Pair, Request::Pair(_)) => crate::api::reported(
@@ -193,6 +185,14 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             }
         }
     }
+    // An installed custodian is its own service: it runs if it answers its client.
+    #[cfg(target_os = "linux")]
+    if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
+        running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
+        if peer.describe().await.is_ok() {
+            running.push(rtk_api::dto::DaemonRole::Custodian);
+        }
+    }
     if !context
         .peers
         .iter()
@@ -201,12 +201,18 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
     }
     let mut held = None;
+    let mut rejoining = Vec::new();
     if let Some(endpoint) = &context.endpoint {
         if !running.contains(&rtk_api::dto::DaemonRole::Broker)
             && endpoint.sequencer().await.is_ok()
         {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
+        rejoining = endpoint
+            .endpoint()
+            .awaited_readmissions()
+            .await
+            .map_err(domain)?;
         // A broker client that stopped at something it could not handle, a delivery it could not
         // apply, a queued message it could not prepare or a step of its session it could not take,
         // is the operator's to see (PRD P8, §21.3): the retry is bounded, and the bound ends in
@@ -252,8 +258,9 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 .is_some_and(|e| e.endpoint().disclosure_retirement_overdue())
                 || context.agents.disclosure_retirement_overdue().await,
             running,
-            classes: context.classes.clone(),
+            classes: context.current_classes().await,
             held,
+            rejoining,
         },
     )
 }
