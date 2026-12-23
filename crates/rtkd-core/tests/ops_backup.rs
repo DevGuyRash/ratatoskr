@@ -136,7 +136,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let create = |history, passphrase, expires: Timestamp| BackupCreateRequest {
         space: Some(space),
         history,
-        recovery_key: recovery_key(),
+        recovery_key: Some(recovery_key()),
         passphrase,
         expires,
     };
@@ -171,6 +171,15 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
             .any(|notice| notice == rtk_crypto::WEAK_PASSPHRASE_WARNING)
     );
     assert!(declared().await);
+    let here = view.spaces.iter().find(|held| held.space == space).unwrap();
+    assert!(here.messages >= 1);
+    assert_eq!(
+        here.omitted,
+        [BackupOmittedView {
+            reason: BackupOmission::BurnClass,
+            messages: 1,
+        }]
+    );
     let full = download(&b, &view.backup).await;
     for canary in [&b"worth keeping"[..], b"gone tomorrow", b"correct horse"] {
         assert!(

@@ -367,3 +367,5 @@ Source review: `.git/verify-final-d-svc.md`. The service-operation, transfer, di
 - **Matrix relay-sealed (E3 second wave)**: `capability-absent`. The PRD ships this variant "through the review gate", and §22.3 opens that gate only with a recorded independent security review, which nobody has made. A piece is missing before that: relay-sealed content goes to "the human's own key, bound to their principal" (§17.6), and §4.11 defines no such binding for a Matrix cross-signing identity. It also needs a record for matrix-rust-sdk under §22.4 and a crypto store for the bridge's Matrix device keys, beside a custodian that keeps the access token. `matrix-sdk-crypto` 0.21.0 is Apache-2.0.
 
 - **Bridge gate disposition:** `bridge.*` is `capability-absent` for a platform whose §25 E3 `IngestMirror` milestone is not recorded. Email, Slack, GitHub, Discord, SMS and Teams have theirs.
+
+- Until the user backup key exists, `rtk backup` seals to a passphrase alone, without the recovery-key wrap PRD §7.9 names (the owner to confirm).

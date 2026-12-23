@@ -277,8 +277,9 @@ pub use authority::{
     AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
 };
 pub use backup::{
-    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupRestored, BackupSystem,
-    MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupOmission, BackupPlan, BackupRestored,
+    BackupSystem, CreatedBackup, MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
+    SpaceContents,
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};

@@ -104,6 +104,10 @@ pub mod workspace;
 pub enum SurfaceError {
     #[error("malformed local API request")]
     Malformed,
+    #[error(
+        "no command makes a recovery key for a backup yet: give --passphrase-file FILE, a passphrase in a private file"
+    )]
+    NoRecoveryKey,
     #[error("capability is unavailable in this build")]
     CapabilityAbsent,
     #[error("local API bound violated")]
@@ -150,7 +154,7 @@ pub enum SurfaceError {
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed | Self::TwoAgents => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents | Self::NoRecoveryKey => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
@@ -980,6 +984,44 @@ pub fn json_arguments(value: Option<&str>) -> Result<Vec<u8>, SurfaceError> {
     Ok(bytes)
 }
 
+/// What a backup holds of each space and why it holds no more, or what came back of it (§7.9).
+pub(crate) fn backup_contents(result: &serde_json::Value) -> Option<String> {
+    use rtk_api::dto::{BackupOmission, BackupSpaceView};
+    let spaces: Vec<BackupSpaceView> =
+        serde_json::from_value(result.get("spaces")?.clone()).ok()?;
+    let restored = result.get("contacts").is_some();
+    let mut text = String::from(if restored {
+        "Restored from the backup, by space (`rtk backup read` shows it):"
+    } else {
+        "In this backup, by space:"
+    });
+    for space in spaces {
+        // A name is another member's words: nothing in it may act on a terminal.
+        let name: String = space.name.chars().filter(|c| !c.is_control()).collect();
+        let id = serde_json::to_value(space.space).ok()?;
+        text.push_str(&format!(
+            "\n  {name} {}: {} message(s)",
+            id.as_str().unwrap_or_default(),
+            space.messages
+        ));
+        for omitted in space.omitted {
+            let why = match omitted.reason {
+                BackupOmission::NotRequested => "their history was not asked for (--with-history)",
+                BackupOmission::BurnClass => "they carry a burn class",
+                BackupOmission::Secret => "they are secrets",
+                BackupOmission::Gone => "burned, expired or not held here",
+                BackupOmission::NotMember => "you no longer read in this space",
+                BackupOmission::SizeLimit => "past what one backup takes",
+                BackupOmission::NotRestored => {
+                    "expired, burned since or not as their author signed"
+                }
+            };
+            text.push_str(&format!("; {} left out: {why}", omitted.messages));
+        }
+    }
+    Some(text)
+}
+
 /// Render a validated API value for a human caller. JSON callers receive the original envelope.
 pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
     if json_mode {
@@ -1011,7 +1053,11 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         |result| {
             let text =
                 serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
-            match proposal_text(result).or_else(|| call_media_note(result).map(str::to_owned)) {
+            match proposal_text(result)
+                .or_else(|| call_media_note(result).map(str::to_owned))
+                // A new backup's contents were read before its file was written.
+                .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)))
+            {
                 Some(note) => format!("{note}\n{text}"),
                 None => text,
             }
