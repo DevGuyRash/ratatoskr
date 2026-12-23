@@ -976,7 +976,9 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
     let carried = petra.disk.path().join("backup").join("000001.rtk");
     petra_daemon.stop();
     let new = server.join();
-    std::fs::copy(carried, new.disk.path().join("carried")).unwrap();
+    // What `create` wrote is a directory, and the person carries all of it.
+    std::fs::create_dir(new.disk.path().join("carried")).unwrap();
+    std::fs::copy(carried, new.disk.path().join("carried").join("000001.rtk")).unwrap();
     phrase(&new);
     drop(petra);
     let asked = new.done(&["--start-daemon", "enroll", "--recover", &petra_id]);
