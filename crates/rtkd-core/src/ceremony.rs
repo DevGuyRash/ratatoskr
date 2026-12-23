@@ -58,6 +58,8 @@ pub(crate) fn people(
             .survivors
             .iter()
             .copied()
+            .chain([recovery.owner])
+            .chain(recovery.left_out.iter().copied())
             .chain(recovery.plan.excluded)
             .chain(recovery.named)
             .collect(),

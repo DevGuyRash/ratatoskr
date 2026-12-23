@@ -523,11 +523,16 @@ pub(super) async fn dispatch(
         }
         (OperationId::Join, Request::Join(input)) => join(&endpoint, &context, input).await,
         (OperationId::JoinList, Request::JoinList(input)) => {
-            let requests = endpoint
-                .endpoint()
-                .join_requests(input.space)
-                .await
-                .map_err(domain)?;
+            let sdk = endpoint.endpoint();
+            let mut requests = sdk.join_requests(input.space).await.map_err(domain)?;
+            // A request may have waited since yesterday, and a name counts only while the log's word
+            // on it is recent. Without an answer in time it is shown as unverified.
+            if let Ok(kt) = endpoint.kt_reader().await {
+                let asking = requests.iter().map(|asked| asked.requester).collect();
+                let again = sdk.refresh_old_lookups(&kt, asking);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), again).await;
+                requests = sdk.join_requests(input.space).await.map_err(domain)?;
+            }
             let items = requests.into_iter().map(join_request_view).collect();
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }

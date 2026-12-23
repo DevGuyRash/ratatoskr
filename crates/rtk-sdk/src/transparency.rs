@@ -541,7 +541,7 @@ impl Endpoint {
 
     /// Read the lookups of those `principals` again whose held one is too old for an admission to rest
     /// on (§4.3 check (b)), and say how many still are.
-    pub(crate) async fn refresh_old_lookups(
+    pub async fn refresh_old_lookups(
         &self,
         source: &KtSource,
         principals: Vec<rtk_types::PrincipalId>,
