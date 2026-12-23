@@ -832,7 +832,7 @@ mod implementation {
         let decided = AtomicBool::new(false);
         let result = async {
             client
-                .refresh_authority()
+                .refresh_use_authority()
                 .await
                 .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
             let call = binding
@@ -890,7 +890,7 @@ mod implementation {
         client: &rtk_sdk::BrokerClient,
     ) -> Result<()> {
         client
-            .refresh_authority()
+            .refresh_use_authority()
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority refresh"))?;
         binding

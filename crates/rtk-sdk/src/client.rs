@@ -264,7 +264,19 @@ impl BrokerClient {
     /// signature and monotonic-head checks through the SDK's existing feed evaluator.
     pub async fn refresh_authority(&self) -> Result<()> {
         self.synchronize_burns().await?;
-        crate::secret_gate::refresh_authority(&self.endpoint, self).await
+        crate::secret_gate::refresh_authority(&self.endpoint, self, true)
+            .await
+            .map(drop)
+    }
+
+    /// [`refresh_authority`](Self::refresh_authority) for a single secret use: the same current
+    /// revocation, burn and KT heads in one round trip, and the burn feed's own replay only when
+    /// a burn is waiting for it.
+    pub async fn refresh_use_authority(&self) -> Result<()> {
+        if crate::secret_gate::refresh_authority(&self.endpoint, self, false).await? {
+            self.synchronize_burns().await?;
+        }
+        Ok(())
     }
     /// Send a device-signed domain request inside the authenticated session. The domain
     /// owns its wire types and verifies the returned statement. No automatic retry occurs:
