@@ -397,13 +397,16 @@ pub enum EnrollLink {
 }
 
 /// The kind of principal an enrollment ticket creates (§4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum TicketPrincipal {
     /// An agent: its device generates its key and two controller keys.
     Agent,
     /// A human's first device, which also sets up the recovery signer.
     Human,
+    /// A service whose device keys `operator` holds, such as a gateway (§4.1, §17.4). Every
+    /// member of its spaces sees the operator.
+    Service { operator: String },
 }
 
 /// Public reference to a pending headless enrollment. Polling requires the device key.

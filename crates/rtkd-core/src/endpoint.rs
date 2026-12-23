@@ -1013,7 +1013,11 @@ impl EndpointRuntime {
 
     /// Open or create another agent of `owner`'s installation in `state_dir` (§4.9): its own
     /// device, controllers and spaces, enrolled in the org the installation founded.
-    pub async fn open_agent(state_dir: &Path, owner: &Self) -> Result<Self> {
+    pub async fn open_agent(
+        state_dir: &Path,
+        owner: &Self,
+        ticket: Option<rtk_sdk::TicketHandoff>,
+    ) -> Result<Self> {
         let trust = owner.trust.clone().ok_or_else(|| {
             Error::refused(Outcome::TargetUnavailable, "installation trust anchors")
         })?;
@@ -1034,7 +1038,7 @@ impl EndpointRuntime {
         )
         .await?;
         if endpoint.identity().await.is_err() {
-            crate::identity::enroll_agent(owner, &endpoint, &keystore).await?;
+            crate::identity::enroll_agent(owner, &endpoint, &keystore, ticket).await?;
         }
         let mut runtime = Self::from_endpoint(
             endpoint,

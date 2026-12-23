@@ -182,7 +182,7 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
+pub use identity_ticket::{FirstDeviceDecision, TicketHandoff, TicketPresented};
 pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
 mod broker_consent;
 mod reinitialize;

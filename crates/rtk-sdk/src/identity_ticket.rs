@@ -20,6 +20,7 @@ use rtk_proto::{
 };
 use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::endpoint::Ctx;
 use crate::facts::{ChainEntry, PrincipalFacts};
@@ -57,6 +58,79 @@ pub enum TicketPresented {
     Presentation(Box<TicketPresentation>),
 }
 
+/// A ticket as it is handed over out of band: its public part and its bearer token. Whoever holds
+/// it can redeem the ticket once. A native client opens it from the issuer's grant and, on the
+/// enrolling side, seals the token back to the issuer, so neither endpoint sees it in the clear.
+pub struct TicketHandoff {
+    ticket: EnrollmentTicket,
+    claim_key: X25519Public,
+    token: Zeroizing<Vec<u8>>,
+}
+
+impl TicketHandoff {
+    /// Open the token of a grant that was sealed to `key`.
+    pub fn open(grant: TicketGrant, key: &X25519Secret) -> Result<Self> {
+        let token = rtk_crypto::hpke_open(
+            key,
+            rtk_identity::TICKET_GRANT_CONTEXT,
+            &grant.ticket.id.0,
+            &grant.sealed_token,
+        )?;
+        Ok(Self {
+            ticket: grant.ticket,
+            claim_key: grant.claim_key,
+            token: Zeroizing::new(token.to_vec()),
+        })
+    }
+
+    /// Read a handed-over ticket: its public part in hex, `#`, its token in hex.
+    pub fn parse(text: &str) -> Result<Self> {
+        let malformed = || SdkError::Outcome(Outcome::Malformed);
+        let hex = |text: &str| {
+            data_encoding::HEXLOWER_PERMISSIVE
+                .decode(text.as_bytes())
+                .map_err(|_| malformed())
+        };
+        let (public, token) = text.trim().split_once('#').ok_or_else(malformed)?;
+        let token = Zeroizing::new(hex(token)?);
+        let (ticket, claim_key) = rtk_codec::from_slice(&hex(public)?)?;
+        Ok(Self {
+            ticket,
+            claim_key,
+            token,
+        })
+    }
+
+    /// The text [`Self::parse`] reads.
+    pub fn to_text(&self) -> Result<Zeroizing<String>> {
+        let hex = |bytes: &[u8]| Zeroizing::new(data_encoding::HEXLOWER.encode(bytes));
+        let public = rtk_codec::to_vec(&(&self.ticket, self.claim_key))?;
+        Ok(Zeroizing::new(format!(
+            "{}#{}",
+            hex(&public).as_str(),
+            hex(&self.token).as_str()
+        )))
+    }
+
+    /// The public part, which the enrolling device presents.
+    pub fn ticket(&self) -> &EnrollmentTicket {
+        &self.ticket
+    }
+
+    /// What to carry back to the issuer for `presentation`.
+    pub fn claim(&self, presentation: TicketPresentation) -> Result<TicketClaim> {
+        Ok(TicketClaim {
+            sealed_token: rtk_crypto::hpke_seal(
+                &self.claim_key,
+                rtk_identity::TICKET_CLAIM_CONTEXT,
+                &presentation.digest()?,
+                &self.token,
+            )?,
+            presentation,
+        })
+    }
+}
+
 /// The key store name of this endpoint's key for bearer tokens sealed back to it.
 const CLAIM_KEY: &str = "rtk-sdk.enrollment-claim";
 /// How long the identity authority certifies a principal enrolled by ticket.
@@ -80,8 +154,8 @@ fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
 }
 
 impl Endpoint {
-    /// Issue a ticket for a new principal of this endpoint's org: an agent, or a human whose
-    /// first device enrolls with it (§4.2). It names the principal it creates, lapses after
+    /// Issue a ticket for a new principal of this endpoint's org: an agent, a human whose first
+    /// device enrolls with it (§4.2), or a service whose keys the named operator holds (§4.1). It names the principal it creates, lapses after
     /// `lifetime` (24 hours unless given, seven days at most) and redeems once. The bearer
     /// token comes back sealed to `recipient`, the key of the native client that hands the
     /// ticket over.
@@ -89,9 +163,10 @@ impl Endpoint {
         &self,
         recipient: X25519Public,
         principal_kind: PrincipalKind,
+        custody: KeyCustody,
         lifetime: Option<DurationMs>,
     ) -> Result<TicketGrant> {
-        self.run(move |ctx| issue(ctx, recipient, principal_kind, lifetime))
+        self.run(move |ctx| issue(ctx, recipient, principal_kind, custody, lifetime))
             .await
     }
 
@@ -104,6 +179,7 @@ impl Endpoint {
         &self,
         recipient: X25519Public,
         principal_kind: PrincipalKind,
+        custody: KeyCustody,
         previous: PrincipalId,
         announcement: Signed<rtk_identity::RecoveryAnnouncement>,
     ) -> Result<TicketGrant> {
@@ -118,7 +194,7 @@ impl Endpoint {
                     .as_millis()
                     .saturating_add(rtk_types::defaults::TICKET_LIFETIME.as_millis()),
             );
-            let grant = issue(ctx, recipient, principal_kind, Some(lifetime))?;
+            let grant = issue(ctx, recipient, principal_kind, custody, Some(lifetime))?;
             ctx.tx.put(
                 kind::REISSUE_TICKET,
                 &grant.ticket.id.0,
@@ -145,12 +221,20 @@ fn issue(
     ctx: &mut Ctx<'_>,
     recipient: X25519Public,
     principal_kind: PrincipalKind,
+    custody: KeyCustody,
     lifetime: Option<DurationMs>,
 ) -> Result<TicketGrant> {
     let identity = ctx.identity()?;
-    let mode = match principal_kind {
-        PrincipalKind::Agent => EnrollmentMode::AgentTicket,
-        PrincipalKind::Human => EnrollmentMode::HumanFirstDevice,
+    // A service is always operated by somebody, and nobody else is: the credential's kind follows
+    // from the custody when the ticket is redeemed.
+    let (mode, operator) = match (principal_kind, custody) {
+        (PrincipalKind::Agent, KeyCustody::PrincipalHeld) => (EnrollmentMode::AgentTicket, None),
+        (PrincipalKind::Human, KeyCustody::PrincipalHeld) => {
+            (EnrollmentMode::HumanFirstDevice, None)
+        }
+        (PrincipalKind::Service, KeyCustody::OperatedBy(operator)) => {
+            (EnrollmentMode::AgentTicket, Some(operator))
+        }
         _ => return Err(Outcome::PolicyDenied.into()),
     };
     let principal = PrincipalId::from_bytes(ctx.random::<16>());
@@ -163,6 +247,10 @@ fn issue(
         lifetime.unwrap_or(rtk_types::defaults::TICKET_LIFETIME),
         ctx.rng,
     )?;
+    let ticket = match operator {
+        Some(operator) => ticket.operated_by(operator)?,
+        None => ticket,
+    };
     let claim_key = claim_key(ctx)?.public_key();
     let sealed_token = rtk_crypto::hpke_seal(
         &recipient,
@@ -213,6 +301,18 @@ impl Endpoint {
             if !crate::space::all(ctx.tx)?.is_empty() {
                 return Err(Outcome::PolicyDenied.into());
             }
+            // The issuer's answer to an earlier presentation may have been lost on its way back.
+            // It redeems the ticket for exactly that one, so a repeated attempt presents it again.
+            if let Some((_, earlier)) = ctx
+                .tx
+                .scan::<TicketPresentation>(kind::TICKET_PRESENTED, &[])?
+                .into_iter()
+                .find(|(_, earlier)| {
+                    earlier.proof.ticket == ticket.id && earlier.controllers == controllers
+                })
+            {
+                return Ok(TicketPresented::Presentation(Box::new(earlier)));
+            }
             // The enrolling device generates the principal's recovery signer (§4.2, §4.6); its
             // code is handed to the human through a ceremony.
             let (recovery_key, _) = crate::recovery_handoff::generate(ctx, principal)?;
@@ -258,7 +358,7 @@ impl Endpoint {
                     principal,
                     device_key: key.verifying_key(),
                     client_class: ClientClass::Native,
-                    key_custody: KeyCustody::PrincipalHeld,
+                    key_custody: ticket.custody.clone(),
                     admitted_by: Admitter::Device(device),
                     issued_at: ctx.now,
                 },
@@ -296,8 +396,9 @@ impl Endpoint {
     /// device, the ticket's expiry and single use, and the proof of possession are checked by
     /// `rtk_identity`; then `authority`, the org's identity-authority key this endpoint's own
     /// credential was certified with, certifies the new principal with the controller set the
-    /// enrolling device brought, and the principal's facts are recorded here. Repeating the
-    /// same claim returns the same approval; any other claim on a redeemed ticket is refused.
+    /// enrolling device brought, and the principal's facts are recorded here. A repeated claim of
+    /// the same presentation returns the same approval; any other claim on a redeemed ticket is
+    /// refused.
     pub async fn redeem_enrollment_ticket(
         &self,
         claim: TicketClaim,
@@ -310,7 +411,8 @@ impl Endpoint {
             }
             let presentation = &claim.presentation;
             let id = presentation.proof.ticket;
-            let digest = rtk_proto::tagged_digest("ratatoskr.sdk.ticket-claim", &claim)?;
+            // The token is sealed anew each time a claim is made; what it is bound to decides.
+            let digest = presentation.digest()?;
             if let Some((redeemed, approval)) = ctx
                 .tx
                 .get::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &id.0)?
@@ -396,10 +498,10 @@ impl Endpoint {
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
-                    kind: if ticket.mode == EnrollmentMode::HumanFirstDevice {
-                        PrincipalKind::Human
-                    } else {
-                        PrincipalKind::Agent
+                    kind: match (ticket.mode, &ticket.custody) {
+                        (EnrollmentMode::HumanFirstDevice, _) => PrincipalKind::Human,
+                        (_, KeyCustody::OperatedBy(_)) => PrincipalKind::Service,
+                        _ => PrincipalKind::Agent,
                     },
                     org: identity.credential.statement.org,
                     handle: None,

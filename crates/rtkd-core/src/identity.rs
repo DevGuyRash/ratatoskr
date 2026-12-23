@@ -17,7 +17,8 @@ use rtk_broker::wire::{
 use rtk_crypto::{FileKeyStore, KeyStore, SigningKey};
 use rtk_proto::Signed;
 use rtk_sdk::{
-    BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketPresented,
+    BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketHandoff,
+    TicketPresented,
 };
 use rtk_types::{Outcome, ProposalId};
 use serde_json::Value;
@@ -462,55 +463,80 @@ async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
         })
 }
 
-/// Enroll another agent of `owner`'s installation in the org it founded: the ordinary ticket
-/// (§4.2), whose bearer token never leaves this process.
+/// Enroll another agent of `owner`'s installation in the owner's org (§4.2). An owner that holds
+/// the org's identity authority issues the ordinary ticket itself, and its bearer token never
+/// leaves this process. On a machine that joined somebody else's org, `ticket` is the operator's
+/// invitation, and the authority answers through the broker.
 pub(crate) async fn enroll_agent(
     owner: &EndpointRuntime,
     agent: &Endpoint,
     keys: &FileKeyStore,
+    ticket: Option<TicketHandoff>,
 ) -> Result<()> {
-    let authority = org_authority(owner).await?;
-    let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
-    let grant = owner
-        .endpoint()
-        .issue_enrollment_ticket(
-            recipient.public_key(),
-            rtk_proto::PrincipalKind::Agent,
-            None,
-        )
-        .await
-        .map_err(domain)?;
-    let token = rtk_crypto::hpke_open(
-        &recipient,
-        rtk_identity::TICKET_GRANT_CONTEXT,
-        &grant.ticket.id.0,
-        &grant.sealed_token,
-    )
-    .map_err(domain)?;
+    let (handoff, authority) = match ticket {
+        Some(handoff) => (handoff, None),
+        None => {
+            let authority = org_authority(owner).await?;
+            let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+            let grant = owner
+                .endpoint()
+                .issue_enrollment_ticket(
+                    recipient.public_key(),
+                    rtk_proto::PrincipalKind::Agent,
+                    rtk_types::KeyCustody::PrincipalHeld,
+                    None,
+                )
+                .await
+                .map_err(domain)?;
+            let handoff = TicketHandoff::open(grant, &recipient).map_err(domain)?;
+            (handoff, Some(authority))
+        }
+    };
     let TicketPresented::Presentation(presentation) = agent
-        .present_enrollment_ticket(grant.ticket, controller_set(keys)?, None, None, None)
+        .present_enrollment_ticket(handoff.ticket, controller_set(keys)?, None, None, None)
         .await
         .map_err(domain)?
     else {
         return Err(Error::denied("agent enrollment ticket"));
     };
-    let claim = rtk_identity::TicketClaim {
-        sealed_token: rtk_crypto::hpke_seal(
-            &grant.claim_key,
-            rtk_identity::TICKET_CLAIM_CONTEXT,
-            &presentation.digest().map_err(domain)?,
-            &token,
-        )
-        .map_err(domain)?,
-        presentation: *presentation,
+    let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
+    let approval = match authority {
+        Some(authority) => owner
+            .endpoint()
+            .redeem_enrollment_ticket(claim, authority)
+            .await
+            .map_err(domain)?,
+        None => redeem_remotely(owner, &claim).await?,
     };
-    let approval = owner
-        .endpoint()
-        .redeem_enrollment_ticket(claim, authority)
-        .await
-        .map_err(domain)?;
     agent.install_link(approval).await.map_err(domain)?;
     Ok(())
+}
+
+/// Have the org's identity authority redeem `claim` through the broker `runtime` is provisioned
+/// for.
+pub(crate) async fn redeem_remotely(
+    runtime: &EndpointRuntime,
+    claim: &rtk_identity::TicketClaim,
+) -> Result<rtk_identity::LinkApproval> {
+    let step = EnrollLink::RedeemTicket {
+        claim: artifact(claim, "ticket claim")?,
+    };
+    let answer = ask_authority(runtime, &step).await?;
+    let reply = &answer["reply"];
+    if reply["status"] != "completed" {
+        let outcome = reply["outcome"]
+            .as_str()
+            .and_then(|outcome| outcome.parse().ok())
+            .unwrap_or(Outcome::Failed);
+        return Err(Error::refused(
+            outcome,
+            "the organization's identity authority did not accept this invitation",
+        ));
+    }
+    serde_json::from_value::<Rce<rtk_identity::LinkApproval>>(reply["result"]["approval"].clone())
+        .ok()
+        .and_then(|approval| approval.decode().ok())
+        .ok_or_else(|| Error::malformed("identity authority answer"))
 }
 
 /// Publish what `owner`'s org certifies of its agent `principal` in KT, when the log does not
@@ -530,7 +556,7 @@ pub(crate) async fn publish_agent(
 /// The controller set this daemon brings to the principal it enrolls as with a ticket (§4.2,
 /// §12.9): its working and offline controller keys, either of which uses the controller and
 /// both of which change the set without an objection window.
-fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::ControllerSet> {
+pub(crate) fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::ControllerSet> {
     let key = |name: &str| {
         keys.signing_key(name)
             .map_err(domain)?
@@ -620,11 +646,8 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
 async fn take_identity(
     runtime: &EndpointRuntime,
     shutdown: &CancellationToken,
-    approval: Rce<rtk_identity::LinkApproval>,
+    approval: rtk_identity::LinkApproval,
 ) -> Result<Value> {
-    let approval = approval
-        .decode()
-        .map_err(|_| Error::malformed("link approval"))?;
     let identity = runtime
         .endpoint()
         .install_link(approval)
@@ -762,6 +785,24 @@ async fn answer_enrollment(
             )
         })
         .unwrap_or(Value::Null)
+/// The kind of principal a ticket creates and who holds its device keys.
+fn ticket_principal(
+    principal: TicketPrincipal,
+) -> Result<(rtk_proto::PrincipalKind, rtk_types::KeyCustody)> {
+    use rtk_proto::PrincipalKind;
+    use rtk_types::KeyCustody;
+    Ok(match principal {
+        TicketPrincipal::Agent => (PrincipalKind::Agent, KeyCustody::PrincipalHeld),
+        TicketPrincipal::Human => (PrincipalKind::Human, KeyCustody::PrincipalHeld),
+        TicketPrincipal::Service { operator } => (
+            PrincipalKind::Service,
+            KeyCustody::OperatedBy(
+                operator
+                    .parse()
+                    .map_err(|_| Error::malformed("service operator"))?,
+            ),
+        ),
+    })
 }
 
 /// One step of an out-of-band device link (§4.3).
@@ -839,14 +880,12 @@ pub(crate) async fn enroll_link(
             lifetime,
         } => {
             org_authority(runtime).await?;
-            let kind = match principal {
-                TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
-                TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
-            };
+            let (kind, custody) = ticket_principal(principal)?;
             let grant = endpoint
                 .issue_enrollment_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
                     kind,
+                    custody,
                     lifetime,
                 )
                 .await
@@ -1122,6 +1161,7 @@ pub(crate) async fn enroll_link(
             if principal == runtime.principal() {
                 return Err(Error::denied("re-issue of the authority's own principal"));
             }
+            let (kind, custody) = ticket_principal(kind)?;
             let (authority, client, access) = authority_for(runtime, principal).await?;
             let record = authority_announcement(
                 endpoint,
@@ -1143,10 +1183,8 @@ pub(crate) async fn enroll_link(
             let grant = endpoint
                 .issue_reissue_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
-                    match kind {
-                        TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
-                        TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
-                    },
+                    kind,
+                    custody,
                     principal,
                     announcement,
                 )
@@ -1162,16 +1200,18 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::SubmitClaim { claim } => {
-            let answer = ask_authority(runtime, &EnrollLink::RedeemTicket { claim }).await?;
-            if answer["reply"]["status"] != "completed" {
-                return Ok(answer);
-            }
-            let approval: Rce<rtk_identity::LinkApproval> =
-                serde_json::from_value(answer["reply"]["result"]["approval"].clone())
-                    .map_err(|_| Error::malformed("identity authority answer"))?;
+            let claim = claim
+                .decode()
+                .map_err(|_| Error::malformed("ticket claim"))?;
+            let approval = redeem_remotely(runtime, &claim).await?;
             take_identity(runtime, shutdown, approval).await
         }
-        EnrollLink::Install { approval } => take_identity(runtime, shutdown, approval).await,
+        EnrollLink::Install { approval } => {
+            let approval = approval
+                .decode()
+                .map_err(|_| Error::malformed("link approval"))?;
+            take_identity(runtime, shutdown, approval).await
+        }
     }
 }
 

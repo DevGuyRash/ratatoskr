@@ -222,7 +222,7 @@ impl AgentDirectory {
                 return Err(Error::malformed("agent identity directory"));
             }
             let endpoint = Arc::new(
-                crate::endpoint::EndpointRuntime::open_agent(&entry.path(), &installation).await?,
+                crate::endpoint::EndpointRuntime::open_agent(&entry.path(), &installation, None).await?,
             );
             let token = match endpoint
                 .endpoint()
@@ -440,7 +440,7 @@ impl AgentDirectory {
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
         let endpoint =
-            Arc::new(crate::endpoint::EndpointRuntime::open_agent(&directory, &owner).await?);
+            Arc::new(crate::endpoint::EndpointRuntime::open_agent(&directory, &owner, None).await?);
         if let Some(name) = name {
             std::fs::write(directory.join(AGENT_NAME), name)?;
         }
