@@ -189,29 +189,41 @@ fn sponsored_enrollment_binds_the_signed_first_device_without_admitting_its_spon
         &authority_key,
     )
     .unwrap();
-    let start = |certificate, kind, at| {
-        DeviceSet::from_sponsored(certificate, &proof, &authority, &root, at, kind, None)
+    let start = |certificate, kind| {
+        DeviceSet::from_sponsored(certificate, &proof, &authority, &root, kind, None)
     };
-    let mut set = start(first.clone(), PrincipalKind::Agent, now).unwrap();
+    let mut set = start(first.clone(), PrincipalKind::Agent).unwrap();
     assert_eq!(set.active_devices().collect::<Vec<_>>(), vec![device]);
     assert!(set.device(approver).is_none());
-    assert!(start(first.clone(), PrincipalKind::Human, now).is_err());
+    assert!(start(first.clone(), PrincipalKind::Human).is_err());
     // An agent approval cannot be relabeled as a service approval.
-    assert!(start(first.clone(), PrincipalKind::Service, now).is_err());
+    assert!(start(first.clone(), PrincipalKind::Service).is_err());
+    // A clock that ran ahead dated the approval, and the authority's certificate was made again
+    // since, for an earlier time.
+    let corrected = IdentityAuthorityKeyCertificate::sign(
+        org,
+        authority_key.verifying_key(),
+        Timestamp::UNIX_EPOCH,
+        Timestamp::from_millis(5),
+        &root_key,
+    )
+    .unwrap();
     assert!(
-        start(
+        DeviceSet::from_sponsored(
             first.clone(),
+            &proof,
+            &corrected,
+            &root,
             PrincipalKind::Agent,
-            Timestamp::from_millis(9)
+            None
         )
-        .is_err()
+        .is_ok()
     );
-    assert!(start(first.clone(), PrincipalKind::Agent, authority.expiry).is_ok());
     let mut another = first.statement;
     another.device = DeviceId::from_bytes([34; 16]);
     another.device_key = SigningKey::generate(&mut rng, KeyClass::Device).verifying_key();
     let second = Signed::sign(another.clone(), &sponsor).unwrap();
-    assert!(start(second.clone(), PrincipalKind::Agent, now).is_err());
+    assert!(start(second.clone(), PrincipalKind::Agent).is_err());
     assert_eq!(
         set.admit_certificate(second, &sponsor.verifying_key(), now)
             .unwrap_err(),

@@ -3,6 +3,7 @@
 mod support;
 
 use rtk_authority::Revoke;
+use rtk_env::Clock;
 use rtk_identity::{overlong, renews};
 use rtk_proto::{PrincipalKind, RevocationId, RevocationTarget};
 use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};

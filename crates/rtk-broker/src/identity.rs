@@ -297,10 +297,7 @@ where
 
 /// The time of the next entry of `scope`'s identity journal: later than the last one, also when
 /// this broker's clock was set back a little in between, because its readers take it in order.
-async fn stamp<P, J>(
-    shared: &Shared<P, J>,
-    scope: Scope,
-) -> BrokerResult<rtk_types::Timestamp>
+async fn stamp<P, J>(shared: &Shared<P, J>, scope: Scope) -> BrokerResult<rtk_types::Timestamp>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,

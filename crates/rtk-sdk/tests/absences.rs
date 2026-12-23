@@ -22,6 +22,35 @@ enum Learned {
     Removal,
     /// The committer replaced its device key after the Add.
     Rotation,
+    /// The committer's device was removed after the Add.
+    CommitterRemoval,
+}
+
+/// Whose first certificate was dated 40 days late, by a clock that ran ahead.
+#[derive(PartialEq)]
+enum Ahead {
+    Nobody,
+    Newcomer,
+    Committer,
+}
+
+fn removal(member: &Member, at: Timestamp) -> PrincipalFacts {
+    let key = device_key(member);
+    let mut facts = member.facts.clone();
+    facts.removals.push(rtk_sdk::DeviceRemoval {
+        after_certificates: facts.chain.len(),
+        removal: Signed::sign(
+            rtk_identity::DeviceSetRemoval {
+                principal: member.principal,
+                device: member.device,
+                removed_at: at,
+            },
+            &key,
+        )
+        .unwrap(),
+        signer: key.verifying_key(),
+    });
+    facts
 }
 
 fn device_key(member: &Member) -> rtk_crypto::SigningKey {
@@ -40,24 +69,8 @@ fn learned(pki: &Pki, what: &Learned, alice: &Member, carol: &Member) -> Option<
                 .push(pki.kt(facts.chain[0].certificate.statement.clone()));
             Some(facts)
         }
-        Learned::Removal => {
-            let key = device_key(carol);
-            let mut facts = carol.facts.clone();
-            facts.removals.push(rtk_sdk::DeviceRemoval {
-                after_certificates: facts.chain.len(),
-                removal: Signed::sign(
-                    rtk_identity::DeviceSetRemoval {
-                        principal: carol.principal,
-                        device: carol.device,
-                        removed_at: pki.now(),
-                    },
-                    &key,
-                )
-                .unwrap(),
-                signer: key.verifying_key(),
-            });
-            Some(facts)
-        }
+        Learned::Removal => Some(removal(carol, pki.now())),
+        Learned::CommitterRemoval => Some(removal(alice, pki.now())),
         Learned::Rotation => {
             let next = rtk_crypto::SigningKey::generate(
                 &mut rtk_crypto::SeededRng::from_u64(alice.seed),
@@ -80,13 +93,25 @@ fn learned(pki: &Pki, what: &Learned, alice: &Member, carol: &Member) -> Option<
 }
 
 async fn away_for(seed: u64, away: DurationMs, what: Learned) {
+    away_with(seed, away, what, Ahead::Nobody).await;
+}
+
+async fn away_with(seed: u64, away: DurationMs, what: Learned, ahead: Ahead) {
     // In the past until Bob is back: OpenMLS compares a leaf's lifetime with the host's clock too.
     let start = SystemClock.now().as_millis() - away.as_millis() - 60_000;
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
     let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
+    let certified = |ahead: bool| {
+        let days = if ahead { 40 } else { 0 };
+        pki.certified_ahead
+            .store(days, std::sync::atomic::Ordering::Relaxed);
+    };
+    certified(ahead == Ahead::Committer);
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    certified(false);
     let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    certified(ahead == Ahead::Newcomer);
     let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &carol).await;
@@ -136,10 +161,13 @@ async fn away_for(seed: u64, away: DurationMs, what: Learned) {
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.state, SpaceState::Active);
     assert!(info.devices.contains(&carol.device));
-    eventually(&bob.endpoint, || async {
-        !bob.endpoint.inbox().await.unwrap().is_empty()
-    })
-    .await;
+    // A device that is removed by now says nothing any more, whenever it wrote.
+    if !matches!(what, Learned::CommitterRemoval) {
+        eventually(&bob.endpoint, || async {
+            !bob.endpoint.inbox().await.unwrap().is_empty()
+        })
+        .await;
+    }
     b.close().await;
 }
 
@@ -172,4 +200,33 @@ async fn after_the_newcomer_lost_the_device() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_the_committer_replaced_its_key() {
     away_for(12_151, DurationMs::from_hours(5), Learned::Rotation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_the_committer_lost_the_device() {
+    away_for(12_161, DurationMs::from_hours(5), Learned::CommitterRemoval).await;
+}
+
+/// The newcomer's certificate is dated after its own removal. The Add names the device, so it was a
+/// device then, and the removal came after the Add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_newcomer_whose_clock_ran_ahead_lost_the_device() {
+    away_with(
+        12_171,
+        DurationMs::from_hours(5),
+        Learned::Removal,
+        Ahead::Newcomer,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_committer_whose_clock_ran_ahead_lost_the_device() {
+    away_with(
+        12_181,
+        DurationMs::from_hours(5),
+        Learned::CommitterRemoval,
+        Ahead::Committer,
+    )
+    .await;
 }

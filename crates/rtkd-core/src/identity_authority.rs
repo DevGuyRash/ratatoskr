@@ -512,7 +512,7 @@ pub(crate) async fn revoke(
                 principal: runtime.principal(),
                 device,
             },
-            at: removal.statement.removed_at,
+            at: removal.statement.removed_at.min(runtime.endpoint().now()),
             compromised_since: None,
         }
     } else {

@@ -305,7 +305,10 @@ impl PrincipalFacts {
     /// histories that part are left for [`record`] to refuse.
     pub(crate) fn joined(self, held: &Self, now: Timestamp) -> Self {
         let (own, other) = (&self.credential.statement, &held.credential.statement);
-        let later = own.issued_at > other.issued_at && own.issued_at <= now;
+        // One that a clock ran ahead for was issued again with an earlier date.
+        let later = own.issued_at > other.issued_at
+            && own.issued_at <= now
+            && !rtk_identity::replaces(own, other, now);
         let latest = if later || rtk_identity::replaces(other, own, now) {
             &self
         } else {
@@ -358,14 +361,14 @@ impl PrincipalFacts {
         self.rebuild_device_set(now, root)
     }
     fn rebuild_device_set(&self, now: Timestamp, root: Result<OrgRoot>) -> Result<DeviceSet> {
-        if self.removals.iter().any(|r| {
-            r.after_certificates == 0
-                || r.after_certificates > self.chain.len()
-                || r.removal.statement.removed_at > now
-        }) || self
+        if self
             .removals
-            .windows(2)
-            .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
+            .iter()
+            .any(|r| r.after_certificates == 0 || r.after_certificates > self.chain.len())
+            || self
+                .removals
+                .windows(2)
+                .any(|pair| pair[0].after_certificates > pair[1].after_certificates)
         {
             return Err(SdkError::Outcome(Outcome::Malformed));
         }
@@ -378,8 +381,7 @@ impl PrincipalFacts {
             (Some(key), Some(binding))
                 if binding.statement.key == *key
                     && binding.statement.principal == self.principal()
-                    && binding.statement.bound_at >= first.certificate.statement.issued_at
-                    && binding.statement.bound_at <= now =>
+                    && binding.statement.bound_at >= first.certificate.statement.issued_at =>
             {
                 binding.verify(&first.certificate.statement.device_key)?;
             }
@@ -421,7 +423,6 @@ impl PrincipalFacts {
                 admission,
                 root.certified(&self.authority),
                 &root,
-                now,
                 self.credential.statement.kind,
                 self.recovery_key,
             )?
@@ -429,7 +430,8 @@ impl PrincipalFacts {
             DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?
         };
         // Each change in its position: a removal (0), a recovery-signer rotation (1) or a
-        // device-key rotation (2).
+        // device-key rotation (2). What is held here has happened, whatever date a clock that ran
+        // ahead gave it; the dates only order the changes made between the same two certificates.
         let mut changes: Vec<_> =
             self.removals
                 .iter()
@@ -450,7 +452,7 @@ impl PrincipalFacts {
         changes.sort_by_key(|(position, at, _, _)| (*position, *at));
         if changes
             .iter()
-            .any(|(position, at, _, _)| *position == 0 || *position > self.chain.len() || *at > now)
+            .any(|(position, _, _, _)| *position == 0 || *position > self.chain.len())
             || changes
                 .windows(2)
                 .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1)
@@ -467,11 +469,6 @@ impl PrincipalFacts {
                     set.apply_device_key_rotation(self.rotations[index].rotation.clone())?;
                 } else if kind == 1 {
                     let rotation = &self.recovery_changes[index];
-                    if self.recovery_binding.as_ref().is_some_and(|binding| {
-                        rotation.rotation.statement.rotated_at <= binding.statement.bound_at
-                    }) {
-                        return Err(Outcome::PolicyInputStale.into());
-                    }
                     set.rotate_recovery_key(
                         rotation.rotation.clone(),
                         rotation.device_signature,
@@ -492,52 +489,64 @@ impl PrincipalFacts {
         Ok(set)
     }
 
-    /// Replay the authenticated history through the time of a sequenced statement (§4.3, §6.5):
-    /// what this endpoint learned of the principal's devices since does not count.
-    pub(crate) fn device_set_at(
-        mut self,
-        tx: &Tx<'_>,
-        now: Timestamp,
-        trust: &TrustAnchors,
-    ) -> Result<DeviceSet> {
-        // A catch-up statement can precede later admissions or removals already recorded here.
-        // Replay the prefix through the identity crate, which owns device-set verification.
-        // The first certificate stays: there was no time at which the principal had no device.
-        let mut first = true;
-        self.chain.retain(|entry| {
-            std::mem::take(&mut first) || entry.certificate.statement.issued_at <= now
+    /// The part of this history that an item sequenced at `at`, which names `certificate`, rests on
+    /// (§4.3, §6.5): what this endpoint learned of the principal's devices since does not count.
+    ///
+    /// The position orders the history. A date in it only says "no later than", because the clock
+    /// that wrote it may have run ahead: an entry is no later than what follows it, and the
+    /// certificate and the key an item names are no later than the item.
+    fn known_at(mut self, at: Timestamp, certificate: &DeviceCertificate) -> Self {
+        let named = self.rotations.iter().position(|record| {
+            record.rotation.device == certificate.device
+                && record.rotation.new_key == certificate.device_key
         });
-        self.removals
-            .retain(|entry| entry.removal.statement.removed_at <= now);
-        self.recovery_changes
-            .retain(|entry| entry.rotation.statement.rotated_at <= now);
-        self.rotations
-            .retain(|entry| entry.rotation.rotated_at <= now);
-        if self
-            .recovery_binding
-            .as_ref()
-            .is_some_and(|binding| binding.statement.bound_at > now)
-        {
-            self.recovery_binding = None;
-            self.recovery_key = None;
-        }
-        self.device_set_with_trust(tx, now, trust)
-    }
-
-    /// `at`, or when `certificate`'s device came to hold the key it names, if that is later. An item
-    /// that carries the certificate cannot be older than it, so a later date only shows that the
-    /// clock of whoever dated the certificate was ahead of the broker's.
-    fn since(&self, certificate: &DeviceCertificate, at: Timestamp) -> Timestamp {
+        let names = |index: usize, record: &KeyRotationRecord| {
+            record.rotation.device == certificate.device && named.is_some_and(|last| index <= last)
+        };
         let admitted = self
-            .entry(certificate.device)
-            .map(|entry| entry.certificate.statement.issued_at);
-        let rotated = self
-            .rotations
+            .chain
             .iter()
-            .map(|record| &record.rotation)
-            .find(|r| r.device == certificate.device && r.new_key == certificate.device_key)
-            .map(|rotation| rotation.rotated_at);
-        at.max(admitted.unwrap_or(at)).max(rotated.unwrap_or(at))
+            .rposition(|entry| {
+                let entry = &entry.certificate.statement;
+                entry.issued_at <= at || entry.device == certificate.device
+            })
+            // There was no time at which the principal had no device.
+            .map_or(1, |last| last + 1);
+        let changed = self
+            .removals
+            .iter()
+            .filter(|entry| entry.removal.statement.removed_at <= at)
+            .map(|entry| entry.after_certificates)
+            .chain(
+                self.recovery_changes
+                    .iter()
+                    .filter(|entry| entry.rotation.statement.rotated_at <= at)
+                    .map(|entry| entry.after_certificates),
+            )
+            .chain(
+                self.rotations
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, entry)| {
+                        entry.rotation.rotated_at <= at || names(*index, entry)
+                    })
+                    .map(|(_, entry)| entry.after_certificates),
+            );
+        let known = changed.fold(admitted, usize::max);
+        self.chain.truncate(known);
+        self.removals.retain(|entry| {
+            entry.after_certificates < known || entry.removal.statement.removed_at <= at
+        });
+        self.recovery_changes.retain(|entry| {
+            entry.after_certificates < known || entry.rotation.statement.rotated_at <= at
+        });
+        let mut index = 0;
+        self.rotations.retain(|entry| {
+            let named = names(index, entry);
+            index += 1;
+            named || entry.after_certificates < known || entry.rotation.rotated_at <= at
+        });
+        self
     }
 
     /// The device set at `at`, in which the device of `certificate` holds the key it names: what a
@@ -550,7 +559,6 @@ impl PrincipalFacts {
         trust: &TrustAnchors,
         certificate: &DeviceCertificate,
     ) -> Result<DeviceSet> {
-        let at = self.since(certificate, at);
         let mut reached = self
             .entry(certificate.device)
             .is_some_and(|entry| entry.certificate.statement.device_key == certificate.device_key);
@@ -563,7 +571,35 @@ impl PrincipalFacts {
             reached |= rotation.new_key == certificate.device_key;
             kept
         });
-        self.device_set_at(tx, at, trust)
+        self.known_at(at, certificate)
+            .device_set_with_trust(tx, at, trust)
+    }
+
+    /// The date of a change this device adds to this history at `now`: after everything the history
+    /// holds, also what a clock that ran ahead dated, because its readers order by date the changes
+    /// made between the same two certificates.
+    pub(crate) fn next_change_at(&self, now: Timestamp) -> Timestamp {
+        self.chain
+            .iter()
+            .map(|entry| entry.certificate.statement.issued_at)
+            .chain(
+                self.recovery_binding
+                    .iter()
+                    .map(|binding| binding.statement.bound_at),
+            )
+            .chain(
+                self.removals
+                    .iter()
+                    .map(|entry| entry.removal.statement.removed_at),
+            )
+            .chain(
+                self.recovery_changes
+                    .iter()
+                    .map(|entry| entry.rotation.statement.rotated_at),
+            )
+            .chain(self.rotations.iter().map(|entry| entry.rotation.rotated_at))
+            .map(|at| at.saturating_add(rtk_types::DurationMs::from_millis(1)))
+            .fold(now, Timestamp::max)
     }
 
     /// Every key this principal's authenticated history ever certified for one of its devices.
@@ -601,7 +637,11 @@ impl PrincipalFacts {
         now: Timestamp,
         max_age: rtk_types::DurationMs,
     ) -> Result<KtAdmissionEvidence> {
-        let certificate = self.certificate_at(tx, device, org_trust, now)?;
+        let certificate = self
+            .device_set_with_trust(tx, now, org_trust)?
+            .device(device)
+            .map(rtk_identity::Device::current_certificate)
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         let proof = self
             .kt
             .iter()
@@ -653,21 +693,6 @@ impl PrincipalFacts {
             }
         }
         Err(refused)
-    }
-
-    /// `device`'s certificate as its key rotations had left it at `at`.
-    fn certificate_at(
-        &self,
-        tx: &Tx<'_>,
-        device: DeviceId,
-        trust: &TrustAnchors,
-        at: Timestamp,
-    ) -> Result<DeviceCertificate> {
-        self.clone()
-            .device_set_at(tx, at, trust)?
-            .device(device)
-            .map(rtk_identity::Device::current_certificate)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
     }
 }
 
@@ -952,26 +977,31 @@ fn record_verified(
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     if let Some(old) = old {
+        // The position orders the changes, and the date those between the same two certificates.
         let last_change = old
             .removals
             .iter()
-            .map(|r| r.removal.statement.removed_at)
+            .map(|r| (r.after_certificates, r.removal.statement.removed_at))
             .chain(
                 old.recovery_changes
                     .iter()
-                    .map(|r| r.rotation.statement.rotated_at),
+                    .map(|r| (r.after_certificates, r.rotation.statement.rotated_at)),
             )
             .max();
         if facts.removals.iter().skip(old.removals.len()).any(|r| {
             r.after_certificates < old.chain.len()
-                || last_change.is_some_and(|at| r.removal.statement.removed_at <= at)
+                || last_change.is_some_and(|last| {
+                    (r.after_certificates, r.removal.statement.removed_at) <= last
+                })
         }) || facts
             .recovery_changes
             .iter()
             .skip(old.recovery_changes.len())
             .any(|r| {
                 r.after_certificates < old.chain.len()
-                    || last_change.is_some_and(|at| r.rotation.statement.rotated_at <= at)
+                    || last_change.is_some_and(|last| {
+                        (r.after_certificates, r.rotation.statement.rotated_at) <= last
+                    })
             })
         {
             return Err(Outcome::PolicyInputStale.into());
@@ -1057,7 +1087,8 @@ pub(crate) fn check_certificate(
     };
     let set = facts
         .clone()
-        .device_set_at(tx, facts.since(cert, now), trust)
+        .known_at(now, cert)
+        .device_set_with_trust(tx, now, trust)
         .map_err(|_| rtk_mls::Error::Credential)?;
     // The certificate as it stands after the device's authenticated key rotations (§4.5).
     match set.device(cert.device) {
@@ -1084,7 +1115,7 @@ pub(crate) fn check_certificate(
     }
 }
 
-/// The verifying key of a device active at `now`, from the authenticated history (§4.3, §6.5).
+/// The verifying key of a device active now, from the whole authenticated history held here (§4.3).
 pub(crate) fn device_key(
     tx: &Tx<'_>,
     now: Timestamp,
@@ -1093,7 +1124,7 @@ pub(crate) fn device_key(
     device: DeviceId,
 ) -> Result<VerifyingKey> {
     let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set_at(tx, now, trust)?;
+    let set = facts.device_set_with_trust(tx, now, trust)?;
     set.device(device)
         .filter(|device| device.is_active())
         .map(|device| device.current_key())
@@ -1136,7 +1167,8 @@ pub(crate) fn device_keys_at(
         .statement;
     let set = facts
         .clone()
-        .device_set_at(tx, facts.since(certificate, at), trust)?;
+        .known_at(at, certificate)
+        .device_set_with_trust(tx, at, trust)?;
     let held = set
         .device(device)
         .filter(|held| held.is_active())

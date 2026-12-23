@@ -974,7 +974,6 @@ where
                                     proof,
                                     authority,
                                     root,
-                                    now,
                                     credential.kind,
                                     None,
                                 )

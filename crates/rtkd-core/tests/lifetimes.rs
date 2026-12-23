@@ -339,6 +339,12 @@ async fn a_clock_that_ran_ahead_leaves_nothing_certified_for_years() {
 async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_right() {
     let now = SystemClock.now();
     let home = Installation::founded_at(now.saturating_add(days(40))).await;
+    // `rtk up` has the founder's device bind its recovery signer at once.
+    home.founder
+        .endpoint()
+        .prepare_recovery_handoff()
+        .await
+        .unwrap();
     home.clock.set(now);
     let home = home.off(DurationMs::from_mins(1)).await;
     home.corrected().await;
@@ -351,6 +357,24 @@ async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_righ
         )
         .await;
     assert!(space.is_ok(), "{space:?}");
+    home.close().await;
+}
+
+/// The recovery signer is bound after everything the device's history holds, so a founder whose clock
+/// ran ahead when the device was certified gets one as well once the clock is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_founder_certified_ahead_binds_its_recovery_signer_once_the_clock_is_right() {
+    let now = SystemClock.now();
+    let home = Installation::founded_at(now.saturating_add(days(40))).await;
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.corrected().await;
+    home.founder
+        .endpoint()
+        .prepare_recovery_handoff()
+        .await
+        .unwrap();
+    home.corrected().await;
     home.close().await;
 }
 

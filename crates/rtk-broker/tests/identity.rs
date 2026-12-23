@@ -17,6 +17,7 @@ use rtk_proto::{
     PrincipalKind, SendAccepted, Signed, SignedControllerStatement,
 };
 use rtk_types::{ClientClass, DurationMs, Generation, Outcome, PrincipalId};
+use std::sync::Arc;
 
 on_both! {
     identity_events_are_journaled_at_the_sequencers_time_for_the_principals_devices => identity_journal;
@@ -810,8 +811,14 @@ async fn clock_set_back(env: Env) {
     let days = DurationMs::from_days(40);
     for (byte, at) in [
         (1, start),
-        (2, rtk_types::Timestamp::from_millis(start.as_millis() - 2_000)),
-        (3, rtk_types::Timestamp::from_millis(start.as_millis() - 1_000)),
+        (
+            2,
+            rtk_types::Timestamp::from_millis(start.as_millis() - 2_000),
+        ),
+        (
+            3,
+            rtk_types::Timestamp::from_millis(start.as_millis() - 1_000),
+        ),
         (4, start.saturating_add(DurationMs::from_secs(5))),
         (5, start.saturating_add(days)),
         (6, start.saturating_add(DurationMs::from_secs(6))),

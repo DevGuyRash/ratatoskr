@@ -363,7 +363,7 @@ pub(crate) fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.clone().device_set_at(tx, now, trust)?;
+    let device_set = facts.device_set_with_trust(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -739,15 +739,31 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
     Ok(())
 }
 
-/// Learn what a newly recorded journal entry says about its principal's device set: the
-/// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
-fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
+/// Learn what a journal entry says about its principal's device set: the device a recovery
+/// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped.
+fn learn_device_set(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     crate::identity_recovery::learn(ctx, event)?;
     if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
         IdentityEvent::from_authority(event)
     {
         apply_device_set(ctx, &change)?;
     }
+    Ok(())
+}
+
+/// Take on every change of `principal`'s device set that the journal entries held here carry. One
+/// that did not check when it arrived, because what it builds on had not, counts once it can.
+fn settle_device_set(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let own = principal == ctx.principal()?;
+    for notice in entries_of(ctx.tx, principal, own)? {
+        learn_device_set(ctx, &notice.event)?;
+    }
+    Ok(())
+}
+
+/// Learn what a newly recorded journal entry says about its principal's devices and credential.
+fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
+    learn_device_set(ctx, event)?;
     if let AuthorityEvent::IdentityRecord { principal, .. } = event {
         crate::credential_renewal::settle_due(ctx, *principal)?;
     }
@@ -889,6 +905,7 @@ pub(crate) fn receive(
     if sender == ctx.principal()? {
         if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
             take_on(ctx, sender, &notice.event)?;
+            settle_device_set(ctx, sender)?;
             settle(ctx)?;
         }
         // This device carries it on into its other spaces at once, without waiting to read
@@ -897,6 +914,7 @@ pub(crate) fn receive(
     }
     if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
         take_on(ctx, sender, &notice.event)?;
+        settle_device_set(ctx, sender)?;
     }
     Ok(())
 }
@@ -925,6 +943,7 @@ fn record_read(
             take_on(ctx, principal, &notice.event)?;
         }
     }
+    settle_device_set(ctx, principal)?;
     keep_in_force(ctx, principal, false)?;
     ctx.tx
         .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
@@ -1397,6 +1416,7 @@ impl Endpoint {
             for notice in &notices {
                 accept_own(ctx, notice)?;
             }
+            settle_device_set(ctx, ctx.principal()?)?;
             settle(ctx).map(drop)
         })
         .await
@@ -1465,6 +1485,7 @@ impl Endpoint {
             }
         }
         self.run_changed(move |ctx| {
+            settle_device_set(ctx, principal)?;
             crate::credential_renewal::settle_due(ctx, principal)?;
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
