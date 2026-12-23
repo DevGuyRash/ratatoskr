@@ -31,8 +31,9 @@ pub struct JoinRequestView {
     pub untrusted_note: String,
     #[schemars(with = "Via<Timestamp>")]
     pub expires: Timestamp,
-    /// The caller's endpoint approved it, and nobody came in by it yet: `join.approve` with
-    /// `approve` false still takes that back.
+    /// The caller's device approved it, and nobody came in by it yet: `join.approve` with
+    /// `approve` false takes that back, on that device, until the requester's answer is being
+    /// carried out.
     pub approved: bool,
 }
 

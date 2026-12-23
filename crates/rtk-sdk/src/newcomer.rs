@@ -371,7 +371,7 @@ pub(crate) fn epoch_started(
     settle(&group.members, &mut open);
     put_admissions(ctx, space, &open)?;
     let mut record = space::load(ctx.tx, space)?;
-    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
+    crate::governance::follow_roster(ctx, space, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members)?;
@@ -497,6 +497,7 @@ pub(crate) fn accept(
     check_admissions(&state, &group.members, me, commit, group.epoch, committer)?;
     crate::space_management::check_leaving(&state.leaving, &group.members)?;
     check_documents(ctx, space, &state)?;
+    crate::reporting::verify_held(space, &state.policy, &group.members)?;
 
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::andon::replace(ctx.tx, space, &state.andons)?;

@@ -136,8 +136,9 @@ pub struct Compose {
     pub reply_to: Option<MessageRef>,
     /// A quote of the replied-to message.
     pub quote: Option<Quote>,
-    /// The claimed reply-chain length.
-    pub reply_depth: u32,
+    /// Whether a reply leaves without a person behind it (§6.7 rule 6). `None` lets the endpoint
+    /// decide: an agent's reply to anyone but a human is automatic.
+    pub automatic: Option<bool>,
     /// Mentions with their text ranges.
     pub mentions: Vec<Mention>,
     /// Locators carried as references.
@@ -173,7 +174,7 @@ impl Compose {
             payload,
             reply_to: None,
             quote: None,
-            reply_depth: 0,
+            automatic: None,
             mentions: Vec::new(),
             refs: Vec::new(),
             derivative_policy: DerivativePolicy::default(),
@@ -535,6 +536,8 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
     }
+    let reply_depth = crate::ops::prepare_reply(ctx, &compose)?;
+    crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
@@ -624,7 +627,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     }
     body.reply_to = compose.reply_to;
     body.quote = compose.quote;
-    body.reply_depth = compose.reply_depth;
+    body.reply_depth = reply_depth;
     body.mentions = compose.mentions;
     body.refs = compose.refs;
     body.derivative_policy = compose.derivative_policy;
@@ -906,6 +909,24 @@ pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> 
         }
     }
     Ok(false)
+}
+
+/// This device's newest change of a space's policy or of somebody's authority there, by space.
+const NEWEST_CHANGE: &str = "newest-policy-change";
+pub(crate) fn note_change(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    ctx.tx.put(NEWEST_CHANGE, space.as_bytes(), &id)
+}
+/// Whether that change is not applied here yet, so that this device still judges by what it is
+/// about to replace.
+pub(crate) fn change_unapplied(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let Some(id) = tx.get::<OutboxId>(NEWEST_CHANGE, record.space.as_bytes())? else {
+        return Ok(false);
+    };
+    Ok(match load(tx, id)?.map(|entry| entry.state) {
+        None | Some(EntryState::Failed(_)) => false,
+        Some(EntryState::Accepted { seq, .. }) => record.cursor < seq,
+        Some(_) => true,
+    })
 }
 
 /// Queue an already prepared commit after everything queued before it.

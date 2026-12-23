@@ -1,0 +1,613 @@
+//! What members do in a conversation besides sending into it (PRD §6.7–§6.13, §11.2, §14.7),
+//! between two daemons on one broker, each driven through its local API alone.
+#![cfg(unix)]
+#[path = "support/ops_l_api.rs"]
+mod api;
+#[path = "support/governance.rs"]
+mod governance;
+
+use api::{Api, completed};
+use rtk_api::{dto::*, ops};
+use rtk_types::{
+    DurationMs, Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId,
+    WakeLevel,
+};
+use std::time::Duration;
+
+/// The value `probe` yields once it yields one, within the fixture's wait.
+async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
+    tokio::time::timeout(governance::WAIT, async {
+        loop {
+            if let Some(value) = probe().await {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("condition reached")
+}
+
+struct Pair {
+    fixture: governance::Fixture,
+    alice: Api,
+    bob: Api,
+    space: SpaceId,
+    main: ThreadId,
+}
+
+fn page(space: SpaceId) -> PageRequest {
+    PageRequest {
+        space: Some(space),
+        cursor: None,
+        limit: 64,
+    }
+}
+
+fn outcome<T: std::fmt::Debug>(response: Response<T>) -> Outcome {
+    match response.reply {
+        Reply::Reported { outcome, .. } => outcome,
+        reply => panic!("expected a reported outcome: {reply:?}"),
+    }
+}
+
+impl Pair {
+    async fn new() -> Self {
+        let fixture = governance::Fixture::with_members(2).await;
+        let alice = Api::start(fixture.dirs[0].path(), fixture.members[0].clone()).await;
+        let bob = Api::start(fixture.dirs[1].path(), fixture.members[1].clone()).await;
+        let space = fixture.space;
+        let main = completed(alice.call::<ops::ThreadList>(&page(space)).await).items[0].thread;
+        Self {
+            fixture,
+            alice,
+            bob,
+            space,
+            main,
+        }
+    }
+
+    fn principal(&self, member: usize) -> PrincipalId {
+        self.fixture.members[member].principal()
+    }
+
+    fn message(&self, thread: ThreadId, text: &str) -> MessageSendRequest {
+        MessageSendRequest {
+            space: self.space,
+            thread: Some(thread),
+            text: text.into(),
+            // Every message of these tests has its own text.
+            idempotency_key: RequestId::from_bytes(
+                rtk_crypto::sha256(text.as_bytes())[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+            reply_to: None,
+            automatic: None,
+            quote: None,
+            mentions: Vec::new(),
+            role_mentions: Vec::new(),
+            refs: Vec::new(),
+            attachments: Vec::new(),
+            wake: WakeLevel::None,
+            wake_targets: Vec::new(),
+            retention: None,
+            burn: None,
+            derivative_policy: None,
+        }
+    }
+
+    /// Send as Alice and wait until both daemons hold the message.
+    async fn send(&self, message: &MessageSendRequest) -> MessageRef {
+        assert_eq!(
+            outcome(self.alice.call::<ops::MessageSend>(message).await),
+            Outcome::DurablyQueued
+        );
+        let found = self.held(&self.alice, &message.text).await;
+        assert_eq!(self.held(&self.bob, &message.text).await, found);
+        found
+    }
+
+    async fn held(&self, member: &Api, text: &str) -> MessageRef {
+        let search = SearchRequest {
+            space: Some(self.space),
+            query: text.into(),
+            page: page(self.space),
+        };
+        eventually(async || {
+            completed(member.call::<ops::MessageSearch>(&search).await)
+                .items
+                .into_iter()
+                .find(|item| item.text.as_deref() == Some(text))
+                .map(|item| item.message)
+        })
+        .await
+    }
+
+    async fn role(&self, version: u64, role: &str, rights: &[&str], holders: Vec<PrincipalId>) {
+        let write = RoleWriteRequest {
+            space: self.space,
+            role: role.into(),
+            if_generation: Generation(version),
+            rights: rights
+                .iter()
+                .map(|right| rtk_policy::Right::new(*right).unwrap())
+                .collect(),
+            constraints: Vec::new(),
+            holders,
+            parents: Vec::new(),
+            expires: None,
+            reason: "who does what".into(),
+            stop: Vec::new(),
+        };
+        let queued = if version == 0 {
+            outcome(self.alice.call::<ops::RoleCreate>(&write).await)
+        } else {
+            outcome(self.alice.call::<ops::RoleEdit>(&write).await)
+        };
+        assert_eq!(queued, Outcome::DurablyQueued);
+        let read = RoleRequest {
+            space: self.space,
+            role: role.into(),
+        };
+        for member in [&self.alice, &self.bob] {
+            eventually(
+                async || match member.call::<ops::RoleGet>(&read).await.reply {
+                    Reply::Completed { result } => (result.version.0 == version + 1).then_some(()),
+                    Reply::Reported { .. } => None,
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn results(&self, message: MessageRef) -> Vec<MentionReport> {
+        completed(
+            self.alice
+                .call::<ops::MentionResults>(&MessageRequest { message })
+                .await,
+        )
+    }
+
+    async fn mentioned(&self, message: MessageRef) -> bool {
+        completed(
+            self.bob
+                .call::<ops::Inbox>(&InboxRequest {
+                    page: page(self.space),
+                    wait: DurationMs::ZERO,
+                    mentioned: true,
+                    replied_to: false,
+                })
+                .await,
+        )
+        .messages
+        .iter()
+        .any(|item| item.message == message)
+    }
+}
+
+fn mention(role: &str, text: &str) -> RoleMention {
+    let name = if role.starts_with('@') {
+        role.to_owned()
+    } else {
+        format!("@{role}")
+    };
+    let start = text.find(&name).unwrap();
+    RoleMention {
+        role: role.into(),
+        start: start as u32,
+        end: (start + name.len()) as u32,
+    }
+}
+
+/// §6.8: a role mention addresses the holders of the role's current version; a holder that does
+/// not follow the thread is `valid, not delivered`, and the sender is handed the subscription to
+/// offer; the member sees the offer and settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
+    let p = Pair::new().await;
+    let (alice, bob) = (p.principal(0), p.principal(1));
+    let thread = completed(
+        p.alice
+            .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                space: p.space,
+                title: "deploys".into(),
+                retention: None,
+            })
+            .await,
+    )
+    .thread;
+    p.send(&p.message(thread, "opening the thread")).await;
+    let followed = ThreadRequest {
+        space: p.space,
+        thread,
+    };
+    completed(p.bob.call::<ops::ThreadUnfollow>(&followed).await);
+
+    let mut first = p.message(p.main, "ask @reviewers about it");
+    first.role_mentions = vec![mention("reviewers", &first.text)];
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&first).await),
+        Outcome::MentionUnresolved,
+        "the space has no such role yet"
+    );
+    p.role(0, "reviewers", &[], vec![alice, bob]).await;
+    let first = p.send(&first).await;
+    assert!(p.mentioned(first).await);
+    assert_eq!(
+        p.results(first).await,
+        vec![MentionReport {
+            principal: bob,
+            outcome: None,
+            offer: None,
+        }],
+        "it reached the other holder of the role"
+    );
+
+    let mut second = p.message(thread, "now @reviewers in the thread");
+    second.role_mentions = vec![mention("reviewers", &second.text)];
+    let second = p.send(&second).await;
+    let offer = SubscriptionRequest {
+        space: p.space,
+        thread,
+        principal: bob,
+    };
+    assert_eq!(
+        p.results(second).await,
+        vec![MentionReport {
+            principal: bob,
+            outcome: Some(Outcome::ValidNotDelivered),
+            offer: Some(offer.clone()),
+        }]
+    );
+    assert!(!p.mentioned(second).await);
+    assert_eq!(
+        outcome(p.alice.call::<ops::SubscriptionRequest>(&offer).await),
+        Outcome::DurablyQueued
+    );
+    let offers =
+        async || completed(p.bob.call::<ops::SubscriptionList>(&page(p.space)).await).items;
+    let open = eventually(async || offers().await.into_iter().next()).await;
+    assert_eq!((open.thread, open.offered_by), (thread, alice));
+    completed(p.bob.call::<ops::ThreadFollow>(&followed).await);
+    assert!(offers().await.is_empty());
+
+    // @all needs `mention:all`, which a role can confer.
+    let mut group = p.message(p.main, "@all the build is green");
+    group.role_mentions = vec![mention("@all", &group.text)];
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&group).await),
+        Outcome::PolicyDenied
+    );
+    p.role(0, "announcer", &["mention:all"], vec![alice]).await;
+    let group = p.send(&group).await;
+    assert!(p.mentioned(group).await);
+}
+
+/// §6.10, §14.7: a notice is cancelled by its author or by `space:admin`, and by nobody else.
+/// §6.12: rotating the locator key needs `space:admin`; locators from before it keep resolving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notice_is_unpinned_and_the_locator_key_rotated_by_those_who_may() {
+    let p = Pair::new().await;
+    let notice = NoticeRequest {
+        space: p.space,
+        notice: rtk_proto::NoticePayload {
+            text: "maintenance at noon".into(),
+            scope: "space".into(),
+            expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(DurationMs::from_hours(1)),
+            supersedes: None,
+        },
+    };
+    assert_eq!(
+        outcome(p.alice.call::<ops::NoticePost>(&notice).await),
+        Outcome::DurablyQueued
+    );
+    let pins =
+        async |member: &Api| completed(member.call::<ops::NoticeList>(&page(p.space)).await).items;
+    let pinned = eventually(async || pins(&p.bob).await.into_iter().next()).await;
+    let cancel = MessageRequest {
+        message: pinned.message,
+    };
+    assert_eq!(
+        outcome(p.bob.call::<ops::NoticeCancel>(&cancel).await),
+        Outcome::PolicyDenied
+    );
+    eventually(async || pins(&p.alice).await.into_iter().next()).await;
+    assert_eq!(
+        outcome(p.alice.call::<ops::NoticeCancel>(&cancel).await),
+        Outcome::DurablyQueued
+    );
+    for member in [&p.alice, &p.bob] {
+        eventually(async || pins(member).await.is_empty().then_some(())).await;
+    }
+
+    let target = p.send(&p.message(p.main, "here")).await;
+    let locate = LocateRequest {
+        target: rtk_proto::LocatorTarget {
+            space: p.space,
+            kind: rtk_proto::LocatorKind::Message,
+            seq: target.seq,
+            header_digest: target.header_digest,
+        },
+        web: false,
+    };
+    let key = |located: &LocateResult| located.locator.decode().unwrap().key_id;
+    let before = completed(p.bob.call::<ops::Locate>(&locate).await);
+    let rotate = SpaceRequest { space: p.space };
+    assert_eq!(
+        outcome(p.bob.call::<ops::LocatorRotate>(&rotate).await),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        outcome(p.alice.call::<ops::LocatorRotate>(&rotate).await),
+        Outcome::DurablyQueued
+    );
+    let after = eventually(async || {
+        let located = completed(p.bob.call::<ops::Locate>(&locate).await);
+        (key(&located) != key(&before)).then_some(located)
+    })
+    .await;
+    for located in [before, after] {
+        for member in [&p.alice, &p.bob] {
+            let LocatorView::Message { message, .. } = completed(
+                member
+                    .call::<ops::LocatorResolve>(&LocatorResolveRequest {
+                        locator: located.locator.clone(),
+                    })
+                    .await,
+            ) else {
+                panic!("a locator to a message");
+            };
+            assert_eq!(message.message, target);
+        }
+    }
+}
+
+/// §6.13: a restriction names who may write a register, by role or by member. Every endpoint
+/// applies it as part of a write's validity, and it follows the role's holders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_named_writers_write_a_restricted_register() {
+    let p = Pair::new().await;
+    let (alice, bob) = (p.principal(0), p.principal(1));
+    let write = |register: &str, value: &str| StateWriteRequest {
+        space: p.space,
+        write: RegisterInput {
+            register: register.into(),
+            value: value.into(),
+            if_seq: None,
+        },
+    };
+    let restrict = async |writers: RegisterWriters| {
+        let space = completed(
+            p.alice
+                .call::<ops::SpaceGet>(&SpaceRequest { space: p.space })
+                .await,
+        );
+        p.alice
+            .call::<ops::SpaceUpdate>(&SpaceUpdateRequest {
+                space: p.space,
+                if_generation: space.policy_generation,
+                confidentiality: None,
+                discoverability: None,
+                retention: None,
+                required_capabilities: None,
+                policy: None,
+                profile: None,
+                history_policy: None,
+                archive_custodians: None,
+                witnesses: None,
+                kt_max_staleness: None,
+                verified_within: None,
+                register_writers: Some([("plan".to_owned(), writers)].into()),
+            })
+            .await
+    };
+    let planner = RegisterWriters {
+        roles: vec!["planner".into()],
+        principals: Vec::new(),
+    };
+    assert_eq!(
+        outcome(restrict(planner.clone()).await),
+        Outcome::NotFound,
+        "the space has no such role"
+    );
+    p.role(0, "planner", &[], vec![alice]).await;
+    completed(restrict(planner.clone()).await);
+    let writers = eventually(async || {
+        let table = completed(
+            p.bob
+                .call::<ops::StateWriters>(&SpaceRequest { space: p.space })
+                .await,
+        );
+        (!table.is_empty()).then_some(table)
+    })
+    .await;
+    assert_eq!(writers, [("plan".to_owned(), planner)].into());
+    assert_eq!(
+        outcome(p.bob.call::<ops::StateWrite>(&write("plan", "mine")).await),
+        Outcome::PolicyDenied
+    );
+    // A register the policy does not name stays open to everybody.
+    for (member, register) in [(&p.alice, "plan"), (&p.bob, "status")] {
+        assert_eq!(
+            outcome(
+                member
+                    .call::<ops::StateWrite>(&write(register, "set"))
+                    .await
+            ),
+            Outcome::DurablyQueued
+        );
+        let read = StateReadRequest {
+            space: p.space,
+            register: register.into(),
+            after: None,
+            limit: 1,
+        };
+        for reader in [&p.alice, &p.bob] {
+            eventually(
+                async || match reader.call::<ops::StateRead>(&read).await.reply {
+                    Reply::Completed { .. } => Some(()),
+                    Reply::Reported { .. } => None,
+                },
+            )
+            .await;
+        }
+    }
+    p.role(1, "planner", &[], vec![bob]).await;
+    assert_eq!(
+        outcome(
+            p.alice
+                .call::<ops::StateWrite>(&write("plan", "late"))
+                .await
+        ),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        outcome(p.bob.call::<ops::StateWrite>(&write("plan", "mine")).await),
+        Outcome::DurablyQueued
+    );
+}
+
+/// §11.2: quiet hours reach the broker, which holds a wake back and tells its sender that the
+/// recipient's policy did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quiet_hours_hold_back_a_wake_at_the_broker() {
+    let p = Pair::new().await;
+    let bob = p.principal(1);
+    let minute = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() / 60_000 % 1440;
+    let clock = |minute: u64| format!("{:02}:{:02}", minute % 1440 / 60, minute % 60);
+    let hours = QuietHours {
+        from: clock(minute + 1440 - 60),
+        until: clock(minute + 60),
+        utc_offset_minutes: 0,
+        ceiling: WakeLevel::None,
+    };
+    let mut wrong = hours.clone();
+    wrong.until = "24:00".into();
+    assert_eq!(
+        outcome(
+            p.bob
+                .call::<ops::QuietHoursSet>(&QuietHoursRequest { hours: Some(wrong) })
+                .await
+        ),
+        Outcome::Malformed
+    );
+    let expected = QuietHoursView {
+        hours: Some(hours.clone()),
+        at_broker: true,
+    };
+    let set = QuietHoursRequest { hours: Some(hours) };
+    assert_eq!(
+        completed(p.bob.call::<ops::QuietHoursSet>(&set).await),
+        expected
+    );
+    assert_eq!(
+        completed(p.bob.call::<ops::QuietHoursGet>(&Empty {}).await),
+        expected
+    );
+    let explained = async |text: &str| {
+        let mut wake = p.message(p.main, text);
+        wake.wake = WakeLevel::Normal;
+        wake.wake_targets = vec![bob];
+        let message = p.send(&wake).await;
+        completed(
+            p.bob
+                .call::<ops::Explain>(&ExplainRequest {
+                    target: ExplainTarget::Wake(message),
+                    diagram: false,
+                })
+                .await,
+        )
+        .wake
+        .unwrap()
+    };
+    assert_eq!(explained("asleep?").await.granted, WakeLevel::None);
+    completed(
+        p.bob
+            .call::<ops::QuietHoursSet>(&QuietHoursRequest { hours: None })
+            .await,
+    );
+    assert_eq!(explained("awake?").await.granted, WakeLevel::Normal);
+}
+
+/// §6.6: the member that arranges a quorum wake sends its message, with the wake, once enough
+/// members have acknowledged; one whose deadline passes first ends `expired-unmet`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quorum_wake_fires_once_and_an_unmet_one_expires() {
+    let p = Pair::new().await;
+    let (alice, bob) = (p.principal(0), p.principal(1));
+    let first = p.send(&p.message(p.main, "please read")).await;
+    let second = p.send(&p.message(p.main, "please read too")).await;
+    let arrange = |quorum: u8, message, required, wait: DurationMs| QuorumArrangeRequest {
+        space: p.space,
+        quorum: RequestId::from_bytes([quorum; 16]),
+        target: QuorumTarget::Message(message),
+        required,
+        participants: vec![alice, bob],
+        deadline: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(wait),
+        wake: WakeLevel::Normal,
+        wake_targets: vec![bob],
+        text: format!("quorum {quorum} is met"),
+    };
+    let met = arrange(1, first, 1, DurationMs::from_mins(5));
+    let unmet = arrange(2, second, 2, DurationMs::from_secs(2));
+    for quorum in [&met, &unmet] {
+        let view = completed(p.alice.call::<ops::QuorumArrange>(quorum).await);
+        assert_eq!((view.outcome, view.arrived), (None, Vec::new()));
+    }
+    let acknowledge = AckRequest {
+        message: first,
+        acted_upon: false,
+    };
+    assert_eq!(
+        outcome(p.bob.call::<ops::Ack>(&acknowledge).await),
+        Outcome::DurablyQueued
+    );
+    let woken = p.held(&p.bob, "quorum 1 is met").await;
+    let wake = completed(
+        p.bob
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Wake(woken),
+                diagram: false,
+            })
+            .await,
+    )
+    .wake
+    .unwrap();
+    assert_eq!(wake.granted, WakeLevel::Normal);
+    let ended = eventually(async || {
+        let listed = completed(p.alice.call::<ops::QuorumList>(&page(p.space)).await).items;
+        listed
+            .iter()
+            .all(|view| view.outcome.is_some())
+            .then_some(listed)
+    })
+    .await;
+    assert_eq!(
+        ended
+            .iter()
+            .map(|view| (view.outcome.clone(), view.arrived.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (Some(Outcome::Fired), vec![bob]),
+            (Some(Outcome::ExpiredUnmet), Vec::new()),
+        ]
+    );
+    // Arranging it again reads how it ended and sends nothing more.
+    assert_eq!(
+        completed(p.alice.call::<ops::QuorumArrange>(&met).await).outcome,
+        Some(Outcome::Fired)
+    );
+    let search = SearchRequest {
+        space: Some(p.space),
+        query: "quorum".into(),
+        page: page(p.space),
+    };
+    assert_eq!(
+        completed(p.bob.call::<ops::MessageSearch>(&search).await)
+            .items
+            .len(),
+        1
+    );
+}

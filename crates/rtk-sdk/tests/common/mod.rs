@@ -950,6 +950,31 @@ pub async fn confirm_growth(member: &Member, space: SpaceId) {
         .unwrap();
 }
 
+/// The member's human confirms a pending proposal of theirs, exactly as it is rendered, on a
+/// separate device.
+pub async fn confirmed(
+    member: &Member,
+    proposal: rtk_types::ProposalId,
+) -> Signed<rtk_proto::CeremonyConfirmation> {
+    let rendered = member.endpoint.proposal(proposal).await.unwrap();
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: rendered.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap()
+}
+
 /// The member's controller accepts what waits in its airlock for `space`, in a ceremony
 /// confirmed on a separate device over exactly the rendered proposal.
 pub async fn accept_from_airlock(member: &Member, space: SpaceId) -> rtk_sdk::JoinOffer {

@@ -13,9 +13,8 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
-use crate::receive::HistoryEntry;
 use crate::store::kind;
-use crate::{DelegateContext, DelegatedEndpoint, Endpoint, Result, SealedBodyView};
+use crate::{DelegateContext, DelegatedEndpoint, Endpoint, Result};
 
 const RECORD: &str = "local-delegate";
 /// How long an ended delegate stays listed, so that its messages can still be explained.
@@ -251,7 +250,7 @@ fn read_operation(space: SpaceId, thread: ThreadId) -> OperationRequest {
 impl DelegatedEndpoint {
     /// A message of a thread the delegate may read. Everything else is `not-found`, whether or
     /// not it exists.
-    pub async fn local_body(&self, message: MessageRef) -> Result<(HistoryEntry, SealedBodyView)> {
+    pub async fn message_view(&self, message: MessageRef) -> Result<rtk_api::dto::MessageView> {
         let read = self
             .endpoint
             .run(move |ctx| {
@@ -264,8 +263,7 @@ impl DelegatedEndpoint {
                     return Err(Outcome::NotFound.into());
                 }
                 // The retention gate's own burn is committed with a refusal.
-                Ok(crate::dispatch::local_body(ctx, message)?
-                    .map(|body| (HistoryEntry::of(held), body)))
+                crate::surface::local_view(ctx, message)
             })
             .await?;
         // Reading changes nothing a watcher waits for; a burn it caused does.

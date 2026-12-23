@@ -9,10 +9,9 @@ use rtk_sdk::services::{
     api::{self, OperationId, dto},
     env::Clock,
     net,
-    proto::Payload,
     types::{DurationMs, HasOutcome, Outcome, PrincipalId, RequestId, Seq, ThreadId, WakeLevel},
 };
-use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
+use rtk_sdk::{BrokerClient, Endpoint};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -352,7 +351,7 @@ impl Gateway {
                     .prepare_read(args.message, self.disclosure(&registration.services).await?)
                     .await
                     .map_err(private_error)?;
-                value(message_view(read)?)
+                value(read.view)
             }
             api::Request::MessageSend(args) => {
                 if args.space != registration.space {
@@ -367,6 +366,8 @@ impl Gateway {
                     || !args.attachments.is_empty()
                     || !args.refs.is_empty()
                     || !args.mentions.is_empty()
+                    || !args.role_mentions.is_empty()
+                    || (args.automatic.is_some() && args.reply_to.is_none())
                     || args.burn.is_some()
                     || args.retention.is_some()
                     || args.derivative_policy.is_some()
@@ -377,7 +378,7 @@ impl Gateway {
                 let id = match args.reply_to {
                     Some(target) => {
                         endpoint
-                            .reply(args.space, thread, target, args.text)
+                            .reply(args.space, thread, target, args.text, args.automatic)
                             .await?
                     }
                     None => endpoint.send_text(args.space, thread, args.text).await?,
@@ -449,6 +450,9 @@ impl Gateway {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let endpoint = self.endpoint.delegate(auth.context(args.idempotency_key)?);
+                let arguments = self
+                    .endpoint
+                    .encode_arguments(&args.operation, &args.args)?;
                 let (id, request) = endpoint
                     .request(
                         args.request,
@@ -456,8 +460,7 @@ impl Gateway {
                             space: args.space,
                             thread: args.thread,
                             op: args.operation,
-                            args: rtk_sdk::services::codec::to_vec(&args.args)
-                                .map_err(|_| Error::from(Outcome::Malformed))?,
+                            args: arguments,
                             capability: rtk_sdk::services::proto::CapabilityRef(Vec::new()),
                             deadline: args.deadline,
                             parent: args.parent_request,
@@ -504,8 +507,7 @@ impl Gateway {
                 {
                     return Err(Outcome::Fenced.into());
                 }
-                let output = serde_json::to_vec(&args.result.output)
-                    .map_err(|_| Error::from(Outcome::Malformed))?;
+                let output = rtk_sdk::encode_json(&args.result.output)?;
                 let id = endpoint
                     .result(
                         args.space,
@@ -605,7 +607,7 @@ impl Gateway {
             for reference in references {
                 match endpoint.prepare_read(reference, recipients.clone()).await {
                     Ok(read) => {
-                        let view = message_view(read)?;
+                        let view = read.view;
                         let size = serde_json::to_vec(&view)
                             .map_err(|_| Error::from(Outcome::Malformed))?
                             .len()
@@ -788,32 +790,6 @@ fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
 }
 
-fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
-    let kind = read.payload.kind();
-    let text = match read.payload {
-        Payload::Text(text) => Some(text.text),
-        other => serde_json::to_string(&other).ok(),
-    };
-    Ok(dto::MessageView {
-        message: read.message,
-        author: read.author,
-        on_behalf_of: None,
-        thread: read.thread,
-        kind,
-        text,
-        provenance: None,
-        secret: None,
-        reply_to: read.reply_to,
-        refs: read
-            .refs
-            .iter()
-            .map(dto::Rce::new)
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| Error::from(e.outcome()))?,
-        attachments: read.attachments,
-        at: read.at,
-    })
-}
 fn private_error(error: rtk_sdk::SdkError) -> Error {
     match error.outcome() {
         Outcome::NotVisible
@@ -891,6 +867,7 @@ pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
     if bytes.len() > MAX_BODY {
         return Err(Outcome::Malformed.into());
     }
+    api::exact_numbers(bytes).map_err(|e| Error::from(e.outcome()))?;
     let message: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| Error::from(Outcome::Malformed))?;
     if !message.is_object()

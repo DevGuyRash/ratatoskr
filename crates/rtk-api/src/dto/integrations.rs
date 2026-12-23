@@ -461,6 +461,13 @@ pub struct WebhookRegisterRequest {
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
     pub signing: WebhookSigning,
+    /// Who runs an egress webhook's sink. The space's approvers, its label and its inventory go by
+    /// this. A sink that names neither its operator nor its infrastructure counts as the host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// On whose infrastructure an egress webhook's sink runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure: Option<String>,
     /// For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's
     /// custodian for exactly this sink. A ping's secret is made by the broker that signs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -672,6 +679,39 @@ pub struct BridgeLinkRequest {
         description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
     )]
     pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
+}
+
+/// A typed operation a platform user sent through a bridge, waiting for the caller to confirm it:
+/// their own account's, or one the space's policy routes to them as an approver.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeProposalView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// What a ceremony shows, and what an enrolled device signs the digest of.
+    pub rendered: String,
+    #[schemars(description = "Canonical RCE artifact: Proposal.")]
+    pub proposal: Rce<rtk_proto::Proposal>,
+}
+
+/// Name a principal in the caller's own contact list, or forget the name. It stays on this
+/// endpoint; only a notify registration that opted in to `sender_alias` sends it to its platform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContactRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(length(min = 1, max = 32))]
+    pub alias: Option<String>,
+}
+
+/// One entry of the caller's own contact list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContactView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub alias: Option<String>,
 }
 
 /// Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.

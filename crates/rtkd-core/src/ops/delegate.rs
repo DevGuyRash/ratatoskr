@@ -239,7 +239,7 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                         return Err(Error::refused(Outcome::NotFound, "reply target"));
                     }
                     delegated
-                        .reply(scope.space, thread, target, input.text)
+                        .reply(scope.space, thread, target, input.text, input.automatic)
                         .await
                 }
                 None => delegated.send_text(scope.space, thread, input.text).await,
@@ -466,30 +466,12 @@ fn unseen(error: Error) -> Error {
 }
 
 async fn read(live: &Live, message: rtk_types::MessageRef) -> Result<dto::MessageView> {
-    let (entry, body) = acting(live, random_request())
+    acting(live, random_request())
         .await?
-        .local_body(message)
+        .message_view(message)
         .await
         .map_err(domain)
-        .map_err(unseen)?;
-    let mut view = super::message::view(
-        super::message::Shown {
-            message: entry.message,
-            author: entry.sender,
-            thread: entry.thread,
-            kind: entry.kind,
-            at: entry.at,
-        },
-        body,
-    )?;
-    view.on_behalf_of = live
-        .endpoint
-        .endpoint()
-        .delegate_attribution(message)
-        .await
-        .map_err(domain)?
-        .map(|attribution| attribution.principal);
-    Ok(view)
+        .map_err(unseen)
 }
 
 /// The messages others wrote in the delegate's threads. The cursor is a position in the space.

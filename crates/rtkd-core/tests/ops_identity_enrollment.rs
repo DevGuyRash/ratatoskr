@@ -23,9 +23,7 @@ use rtk_identity::{
     TicketClaim, TicketGrant, TicketPresentation,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, KeyMaterial, PrincipalKind, Signed};
-use rtk_types::{
-    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, ProposalId,
-};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
 use std::time::Duration;
 use support::{Fixture, until};
 
@@ -496,7 +494,7 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
     let mut elsewhere = authentication.clone();
     elsewhere.assertion = passkey.assert(ORIGIN, &[9; 32], PRESENT | VERIFIED);
     assert_eq!(
-        release(elsewhere).await.unwrap_err().outcome(),
+        rtk_types::HasOutcome::outcome(&release(elsewhere).await.unwrap_err()),
         Outcome::SignatureInvalid
     );
     let with_passkey = release(authentication.clone()).await.unwrap();
