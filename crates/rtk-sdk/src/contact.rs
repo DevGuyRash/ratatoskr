@@ -328,6 +328,11 @@ fn put_sent(ctx: &Ctx<'_>, space: SpaceId, sent: &Sent) -> Result<()> {
 fn put_received(ctx: &Ctx<'_>, space: SpaceId, state: Received) -> Result<()> {
     ctx.tx.put(RECEIVED, space.as_bytes(), &state)
 }
+/// Whether the introduction to `space` that this principal received is over.
+pub(crate) fn received_ended(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let state: Option<Received> = ctx.tx.get(RECEIVED, space.as_bytes())?;
+    Ok(matches!(state, Some(Received::Done)))
+}
 fn answering(ctx: &Ctx<'_>, space: SpaceId, key: X25519Public, answer: &ByteBuf) -> Result<()> {
     put_received(ctx, space, Received::Answering(key, answer.clone()))
 }

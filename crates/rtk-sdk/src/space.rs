@@ -2827,6 +2827,7 @@ fn admission_world(
     let credential = facts::load(ctx.tx, inviter)?.map(|f| f.credential.statement);
     let world = rtk_policy::ConsentWorld {
         sender: Some(inviter),
+        sender_roles: crate::consent::named_roles(ctx, inviter)?,
         sender_org: credential.as_ref().map(|c| c.org),
         sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(space),
@@ -3180,13 +3181,16 @@ impl Endpoint {
                     && matches!(statement.group.membership, MembershipLock::Pair(..))
                     && statement.expires > ctx.now
             };
+            // A consent whose introduction ended opens nothing any more.
+            let live = |invitation: &Signed<Invitation>| -> Result<bool> {
+                Ok(from_peer(invitation)
+                    && !crate::contact::received_ended(ctx, invitation.statement.space)?)
+            };
             let joins = ctx.tx.scan::<PendingJoin>(kind::JOIN, &[])?;
-            let opening = joins
-                .into_iter()
-                .filter_map(|(_, pending)| pending.invitation)
-                .find(from_peer);
-            if let Some(invitation) = opening {
-                return Ok(Some(IncomingDirect::Opening(invitation.statement.space)));
+            for invitation in joins.into_iter().filter_map(|(_, join)| join.invitation) {
+                if live(&invitation)? {
+                    return Ok(Some(IncomingDirect::Opening(invitation.statement.space)));
+                }
             }
             let held = ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])?;
             Ok(held
@@ -3264,8 +3268,18 @@ pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
             continue;
         }
         let space = entry.invitation.statement.space;
-        if let Err(error) = consider(ctx, entry.invitation) {
-            // One invitation that no longer verifies does not hold up the others.
+        // A decision that fails halfway leaves the invitation as it was: it goes on waiting, and
+        // neither it nor what it had begun is lost. The others are decided all the same.
+        ctx.tx.raw().execute_batch("SAVEPOINT airlock_item")?;
+        let decided = consider(ctx, entry.invitation);
+        if decided.is_err() {
+            ctx.tx.raw().execute_batch("ROLLBACK TO airlock_item")?;
+        }
+        ctx.tx.raw().execute_batch("RELEASE airlock_item")?;
+        if let Err(error) = decided {
+            if !crate::receive::item_error(&error) {
+                return Err(error);
+            }
             tracing::debug!(target: "rtk_sdk", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a held invitation could not be decided again");
         }
     }

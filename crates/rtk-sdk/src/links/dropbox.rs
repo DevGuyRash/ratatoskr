@@ -131,35 +131,28 @@ fn creator_task(ctx: &Ctx<'_>, task: &DepositTask, secret: bool) -> Result<()> {
 /// The creator's consent to receive from a stranger through its own box. Creating the box
 /// invited the contact, so the defaults that guard against unsolicited strangers (an agent's
 /// `deny`, a human's `ask`) do not apply: only a rule of the creator's own manifest that
-/// refuses strangers in this space, or the authenticated `depositor` of a secret, ends it (§12.9:
-/// consent only subtracts).
+/// refuses strangers in this space, or the authenticated `depositor` of a secret, its org or a
+/// role it holds, ends it (§12.9: consent only subtracts).
 fn consents(ctx: &Ctx<'_>, d: &Declaration, depositor: Option<PrincipalId>) -> Result<()> {
     let record = crate::space::load(ctx.tx, d.space)?;
+    let world = rtk_policy::ConsentWorld {
+        unknown_sender: true,
+        ..match depositor {
+            Some(depositor) => {
+                crate::consent::world(ctx, &record, depositor, Some(record.main_thread))?
+            }
+            None => rtk_policy::ConsentWorld {
+                space: Some(record.space),
+                thread: Some(record.main_thread),
+                ..Default::default()
+            },
+        }
+    };
     let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
-    let refused = |action: rtk_proto::ConsentAction| {
-        manifest.as_ref().is_some_and(|manifest| {
-            manifest.rules.iter().any(|rule| {
-                rule.action() == action
-                    && rule.decision() == rtk_proto::ConsentDecision::Deny
-                    && rule.expiry().is_none_or(|expiry| ctx.now <= expiry)
-                    && match rule.subject() {
-                        rtk_proto::ConsentSubject::Anyone | rtk_proto::ConsentSubject::Unknown => {
-                            true
-                        }
-                        rtk_proto::ConsentSubject::Principal(refused) => {
-                            depositor == Some(*refused)
-                        }
-                        _ => false,
-                    }
-                    && match rule.scope() {
-                        rtk_proto::ConsentScope::Global => true,
-                        rtk_proto::ConsentScope::Space(space) => space == d.space,
-                        rtk_proto::ConsentScope::Thread(space, thread) => {
-                            space == d.space && thread == record.main_thread
-                        }
-                    }
-            })
-        })
+    let refused = |action| {
+        manifest
+            .as_ref()
+            .is_some_and(|manifest| rtk_policy::withdraws(ctx.now, manifest, action, &world))
     };
     if refused(rtk_proto::ConsentAction::Contact)
         || (depositor.is_some() && refused(rtk_proto::ConsentAction::Secrets))
@@ -181,8 +174,7 @@ fn admits(
 ) -> Result<std::result::Result<(), Outcome>> {
     // A secret names its depositor, whose signature is checked next; a plain deposit has none.
     let depositor = task.deposit.depositor.filter(|_| secret);
-    match creator_task(ctx, task, secret)
-        .and_then(|()| consents(ctx, &task.declaration, depositor))
+    match creator_task(ctx, task, secret).and_then(|()| consents(ctx, &task.declaration, depositor))
     {
         Ok(()) => Ok(Ok(())),
         Err(error) => match error.outcome() {

@@ -111,8 +111,28 @@ fn signed_version<'a>(
     Ok(next)
 }
 
-/// Refuse a version with an allowance that lasts longer than one may (F3).
+fn is_agent(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent)
+}
+
+/// Refuse an agent's bridge opt-in that F3 does not allow.
+pub(crate) fn bounded_opt_in(
+    ctx: &Ctx<'_>,
+    target: &rtk_proto::BridgeTarget,
+    expiry: Timestamp,
+) -> Result<()> {
+    if is_agent(ctx)? && !rtk_policy::agent_opt_in_bounded(target, expiry, ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// Refuse an agent's version with an allowance that lasts longer than one may (F3). A person sets
+/// their own ends.
 fn bounded(ctx: &Ctx<'_>, next: &ConsentManifest) -> Result<()> {
+    if !is_agent(ctx)? {
+        return Ok(());
+    }
     let bound = ctx.now.saturating_add(ALLOWANCE);
     if next.rules.iter().any(|rule| {
         rule.decision() == ConsentDecision::Allow
@@ -197,13 +217,13 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
 
 /// The denials this device added on its own authority, and that no controller has seen since.
 const DENIED_HERE: &[u8] = b"consent-denied-here";
-/// Marks a statement that was submitted here, and so was checked against the version in force here.
+/// Marks a statement that was first submitted here, and so was made from the version in force here.
 const SUBMITTED_HERE: &str = "consent-submitted-here";
 
-/// Remember the denials that a narrowing by this device adds to `old`.
+/// Remember the denials that a narrowing or a restored backup adds here to `old`.
 pub(crate) fn denied_here(
     ctx: &Ctx<'_>,
-    old: &ConsentManifest,
+    old: Option<&ConsentManifest>,
     new: &ConsentManifest,
 ) -> Result<()> {
     let mut denials: Vec<ConsentRule> = ctx
@@ -212,7 +232,7 @@ pub(crate) fn denied_here(
         .unwrap_or_default();
     for rule in &new.rules {
         if rule.decision() == ConsentDecision::Deny
-            && !old.rules.contains(rule)
+            && !old.is_some_and(|old| old.rules.contains(rule))
             && !denials.contains(rule)
         {
             denials.push(rule.clone());
@@ -353,6 +373,39 @@ fn reissues(review: &ConsentReview, old: &ConsentManifest, new: &ConsentManifest
 }
 
 impl Endpoint {
+    /// The denials of this device that `statement` lifts, when it was first submitted here.
+    pub async fn denials_lifted(
+        &self,
+        statement: &SignedControllerStatement,
+    ) -> Result<Vec<ConsentRule>> {
+        let (ControllerStatementBody::ConsentLoosen(next)
+        | ControllerStatementBody::ConsentReplace(next)) = statement.statement.body.clone()
+        else {
+            return Ok(Vec::new());
+        };
+        self.run(move |ctx| {
+            let denials: Vec<ConsentRule> = ctx
+                .tx
+                .get(kind::SINGLETON, DENIED_HERE)?
+                .unwrap_or_default();
+            Ok(denials
+                .into_iter()
+                .filter(|rule| !next.rules.contains(rule))
+                .collect())
+        })
+        .await
+    }
+
+    /// Whether `statement` was first submitted at this endpoint.
+    pub async fn first_submitted_here(
+        &self,
+        statement: &SignedControllerStatement,
+    ) -> Result<bool> {
+        let digest = statement.digest()?;
+        self.run(move |ctx| ctx.tx.exists(SUBMITTED_HERE, &digest))
+            .await
+    }
+
     /// Set the lists F3 leaves to the agent's operator, replacing the ones in force. They come
     /// from the operator's configuration, never from a request an agent can make.
     pub async fn set_agent_policy(&self, policy: AgentConsentPolicy) -> Result<()> {
@@ -542,11 +595,11 @@ impl Endpoint {
 /// each contact and admission, and a service declines contact and asks about admission (§12.9),
 /// so nothing here issues, renews or approves a version for them.
 fn reference(ctx: &Ctx<'_>) -> Result<Option<ConsentManifest>> {
-    let identity = ctx.identity()?;
-    let credential = &identity.credential.statement;
-    if credential.kind != rtk_proto::PrincipalKind::Agent {
+    if !is_agent(ctx)? {
         return Ok(None);
     }
+    let identity = ctx.identity()?;
+    let credential = &identity.credential.statement;
     Ok(Some(rtk_policy::reference_agent_manifest(
         ctx.now,
         ctx.principal()?,

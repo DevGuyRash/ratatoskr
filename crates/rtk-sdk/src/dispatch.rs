@@ -651,12 +651,7 @@ pub(crate) fn wake_rights(ctx: &Ctx<'_>, record: &SpaceRecord, sender: Principal
 fn wake_ceiling(ctx: &Ctx<'_>, record: &SpaceRecord, sender: PrincipalId) -> Result<WakeLevel> {
     let identity = ctx.identity()?;
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    let world = rtk_policy::ConsentWorld {
-        sender: Some(sender),
-        space: Some(record.space),
-        shared_space: true,
-        ..Default::default()
-    };
+    let world = crate::consent::world(ctx, record, sender, None)?;
     Ok(
         match rtk_policy::evaluate_private_consent(
             ctx.now,

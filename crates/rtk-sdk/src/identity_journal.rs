@@ -1158,13 +1158,24 @@ impl Endpoint {
                 if check.principal() != ctx.principal()? {
                     return Err(SdkError::Outcome(Outcome::NotAdmitted));
                 }
+                let known = match submission {
+                    Submission::Statement(digest) => state_of(ctx, ctx.principal()?)?
+                        .statements
+                        .iter()
+                        .any(|record| record.digest == digest),
+                    _ => false,
+                };
                 let state = dry_run(ctx, &check)?;
                 match submission {
                     Submission::Statement(digest) => {
                         write_of(&state, digest)?;
                         if let IdentityEvent::Statement(statement) = &check {
                             crate::governance::check_effect(ctx, statement)?;
-                            crate::consent_review::submitted_here(ctx, digest)?;
+                            // One that another device journaled was made from that device's
+                            // version, whoever submits it here again.
+                            if !known {
+                                crate::consent_review::submitted_here(ctx, digest)?;
+                            }
                         }
                     }
                     Submission::Veto(target) if !stopped(&state, target) => {
@@ -1235,7 +1246,15 @@ impl Endpoint {
             {
                 self.apply_controller_statement(statement).await
             }
-            _ => {
+            body => {
+                if matches!(
+                    body,
+                    ControllerStatementBody::ConsentLoosen(_)
+                        | ControllerStatementBody::ConsentReplace(_)
+                ) {
+                    // Whether another device made it first is known only from the journal.
+                    self.sync_identity(client).await?;
+                }
                 let state = self
                     .submit_identity(
                         client,

@@ -1836,6 +1836,13 @@ fn stricter_derivative(left: DerivativeValue, right: DerivativeValue) -> Derivat
     }
 }
 
+/// F3: an agent's bridge opt-in names one attachment, never a whole platform, and ends within 30
+/// days.
+pub fn agent_opt_in_bounded(target: &BridgeTarget, expiry: Timestamp, now: Timestamp) -> bool {
+    !matches!(target, BridgeTarget::Platform { .. })
+        && expiry.saturating_since(now) <= rtk_types::DurationMs::from_days(30)
+}
+
 /// Validate a controller-signed bridge opt-in against the F3 product floor.
 pub fn validate_agent_bridge_opt_in(
     target: &BridgeTarget,
@@ -1844,9 +1851,7 @@ pub fn validate_agent_bridge_opt_in(
     separation: ControllerSeparation,
     ceremony_completed: bool,
 ) -> Result<(), PolicyError> {
-    if matches!(target, BridgeTarget::Platform { .. })
-        || expiry.saturating_since(now) > rtk_types::DurationMs::from_days(30)
-    {
+    if !agent_opt_in_bounded(target, expiry, now) {
         return Err(PolicyError::PolicyDenied);
     }
     if separation > ControllerSeparation::Cc2 {
