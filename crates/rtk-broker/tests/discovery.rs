@@ -463,6 +463,55 @@ async fn principal_probation(env: Env) {
         registration: rtk_types::RegistrationId::from_bytes([7; 16]),
     };
     assert_eq!(refused(&linked.call(&bridge).await), Outcome::PolicyDenied);
+    // Nor is it the bridge that a trusted member attaches.
+    let hosting = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(issuer_id.principal);
+    let owner = policy.roles.get_mut("owner").unwrap();
+    owner.extend(["bridge:attach", "invite"].map(right));
+    let created = issuer
+        .call(&SpaceCreate {
+            space: hosting,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
+    let trusted_id = env.org.identity();
+    let mut trusted = Client::connect(broker.addr, &env.ca, &trusted_id).await;
+    for (byte, id, outcome) in [
+        (8, &linked_id, Some(Outcome::PolicyDenied)),
+        (9, &trusted_id, None),
+    ] {
+        let registration = rtk_types::RegistrationId::from_bytes([byte; 16]);
+        let declare = rtk_broker::wire::BridgeDeclare {
+            space: hosting,
+            registration,
+        };
+        open_or_refusal::<AuthorityAck>(&issuer.call(&declare).await).unwrap();
+        let invite = rtk_broker::wire::BridgeHandoffSubmit {
+            space: hosting,
+            registration,
+            recipient: Some(id.principal),
+            invitation: Some(vec![1; 16]),
+            offer: None,
+            welcome: None,
+        };
+        open_or_refusal::<Accepted>(&issuer.call(&invite).await).unwrap();
+        let offer = rtk_broker::wire::BridgeHandoffSubmit {
+            recipient: None,
+            invitation: None,
+            offer: Some(vec![2; 16]),
+            ..invite
+        };
+        let bridge = if outcome.is_some() {
+            &mut linked
+        } else {
+            &mut trusted
+        };
+        let reply = open_or_refusal::<Accepted>(&bridge.call(&offer).await);
+        assert_eq!(reply.err(), outcome);
+    }
+    trusted.close().await;
     open_or_refusal::<CardAck>(
         &issuer
             .call(&CardPublish {

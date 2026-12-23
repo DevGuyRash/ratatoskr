@@ -4645,7 +4645,8 @@ where
                 let Some(mut old) = state else {
                     return Err(BrokerError::not_found());
                 };
-                if old.bridge != caller.principal || offer.is_empty() {
+                // A probationary identity is no bridge, whoever attaches it (§13.3).
+                if old.bridge != caller.principal || caller.probationary || offer.is_empty() {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 if old.offer.as_ref().is_some_and(|held| *held != offer) {
