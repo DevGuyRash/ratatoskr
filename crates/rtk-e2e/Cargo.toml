@@ -33,6 +33,8 @@ rtk-bridges = { workspace = true, features = ["slack"] }
 hmac.workspace = true
 age.workspace = true
 rtk-testkit.workspace = true
+# The packages a release ships, for the installation from one.
+xtask.workspace = true
 rtk-sdk = { workspace = true, features = ["gateway", "ohttp", "test-support"] }
 rtk-broker = { workspace = true, features = ["postgres"] }
 rtk-types.workspace = true

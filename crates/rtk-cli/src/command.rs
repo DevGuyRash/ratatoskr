@@ -2420,27 +2420,49 @@ async fn install_service(state: &Path, remove: bool) -> Value {
         }
     };
     match done.await {
-        Ok(()) => ops::Install::response(Reply::Completed { result: Empty {} })
-            .ok()
-            .and_then(|response| serde_json::to_value(response).ok())
-            .unwrap_or_else(|| {
-                reported(
-                    OperationId::Install,
-                    Outcome::Failed,
-                    Some("installation response"),
-                )
-            }),
-        Err(error) => {
-            // The error's own text begins with its outcome.
-            let text = error.to_string();
-            let outcome = error.outcome();
-            let reason = text
-                .strip_prefix(&format!("{outcome}: "))
-                .unwrap_or(&text)
-                .to_owned();
-            reported(OperationId::Install, outcome, Some(&reason))
-        }
+        Ok(()) => installed_response(),
+        Err(error) => refused_install(&error),
     }
+}
+
+/// Fetch and check the released programs of a user install, and say on standard error what was
+/// checked (PRD §7.8, §20.1).
+async fn install_programs(state: &Path) -> rtkd_core::Result<()> {
+    let verified = rtkd_core::user_service::install(state).await?;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    for (program, release) in &verified {
+        eprintln!("{program}: {}", release.describe(now));
+    }
+    if verified.is_empty() {
+        eprintln!(
+            "The programs are in place and still are the releases that were checked when they came. `rtkd release-update` brings newer ones."
+        );
+    }
+    Ok(())
+}
+
+fn installed_response() -> Value {
+    ops::Install::response(Reply::Completed { result: Empty {} })
+        .ok()
+        .and_then(|response| serde_json::to_value(response).ok())
+        .unwrap_or_else(|| {
+            reported(
+                OperationId::Install,
+                Outcome::Failed,
+                Some("installation response"),
+            )
+        })
+}
+
+fn refused_install(error: &rtkd_core::Error) -> Value {
+    // The error's own text begins with its outcome.
+    let text = error.to_string();
+    let outcome = error.outcome();
+    let reason = text
+        .strip_prefix(&format!("{outcome}: "))
+        .unwrap_or(&text)
+        .to_owned();
+    reported(OperationId::Install, outcome, Some(&reason))
 }
 
 /// How this account operates a service of the Linux system install (§17.5).
@@ -4258,11 +4280,20 @@ where
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
-        registers_service = cli.service.is_none()
-            && !args.system
-            && !args.no_service
-            && args.args.is_none()
-            && args.kt_trust.is_none();
+        let own =
+            cli.service.is_none() && !args.system && args.args.is_none() && args.kt_trust.is_none();
+        // The check needs no daemon. One that a socket names installs for itself.
+        if own && cli.socket.is_none() {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = match install_programs(&state).await {
+                Ok(()) if args.no_service => installed_response(),
+                Ok(()) => install_service(&state, false).await,
+                Err(error) => refused_install(&error),
+            };
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        registers_service = own && !args.no_service;
     }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),

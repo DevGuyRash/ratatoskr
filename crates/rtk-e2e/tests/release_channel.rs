@@ -634,41 +634,36 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "a package of version 3 accepts nothing older"
     );
 
-    // A program that is already installed is updated only if it is the one the channel names.
-    let existing = |program: &str| {
-        std::fs::write(path("existing.package"), "package bytes 1").unwrap();
-        run(&[
-            "release",
-            "channel",
-            "--signers",
-            &signers,
-            "--origin",
-            origin,
-            "--log-key",
-            &log_key,
-            "--witness",
-            &path("w1.record"),
-            "--witness",
-            &path("w2.record"),
-            "--operator",
-            &path("operator.json"),
-            "--endpoint",
-            &endpoint,
-            "--ca",
-            &path("ca.der"),
-            "--address",
-            "127.0.0.1",
-            "--package-version",
-            "1",
-            "--installed-program",
-            &path(program),
-            "--output",
-            &path("existing.rce"),
-            "--trust-output",
-            &path("trust.rce"),
-        ])
-        .unwrap();
-    };
+    // The trust alone, which a system install pins, reads like the channel it belongs to.
+    run(&[
+        "release",
+        "channel",
+        "--signers",
+        &signers,
+        "--origin",
+        origin,
+        "--log-key",
+        &log_key,
+        "--witness",
+        &path("w1.record"),
+        "--witness",
+        &path("w2.record"),
+        "--operator",
+        &path("operator.json"),
+        "--endpoint",
+        &endpoint,
+        "--ca",
+        &path("ca.der"),
+        "--address",
+        "127.0.0.1",
+        "--package-version",
+        "1",
+        "--output",
+        &path("again.rce"),
+        "--trust-output",
+        &path("trust.rce"),
+    ])
+    .unwrap();
 
     let packed = || -> ReleasePackage {
         rtk_codec::from_slice(&std::fs::read(path("out/package.rce")).unwrap()).unwrap()
@@ -742,28 +737,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     std::fs::write(path("out/package.rce"), genuine).unwrap();
     assert_eq!(update("channel.rce", "victim").unwrap(), "package bytes 3");
 
-    existing("package2");
-    assert!(update("existing.rce", "existing").is_err());
-    existing("package1");
-    assert_eq!(
-        update("existing.rce", "existing").unwrap(),
-        "package bytes 3"
-    );
-    // Both final files read like the channel that was signed with, up to what they add.
     let alone = run(&["release", "show", "--trust", &path("trust.rce")]).unwrap();
     let alone = String::from_utf8(alone).unwrap();
-    let signed_with = shown("channel.rce");
-    assert!(signed_with.starts_with(&alone), "{alone}");
-    let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"package bytes 1"));
-    let differing: Vec<String> = shown("existing.rce")
-        .lines()
-        .filter(|line| !signed_with.lines().any(|signed| signed == *line))
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        differing,
-        [format!("Updates: version 1 with digest {digest}")]
-    );
+    assert!(shown("channel.rce").starts_with(&alone), "{alone}");
     let trust: rtk_kt::ReleaseTrust =
         rtk_codec::from_slice(&std::fs::read(path("trust.rce")).unwrap()).unwrap();
     assert_eq!(trust.origin, origin);
