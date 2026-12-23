@@ -59,7 +59,7 @@ pub struct EndpointRuntime {
     keystore: Option<Arc<FileKeyStore>>,
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
-    #[cfg(feature = "calls")]
+    #[cfg(all(unix, feature = "calls"))]
     calls: Arc<tokio::sync::OnceCell<crate::calls::CallDriver>>,
     /// The operations of those extensions, which provisioning them allows.
     provisioned_operations: BTreeSet<String>,
@@ -436,7 +436,7 @@ impl EndpointRuntime {
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
             extensions: None,
-            #[cfg(feature = "calls")]
+            #[cfg(all(unix, feature = "calls"))]
             calls: Default::default(),
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
@@ -546,7 +546,7 @@ impl EndpointRuntime {
     /// which stops its processes without a word to anybody.
     ///
     /// [`resume_calls`]: crate::ops::DispatchContext::resume_calls
-    #[cfg(feature = "calls")]
+    #[cfg(all(unix, feature = "calls"))]
     pub async fn calls(
         &self,
         config: crate::config::CallConfig,
@@ -562,7 +562,7 @@ impl EndpointRuntime {
             })
             .await
     }
-    #[cfg(feature = "calls")]
+    #[cfg(all(unix, feature = "calls"))]
     pub(crate) fn state_dir(&self) -> &Path {
         &self.state_dir
     }
@@ -571,7 +571,7 @@ impl EndpointRuntime {
             let client = self.sequencer().await.ok();
             extensions.shutdown(&self.endpoint, client.as_deref()).await;
         }
-        #[cfg(feature = "calls")]
+        #[cfg(all(unix, feature = "calls"))]
         if let Some(calls) = self.calls.get() {
             calls.shutdown().await;
         }

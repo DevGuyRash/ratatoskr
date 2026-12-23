@@ -99,6 +99,8 @@ pub mod ops {
     pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
+    /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
+    pub const QUIET_HOURS: &str = "authority.quiet-hours";
     /// [`GrantFence`](super::GrantFence).
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -726,6 +728,15 @@ pub struct ConsentFilterSubmit {
     pub projection: rtk_proto::BrokerConsentFilter,
 }
 
+/// The quiet hours the broker applies when it grants a wake of the caller's principal (§11.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursSubmit {
+    /// When the principal chose them. The latest choice stands.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
+}
+
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
 /// principal: a visibility change committed journal-first (§13.9). Later publications update
 /// the card; a change of its declared availability is accepted at most once an hour.
@@ -1166,6 +1177,8 @@ frame_body!(WebhookDeclare, AUTHORITY_CAP, ops::WEBHOOK_DECLARE);
 pub struct WebhookGet {
     pub space: SpaceId,
     pub registration: rtk_types::RegistrationId,
+    /// What its owner has read of the space.
+    pub after: rtk_types::Seq,
 }
 frame_body!(WebhookGet, AUTHORITY_CAP, ops::WEBHOOK_GET);
 
@@ -1204,6 +1217,9 @@ pub struct NotifyGet {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyStatus {
     pub removed: bool,
+    /// The last thing this space sequenced, for a webhook's owner: whoever decides by what the
+    /// space says now has to have read that far.
+    pub through: rtk_types::Seq,
 }
 frame_body!(NotifyGet, AUTHORITY_CAP, ops::NOTIFY_GET);
 frame_body!(NotifyStatus, AUTHORITY_CAP, ops::NOTIFY_STATUS);
@@ -1321,6 +1337,7 @@ frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
+frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
