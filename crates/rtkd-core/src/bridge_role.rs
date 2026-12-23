@@ -14,7 +14,6 @@ use crate::{
     notify_worker::{SecretUse, profile},
     ops::DispatchContext,
     process::BridgePlatform,
-    secret_state,
 };
 use rtk_bridges::{
     bridge::{Bridge, Provision},

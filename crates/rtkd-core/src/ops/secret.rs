@@ -1,7 +1,6 @@
 use super::*;
 use rtk_crypto::OsRng;
 use rtk_custodian::protocol::{CreatorContext, ValueSource};
-use rtk_policy::CapabilityIssuer;
 use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest};
 use rtk_secrets::{
     SliceId,
@@ -566,8 +565,7 @@ async fn prepare_put(
     };
     // A bound-use adapter this binary does not include is an absent optional capability,
     // `secret.adapter.<id>` (§23.4).
-    if let Some(bound) = input
-        .metadata
+    if let Some(bound) = metadata
         .policy
         .bound_uses
         .iter()
@@ -2324,8 +2322,9 @@ async fn confirm_reveal(
                     sequencer: Some(endpoint.endpoint().secret_sequencer_key()),
                     twin_of: None,
                     origin: rtk_proto::IngestOrigin::Import,
-                    relay_signers: Vec::new(),
+                    relay_signers: record.signers.clone(),
                     activation: None,
+                    recipient_root: None,
                 },
                 recipient: decision.recipient,
                 device: confirmed.device,
