@@ -5,8 +5,9 @@ mod common;
 
 use common::*;
 use rtk_broker::wire::{
-    AuthorityAck, IdentityLog, IdentityLogRead, IdentityReceipt, IdentitySubmit, KtPublication,
-    KtPublish, KtPublished, OrgRootRead, OrgRootSubmit, OrgRoots, kt_entry_digest,
+    AuthorityAck, IdentityLog, IdentityLogRead, IdentityReceipt, IdentitySubmit, KtCurrent,
+    KtPublication, KtPublish, KtPublished, KtRead, OrgRootRead, OrgRootSubmit, OrgRoots,
+    RelayedSend, kt_entry_digest,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_identity::{
@@ -15,15 +16,19 @@ use rtk_identity::{
     SignedOrgRootRotation,
 };
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalKind, Signed};
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, SpaceId, Timestamp,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 on_both! {
     altered_copies_of_a_rotation_displace_nothing => altered_copies;
     a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
+    an_invented_past_of_a_root_stays_small => invented_past;
     a_recovered_device_is_listed_only_once_it_is_announced => announced_first;
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
+    a_device_heard_of_through_somebody_else_is_listed => relayed_first;
     a_busy_authority_ends_no_session => busy_authority;
 }
 
@@ -108,7 +113,27 @@ async fn altered_copies(mut env: Env) {
     let alice = env.org.identity();
     let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
     let (genuine, root) = rotation(&env, &env.org.root, 1, &signers);
+    // Somebody is faster than the operator, with more signatures than anybody has to read. That
+    // takes no place, so the operator's is held as it is.
+    let named = &genuine.signer_signatures;
+    let outsider = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
+    let mut signed = genuine.clone();
+    signed.add_signer(&outsider).unwrap();
+    let stranger = signed.signer_signatures[2].clone();
+    for padding in [
+        vec![named[0].clone(); 65],
+        vec![named[0].clone()],
+        vec![stranger],
+        // One of the signers, with a signature of somebody else's.
+        vec![(signers.0[2].verifying_key(), named[0].1.clone())],
+    ] {
+        let mut padded = genuine.clone();
+        padded.signer_signatures.extend(padding);
+        submit(&mut client, said(&padded)).await.unwrap_err();
+        assert!(kept(&mut client, &env).await.is_empty());
+    }
     submit(&mut client, said(&genuine)).await.unwrap();
+    assert_eq!(kept(&mut client, &env).await, [said(&genuine)]);
 
     let copies: Vec<_> = (1..=33)
         .map(|n| {
@@ -129,18 +154,30 @@ async fn altered_copies(mut env: Env) {
     assert_eq!(kept(&mut client, &env).await, [said(&genuine)]);
 
     // The new root is stolen, and its declaration outlasts the same flood.
-    let declared = OrgRootStatement::Compromise(
-        Signed::sign(
-            RootCompromiseStatement {
-                org: env.org.id,
-                root: root.verifying_key(),
-                compromised_since: now(),
-            },
-            &root,
+    let found = now().as_millis();
+    let declare = |since: u64, key: &SigningKey| {
+        OrgRootStatement::Compromise(
+            Signed::sign(
+                RootCompromiseStatement {
+                    org: env.org.id,
+                    root: root.verifying_key(),
+                    compromised_since: Timestamp::from_millis(since),
+                },
+                key,
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
+    };
+    submit(&mut client, declare(found, &root)).await.unwrap();
+    // They find out that it was stolen a day before. The earlier date counts, if the root says it.
+    let declared = declare(found - 86_400_000, &root);
+    submit(&mut client, declare(found - 86_400_001, &env.org.root))
+        .await
+        .unwrap_err();
     submit(&mut client, declared.clone()).await.unwrap();
+    submit(&mut client, declare(found - 1, &root))
+        .await
+        .unwrap_err();
     for copy in copies {
         let _ = submit(&mut client, copy).await;
     }
@@ -207,6 +244,44 @@ async fn pinned_ahead(mut env: Env) {
     assert!(held.contains(&said(&first)));
     assert_eq!(held.last(), Some(&said(&second)));
     assert_eq!(held.len(), 5);
+    drop(client);
+    broker.stop().await;
+}
+
+/// Each invented rotation starts at a root of its inventor's own, which can have a past again. All
+/// of it together stays within what a member reads: four rotations for each generation.
+async fn invented_past(mut env: Env) {
+    let signers = signers();
+    let (second, third_root) = rotation(&env, &env.org.root, 2, &signers);
+    let (third, fourth_root) = rotation(&env, &third_root, 3, &signers);
+    env.org.anchor.root = fourth_root.verifying_key();
+    env.org.anchor.generation = 3;
+    env.org.anchor.signers = Some(signers.1.clone());
+    env.org.anchor.authorities = third.rotation.authorities.clone();
+    env.org.anchor.namespace = None;
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    submit(&mut client, said(&third)).await.unwrap();
+
+    // Four ways into the third root, and four into each root that these start from.
+    let mut roots = Vec::new();
+    for _ in 0..4 {
+        let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+        let invented = rotation_to(&env, &own, &third_root, 2, &signers);
+        submit(&mut client, said(&invented)).await.unwrap();
+        roots.push(own);
+    }
+    let mut taken = 0;
+    for root in roots.iter().flat_map(|root| [root; 4]) {
+        let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+        let invented = rotation_to(&env, &own, root, 1, &signers);
+        taken += usize::from(submit(&mut client, said(&invented)).await.is_ok());
+    }
+    assert_eq!(taken, 4);
+    assert_eq!(kept(&mut client, &env).await.len(), 1 + 4 + 4);
+    // The genuine one came too late, as the follow-ups say.
+    submit(&mut client, said(&second)).await.unwrap_err();
     drop(client);
     broker.stop().await;
 }
@@ -434,6 +509,35 @@ async fn published_after(env: Env) {
         open_or_refusal(&client.call(&publish(&after, previous, position)).await).unwrap();
     drop(client);
     broker.stop().await;
+}
+
+/// A member that was offline gives its message to somebody else (§5.1), and this broker never saw the
+/// device before. Its authority is asked then as well, and lists it.
+async fn relayed_first(env: Env) {
+    let (address, stop, beside) = with_authority(&env).await;
+    let mut client = Client::connect(address, &env.ca, &env.org.identity()).await;
+    let person = principal();
+    let (device, record) = recovered(&env, person);
+    let space = SpaceId::from_bytes(random16());
+    let written = message(&device, space, 1, &Spec::text(), b"written on the train");
+    let relayed = RelayedSend {
+        message: Signed::sign(written, &device.key).unwrap(),
+        certificate: device.certificate.clone(),
+        credential: device.credential.clone(),
+    };
+    // The authority knows nothing of it.
+    let outcome = refused(&client.call(&relayed).await);
+    assert_eq!(outcome, Outcome::NotAdmitted);
+    let entry = kt_entry_of(person, &device.credential, &[&device.certificate]);
+    *beside.lists.lock().unwrap() = Some((entry.clone(), vec![record]));
+    // It counts as its sender's now. The space it names is nobody's.
+    let outcome = refused(&client.call(&relayed).await);
+    assert_ne!(outcome, Outcome::NotAdmitted);
+    let read = KtRead { principal: person };
+    let listed: KtCurrent = open_or_refusal(&client.call(&read).await).unwrap();
+    assert_eq!(listed.entry, Some(entry));
+    drop(client);
+    stop.await;
 }
 
 /// The authority answers one question at a time, and anybody can make the broker ask. That it is

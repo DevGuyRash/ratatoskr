@@ -19,7 +19,7 @@ use rtk_identity::{
     RecoveryAdmission, RecoveryAnnouncement, RecoveryKeyRotation, RecoveryState,
 };
 use rtk_proto::{Admitter, DeviceCertificate, Signed};
-use rtk_types::{ClientClass, KeyCustody, Outcome, PrincipalId};
+use rtk_types::{ClientClass, DeviceId, HasOutcome, KeyCustody, Outcome, PrincipalId};
 
 use crate::endpoint::Ctx;
 use crate::facts::{ChainEntry, PrincipalFacts, RecoveryChange};
@@ -313,7 +313,8 @@ impl Endpoint {
 
     /// At `principal`'s identity authority, under its `access`: journal the announcement of each
     /// recovery it admitted, which opens the objection window (§4.6). Nobody learns of the device
-    /// before this succeeded. Whether there was one.
+    /// before this succeeded. Whether there was one. One that is refused stays unannounced, holds up
+    /// no other, and is the error this ends with.
     pub async fn announce_admitted(
         &self,
         client: &BrokerClient,
@@ -331,44 +332,92 @@ impl Endpoint {
         if waiting.is_empty() {
             return Ok(false);
         }
-        for record in waiting.clone() {
-            let IdentityRecord::Recovery { announcement, .. } = &record else {
-                continue;
-            };
-            let announcement = announcement.clone();
-            self.authority_submit(client, access.clone(), record)
-                .await?;
-            // An entry every reader refuses, as one dated after the sequencer's clock, opens no
-            // window: the device then stays unpublished.
-            let state = self
-                .run(move |ctx| {
-                    // The authority may recover its own principal.
-                    let own = principal == ctx.principal()?;
-                    crate::identity_journal::recovery_state(
-                        ctx.tx,
-                        &ctx.inner.trust,
-                        ctx.now,
-                        principal,
-                        own,
-                        &announcement,
-                    )
-                })
-                .await?;
-            if !state.is_some_and(|state| !matches!(state, RecoveryState::Refused(_))) {
-                return Err(Outcome::PolicyDenied.into());
+        let mut refused = None;
+        let mut announced = Vec::new();
+        for record in waiting {
+            match self
+                .announce(client, access.clone(), principal, record.clone())
+                .await
+            {
+                Ok(()) => announced.push(record),
+                Err(error) => {
+                    tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a recovery was not announced, and its device stays unpublished");
+                    refused.get_or_insert(error);
+                }
             }
         }
+        let any = !announced.is_empty();
         self.run(move |ctx| {
             // One admitted meanwhile still waits.
             let mut held: Vec<IdentityRecord> = ctx
                 .tx
                 .get(ADMITTED, principal.as_bytes())?
                 .unwrap_or_default();
-            held.retain(|record| !waiting.contains(record));
+            held.retain(|record| !announced.contains(record));
             ctx.tx.put(ADMITTED, principal.as_bytes(), &held)
         })
         .await?;
-        Ok(true)
+        refused.map_or(Ok(any), Err)
+    }
+
+    /// Journal one admitted recovery, and see that its readers accept it.
+    async fn announce(
+        &self,
+        client: &BrokerClient,
+        access: rtk_broker::wire::AuthorityAccess,
+        principal: PrincipalId,
+        record: IdentityRecord,
+    ) -> Result<()> {
+        let IdentityRecord::Recovery { announcement, .. } = &record else {
+            return Ok(());
+        };
+        let announcement = announcement.clone();
+        self.authority_submit(client, access, record).await?;
+        // An entry every reader refuses, as one dated after the sequencer's clock, opens no window:
+        // the device then stays unpublished.
+        let state = self
+            .run(move |ctx| {
+                // The authority may recover its own principal.
+                let own = principal == ctx.principal()?;
+                crate::identity_journal::recovery_state(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    ctx.now,
+                    principal,
+                    own,
+                    &announcement,
+                )
+            })
+            .await?;
+        match state {
+            None | Some(RecoveryState::Refused(_)) => Err(Outcome::PolicyDenied.into()),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// The devices a recovery code admitted to `principal` whose announcement is not journaled as far
+    /// as this endpoint knows: those it admitted as the authority, and its own.
+    pub async fn unannounced_devices(&self, principal: PrincipalId) -> Result<Vec<DeviceId>> {
+        self.run(move |ctx| {
+            let waiting: Vec<IdentityRecord> = ctx
+                .tx
+                .get(ADMITTED, principal.as_bytes())?
+                .unwrap_or_default();
+            let own: Option<IdentityRecord> = ctx.tx.get(kind::SINGLETON, UNANNOUNCED)?;
+            Ok(waiting
+                .into_iter()
+                .chain(own)
+                .filter_map(|record| match record {
+                    IdentityRecord::Recovery { announcement, .. }
+                        if announcement.statement.principal == principal =>
+                    {
+                        announcement.statement.device
+                    }
+                    _ => None,
+                })
+                .collect())
+        })
+        .await
     }
 
     /// On a device of the principal that `admission` recovers: journal the announcement, which opens

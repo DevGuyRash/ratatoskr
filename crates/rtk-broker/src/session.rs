@@ -448,7 +448,8 @@ impl Sessions {
             // requests here (§18.1).
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        enlist(shared, address, &certificate).await?;
+        let asker = crate::limits::Subject::Address(address);
+        enlist(shared, asker, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         if shared
             .is_revoked(certificate.principal, certificate.device)
@@ -857,28 +858,13 @@ where
     .await
 }
 
-/// Authenticate a device as one of its principal's admitted devices, with exactly the key its
-/// certificate names (§4.1, §4.3): a certificate is only as good as the authority behind its
-/// binding of device, key and principal, and a self-signed one alone proves nothing about whose
-/// device it is.
-///
-/// - When the hosted KT log has an entry for the principal, its device set is the authenticated
-///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
-///   certificate must be listed there exactly, whoever admitted it (the device itself, another
-///   device, the recovery signer, or the org's enrollment service).
-/// - Without an entry, only a certificate the org's identity authority signed itself (org
-///   enrollment of an agent or service, §4.2) authenticates the binding.
-/// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
-///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
-///
-/// The certificate's signature is checked wherever the admitting key is known here.
 /// Have the log list the device `certificate` is of, where the org's own authority enrolled it and
 /// this broker did not see that: a person at the authority's machine, or a device a recovery code
-/// admitted. Whoever connects can claim to be such a device, so the authority is asked only so
-/// often for one address.
+/// admitted. Whoever connects or relays can claim that a device is such a one, so the authority is
+/// asked only so often on behalf of `asker`.
 async fn enlist<P, J>(
     shared: &Arc<Shared<P, J>>,
-    address: std::net::IpAddr,
+    asker: crate::limits::Subject,
     certificate: &rtk_proto::DeviceCertificate,
 ) -> BrokerResult<()>
 where
@@ -895,14 +881,10 @@ where
     if listed {
         return Ok(());
     }
-    if !shared.limiter.allow(
-        "listing",
-        &[(
-            crate::limits::Subject::Address(address),
-            shared.rates.lookups,
-        )],
-        shared.now(),
-    ) {
+    if !shared
+        .limiter
+        .allow("listing", &[(asker, shared.rates.lookups)], shared.now())
+    {
         return Err(BrokerError::Overloaded {
             retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
         });
@@ -916,6 +898,21 @@ where
     }
 }
 
+/// Authenticate a device as one of its principal's admitted devices, with exactly the key its
+/// certificate names (§4.1, §4.3): a certificate is only as good as the authority behind its
+/// binding of device, key and principal, and a self-signed one alone proves nothing about whose
+/// device it is.
+///
+/// - When the hosted KT log has an entry for the principal, its device set is the authenticated
+///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
+///   certificate must be listed there exactly, whoever admitted it (the device itself, another
+///   device, the recovery signer, or the org's enrollment service).
+/// - Without an entry, only a certificate the org's identity authority signed itself (org
+///   enrollment of an agent or service, §4.2) authenticates the binding.
+/// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
+///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
+///
+/// The certificate's signature is checked wherever the admitting key is known here.
 pub(crate) async fn verify_certificate<P, J>(
     shared: &Arc<Shared<P, J>>,
     certificate: &Signed<rtk_proto::DeviceCertificate>,
@@ -1843,7 +1840,7 @@ where
         (caps::SIGNATURE_BINDING, core_ops::SEND | wire::ops::SEND_RELAYED) => {
             let (caller, message) = if frame.is::<wire::RelayedSend>() {
                 let relayed: wire::RelayedSend = frame.open()?;
-                let sender = relayed_sender(shared, &relayed).await?;
+                let sender = relayed_sender(shared, &caller, &relayed).await?;
                 let key = sender.key;
                 // The signature binds the generation and MLS bytes as well as the header (§5.1).
                 let message = run_compute(shared, move || {
@@ -3165,14 +3162,12 @@ where
     })
 }
 
-/// Parallel preparation of a submission (§15.1): the header must be the sender's own, signed by
-/// its device key (checked on the compute pool), and bound to the MLS ciphertext as its AAD;
-/// the cleartext MLS framing must name the header's space.
 /// The sender of a relayed send (§5.1), authenticated as its session would be: a current
 /// credential, a certificate it covers that is not revoked, and a principal this broker homes.
-/// Its signed header, checked next, is its proof of possession.
+/// Its signed header, checked next, is its proof of possession. `relay` is whoever brought it.
 async fn relayed_sender<P, J>(
     shared: &Arc<Shared<P, J>>,
+    relay: &Caller,
     relayed: &wire::RelayedSend,
 ) -> BrokerResult<Caller>
 where
@@ -3197,6 +3192,9 @@ where
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
+    // A device may be heard of here for the first time through somebody who carried its message.
+    let asker = crate::limits::Subject::Principal(relay.principal);
+    enlist(shared, asker, &certificate).await?;
     verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
     if shared
         .is_revoked(certificate.principal, certificate.device)
@@ -3257,6 +3255,9 @@ pub(crate) fn envelope_of(
     Ok(envelope)
 }
 
+/// Parallel preparation of a submission (§15.1): the header must be the sender's own, signed by
+/// its device key (checked on the compute pool), and bound to the MLS ciphertext as its AAD;
+/// the cleartext MLS framing must name the header's space.
 async fn prepare<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
