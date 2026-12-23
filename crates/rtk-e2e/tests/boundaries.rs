@@ -2688,13 +2688,11 @@ async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_postgres() {
     typed_operations(common::Backend::Postgres).await;
 }
 
-/// A1, interim (§7.11 relay, §23.4): a relay that passes every check of the relayer is refused
-/// `capability-absent`, since this assembly cannot authenticate any recipient custodian's key,
-/// class or consent, and never `unsupported-for-recipient`, which names an actual X0 or SC-3
-/// recipient. The relayer holds `secret:create` and `secret:share` in a team space through its
-/// creator's authority revision, and the creator's policy permits the target.
+/// §7.11 relay: a relay that passes every check of the relayer still goes only to a principal of
+/// the secret's own space, where the creator and recipients read its use ledger. The relayer
+/// holds `secret:create` and `secret:share` there, and the creator's policy permits the target.
 #[cfg(target_os = "linux")]
-async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
+async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let space = completed(
@@ -2713,6 +2711,7 @@ async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )
@@ -2744,7 +2743,7 @@ async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
         matches!(
             response.reply,
             Reply::Reported {
-                outcome: rtk_types::Outcome::CapabilityAbsent,
+                outcome: rtk_types::Outcome::NotAdmitted,
                 ..
             }
         ),
@@ -2755,13 +2754,13 @@ async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_relay_without_authenticated_recipient_custody_is_capability_absent_sqlite() {
-    relay_cannot_authenticate_the_recipient(common::Backend::Sqlite).await;
+async fn a_relay_to_a_principal_outside_the_space_is_refused_sqlite() {
+    relay_stays_in_the_secrets_space(common::Backend::Sqlite).await;
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_relay_without_authenticated_recipient_custody_is_capability_absent_postgres() {
-    relay_cannot_authenticate_the_recipient(common::Backend::Postgres).await;
+async fn a_relay_to_a_principal_outside_the_space_is_refused_postgres() {
+    relay_stays_in_the_secrets_space(common::Backend::Postgres).await;
 }
 
 /// A fixture holding an activated secret with a sequenced budget of `uses`.
@@ -2935,11 +2934,18 @@ async fn rtk_run_secret_routes_only_to_the_pinned_api_postgres() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn both_media_executables_preserve_the_production_review_gate() {
+async fn both_media_executables_require_a_control_bootstrap() {
     let captures = tempfile::tempdir().unwrap();
     for name in ["rtk-calls-media", "rtk-forwarder"] {
         let binary = support::binary("rtk-calls", name).await;
-        for args in [Vec::new(), vec!["--media-test"], vec!["--synthetic-test"]] {
+        // Only `--control SOCKET UID` starts a component; the retired test entry point with a
+        // complete argument list reaches no socket.
+        for args in [
+            Vec::new(),
+            vec!["--media-test"],
+            vec!["--synthetic-test"],
+            vec!["--media-test", "/nonexistent/control.sock", "0"],
+        ] {
             let mut command = Command::new(&binary);
             command.args(args).env_clear();
             let mut process = Process::spawn(command, captures.path(), name);
@@ -2948,7 +2954,7 @@ async fn both_media_executables_preserve_the_production_review_gate() {
             assert!(process.stdout().is_empty());
             assert_eq!(
                 String::from_utf8(process.stderr()).unwrap().trim(),
-                "capability-absent: unproven in this build"
+                "malformed: malformed call input"
             );
         }
     }
@@ -3102,6 +3108,7 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )

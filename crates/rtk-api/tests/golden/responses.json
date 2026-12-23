@@ -30,6 +30,17 @@
     },
     "schema": "cli.json.ack/2"
   },
+  "admission.reattest": {
+    "operation": "admission.reattest",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.admission.reattest/1"
+  },
   "andon": {
     "operation": "andon",
     "reply": {
@@ -72,6 +83,46 @@
       "status": "completed"
     },
     "schema": "cli.json.attachment.read/3"
+  },
+  "authority.get": {
+    "operation": "authority.get",
+    "reply": {
+      "result": {
+        "authority_generation": 1,
+        "decision": {
+          "allowed": true,
+          "operation": "call:start",
+          "outcome": null,
+          "thread": null
+        },
+        "grants": [
+          {
+            "authority_generation": 1,
+            "expiry": 5000,
+            "issued_at": 1000,
+            "operation": null,
+            "right": "send",
+            "thread": null
+          }
+        ],
+        "policy_generation": 2,
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rights": [
+          "call:join",
+          "call:start",
+          "read"
+        ],
+        "roles": [
+          {
+            "role": "caller",
+            "version": 1
+          }
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.authority.get/1"
   },
   "blob.read": {
     "operation": "blob.read",
@@ -230,14 +281,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.end/4"
+    "schema": "cli.json.call.end/6"
   },
   "call.join": {
     "operation": "call.join",
@@ -250,14 +306,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.join/4"
+    "schema": "cli.json.call.join/6"
   },
   "call.leave": {
     "operation": "call.leave",
@@ -270,14 +331,49 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.leave/4"
+    "schema": "cli.json.call.leave/6"
+  },
+  "call.list": {
+    "operation": "call.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "active": true,
+            "announcement": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "assurance": "unreviewed",
+            "awaiting": null,
+            "hidden_speaking": false,
+            "muted": [],
+            "participants": [
+              "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "recorders": [],
+            "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.call.list/1"
   },
   "call.mute": {
     "operation": "call.mute",
@@ -290,14 +386,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.mute/4"
+    "schema": "cli.json.call.mute/6"
   },
   "call.record": {
     "operation": "call.record",
@@ -307,7 +408,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.record/2"
+    "schema": "cli.json.call.record/3"
   },
   "call.set_speaking_mode": {
     "operation": "call.set_speaking_mode",
@@ -324,21 +425,29 @@
     "operation": "call.start",
     "reply": {
       "result": {
-        "active": true,
-        "announcement": {
-          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "seq": 7,
-          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "call": {
+          "active": true,
+          "announcement": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "assurance": "unreviewed",
+          "awaiting": null,
+          "hidden_speaking": false,
+          "muted": [],
+          "participants": [
+            "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "recorders": [],
+          "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
-        "assurance": "unreviewed",
-        "hidden_speaking": false,
-        "participants": [
-          "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        "wake_outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.start/4"
+    "schema": "cli.json.call.start/6"
   },
   "checkpoint": {
     "operation": "checkpoint",
@@ -712,6 +821,16 @@
     },
     "schema": "cli.json.directory.search/3"
   },
+  "disclosure.detail": {
+    "operation": "disclosure.detail",
+    "reply": {
+      "result": {
+        "detail": "B1JlZHVjZWQ="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.disclosure.detail/1"
+  },
   "dm": {
     "operation": "dm",
     "reply": {
@@ -725,11 +844,60 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/4"
+    "schema": "cli.json.dm/6"
+  },
+  "egress.acknowledge": {
+    "operation": "egress.acknowledge",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.acknowledge/1"
+  },
+  "egress.prepare_join": {
+    "operation": "egress.prepare_join",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.prepare_join/1"
+  },
+  "egress.publish": {
+    "operation": "egress.publish",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.publish/1"
+  },
+  "egress.refresh": {
+    "operation": "egress.refresh",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.refresh/1"
   },
   "enroll": {
     "operation": "enroll",
@@ -7009,7 +7177,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.grant.issue/2"
+    "schema": "cli.json.grant.issue/3"
   },
   "grant.list": {
     "operation": "grant.list",
@@ -7989,6 +8157,39 @@
     },
     "schema": "cli.json.rehearse/4"
   },
+  "reminder.list": {
+    "operation": "reminder.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "at": 1000,
+            "fired_at": 1001,
+            "late": false,
+            "note": "stand-up",
+            "reminder": "000102030405060708090a0b0c0d0e0f"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.list/1"
+  },
+  "reminder.set": {
+    "operation": "reminder.set",
+    "reply": {
+      "result": {
+        "at": 1000,
+        "fired_at": null,
+        "late": false,
+        "note": "stand-up",
+        "reminder": "000102030405060708090a0b0c0d0e0f"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.set/1"
+  },
   "report": {
     "operation": "report",
     "reply": {
@@ -8201,11 +8402,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.create/3"
+    "schema": "cli.json.role.create/5"
   },
   "role.edit": {
     "operation": "role.edit",
@@ -8219,11 +8427,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.edit/3"
+    "schema": "cli.json.role.edit/5"
   },
   "role.get": {
     "operation": "role.get",
@@ -8237,11 +8452,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.get/2"
+    "schema": "cli.json.role.get/4"
   },
   "role.list": {
     "operation": "role.list",
@@ -8257,14 +8479,19 @@
             ],
             "role": "reviewer",
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "version": 3
+            "version": 3,
+            "holders": [],
+            "authority_generation": 1,
+            "edit": null,
+            "constraints": [],
+            "expires": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.list/2"
+    "schema": "cli.json.role.list/4"
   },
   "role.replace-authority": {
     "operation": "role.replace-authority",
@@ -8278,11 +8505,18 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null,
+        "constraints": [],
+        "expires": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.replace-authority/3"
+    "schema": "cli.json.role.replace-authority/5"
   },
   "run": {
     "operation": "run",
@@ -8431,11 +8665,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.create/4"
+    "schema": "cli.json.space.create/6"
   },
   "space.fork": {
     "operation": "space.fork",
@@ -8450,11 +8693,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/5"
+    "schema": "cli.json.space.fork/7"
   },
   "space.get": {
     "operation": "space.get",
@@ -8469,11 +8721,38 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.get/3"
+    "schema": "cli.json.space.get/5"
+  },
+  "space.inventory": {
+    "operation": "space.inventory",
+    "reply": {
+      "result": {
+        "declarations": [],
+        "declared_destinations": "No member declaration in this fixture.",
+        "egress_changes": [],
+        "egress_declarations": [],
+        "exported_objects": "No disclosures in this fixture.",
+        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
+        "operator_statements": [],
+        "reductions": [],
+        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.inventory/1"
   },
   "space.invite": {
     "operation": "space.invite",
@@ -8484,6 +8763,17 @@
       "status": "completed"
     },
     "schema": "cli.json.space.invite/2"
+  },
+  "space.labels.set": {
+    "operation": "space.labels.set",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.labels.set/1"
   },
   "space.leave": {
     "operation": "space.leave",
@@ -8522,14 +8812,23 @@
               "template.team"
             ],
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "label_text": ""
+            "label_text": "",
+            "confirmation": {
+              "state": "confirmed"
+            },
+            "verification": {
+              "state": "verified",
+              "verified_at": 1000,
+              "required_within": 3600000,
+              "content_held": false
+            }
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.list/3"
+    "schema": "cli.json.space.list/5"
   },
   "space.policy.set_envelope": {
     "operation": "space.policy.set_envelope",
@@ -8566,11 +8865,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.update/4"
+    "schema": "cli.json.space.update/6"
   },
   "state.history": {
     "operation": "state.history",
@@ -8663,11 +8971,20 @@
           "template.team"
         ],
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "label_text": ""
+        "label_text": "",
+        "confirmation": {
+          "state": "confirmed"
+        },
+        "verification": {
+          "state": "verified",
+          "verified_at": 1000,
+          "required_within": 3600000,
+          "content_held": false
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.template.apply/4"
+    "schema": "cli.json.template.apply/6"
   },
   "template.get": {
     "operation": "template.get",
@@ -8775,12 +9092,21 @@
             "template.team"
           ],
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "label_text": ""
+          "label_text": "",
+          "confirmation": {
+            "state": "confirmed"
+          },
+          "verification": {
+            "state": "verified",
+            "verified_at": 1000,
+            "required_within": 3600000,
+            "content_held": false
+          }
         }
       },
       "status": "completed"
     },
-    "schema": "cli.json.up/3"
+    "schema": "cli.json.up/5"
   },
   "webhook.get": {
     "operation": "webhook.get",
@@ -8903,128 +9229,5 @@
       "status": "completed"
     },
     "schema": "cli.json.webhook.verify/3"
-  },
-  "admission.reattest": {
-    "operation": "admission.reattest",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.admission.reattest/1"
-  },
-  "disclosure.detail": {
-    "operation": "disclosure.detail",
-    "reply": {
-      "result": {
-        "detail": "B1JlZHVjZWQ="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.disclosure.detail/1"
-  },
-  "egress.acknowledge": {
-    "operation": "egress.acknowledge",
-    "reply": {
-      "result": {
-        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.acknowledge/1"
-  },
-  "egress.prepare_join": {
-    "operation": "egress.prepare_join",
-    "reply": {
-      "result": {},
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.prepare_join/1"
-  },
-  "egress.publish": {
-    "operation": "egress.publish",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.publish/1"
-  },
-  "egress.refresh": {
-    "operation": "egress.refresh",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.refresh/1"
-  },
-  "space.inventory": {
-    "operation": "space.inventory",
-    "reply": {
-      "result": {
-        "declarations": [],
-        "declared_destinations": "No member declaration in this fixture.",
-        "egress_changes": [],
-        "egress_declarations": [],
-        "exported_objects": "No disclosures in this fixture.",
-        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
-        "operator_statements": [],
-        "reductions": [],
-        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.inventory/1"
-  },
-  "space.labels.set": {
-    "operation": "space.labels.set",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.labels.set/1"
-  },
-  "reminder.set": {
-    "operation": "reminder.set",
-    "reply": {
-      "result": {
-        "at": 1000,
-        "fired_at": null,
-        "late": false,
-        "note": "stand-up",
-        "reminder": "000102030405060708090a0b0c0d0e0f"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.set/1"
-  },
-  "reminder.list": {
-    "operation": "reminder.list",
-    "reply": {
-      "result": {
-        "items": [
-          {
-            "at": 1000,
-            "fired_at": 1001,
-            "late": false,
-            "note": "stand-up",
-            "reminder": "000102030405060708090a0b0c0d0e0f"
-          }
-        ],
-        "next_cursor": "page-2"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.list/1"
   }
 }

@@ -670,9 +670,14 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
         result: CallView {
             assurance: rtk_types::EvidenceStatus::Unreviewed,
             announcement,
+            thread: rtk_types::ThreadId::from_bytes([4; 16]),
+            starter: rtk_types::DeviceId::from_bytes([3; 16]),
             participants: vec![rtk_types::DeviceId::from_bytes([3; 16])],
+            muted: vec![],
+            recorders: vec![],
             active: true,
             hidden_speaking: true,
+            awaiting: None,
         },
     })
     .unwrap();

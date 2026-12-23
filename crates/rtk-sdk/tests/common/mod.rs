@@ -226,6 +226,11 @@ impl Pki {
             .record_with_attributes(certificate, attributes, self.now())
     }
 
+    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
+    pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().record_entry(entry, self.now())
+    }
+
     /// KT inclusion evidence that `handle` names `certificate`'s principal, at a head witnessed
     /// now: what a member holds of a peer whose handle it can resolve (§13.9).
     pub fn kt_handle(
@@ -241,6 +246,14 @@ impl Pki {
 
     pub fn kt_consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {
         self.kt_log.lock().unwrap().consistency(old)
+    }
+
+    /// [`feeds`](Self::feeds) for an endpoint that reads KT from the log itself.
+    pub fn feeds_without_kt(&self, position: u64) -> Signed<AuthorityFeeds> {
+        let mut feeds = self.feeds(position).statement;
+        feeds.kt_at = None;
+        feeds.kt_head = None;
+        Signed::sign(feeds, &self.broker).unwrap()
     }
 
     /// Fresh authority feed heads, as the broker would serve them.
@@ -890,6 +903,36 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
         b.endpoint.create_space_locator(space).await.is_ok()
     })
     .await;
+}
+
+/// The member's human confirms on a separate device that the space's audience grew (§4.3), after
+/// which what it writes reaches the newcomers. Nothing to do while no confirmation is asked for.
+pub async fn confirm_growth(member: &Member, space: SpaceId) {
+    let changes = member.endpoint.membership_changes(space).await.unwrap();
+    let Some(proposal) = changes.proposal else {
+        return;
+    };
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let confirmation = Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: proposal.id,
+            class: rtk_proto::CeremonyClass::DestinationGrowth,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    member
+        .endpoint
+        .acknowledge_membership(space, Some(confirmation))
+        .await
+        .unwrap();
 }
 
 /// The member's controller accepts what waits in its airlock for `space`, in a ceremony

@@ -229,6 +229,14 @@ pub enum Command {
         #[command(subcommand)]
         command: GrantCommand,
     },
+    Authority {
+        #[command(subcommand)]
+        command: AuthorityCommand,
+    },
+    Capability {
+        #[command(subcommand)]
+        command: CapabilityCommand,
+    },
     Consent {
         #[command(subcommand)]
         command: ConsentCommand,
@@ -564,7 +572,9 @@ simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => Sp
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
-simple_group!(ConsentCommand { List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
+simple_group!(AuthorityCommand { Get => AuthorityGet });
+simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
+simple_group!(ConsentCommand { BrokerFilter => ConsentBrokerFilter, List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
@@ -572,7 +582,7 @@ simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
-simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode });
+simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
 simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
@@ -1735,6 +1745,8 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
         Command::Role { command } => generic(operation, command.request().1).map(Some),
         Command::Grant { command } => generic(operation, command.request().1).map(Some),
+        Command::Authority { command } => generic(operation, command.request().1).map(Some),
+        Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => generic(operation, command.request().1).map(Some),
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
         Command::Link { command } => match command {
@@ -1878,6 +1890,8 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Pair(_) => OperationId::Pair,
         Command::Role { command } => command.request().0,
         Command::Grant { command } => command.request().0,
+        Command::Authority { command } => command.request().0,
+        Command::Capability { command } => command.request().0,
         Command::Consent { command } => command.request().0,
         Command::Controller { command } => command.request().0,
         Command::Link { command } => match command {

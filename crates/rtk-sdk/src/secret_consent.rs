@@ -19,8 +19,8 @@ use rtk_proto::{
     SignedAnnotation,
 };
 use rtk_types::{
-    CustodianClass, DeviceId, DurationMs, EnforcementClass, MessageRef, MraClass, Outcome,
-    PrincipalId, SpaceId, ThreadId, Timestamp, UseClass, defaults,
+    CustodianClass, DeviceId, DurationMs, EnforcementClass, Generation, MessageRef, MraClass,
+    Outcome, PrincipalId, SecretHandleId, SpaceId, ThreadId, Timestamp, UseClass, defaults,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -32,6 +32,8 @@ const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
 /// Secrets sealed to this device's custodian that its driver has not handed over yet.
 const RECEIVED: &str = "received-secret";
+/// The secrets of others this device's custodian holds, by handle: their generation.
+const HELD: &str = "held-secret";
 const ENFORCEMENT: &[u8] = b"secret-enforcement";
 /// An offer read later than this is history: whoever sent it no longer waits.
 const OFFER_AGE: DurationMs = DurationMs::from_mins(5);
@@ -42,17 +44,34 @@ const MAX_USES: usize = 64;
 /// The uses a secret allows, as its recipients' policies judge them.
 type Uses = Vec<(String, UseClass)>;
 
+/// What a sealer offers: one generation of one secret, for exactly these uses. An answer names
+/// this whole, so it stands for no other secret and no wider one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferedSecret {
+    pub handle: SecretHandleId,
+    pub generation: Generation,
+    pub uses: Vec<(String, UseClass)>,
+}
+impl OfferedSecret {
+    fn digest(&self) -> Result<[u8; 32]> {
+        Ok(rtk_proto::tagged_digest("ratatoskr.secret.offered", self)?)
+    }
+    fn bounded(&self) -> bool {
+        !self.uses.is_empty() && self.uses.len() <= MAX_USES
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Offer {
     to: BTreeSet<PrincipalId>,
-    uses: Uses,
+    secret: OfferedSecret,
 }
 #[derive(Serialize, Deserialize)]
 struct Answer {
     /// Whose offer this answers.
     sender: PrincipalId,
-    /// The digest of the offered uses.
-    uses: [u8; 32],
+    /// The digest of the offered secret.
+    secret: [u8; 32],
     /// Why such a secret would be refused, or nothing.
     refusal: Option<Outcome>,
     /// The enforcement class on the answering device's path of use (§12.6).
@@ -94,14 +113,8 @@ pub(crate) fn uses(payload: &SecretPayload) -> Uses {
         .map(|used| (used.name.clone(), used.class))
         .collect()
 }
-fn digest(uses: &Uses) -> Result<[u8; 32]> {
-    Ok(rtk_proto::tagged_digest(
-        "ratatoskr.secret.offered-uses",
-        uses,
-    )?)
-}
-fn consent_key(space: SpaceId, device: DeviceId, uses: &[u8; 32]) -> Vec<u8> {
-    [space.as_bytes().as_slice(), device.as_bytes(), uses].concat()
+fn consent_key(space: SpaceId, device: DeviceId, secret: &[u8; 32]) -> Vec<u8> {
+    [space.as_bytes().as_slice(), device.as_bytes(), secret].concat()
 }
 
 /// This principal's decision on a secret from `sender` (§12.9, §25 F3): one it only carries is S1,
@@ -189,14 +202,18 @@ pub(crate) fn answer(
     };
     let at = annotation.statement.delivered_at;
     if !offer.to.contains(&ctx.principal()?)
-        || offer.uses.is_empty()
-        || offer.uses.len() > MAX_USES
+        || !offer.secret.bounded()
         || ctx.now.saturating_since(at) > OFFER_AGE
     {
         return Ok(());
     }
-    let uses = digest(&offer.uses)?;
-    let key = [record.space.as_bytes().as_slice(), sender.as_bytes(), &uses].concat();
+    let secret = offer.secret.digest()?;
+    let key = [
+        record.space.as_bytes().as_slice(),
+        sender.as_bytes(),
+        &secret,
+    ]
+    .concat();
     if ctx
         .tx
         .get::<Timestamp>(ANSWERED, &key)?
@@ -204,14 +221,21 @@ pub(crate) fn answer(
     {
         return Ok(());
     }
-    let refusal = crate::receive::verdict(
-        crate::handoff::check_secret_constraints(ctx, record, &offer.uses)
-            .and_then(|()| consents(ctx, record, sender, None, true, &offer.uses)),
-    )?
-    .err();
+    // One custodian holds one share of a secret: a second would be lost there.
+    let held: Option<Generation> = ctx.tx.get(HELD, offer.secret.handle.as_bytes())?;
+    let refusal = if held.is_some_and(|held| held >= offer.secret.generation) {
+        Some(Outcome::PolicyDenied)
+    } else {
+        let uses = &offer.secret.uses;
+        crate::receive::verdict(
+            crate::handoff::check_secret_constraints(ctx, record, uses)
+                .and_then(|()| consents(ctx, record, sender, None, true, uses)),
+        )?
+        .err()
+    };
     let answer = Answer {
         sender,
-        uses,
+        secret,
         refusal,
         enforcement: ctx
             .tx
@@ -242,7 +266,7 @@ pub(crate) fn answered(
     }
     ctx.tx.put(
         CONSENT,
-        &consent_key(space, device, &answer.uses),
+        &consent_key(space, device, &answer.secret),
         &SecretConsent {
             refusal: answer.refusal,
             enforcement: answer.enforcement,
@@ -266,11 +290,11 @@ fn standing(
     ctx: &Ctx<'_>,
     space: SpaceId,
     device: DeviceId,
-    uses: &[u8; 32],
+    secret: &[u8; 32],
 ) -> Result<Option<SecretConsent>> {
     Ok(ctx
         .tx
-        .get::<SecretConsent>(CONSENT, &consent_key(space, device, uses))?
+        .get::<SecretConsent>(CONSENT, &consent_key(space, device, secret))?
         .filter(|held| {
             held.at <= ctx.now && ctx.now.saturating_since(held.at) <= defaults::CONSENT_FRESHNESS
         }))
@@ -383,7 +407,7 @@ impl Endpoint {
     /// State that `root` signs the policies of the secret `authority` names, as its creator.
     pub async fn sign_secret_authority(
         &self,
-        handle: rtk_types::SecretHandleId,
+        handle: SecretHandleId,
         space: SpaceId,
         origin: rtk_proto::IngestOrigin,
         root: [u8; 32],
@@ -445,9 +469,16 @@ impl Endpoint {
         .await
     }
 
-    /// Record that the custodian took `message`'s secret or definitely refused it.
-    pub async fn secret_handed_over(&self, message: MessageRef) -> Result<()> {
+    /// Record that the custodian took `message`'s secret, `held` now, or definitely refused it.
+    pub async fn secret_handed_over(
+        &self,
+        message: MessageRef,
+        held: Option<(SecretHandleId, Generation)>,
+    ) -> Result<()> {
         self.run(move |ctx| {
+            if let Some((handle, generation)) = held {
+                ctx.tx.put(HELD, handle.as_bytes(), &generation)?;
+            }
             ctx.tx
                 .delete(RECEIVED, &seq_key(message.space, message.seq))
         })
@@ -456,23 +487,23 @@ impl Endpoint {
 }
 
 impl BrokerClient {
-    /// What each of `recipients`' devices in `space` answers to a secret allowing `uses` from this
-    /// principal: the answers held where they are younger than `consent-freshness`, else fresh
-    /// ones, awaited for `wait`. A device that does not answer is `policy-input-stale`.
+    /// What each of `recipients`' devices in `space` answers to `secret` from this principal: the
+    /// answers held where they are younger than `consent-freshness`, else fresh ones, awaited for
+    /// `wait`. A device that does not answer is `policy-input-stale`.
     pub async fn secret_consents(
         &self,
         space: SpaceId,
         recipients: Vec<(PrincipalId, DeviceId)>,
-        uses: Vec<(String, UseClass)>,
+        secret: OfferedSecret,
         wait: Duration,
     ) -> Result<Vec<SecretConsent>> {
-        if uses.is_empty() || uses.len() > MAX_USES {
+        if !secret.bounded() {
             return Err(Outcome::Malformed.into());
         }
         let endpoint = &self.endpoint;
         let mut changes = endpoint.changes();
         let deadline = tokio::time::Instant::now() + wait;
-        let offered = digest(&uses)?;
+        let offered = secret.digest()?;
         let mut asked = false;
         loop {
             let devices = recipients.clone();
@@ -496,11 +527,14 @@ impl BrokerClient {
             }
             if !asked {
                 asked = true;
-                let uses = uses.clone();
+                let secret = secret.clone();
                 let sent = endpoint
                     .run_changed(move |ctx| {
                         let record = crate::space::load(ctx.tx, space)?;
-                        let offer = Offer { to: missing, uses };
+                        let offer = Offer {
+                            to: missing,
+                            secret,
+                        };
                         let compose = control(&record, OFFER, &offer)?;
                         crate::outbox::queue(ctx, compose)
                     })

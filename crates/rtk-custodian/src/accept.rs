@@ -538,7 +538,12 @@ impl Custodian {
                             )?;
                             old
                         }
-                        Some(old) if policy.generation == old.bundle.policy.generation => old,
+                        Some(old) if policy == old.bundle.policy => old,
+                        // One custodian holds one share of a secret. Taking this for the one it
+                        // holds would lose the uses this one carries.
+                        Some(old) if policy.generation == old.bundle.policy.generation => {
+                            return Err(Error::policy("another share of this secret is held here"));
+                        }
                         Some(_) => return Err(Error::new(Outcome::EpochStale, "older generation")),
                         None => HandleRecord {
                             display_name: display_name.clone(),

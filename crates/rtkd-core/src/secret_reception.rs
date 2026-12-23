@@ -13,7 +13,7 @@ use crate::secret_state::{self, Received};
 use crate::{Error, Result};
 use rtk_custodian::PolicyBundle;
 use rtk_custodian::protocol::{AcceptFacts, DeviceActivation, GateAnswer, GateCall, GrantFacts};
-use rtk_types::{HasOutcome, MessageRef, Outcome, SecretHandleId};
+use rtk_types::{CustodianClass, Generation, HasOutcome, MessageRef, Outcome, SecretHandleId};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,12 +31,21 @@ impl DispatchContext {
         };
         let mut changes = endpoint.endpoint().changes();
         let mut certified = false;
+        let mut refreshed: Option<tokio::time::Instant> = None;
         while !stop.is_cancelled() {
             if !certified {
                 certified = state_custodian(&self, &endpoint, &custodian).await;
             }
             if let Err(error) = receive(&self, &endpoint, &custodian).await {
                 tracing::warn!(target: "rtk_service", %error, "received secrets wait");
+            }
+            // Revocation reaches the custodian on its own within the feed's freshness bound (§3.9),
+            // not only when something here is next used.
+            if refreshed.is_none_or(|at| at.elapsed() >= ROUND) {
+                refreshed = Some(tokio::time::Instant::now());
+                if let Err(error) = refresh(&self, &endpoint).await {
+                    tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
+                }
             }
             if let Err(error) = end(&self, &endpoint, &custodian).await {
                 tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
@@ -93,10 +102,21 @@ async fn receive(
     custodian: &CustodianPeer,
 ) -> Result<()> {
     let sdk = endpoint.endpoint();
-    for message in sdk.received_secrets().await.map_err(domain)? {
-        match accept(context, endpoint, custodian, message).await {
-            Ok(handle) => {
+    let waiting = sdk.received_secrets().await.map_err(domain)?;
+    // A custodian apart from this user withholds its class after a start until KT was seen to
+    // carry its statement. Until then it refuses every S2 secret, which says nothing of the
+    // secret: they wait.
+    if waiting.is_empty()
+        || custodian.published_class() != Some(CustodianClass::Sc3)
+            && context.current_classes().await.custodian == CustodianClass::Sc3
+    {
+        return Ok(());
+    }
+    for message in waiting {
+        let held = match accept(context, endpoint, custodian, message).await {
+            Ok((handle, generation)) => {
                 tracing::info!(target: "rtk_service", %handle, "a received secret is in custody");
+                Some((handle, generation))
             }
             // Evidence or a peer that is not there now may be there at the next round.
             Err(error)
@@ -114,9 +134,12 @@ async fn receive(
             }
             Err(error) => {
                 tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
+                None
             }
-        }
-        sdk.secret_handed_over(message).await.map_err(domain)?;
+        };
+        sdk.secret_handed_over(message, held)
+            .await
+            .map_err(domain)?;
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
@@ -130,7 +153,7 @@ async fn accept(
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
     message: MessageRef,
-) -> Result<SecretHandleId> {
+) -> Result<(SecretHandleId, Generation)> {
     let sdk = endpoint.endpoint();
     let refused = |error: rtk_sdk::SdkError, what| Error::refused(error.outcome(), what);
     endpoint
@@ -205,7 +228,7 @@ async fn accept(
         relay_signers.push((named_key, signer));
     }
     let (activation, grants) = confirmed(endpoint, &bundle, source).await?;
-    let handle = policy.handle;
+    let (handle, generation) = (policy.handle, policy.generation);
     let _write = secret_state::lock(handle).await;
     let keys = endpoint.policy_keys(true).await?;
     // A rotation keeps the issuer this recipient already uses for the handle.
@@ -254,7 +277,7 @@ async fn accept(
             ended: false,
         },
     )?;
-    Ok(handle)
+    Ok((handle, generation))
 }
 
 /// The creator's activation and its pass-through grants to this principal, where the message
@@ -311,6 +334,22 @@ async fn confirmed(
         }
     }
     Ok((Some(activation), granted))
+}
+
+/// Read the revocation feed, where a received secret still counts on it.
+async fn refresh(context: &DispatchContext, endpoint: &EndpointRuntime) -> Result<()> {
+    if secret_state::all_received(&context.state_dir)?
+        .iter()
+        .all(|received| received.ended)
+    {
+        return Ok(());
+    }
+    endpoint
+        .sequencer()
+        .await?
+        .refresh_authority()
+        .await
+        .map_err(domain)
 }
 
 /// Carry the end of a received secret to its custodian: a revoked handle performs no further use

@@ -74,6 +74,8 @@ The proof is `cargo test -p rtk-e2e --test system_install`; see the [end-to-end 
 
 `CustodianPeer::http_creator` provides a distinct expiring creator credential and Unix HTTP socket in the custodian process. `POST /v1/imports` accepts the metadata-only `ingest_http::HttpImport` (creator context and canonical ingest request); `PUT /v1/imports/{request}` streams the exact declared bytes to that custodian. Plans are one-use and bounded, every request checks the creator token and kernel UID, and creator credentials grant no gate access. Imported values still need the custodian's separate activation ceremony. The end-to-end tests in [boundaries.rs](../rtk-e2e/tests/boundaries.rs) exercise ingestion and activation across real process boundaries.
 
+`calls::CallDriver` (feature `calls`, started with the daemon so that a call it left behind is settled) is the one actor that owns the media and forwarder processes of this endpoint and reconciles the sequenced call with them; see `rtk-calls`' README for provisioning (`[calls]` in `daemon.toml`), recording and failure behavior. A build without the feature answers every call operation `capability-absent`.
+
 ## Authority service
 
 The authenticated local authority API transports the signed requests defined in [the authority protocol](src/roles/authority/protocol.rs). The service verifies device, controller, ceremony and operator signatures in the owning library. Handle lookups bind the exact name, organization and expiry to an active device. The authority derives the rate-limit principal from that device. Re-identification returns a public replacement ticket and a private single-use bearer in separate parts of the reply. A surviving device retains its objection right.

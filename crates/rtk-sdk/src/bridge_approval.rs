@@ -162,13 +162,17 @@ impl StandingApproval {
 /// The approvers an attachment's approvals are counted against: the space's members who hold
 /// `approval:sign`, never the attacher, who is the requester (as for every other request, PRD
 /// §6.9), and never the bridge being attached.
-fn named_approvers(record: &SpaceRecord, attachment: &BridgeAttachment) -> BTreeSet<PrincipalId> {
+fn named_approvers(
+    record: &SpaceRecord,
+    attachment: &BridgeAttachment,
+    now: Timestamp,
+) -> BTreeSet<PrincipalId> {
     record
         .policy
         .rights
         .keys()
         .filter(|principal| **principal != attachment.bridge && **principal != attachment.attacher)
-        .filter(|principal| record.policy.holds(**principal, "approval:sign"))
+        .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
         .copied()
         .collect()
 }
@@ -190,7 +194,7 @@ fn decision<'a>(
         schema,
         scope: attachment.scope(record.space),
         request: attachment.request_id(),
-        named: named_approvers(record, attachment),
+        named: named_approvers(record, attachment, ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: true,
         at: ctx.now,

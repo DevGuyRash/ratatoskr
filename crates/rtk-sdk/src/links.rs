@@ -339,25 +339,12 @@ fn mint_own_capability(
     let record = crate::space::load(ctx.tx, space)?;
     let principal = ctx.principal()?;
     if record.policy.creator != principal {
-        for (_, grant) in ctx
-            .tx
-            .scan::<crate::governance::GrantRecord>(crate::store::kind::GRANT, space.as_bytes())?
-        {
-            if grant.principal == principal
-                && !grant.revoked
-                && grant.expiry > ctx.now
-                && required
-                    .iter()
-                    .all(|right| grant.rights.iter().any(|held| held.covers(right)))
-            {
-                return Ok(grant.capability);
-            }
-        }
-        return Err(Outcome::PolicyDenied.into());
+        return crate::governance::held_capability(ctx, &record, principal, &required)?
+            .ok_or_else(|| Outcome::PolicyDenied.into());
     }
     if !required
         .iter()
-        .all(|right| record.policy.holds(principal, right.as_str()))
+        .all(|right| record.policy.holds_at(principal, right.as_str(), ctx.now))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -634,7 +621,8 @@ fn plan(
         return Err(Outcome::PolicyDenied.into());
     }
     let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
-    let creator_revocation_ids = token.revocation_ids(record.policy.capability_root)?;
+    let creator_revocation_ids =
+        token.revocation_ids(crate::capability::issuer(ctx, &record, &token)?.root)?;
     let resolved = resolve_sources(ctx, input)?;
     let info = crate::space::info(ctx, input.space)?;
     let spec = rtk_links::machine::CreateSpec {
@@ -660,7 +648,7 @@ fn plan(
         admission_key: extras.admission_key,
     };
     let mut authority = rtk_links::machine::CreationAuthority {
-        rights: record.policy.rights_of(ctx.principal()?),
+        rights: record.policy.rights_at(ctx.principal()?, ctx.now),
         level_enabled: true,
         creator_active: true,
         creator_revocation_ids,
@@ -739,19 +727,14 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     {
         return Ok(Some(Cause::CreatorAuthorityLost));
     }
-    let neutral = crate::authority::AuthorityRules::default();
-    let rules = record
-        .policy
-        .authority
-        .get(&d.creator)
-        .map_or(&neutral, |s| &s.statement.rules);
-    let rights = record.policy.rights_of(d.creator);
+    let rules = record.policy.rules(d.creator).unwrap_or_default();
+    let rights = record.policy.rights_at(d.creator, ctx.now);
     let required = rtk_policy::Right::new(format!("link:create:{:?}", d.level))?;
     if rules.revoked
         || !rights.iter().any(|right| right.covers(&required))
         || (d.level != LinkLevel::L0
             && d.verb == LinkVerb::View
-            && !record.policy.holds(d.creator, "declassify"))
+            && !record.policy.holds_at(d.creator, "declassify", ctx.now))
     {
         return Ok(Some(Cause::CreatorAuthorityLost));
     }
@@ -1898,6 +1881,7 @@ impl Endpoint {
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,
                     kt_max_staleness: None,
+                    verified_within: None,
                 },
                 true,
             )?;

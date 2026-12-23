@@ -213,6 +213,23 @@ impl Endpoint {
             self.monitoring_unavailable().await?;
         }
         let status = result?;
+        // A peer may have compared at a head this device never read itself. It counts once the
+        // log proves it a prefix of the head it did read (PRD §7.7); a failure leaves it waiting.
+        for head in self.unproved_kt_heads().await? {
+            if let Ok(proof) = fetch(
+                network,
+                &format!(
+                    "{broker}/v1/kt/consistency?size={}&root={}",
+                    head.size,
+                    data_encoding::HEXLOWER.encode(&head.root)
+                ),
+                Vec::new(),
+            )
+            .await
+            {
+                let _ = self.prove_kt_head(head, proof).await;
+            }
+        }
         // Operator inclusion has its own failure boundary. A release-log outage cannot
         // erase a successful direct KT quorum (PRD §3.8 and §7.6).
         if let Some((trust, release_endpoint)) = release {
@@ -484,8 +501,7 @@ impl Endpoint {
                 });
                 ctx.tx
                     .put(kind::SINGLETON, b"verified-kt-checkpoint", anchor)?;
-                ctx.tx
-                    .put(kind::SINGLETON, crate::verification::KT_NOTE, anchor)?;
+                crate::verification::keep_note(ctx.tx, anchor)?;
             }
             marks.kt_at = Some(Timestamp::from_millis(
                 fresh
@@ -496,6 +512,8 @@ impl Endpoint {
             marks.kt_witnesses = fresh.counted() as u64;
             crate::facts::put_marks(ctx.tx, &marks)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
+            crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::verification::judge_waiting(ctx)?;
             Ok(Ok(status))
         })
         .await?

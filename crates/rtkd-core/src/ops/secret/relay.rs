@@ -35,7 +35,12 @@ async fn target(
     };
     let me = endpoint.principal();
     match to {
-        RelayTarget::Principal(principal) if *principal == me => {
+        // The creator has the secret, and a policy's own recipients hold their shares.
+        RelayTarget::Principal(principal)
+            if *principal == me
+                || *principal == policy.creator
+                || policy.recipients.iter().any(|r| r.principal == *principal) =>
+        {
             return Err(denied("secret relay target"));
         }
         RelayTarget::Principal(principal) => {

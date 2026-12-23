@@ -1231,6 +1231,7 @@ async fn run(
             .configure_operational_defaults(config.operational())
             .await?;
         context.resume_joins().await;
+        context.resume_calls().await;
         // A bridge process serves its platform's attachments through its custodian, and nothing
         // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self
         // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and

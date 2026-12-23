@@ -221,6 +221,15 @@ pub async fn maintain_with(
 ) -> Result<Option<KtPublished>> {
     let published = publish_with(endpoint, client, authority).await;
     let _ = endpoint.finish_device_rotation(client).await;
+    // A space whose state only one member has vouched for to this device is asked for a second
+    // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.
+    let _ = endpoint.request_state_confirmations().await;
+    // And every space is compared with its other members on the space's schedule (§7.7).
+    let _ = endpoint.exchange_comparisons().await;
+    // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
+    for space in endpoint.spaces().await.unwrap_or_default() {
+        let _ = endpoint.align_broker_rights(client, space).await;
+    }
     published
 }
 

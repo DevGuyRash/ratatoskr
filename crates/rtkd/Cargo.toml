@@ -31,7 +31,8 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [features]
-default = ["broker", "egress-proxy", "notify", "acme", "ohttp", "opaque", "openpgp", "cell-hypervisor", "remote-custodian"]
+default = ["broker", "egress-proxy", "notify", "acme", "ohttp", "opaque", "openpgp", "cell-hypervisor", "remote-custodian", "calls"]
+calls = ["rtkd-core/calls"]
 openpgp = ["rtkd-core/openpgp"]
 opaque = ["rtkd-core/opaque"]
 acme = ["rtk-broker?/acme", "rtkd-core/acme"]

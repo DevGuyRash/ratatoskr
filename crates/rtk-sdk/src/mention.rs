@@ -65,7 +65,7 @@ pub(crate) fn apply(
     } else {
         "space:admin"
     };
-    if !record.policy.holds(sender, allowed)
+    if !record.policy.holds_at(sender, allowed, ctx.now)
         || value.role.is_empty()
         || value.role.len() > 128
         || value.members.len() > 1024
@@ -135,7 +135,7 @@ impl Endpoint {
             } else {
                 "space:admin"
             };
-            if !record.policy.holds(me, right)
+            if !record.policy.holds_at(me, right, ctx.now)
                 || value.role.is_empty()
                 || value.role.len() > 128
                 || value.members.len() > 1024
@@ -174,30 +174,6 @@ impl Endpoint {
         self.run(move |ctx| {
             crate::space::require_sendable(&crate::space::load(ctx.tx, space)?)?;
             ctx.tx.get(ROLE, &key(space, &role, Some(epoch))?)
-        })
-        .await
-    }
-    /// The members of a space that hold `role` now: its latest published epoch, less whoever left
-    /// since. Empty where the role was never published.
-    pub async fn role_members(
-        &self,
-        space: SpaceId,
-        role: String,
-    ) -> Result<BTreeSet<PrincipalId>> {
-        self.run(move |ctx| {
-            crate::space::require_sendable(&crate::space::load(ctx.tx, space)?)?;
-            let Some(epoch) = ctx.tx.get::<u64>(CURRENT, &key(space, &role, None)?)? else {
-                return Ok(BTreeSet::new());
-            };
-            let held: Option<RoleMembership> =
-                ctx.tx.get(ROLE, &key(space, &role, Some(epoch))?)?;
-            let roster: BTreeSet<_> = crate::space::roster(ctx, space)?
-                .iter()
-                .map(|member| member.principal)
-                .collect();
-            Ok(held
-                .map(|held| held.members.intersection(&roster).copied().collect())
-                .unwrap_or_default())
         })
         .await
     }
@@ -336,7 +312,11 @@ impl Endpoint {
                 return Err(Outcome::Malformed.into());
             }
             let record = crate::space::load(ctx.tx, space)?;
-            if role == ALL_MEMBERS_ROLE && !record.policy.holds(ctx.principal()?, "mention:all") {
+            if role == ALL_MEMBERS_ROLE
+                && !record
+                    .policy
+                    .holds_at(ctx.principal()?, "mention:all", ctx.now)
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             if members(ctx.tx, space, &mention.target)?.is_empty() {

@@ -63,8 +63,18 @@ impl Daemon {
         custodian: Option<CustodianPeer>,
         keys: Option<Arc<rtk_crypto::FileKeyStore>>,
     ) -> Self {
+        Self::start_under(&base.world.pki, member, client, state, custodian, keys).await
+    }
+    /// As [`Self::start_in`], for a member of `pki` in no shared world.
+    pub async fn start_under(
+        pki: &sdk::Pki,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        custodian: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
         let path = state.join("api.sock");
-        let pki = &base.world.pki;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let (changes, _) = watch::channel(0);

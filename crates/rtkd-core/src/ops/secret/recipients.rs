@@ -84,13 +84,17 @@ pub(super) async fn admit(
         .iter()
         .map(|recipient| (recipient.principal, recipient.device))
         .collect();
-    let uses = policy
-        .uses
-        .iter()
-        .map(|clause| (clause.name.clone(), clause.class))
-        .collect();
+    let offered = rtk_sdk::OfferedSecret {
+        handle: policy.handle,
+        generation: policy.generation,
+        uses: policy
+            .uses
+            .iter()
+            .map(|clause| (clause.name.clone(), clause.class))
+            .collect(),
+    };
     let consents = client
-        .secret_consents(space, devices, uses, ANSWER)
+        .secret_consents(space, devices, offered, ANSWER)
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret recipient consent"))?;
     let mut classes = Vec::with_capacity(consents.len());

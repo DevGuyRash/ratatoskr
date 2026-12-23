@@ -370,6 +370,26 @@ impl Fixture {
         drop(runtime);
         self.restart(None).await;
     }
+    /// The deployment's release signer, read while the daemon is stopped; the daemon is then
+    /// started again and reconnected. Only some tests that share this fixture withdraw.
+    #[allow(dead_code)]
+    pub async fn release_signer(&mut self) -> rtk_crypto::SigningKey {
+        use rtk_crypto::KeyStore;
+        drop(self.daemon.process.take());
+        let state = self.daemon.state.path().join("endpoint");
+        let machine = rtk_crypto::MachineKey::load_or_create(&state.join("machine.key")).unwrap();
+        let key = rtk_crypto::FileKeyStore::open(
+            &state.join("keys.rce"),
+            rtk_crypto::Unlock::MachineKey(&machine),
+            &rtk_crypto::MachineId::detect().unwrap(),
+        )
+        .unwrap()
+        .signing_key("daemon-release-signer")
+        .unwrap()
+        .unwrap();
+        self.restart(None).await;
+        key
+    }
     /// As `space`'s creator, publish and sequence an authority revision for itself that adds
     /// `rights`.
     pub async fn grant_own_rights(&mut self, space: SpaceId, rights: &[&str]) {

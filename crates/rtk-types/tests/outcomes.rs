@@ -149,6 +149,7 @@ fn implementation_local_outcomes_round_trip() {
         "malformed",
         "signature-invalid",
         "header-mismatch",
+        "verification-stale",
         "failed",
     ] {
         let outcome: Outcome = text.parse().unwrap();
