@@ -857,6 +857,44 @@ pub struct BurnRequest {
     pub preserve_for_report: Option<bool>,
 }
 
+/// What a burn did, and what is known of the copies that left Ratatoskr. Repeat the burn to read
+/// the latest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BurnResult {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// One for each bridge that mirrors the space.
+    pub copies: Vec<BurnCopyView>,
+}
+
+/// The copy a bridge may have made of a burned message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BurnCopyView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    pub platform: Platform,
+    pub state: BurnCopyState,
+    /// The same in words, with what happens to files.
+    pub statement: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BurnCopyState {
+    /// The bridge has not said anything yet. It may hold no copy.
+    Unknown,
+    /// The platform took the request to delete it.
+    Requested,
+    /// The bridge has not succeeded, and keeps asking.
+    Unfinished,
+    /// The platform refused to delete it.
+    Refused,
+    /// The platform takes nothing back.
+    Kept,
+}
+
 /// Request a signed chain checkpoint for the space.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
