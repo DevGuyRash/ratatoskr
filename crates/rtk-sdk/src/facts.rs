@@ -385,9 +385,10 @@ impl PrincipalFacts {
     /// What a card adds to what is held of its principal: of two histories, one of which extends
     /// the other, the longer one, with the credential issued last and the lookups of the card. Two
     /// histories that part are left for [`record`] to refuse.
-    pub(crate) fn joined(self, held: &Self) -> Self {
+    pub(crate) fn joined(self, held: &Self, now: Timestamp) -> Self {
         let (own, other) = (&self.credential.statement, &held.credential.statement);
-        let latest = if own.issued_at > other.issued_at || rtk_identity::renews(other, own) {
+        let later = own.issued_at > other.issued_at && own.issued_at <= now;
+        let latest = if later || rtk_identity::replaces(other, own, now) {
             &self
         } else {
             held
@@ -414,9 +415,9 @@ impl PrincipalFacts {
 
     /// These facts with the credential `held` has, where that renews the one here: what somebody
     /// recorded before a renewal never takes the principal back to the earlier one (§4.1).
-    fn with_latest_credential(mut self, held: Option<&Self>) -> Self {
+    fn with_latest_credential(mut self, held: Option<&Self>, now: Timestamp) -> Self {
         if let Some(held) = held
-            && rtk_identity::renews(&self.credential.statement, &held.credential.statement)
+            && rtk_identity::replaces(&self.credential.statement, &held.credential.statement, now)
         {
             self.credential = held.credential.clone();
             self.authority = held.authority.clone();
@@ -583,8 +584,11 @@ impl PrincipalFacts {
     ) -> Result<DeviceSet> {
         // A catch-up statement can precede later admissions or removals already recorded here.
         // Replay the prefix through the identity crate, which owns device-set verification.
-        self.chain
-            .retain(|entry| entry.certificate.statement.issued_at <= now);
+        // The first certificate stays: there was no time at which the principal had no device.
+        let mut first = true;
+        self.chain.retain(|entry| {
+            std::mem::take(&mut first) || entry.certificate.statement.issued_at <= now
+        });
         self.removals
             .retain(|entry| entry.removal.statement.removed_at <= now);
         self.recovery_changes
@@ -946,7 +950,7 @@ pub(crate) fn record_at(
     facts: PrincipalFacts,
 ) -> Result<()> {
     let held = load(tx, facts.principal())?;
-    let facts = facts.with_latest_credential(held.as_ref());
+    let facts = facts.with_latest_credential(held.as_ref(), now);
     let mut judged = judged_at(&facts, now, at);
     // A credential held already was checked when it was taken on. That it has lapsed since is no
     // reason to refuse what the principal's devices say, a removal least of all.
@@ -972,7 +976,7 @@ pub(crate) fn record_signer(
     facts: PrincipalFacts,
 ) -> Result<()> {
     let held = load(tx, facts.principal())?;
-    let facts = facts.with_latest_credential(held.as_ref());
+    let facts = facts.with_latest_credential(held.as_ref(), now);
     let credential =
         crate::trust::verify_departed(tx, trust, &facts.credential, &facts.authority, now)?;
     record_verified(tx, trust, now, &credential, held, facts)
