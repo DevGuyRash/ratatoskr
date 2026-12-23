@@ -928,14 +928,6 @@ impl ConfigStore {
                 let mut current = this.current.lock().map_err(|_| {
                     Error::refused(rtk_types::Outcome::Failed, "configuration lock")
                 })?;
-                // The file is the operator's. What was typed into it since this daemon read it is
-                // in no document a caller could have started from, so nothing is written over it.
-                if read_config(&this.path)? != current.file {
-                    return Err(Error::refused(
-                        rtk_types::Outcome::CasConflict,
-                        "daemon.toml changed since this daemon read it; restart the daemon first",
-                    ));
-                }
                 if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
@@ -954,6 +946,15 @@ impl ConfigStore {
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
                 file.write_all(toml.as_bytes())?;
                 file.as_file().sync_all()?;
+                // The file is the operator's. What was typed into it since this daemon read it is
+                // in no document a caller could have started from, so nothing is written over it. Compared last,
+                // so that what is typed while this runs is not lost either.
+                if read_config(&this.path)? != current.file {
+                    return Err(Error::refused(
+                        rtk_types::Outcome::CasConflict,
+                        "daemon.toml changed since this daemon read it; restart the daemon first",
+                    ));
+                }
                 file.persist(&this.path)
                     .map_err(|error| Error::from(error.error))?;
                 *current = Current {
