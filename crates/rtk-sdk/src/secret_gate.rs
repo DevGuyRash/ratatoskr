@@ -480,17 +480,9 @@ impl Endpoint {
                 let opening = if held.header.statement.kind == rtk_types::Kind::State {
                     let body = crate::receive::message_body(ctx.tx, space, Seq(seq))?
                         .ok_or_else(unreachable)?;
-                    // A sent message keeps its unpadded body; the signed bucket restores the
-                    // zero padding its commitment and size were taken over.
-                    let bucket = usize::try_from(held.header.statement.size_bucket.0)
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-                    if body.len() > bucket {
-                        return Err(Outcome::Malformed.into());
-                    }
-                    let mut padded = Zeroizing::new(Vec::with_capacity(bucket));
-                    padded.extend_from_slice(&body);
-                    padded.resize(bucket, 0);
-                    size = size.saturating_add(bucket);
+                    let padded = crate::receive::as_sent(&held.header.statement, &body)
+                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                    size = size.saturating_add(padded.len());
                     Some(padded)
                 } else {
                     None
