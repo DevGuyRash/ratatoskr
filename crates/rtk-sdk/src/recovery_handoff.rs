@@ -202,7 +202,13 @@ impl Endpoint {
             )?;
             Ok(Some(ReleasedCode {
                 proposal: id,
-                code: seal(ctx, principal, id, decision.recovery_key, &decision.recipient)?,
+                code: seal(
+                    ctx,
+                    principal,
+                    id,
+                    decision.recovery_key,
+                    &decision.recipient,
+                )?,
             }))
         })
         .await
@@ -302,12 +308,8 @@ fn seal(
         return Ok(sealed);
     }
     let code = take(ctx, principal, key)?;
-    let sealed = rtk_crypto::hpke_seal(
-        recipient,
-        RECOVERY_CODE_CONTEXT,
-        proposal.as_bytes(),
-        &code,
-    )?;
+    let sealed =
+        rtk_crypto::hpke_seal(recipient, RECOVERY_CODE_CONTEXT, proposal.as_bytes(), &code)?;
     ctx.tx
         .put(kind::RECOVERY_HANDOFF, proposal.as_bytes(), &sealed)?;
     Ok(sealed)

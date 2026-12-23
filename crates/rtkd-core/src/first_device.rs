@@ -160,7 +160,11 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
 }
 
 /// Show the recovery code, once this device is enrolled, and forget the key it was released to.
-async fn show_code(runtime: &EndpointRuntime, recipient: &X25519Secret, state: &Path) -> Result<()> {
+async fn show_code(
+    runtime: &EndpointRuntime,
+    recipient: &X25519Secret,
+    state: &Path,
+) -> Result<()> {
     let endpoint = runtime.endpoint();
     let identity = endpoint.identity().await.map_err(domain)?;
     let sealed = endpoint
@@ -184,18 +188,12 @@ async fn show_code(runtime: &EndpointRuntime, recipient: &X25519Secret, state: &
         state.display(),
         principal = identity.certificate.statement.principal,
     );
-    runtime
-        .identity_keys()?
-        .remove(RECIPIENT)
-        .map_err(domain)?;
+    runtime.identity_keys()?.remove(RECIPIENT).map_err(domain)?;
     Ok(())
 }
 
 /// Have the organization redeem `claim`, and take on the identity it grants.
-async fn admit(
-    runtime: &EndpointRuntime,
-    claim: &rtk_identity::TicketClaim,
-) -> Result<()> {
+async fn admit(runtime: &EndpointRuntime, claim: &rtk_identity::TicketClaim) -> Result<()> {
     let approval = crate::identity::redeem_remotely(runtime, claim).await?;
     let identity = runtime
         .endpoint()

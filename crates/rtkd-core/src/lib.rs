@@ -80,10 +80,10 @@ pub(crate) mod secret_register;
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
-#[cfg(any(unix, windows))]
-pub mod server;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) mod secret_use;
+#[cfg(any(unix, windows))]
+pub mod server;
 pub mod service;
 pub mod supervisor;
 #[cfg(any(unix, windows))]

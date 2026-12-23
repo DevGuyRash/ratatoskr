@@ -493,11 +493,7 @@ pub enum Restored {
 
 /// Put a backup into the new directory `layout` describes. A final one is used up by that.
 /// `witnessed` holds the heads the witnesses signed last, for a server that has witnesses.
-pub fn restore(
-    backup: &Path,
-    layout: &Layout,
-    witnessed: Option<&Path>,
-) -> Result<Restored> {
+pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Result<Restored> {
     let source = Layout::new(backup)?;
     source.require()?;
     layout.require_short()?;

@@ -1715,7 +1715,9 @@ fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
         .map_err(|_| Error::malformed("remote broker endpoint"))?
         .path()
         .to_owned();
-    if destination.protocol() != rtk_net::Protocol::Wss || path != "/v1/ws" || route.ca.len() > 64 * 1024
+    if destination.protocol() != rtk_net::Protocol::Wss
+        || path != "/v1/ws"
+        || route.ca.len() > 64 * 1024
     {
         return Err(Error::malformed("remote broker endpoint"));
     }
@@ -1779,13 +1781,8 @@ pub(crate) fn provisioned_network(
             });
         pinned.insert(destination.host().to_owned(), addresses.clone());
     }
-    let tls = rtk_net::tls::ClientTls::new(
-        roots,
-        None,
-        identity,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .map_err(domain)?;
+    let tls = rtk_net::tls::ClientTls::new(roots, None, identity, Arc::new(rtk_env::SystemClock))
+        .map_err(domain)?;
     let system = rtk_net::SystemDns::new().map_err(domain)?;
     Ok(rtk_net::Network::new(
         policy,

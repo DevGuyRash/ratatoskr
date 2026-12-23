@@ -141,6 +141,10 @@ impl Machine {
         let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
         assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
     }
+    /// Where this machine's owner keeps the invitation they were sent.
+    fn invitation(&self) -> PathBuf {
+        self.disk.path().join("invitation")
+    }
     /// Take a file another machine's owner sent.
     fn receive(&self, from: &Path, name: &str) -> String {
         std::fs::copy(from, self.disk.path().join(name)).unwrap();
@@ -238,48 +242,79 @@ impl Server {
     /// they wrote down.
     fn enroll_person(&self) -> (Machine, Service, String, String) {
         let machine = self.join();
-        let invitation = machine.disk.path().join("invitation");
-        std::fs::write(&invitation, self.invitation(&["--human"])).unwrap();
+        std::fs::write(machine.invitation(), self.invitation(&["--human"])).unwrap();
+        let mut client = Enrolling::start(&machine);
+        client.confirm();
+        let code = client.finish();
+        let (service, principal) = machine.up();
+        (machine, service, principal, code)
+    }
+}
+
+/// `rtkd device enroll`, as a person answers it.
+struct Enrolling {
+    client: Child,
+    said: std::io::Lines<BufReader<std::process::ChildStdout>>,
+    /// The page has one port on a computer, and these machines share one.
+    _page: std::fs::File,
+}
+impl Enrolling {
+    fn start(machine: &Machine) -> Self {
+        let page = std::fs::File::create(
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
+        )
+        .unwrap();
+        page.lock().unwrap();
         let mut client = machine
             .command(rtkd())
             .args(["device", "enroll", "--state-dir"])
             .arg(&machine.state)
             .arg("--invitation")
-            .arg(&invitation)
+            .arg(machine.invitation())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut typed = client.stdin.take().unwrap();
-        let mut said = BufReader::new(client.stdout.take().unwrap()).lines();
-        let mut line_with = |start: &str| {
-            let mut all = String::new();
-            for line in said.by_ref() {
-                let line = line.unwrap();
-                all.push_str(&line);
-                all.push('\n');
-                if let Some((_, rest)) = line.split_once(start) {
-                    return (all.clone(), rest.trim().to_owned());
-                }
+        let said = BufReader::new(client.stdout.take().unwrap()).lines();
+        Self {
+            client,
+            said,
+            _page: page,
+        }
+    }
+    /// Read on until a line with `start`: everything up to it, and what follows it there.
+    fn line_with(&mut self, start: &str) -> (String, String) {
+        let mut all = String::new();
+        for line in self.said.by_ref() {
+            let line = line.unwrap();
+            all.push_str(&line);
+            all.push('\n');
+            if let Some((_, rest)) = line.split_once(start) {
+                return (all, rest.trim().to_owned());
             }
-            panic!("the client never said {start:?}: {all}");
-        };
-        let (decision, code) = line_with("type: CONFIRM ");
+        }
+        panic!("the client never said {start:?}: {all}");
+    }
+    /// Read the decision, type its code and use the passkey.
+    fn confirm(&mut self) {
+        let (decision, code) = self.line_with("type: CONFIRM ");
         assert!(
             decision.contains("Losing every device and the recovery code loses this identity"),
             "{decision}"
         );
+        let typed = self.client.stdin.as_mut().unwrap();
         writeln!(typed, "CONFIRM {code}").unwrap();
-        let (_, page) = line_with("http://localhost:47654/");
+        let (_, page) = self.line_with("http://localhost:47654/");
         Passkey::new().use_at(&format!("http://localhost:47654/{page}"), &code);
-        let (_, code) = line_with("Recovery code");
-        drop(typed);
-        for line in said {
+    }
+    /// The recovery code it shows at the end.
+    fn finish(mut self) -> String {
+        let (_, code) = self.line_with("Recovery code");
+        for line in self.said.by_ref() {
             line.unwrap();
         }
-        assert!(client.wait().unwrap().success());
-        let (service, principal) = machine.up();
-        (machine, service, principal, code)
+        assert!(self.client.wait().unwrap().success());
+        code
     }
 }
 
@@ -496,10 +531,7 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     };
     let directory = path("server");
     let (usable, stopped) = keep(&["check", "--dir", &directory]);
-    assert!(
-        !usable && stopped.contains("does not answer"),
-        "{stopped}"
-    );
+    assert!(!usable && stopped.contains("does not answer"), "{stopped}");
 
     let running = server.run();
     let (ada, ada_daemon, _) = server.enroll_agent();
@@ -610,15 +642,41 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
 fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let server = Server::set_up(rtk_testkit::free_port());
     let running = server.run();
-    let (petra, petra_daemon, _, code) = server.enroll_person();
+    // The organization is away when it is asked, after the person confirmed everything. The same
+    // command goes on from there, and the code they need when they lose this computer still comes.
+    let petra = server.join();
+    std::fs::write(petra.invitation(), server.invitation(&["--human"])).unwrap();
+    running.stop();
+    let mut unanswered = Enrolling::start(&petra);
+    unanswered.confirm();
+    for line in unanswered.said.by_ref() {
+        assert!(!line.unwrap().contains("Recovery code"));
+    }
+    assert!(!unanswered.client.wait().unwrap().success());
+    drop(unanswered);
+    let running = server.run();
+    let code = Enrolling::start(&petra).finish();
     // 128 bits and a check, in groups a person can copy.
     assert_eq!(code.split('-').count(), 7, "{code}");
+    let (petra_daemon, _) = petra.up();
+
     let (ada, ada_daemon, ada_id) = server.enroll_agent();
     let space = open_direct(&petra, &ada_id);
     say(&petra, &space, "good morning from a person");
     hears(&ada, "good morning from a person");
     say(&ada, &space, "good morning from an agent");
     hears(&petra, "good morning from an agent");
+
+    // An invitation that got into the wrong hands is worth nothing once it is cancelled, and one
+    // that was used says by whom.
+    let invitation = server.invitation(&[]);
+    let cancelled = server
+        .machine
+        .done(&["enroll", "--cancel-ticket", &invitation]);
+    assert!(cancelled["note"].is_string(), "{cancelled}");
+    let stranger = server.join();
+    let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
+    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
     petra_daemon.stop();
     ada_daemon.stop();
     running.stop();

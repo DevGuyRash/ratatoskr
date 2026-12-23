@@ -155,7 +155,7 @@ Stop `rtkd server run` with Ctrl-C or through your service manager and start it 
 
 **If you lose the server's disk, you lose the server.** Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server restored from a copy lets members read and accepts nothing else, for good. To go on, set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
 
-A copy still saves what members can read and your organization's root key:
+A copy still saves what members can read and your organization's root key. Make it in a directory that belongs to `ratatoskr`:
 
 ```sh
 rtkd server backup --dir /srv/ratatoskr/server --to /mnt/backup/2026-12-23
@@ -170,7 +170,7 @@ rtkd server run --dir /srv/ratatoskr/server
 
 ### Move to another machine
 
-Stop the server first. A final backup is the whole server, and it serves at once where you restore it. The old directory refuses to run from then on.
+Give the new machine the account, the directory and the service as above, and leave out `init`. Then stop the server. A final backup is the whole server, and it serves at once where you restore it. The old directory refuses to run from then on.
 
 ```sh
 rtkd server backup --final --dir /srv/ratatoskr/server --to /mnt/move/server

@@ -1567,7 +1567,9 @@ pub(crate) async fn enroll_link(
                     operation,
                     Outcome::PolicyDenied,
                     None,
-                    Some(&format!("{principal} enrolled with this invitation already")),
+                    Some(&format!(
+                        "{principal} enrolled with this invitation already"
+                    )),
                 ),
             }
         }
