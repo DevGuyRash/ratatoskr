@@ -752,6 +752,7 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     let space = open_direct(&petra, &ada_id);
     say(&petra, &space, "before the loss");
     hears(&ada, "before the loss");
+    let lost = petra.done(&["up"])["device"].clone();
     petra_daemon.stop();
     drop(petra);
 
@@ -793,6 +794,17 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     hears(&ada, "I am back");
     say(&ada, &space, "welcome back");
     hears(&new, "welcome back");
+    // Whoever has the lost computer gets nothing with it any more.
+    let revoke = json!({ "device": lost }).to_string();
+    new.done(&["device", "revoke", "--args", &revoke]);
+    let list = json!({ "principal": petra_id }).to_string();
+    let devices = new.done(&["device", "list", "--args", &list]);
+    assert!(
+        !devices["items"]
+            .to_string()
+            .contains(lost.as_str().unwrap()),
+        "{devices}"
+    );
     new_daemon.stop();
     ada_daemon.stop();
     running.stop();

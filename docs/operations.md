@@ -155,6 +155,8 @@ rtk --start-daemon enroll --recovery-proof '…'      # the handover that `recov
 rtk daemon run
 ```
 
+With `rtk device list` and `rtk device revoke` they then shut the lost computer out.
+
 `recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Old conversations stay with the lost computer unless the person kept a backup.
 
 An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
