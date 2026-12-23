@@ -114,6 +114,8 @@ pub(crate) struct Inner {
     /// How far this machine's clock was ahead of the broker's when the last session began, in
     /// milliseconds.
     pub clock_ahead: std::sync::atomic::AtomicI64,
+    /// The spaces that the session under way has read to where they stood when it resumed them.
+    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
     duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
@@ -534,6 +536,7 @@ impl Endpoint {
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
+                read_to_end: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),

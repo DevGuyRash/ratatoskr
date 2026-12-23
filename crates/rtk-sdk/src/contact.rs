@@ -106,6 +106,9 @@ pub struct SentIntroduction {
     pub recipient: PrincipalId,
     pub until: Timestamp,
     pub status: IntroductionStatus,
+    /// The recipient was added before and nothing was heard of it since: unless something is, its
+    /// device is removed before it is asked again.
+    pub replaces: bool,
 }
 
 /// What this device sent one principal about one space.
@@ -742,6 +745,7 @@ impl Endpoint {
                         recipient: sent.recipient,
                         until: sent.until,
                         status,
+                        replaces: matches!(sent.phase, Phase::Remove(_, Next::Again)),
                     });
                 }
             }
@@ -1223,6 +1227,19 @@ impl Endpoint {
             }
             Phase::Remove(device, next) => {
                 let device = *device;
+                if matches!(next, Next::Again) {
+                    // It may have joined and written since this device last read the space.
+                    if !self.read_to_end().contains(&space) {
+                        return Ok(None);
+                    }
+                    if self.run(move |ctx| has_spoken(ctx, space, device)).await? {
+                        let joined = Sent {
+                            joined: true,
+                            ..sent
+                        };
+                        return self.ask_again(joined).await;
+                    }
+                }
                 match self.remove_unjoined(client, space, recipient, device).await {
                     // This device may invite but not remove. Who may sees the member that never
                     // joined, and has to remove it before it can be invited again.

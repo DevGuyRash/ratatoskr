@@ -1255,6 +1255,7 @@ async fn run_session<T: FrameTransport>(
             session: session.session,
         });
     }
+    endpoint.read_to_end().clear();
     let mut inflight = Inflight {
         explicit_cursor_reads,
         initial_spaces,
@@ -1850,6 +1851,7 @@ async fn handle_frame(
         }
         inflight.read_after.remove(&space);
         inflight.catching_up.remove(&space);
+        endpoint.read_to_end().insert(space);
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
         } else if endpoint
@@ -2009,6 +2011,15 @@ impl Endpoint {
         self.inner
             .regressed
             .store(regressed, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The spaces that the session under way has read to where they stood when it resumed them:
+    /// what was written there while this device was away is here.
+    pub(crate) fn read_to_end(&self) -> std::sync::MutexGuard<'_, BTreeSet<SpaceId>> {
+        self.inner
+            .read_to_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether a broker this endpoint talks to was found regressed (`broker-record-regressed`).
