@@ -236,7 +236,7 @@ impl Inner {
                     let id = uri.rsplit('/').next().expect("a media ID");
                     let bytes = self.media.get(id).expect("an uploaded file").clone();
                     let name = json["filename"].as_str().expect("a file name");
-                    self.received.push((name.into(), bytes));
+                    self.files_received.push((name.into(), bytes));
                 }
                 self.posts.push(Posted {
                     id: event.clone(),

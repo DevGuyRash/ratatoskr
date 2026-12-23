@@ -144,7 +144,7 @@ struct Inner {
     telegram: telegram::Telegram,
     matrix: matrix::Matrix,
     /// The name and bytes of each file posted to Telegram or Matrix.
-    received: Vec<(String, Vec<u8>)>,
+    files_received: Vec<(String, Vec<u8>)>,
     /// How this provider reaches the addresses it is given (Twilio).
     client: reqwest::Client,
     fetched: Vec<Fetched>,
@@ -227,7 +227,7 @@ impl ProviderFake {
             interactions: BTreeMap::new(),
             telegram: Default::default(),
             matrix: Default::default(),
-            received: Vec::new(),
+            files_received: Vec::new(),
             client: client(ca),
             fetched: Vec::new(),
             to_fetch: Vec::new(),
@@ -302,7 +302,7 @@ impl ProviderFake {
     }
     /// The name and bytes of each file posted to Telegram or Matrix, in order.
     pub fn received_files(&self) -> Vec<(String, Vec<u8>)> {
-        lock(&self.state).received.clone()
+        lock(&self.state).files_received.clone()
     }
     /// Faults not yet met.
     pub fn faults_left(&self) -> usize {

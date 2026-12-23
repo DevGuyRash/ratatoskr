@@ -281,7 +281,7 @@ impl Inner {
             );
         }
         if let Some(content) = content {
-            self.received.push((text.clone(), content));
+            self.files_received.push((text.clone(), content));
         }
         let number = self.telegram.number(chat);
         self.posts.push(Posted {
