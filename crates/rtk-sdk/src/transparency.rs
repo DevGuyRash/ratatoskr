@@ -595,7 +595,6 @@ impl Endpoint {
     }
 }
 
-/// `principal`'s exact-match lookup as the broker answers it; every caller verifies it.
 /// `principal`'s current lookup with the checkpoint it was answered at, neither verified yet.
 pub(crate) async fn principal_lookup(
     source: &KtSource,

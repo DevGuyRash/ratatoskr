@@ -1266,7 +1266,6 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
             uses: Some(4),
             narrowing: rtk_codec::to_vec(&RelayNarrowing {
                 child: child.clone(),
-                token: creator.token(&parent, &b_cell_key.verifying_key(), env_a.now()),
             })
             .unwrap(),
             request_id: RequestId::from_bytes(random16()),
@@ -1281,7 +1280,6 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         recipient_attested: false,
         recipient_enforcement: EnforcementClass::X1,
         recipient_is_agent: true,
-        register: None,
     };
 
     // A child that widens the parent is refused and moves nothing.

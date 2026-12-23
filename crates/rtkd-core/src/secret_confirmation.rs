@@ -291,9 +291,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         return confirm_reveal(endpoint, keys.as_ref(), key).await;
     }
     let mut input = DeviceInput::stdin();
-    let proposal: rtk_proto::Proposal = input
-        .artifact("proposal", "confirmation proposal")
-        .await?;
+    let proposal: rtk_proto::Proposal = input.artifact("proposal", "confirmation proposal").await?;
     device.admits(&proposal)?;
     if proposal.class != rtk_proto::CeremonyClass::SecretActivation {
         let confirmation = device.confirm(&mut input, &proposal).await?;
@@ -310,7 +308,11 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         .collect();
     if !pass_through.is_empty() {
         let controllers = controller_keys(endpoint, keys.as_ref()).await?;
-        for clause in pass_through {
+        let recipients = crate::ops::secret::pass_through_grantees(&policy);
+        for (clause, recipient) in pass_through
+            .into_iter()
+            .flat_map(|clause| recipients.iter().map(move |recipient| (clause, *recipient)))
+        {
             for controller in &controllers {
                 grants.push(
                     Signed::sign(
@@ -319,7 +321,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
                             creator: policy.creator,
                             handle: policy.handle,
                             generation: policy.generation,
-                            recipient: endpoint.principal(),
+                            recipient,
                             destination: clause.destination.clone(),
                             use_name: clause.name.clone(),
                             expires: policy.expires,

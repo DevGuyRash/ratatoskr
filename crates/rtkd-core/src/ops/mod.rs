@@ -94,7 +94,12 @@ impl DispatchContext {
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
         }
-        self.classes.clone()
+        let mut classes = self.classes.clone();
+        if let Some(reason) = self.custodian.as_ref().and_then(CustodianPeer::withheld) {
+            classes.custodian = rtk_types::CustodianClass::Sc3;
+            classes.s2_guidance = Some(reason.to_owned());
+        }
+        classes
     }
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);

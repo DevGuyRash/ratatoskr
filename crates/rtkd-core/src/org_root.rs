@@ -77,6 +77,50 @@ pub struct OrgTrust {
     pub anchor: TrustAnchor,
 }
 
+/// What a client pins by hand after its org's root was replaced. All of it is public.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reissue {
+    pub anchor: TrustAnchor,
+    /// Where the authority key was replaced too, the members' credentials signed with the new one.
+    /// Empty where the org kept its authority key.
+    pub credentials: Vec<Signed<rtk_proto::PrincipalCredential>>,
+}
+
+impl Reissue {
+    /// What a person compares: all of the anchor, so that nothing of it can be changed on its way.
+    /// The credentials are signed by the authority the anchor certifies.
+    pub(crate) fn fingerprint(&self) -> Result<String> {
+        let digest = rtk_proto::tagged_digest("ratatoskr.daemon.org-anchor", &self.anchor)
+            .map_err(domain)?;
+        Ok(grouped(&digest))
+    }
+
+    /// Refuse a text whose parts do not belong together.
+    fn check(&self) -> Result<()> {
+        let refused = |_| Error::refused(Outcome::SignatureInvalid, "replaced org root");
+        let root = self.anchor.org_root().map_err(refused)?;
+        let authority = self.authority()?;
+        authority
+            .verify(&root, authority.issued_at)
+            .map_err(refused)?;
+        for credential in &self.credentials {
+            credential.verify(&authority.key).map_err(domain)?;
+        }
+        Ok(())
+    }
+
+    /// The certificate of the org's authority key.
+    pub(crate) fn authority(&self) -> Result<&IdentityAuthorityKeyCertificate> {
+        self.anchor
+            .authorities
+            .first()
+            .ok_or_else(|| Error::malformed("the org's authority key"))
+    }
+}
+
+/// The replacement a client pinned and has not taken on yet.
+const PINNED: &str = "org-reissue.rce";
+
 /// A rotation on its way from the old root through the signers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rotation {
@@ -85,7 +129,7 @@ pub struct Rotation {
     pub next: OrgTrust,
 }
 
-fn text<T: Serialize>(value: &T) -> Result<String> {
+pub(crate) fn text<T: Serialize>(value: &T) -> Result<String> {
     Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?))
 }
 
@@ -115,7 +159,11 @@ async fn carried<T: DeserializeOwned + Serialize>(
 
 /// A key as a person compares it: groups of four digits.
 pub fn fingerprint(key: &VerifyingKey) -> String {
-    let hex = data_encoding::HEXLOWER.encode(&key.to_bytes());
+    grouped(&key.to_bytes())
+}
+
+fn grouped(bytes: &[u8; 32]) -> String {
+    let hex = data_encoding::HEXLOWER.encode(bytes);
     hex.as_bytes()
         .chunks(4)
         .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
@@ -123,7 +171,7 @@ pub fn fingerprint(key: &VerifyingKey) -> String {
         .join(" ")
 }
 
-fn print(value: &serde_json::Value) -> Result<()> {
+pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
     use std::io::Write;
     let mut output = std::io::stdout().lock();
     writeln!(output, "{value}")?;
@@ -132,7 +180,7 @@ fn print(value: &serde_json::Value) -> Result<()> {
 }
 
 /// Show `rendered` with the digest of `value`, and go on once the person typed it back.
-async fn confirmed<T: Serialize>(
+pub(crate) async fn confirmed<T: Serialize>(
     input: &mut DeviceInput,
     rendered: String,
     value: &T,
@@ -466,7 +514,8 @@ fn progress(rotation: &Rotation, present: &OrgSigners) -> Result<()> {
         print(&serde_json::json!({ "statement": text(&rotation.statement)? }))?;
         print(&serde_json::json!({
             "trust": text(&rotation.next)?,
-            "fingerprint": fingerprint(&rotation.next.anchor.root),
+            "pin": text(&pinned_by(&rotation.next))?,
+            "fingerprint": pinned_by(&rotation.next).fingerprint()?,
             "rotate_before": lapses(&rotation.next),
         }))?;
     }
@@ -509,10 +558,10 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
     let root = held(key_store(directory)?.as_ref(), ROOT)?;
-    if root.verifying_key() != current.anchor.root || since > now() {
+    if root.verifying_key() != current.anchor.root {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "declare the org's present root compromised, since a time that has passed",
+            "the root in this directory is not the org's present root",
         ));
     }
     let statement = RootCompromiseStatement {
@@ -520,8 +569,24 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
         root: root.verifying_key(),
         compromised_since: since,
     };
+    declare(&mut input, statement, &root).await
+}
+
+/// Sign and print that `root` is compromised, once a person confirmed it.
+pub(crate) async fn declare(
+    input: &mut DeviceInput,
+    statement: RootCompromiseStatement,
+    root: &SigningKey,
+) -> Result<()> {
+    let since = statement.compromised_since;
+    if since > now() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a root is compromised since a time that has passed",
+        ));
+    }
     confirmed(
-        &mut input,
+        input,
         format!(
             "Declare the root of org {} compromised since {}.\nRoot: {}\nNobody new is admitted in the org's name until every broker and member has pinned another root by hand. This cannot be taken back.",
             statement.org,
@@ -531,7 +596,7 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
         &statement,
     )
     .await?;
-    let statement = OrgRootStatement::Compromise(Signed::sign(statement, &root).map_err(domain)?);
+    let statement = OrgRootStatement::Compromise(Signed::sign(statement, root).map_err(domain)?);
     print(&serde_json::json!({ "statement": text(&statement)? }))
 }
 
@@ -546,7 +611,7 @@ pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<
     confirmed(
         &mut input,
         format!(
-            "Give org {} a new root without its old one.\nOld root: {}\nNew root: {}\nTell every operator and member this fingerprint over a channel you trust; each pins it by hand.",
+            "Give org {} a new root without its old one.\nOld root: {}\nNew root: {}\nTell every operator and member the fingerprint this prints over a channel you trust; each pins it by hand.",
             current.anchor.org,
             fingerprint(&current.anchor.root),
             fingerprint(&new.verifying_key()),
@@ -556,12 +621,22 @@ pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<
     .await?;
     print(&serde_json::json!({
         "trust": text(&next)?,
-        "fingerprint": fingerprint(&new.verifying_key()),
+        "pin": text(&pinned_by(&next))?,
+        "fingerprint": pinned_by(&next).fingerprint()?,
+        "member_steps": crate::founded_root::MEMBER_STEPS,
         "rotate_before": lapses(&next),
     }))
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+/// What a client pins of `trust`.
+fn pinned_by(trust: &OrgTrust) -> Reissue {
+    Reissue {
+        anchor: trust.anchor.clone(),
+        credentials: Vec::new(),
+    }
+}
+
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let directory = path.parent().ok_or_else(|| Error::malformed("file path"))?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
@@ -577,6 +652,17 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// to use it.
 pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> {
     let mut input = DeviceInput::stdin();
+    let Some(state) = state else {
+        // A broker alone needs only what every client pins.
+        let pin: Reissue = carried(&mut input, "pin", "replaced org root").await?;
+        pin.check()?;
+        let anchor = anchor.ok_or_else(|| Error::malformed("anchor file"))?;
+        write(anchor, &rtk_codec::to_vec(&pin.anchor).map_err(domain)?)?;
+        return print(&serde_json::json!({
+            "org": pin.anchor.org,
+            "fingerprint": pin.fingerprint()?,
+        }));
+    };
     let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
     // Nothing is written that the authority or a broker would refuse to start with.
     trust.anchor.org_root().map_err(domain)?;
@@ -585,7 +671,7 @@ pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> 
         .organization
         .verify(&trust.anchor.root)
         .map_err(domain)?;
-    if let Some(state) = state {
+    {
         let mut configuration = trust.configuration.clone();
         if let Some(present) = crate::roles::authority_provisioning(state)? {
             let (held, new) = (&present.organization, &configuration.organization);
@@ -612,8 +698,54 @@ pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> 
     }
     print(&serde_json::json!({
         "org": trust.anchor.org,
-        "fingerprint": fingerprint(&trust.anchor.root),
+        "root": fingerprint(&trust.anchor.root),
     }))
+}
+
+/// Put `anchor` in the place of the one a client of the same org in `state` pins; `false` where it
+/// pins no remote org, or another.
+pub(crate) fn pin_remote(state: &Path, anchor: &TrustAnchor) -> Result<bool> {
+    pinned_in(&state.join("remote-broker.rce"), anchor)
+}
+
+fn pinned_in(path: &Path, anchor: &TrustAnchor) -> Result<bool> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut provision: RemoteBrokerProvision = crate::endpoint::decode_remote_provision(&bytes)?;
+    if provision.anchor.org != anchor.org {
+        return Ok(false);
+    }
+    // Pinned before, perhaps from a text that had lost its credentials on the way.
+    if provision.anchor.root == anchor.root {
+        return Ok(true);
+    }
+    provision.anchor = anchor.clone();
+    write(path, &rtk_codec::to_vec(&provision).map_err(domain)?)?;
+    Ok(true)
+}
+
+/// The replacement this client pinned and has not taken on, for the root it pins now.
+pub(crate) fn pinned(state: &Path, root: VerifyingKey) -> Result<Option<Reissue>> {
+    match std::fs::read(state.join(PINNED)) {
+        Ok(bytes) => Ok(Some(
+            rtk_codec::from_slice::<Reissue>(&bytes)
+                .map_err(|_| Error::malformed("pinned org root"))?,
+        )
+        .filter(|held| held.anchor.root == root)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The client has taken on what it pinned.
+pub(crate) fn taken_on(state: &Path) -> Result<()> {
+    match std::fs::remove_file(state.join(PINNED)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 /// What a client pins the org's root in.
@@ -629,23 +761,30 @@ pub enum Pinned<'a> {
 /// they were told over another channel, and it has to be the one brought here.
 pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let pin: Reissue = carried(&mut input, "pin", "replaced org root").await?;
+    pin.check()?;
     let digits = |text: &str| -> String {
         text.chars()
             .filter(|c| !c.is_whitespace())
             .collect::<String>()
             .to_ascii_lowercase()
     };
-    if digits(told) != digits(&fingerprint(&trust.anchor.root)) {
+    if digits(told) != digits(&pin.fingerprint()?) {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "this is not the root whose fingerprint you were told",
         ));
     }
-    // The key store admits one process: a daemon still running here keeps this from opening it.
-    let mut _stopped = None;
-    let path = match place {
-        Pinned::Provision(file) => file.to_owned(),
+    let pinned = match place {
+        Pinned::Provision(file) => {
+            if !pin.credentials.is_empty() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "this org replaced its members' credentials too, and an installed service takes none from its administrator's file: enroll the service again",
+                ));
+            }
+            pinned_in(file, &pin.anchor)?
+        }
         Pinned::State(state) => {
             #[cfg(target_os = "linux")]
             if crate::service::administered(state)?.is_some() {
@@ -654,24 +793,26 @@ pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
                     "an installed service pins what its administrator set: copy its `broker-<service>.rce` from /etc/ratatoskr, run `rtkd org-root repin --provision <copy>`, then `rtk install --system --broker <service>=<copy>`",
                 ));
             }
-            _stopped = Some(key_store(&state.join("endpoint"))?);
-            state.join("remote-broker.rce")
+            // The key store admits one process: a daemon that still runs here keeps this from
+            // opening it.
+            let _stopped = key_store(&state.join("endpoint"))?;
+            // The credentials wait for the next start, which takes them on once the anchor is in
+            // place.
+            write(
+                &state.join(PINNED),
+                &rtk_codec::to_vec(&pin).map_err(domain)?,
+            )?;
+            pin_remote(state, &pin.anchor)?
         }
     };
-    let mut provision: RemoteBrokerProvision = crate::endpoint::decode_remote_provision(
-        &std::fs::read(&path)
-            .map_err(|_| Error::refused(Outcome::NotFound, "a pinned remote org here"))?,
-    )?;
-    if provision.anchor.org != trust.anchor.org || provision.anchor.root == trust.anchor.root {
+    if !pinned {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "this client pins another org, or this root already",
+            "this client pins no remote org, or another one",
         ));
     }
-    provision.anchor = trust.anchor;
-    write(&path, &rtk_codec::to_vec(&provision).map_err(domain)?)?;
     print(&serde_json::json!({
-        "org": provision.anchor.org,
-        "fingerprint": fingerprint(&provision.anchor.root),
+        "org": pin.anchor.org,
+        "root": fingerprint(&pin.anchor.root),
     }))
 }

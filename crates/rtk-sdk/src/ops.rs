@@ -410,7 +410,22 @@ pub(crate) fn apply_sequenced(
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
+        Payload::Secret(secret) if !own && !history_only => {
+            crate::secret_consent::hold(ctx, message, secret)?;
+        }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::secret_consent::OFFER if !own && !history_only => {
+                crate::secret_consent::answer(ctx, record, annotation, sender, bytes)?;
+            }
+            crate::secret_consent::ANSWER if !own && !history_only => {
+                crate::secret_consent::answered(
+                    ctx,
+                    record.space,
+                    annotation,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
             // A control of the space's own state applies whatever way it arrived: it is the next
             // step of the state this device holds, so taking it can only bring that state
             // forward (§5.1), and leaving it out would part it from every other member's.

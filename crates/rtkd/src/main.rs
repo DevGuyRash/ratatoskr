@@ -95,15 +95,27 @@ enum OrgRootStep {
     },
     /// Declare the present root stolen, since a time in milliseconds since 1970.
     Compromise {
-        #[arg(long)]
-        key_dir: PathBuf,
+        /// The present root's directory.
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// The state of the stopped daemon that founded the org and keeps its root.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
         #[arg(long)]
         since: u64,
     },
     /// Make a root for an org whose root was stolen or lost. Everyone has to pin it by hand.
     Replace {
-        #[arg(long)]
-        new_key_dir: PathBuf,
+        /// Where the new root is kept.
+        #[arg(long, required_unless_present = "state_dir")]
+        new_key_dir: Option<PathBuf>,
+        /// The state of the stopped daemon that founded the org. Its authority key is replaced
+        /// too, and the credentials it issued are signed again.
+        #[arg(long, conflicts_with_all = ["new_key_dir", "signers", "threshold"])]
+        state_dir: Option<PathBuf>,
+        /// With `--state-dir`: leave this principal out of the org; repeat it for each.
+        #[arg(long, requires = "state_dir")]
+        without: Vec<rtk_types::PrincipalId>,
         #[command(flatten)]
         signers: NextSigners,
     },
@@ -543,6 +555,7 @@ fn entry() -> Result<()> {
         #[cfg(any(unix, windows))]
         Command::OrgRoot { step } => runtime()?.block_on(async {
             use rtkd_core::org_root;
+            let which = |what| Error::refused(Outcome::Malformed, what);
             match step {
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
                 OrgRootStep::Certify { key_dir } => org_root::certify(&key_dir).await,
@@ -555,13 +568,32 @@ fn entry() -> Result<()> {
                         .await
                 }
                 OrgRootStep::Sign { key_dir } => org_root::cosign(&key_dir).await,
-                OrgRootStep::Compromise { key_dir, since } => {
-                    org_root::compromise(&key_dir, rtk_types::Timestamp::from_millis(since)).await
+                OrgRootStep::Compromise {
+                    key_dir,
+                    state_dir,
+                    since,
+                } => {
+                    let since = rtk_types::Timestamp::from_millis(since);
+                    match (key_dir, state_dir) {
+                        (Some(keys), _) => org_root::compromise(&keys, since).await,
+                        (None, Some(state)) => {
+                            rtkd_core::founded_root::compromise(&state, since).await
+                        }
+                        (None, None) => Err(which("--key-dir or --state-dir")),
+                    }
                 }
                 OrgRootStep::Replace {
                     new_key_dir,
+                    state_dir,
+                    without,
                     signers,
-                } => org_root::replace(&new_key_dir, signers.keys()?, signers.threshold).await,
+                } => match (new_key_dir, state_dir) {
+                    (Some(keys), _) => {
+                        org_root::replace(&keys, signers.keys()?, signers.threshold).await
+                    }
+                    (None, Some(state)) => rtkd_core::founded_root::replace(&state, &without).await,
+                    (None, None) => Err(which("--new-key-dir or --state-dir")),
+                },
                 OrgRootStep::Install { state_dir, anchor } => {
                     org_root::install(state_dir.as_deref(), anchor.as_deref()).await
                 }
@@ -1388,11 +1420,7 @@ async fn run(
                 ..Default::default()
             },
         );
-        let mut classes = class_report(&report, veiled_unavailable)?;
-        if remote.is_some() {
-            // A remote custodian's class is the SC-1 its verified statement earned (§17.5).
-            classes.custodian = rtk_types::CustodianClass::Sc1;
-        }
+        let classes = class_report(&report, veiled_unavailable)?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
@@ -1585,6 +1613,7 @@ async fn run(
         let introductions = tokio::spawn(context.clone().run_introductions());
         let archives = tokio::spawn(context.clone().run_archives());
         let reminders = tokio::spawn(context.clone().run_reminders());
+        let secrets = tokio::spawn(context.clone().run_secret_reception());
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
@@ -1664,6 +1693,7 @@ async fn run(
         let _ = introductions.await;
         let _ = archives.await;
         let _ = reminders.await;
+        let _ = secrets.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }

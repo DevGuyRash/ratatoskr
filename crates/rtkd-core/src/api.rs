@@ -159,6 +159,26 @@ const AGENT_NAME: &str = "name";
 fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
 }
+/// The local names of the agents of the installation in `state`.
+pub(crate) fn agent_names(
+    state: &FsPath,
+) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
+    let Ok(agents) = std::fs::read_dir(state.join("agents")) else {
+        return Default::default();
+    };
+    agents
+        .flatten()
+        .filter_map(|entry| {
+            let directory = entry.file_name().into_string().ok()?;
+            let id = if cfg!(windows) {
+                directory.replacen('-', ":", 1)
+            } else {
+                directory
+            };
+            Some((id.parse().ok()?, agent_name(&entry.path())?))
+        })
+        .collect()
+}
 /// A local name is short, lower-case and free of anything a shell or a path would interpret.
 pub fn valid_agent_name(name: &str) -> bool {
     (1..=32).contains(&name.len())
