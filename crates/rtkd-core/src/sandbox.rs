@@ -95,6 +95,7 @@ impl SandboxLauncher {
     /// Keep every E cell off `cores`, the cores the custodian's L cells run on (§7.11 T-CELL:
     /// "L cells run on cores not shared with E cells"). A launch is refused
     /// (`capability-absent`) when no other core is allowed, and the cell may not move itself.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     pub fn excluding_cores(mut self, cores: Vec<usize>) -> Self {
         #[cfg(target_os = "linux")]
         {

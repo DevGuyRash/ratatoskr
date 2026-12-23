@@ -95,7 +95,7 @@ harness = false
 
 [[test]]
 name = "hostile_host"
-path = "tests/hostile_host.rs"
+path = "tests/hostile_host/main.rs"
 harness = false
 
 [lints]

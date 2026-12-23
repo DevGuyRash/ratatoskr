@@ -128,7 +128,7 @@ impl Daemon {
         });
         let api = LocalApi::bind(
             &path,
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             tokens,
             Arc::new(Executor(context.clone())),
             &rtkd_core::config::LoopbackConfig::default(),
@@ -138,7 +138,7 @@ impl Daemon {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let task = tokio::spawn(async move { api.run(stop.cancelled()).await });
-        let mut client = rtk_api::LocalClient::new(path, nix::unistd::geteuid().as_raw());
+        let mut client = rtk_api::LocalClient::new(path, rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         Self {
             client,

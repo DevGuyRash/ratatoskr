@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "notify"))]
+#![cfg(all(any(unix, windows), feature = "notify"))]
 //! A member attaches, uses and detaches a mirror bridge through the daemon's local API (PRD
 //! §17.6, §6.9, §4.3, §12.9, §19). The member's endpoint sits behind the real operation
 //! dispatcher; the bridge is a second member endpoint of the same real broker, as its own

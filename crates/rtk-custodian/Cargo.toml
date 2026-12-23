@@ -86,7 +86,7 @@ hyper-util = { workspace = true, optional = true, features = ["tokio"] }
 http-body-util = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
-nix = { workspace = true, optional = true, features = ["sched", "term"] }
+nix = { workspace = true, optional = true, features = ["fs", "sched", "term"] }
 russh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

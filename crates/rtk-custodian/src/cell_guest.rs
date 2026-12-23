@@ -1,10 +1,10 @@
 //! The T-CELL guest (PRD §7.11 T-CELL, veiled uses; spec 06 §2.5): PID 1 of the
 //! hardware-virtualized L cell. Its one channel to the custodian is the cell's serial line. It
 //! announces itself, receives exactly one delivery (the veiled program's arguments, where the
-//! value goes, the declared alphabet and the value), runs `/cell/program` once with the value in
-//! its environment, a file or its standard input, and answers one symbol: the program's
-//! declassification request read from its standard output, or the fixed error symbol for
-//! anything else. Then it exits, which ends the virtual machine, as does its own watchdog at the
+//! value goes, the declared alphabet and the value), runs the program once, in a root directory
+//! of its own that holds only what was provisioned with it, with the value in its environment, a
+//! file or its standard input, and answers one symbol: the program's declassification request
+//! read from its standard output, or the fixed error symbol for anything else. Then it exits, which ends the virtual machine, as does its own watchdog at the
 //! run budget. It has no network device, no shared filesystem and nothing persistent to write
 //! to. `rtk-cell-init` is this module's binary.
 use crate::cells::Placement;
@@ -27,8 +27,11 @@ pub(crate) const MAX_VALUE_BYTES: u32 = 64 * 1024;
 const MAX_OUTPUT_BYTES: u64 = 32;
 /// The serial line the custodian's channel is.
 const CHANNEL: &str = "/dev/ttyS0";
-/// Where the veiled program is in the cell.
-const PROGRAM: &str = "/cell/program";
+/// The veiled program's root directory, in the cell's initramfs and in the cell. The program and
+/// every file provisioned with it lie below it, apart from this init and its libraries.
+pub(crate) const ROOT: &str = "cell/root";
+/// Where the veiled program is, below its root.
+pub(crate) const PROGRAM: &str = "/cell/program";
 
 /// Everything of a delivery but the value, which follows it on the channel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,10 +99,14 @@ fn read_frame(channel: &mut std::fs::File, limit: u32) -> Option<Zeroizing<Vec<u
     Some(bytes)
 }
 
-/// Run the program once and read its declassification request: one decimal symbol.
+/// Run the program once, in its own root, and read its declassification request: one decimal
+/// symbol.
 fn run(delivery: &Delivery, value: &[u8]) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     use std::process::{Command, Stdio};
+    // The channel is open and the init loads nothing more, so this process moves with it.
+    nix::unistd::chroot(&*format!("/{ROOT}")).ok()?;
+    std::env::set_current_dir("/").ok()?;
     let mut command = Command::new(PROGRAM);
     command
         .args(&delivery.args)
