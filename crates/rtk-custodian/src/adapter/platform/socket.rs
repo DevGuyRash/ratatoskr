@@ -1,5 +1,5 @@
 use super::*;
-use rtk_net::{Limits, SendProgress, WebSocket, WebSocketMessage};
+use rtk_net::{HttpRequest, Limits, SendProgress, WebSocket, WebSocketMessage};
 use serde_json::{Value, json};
 
 /// One queued event: the frame as it was received, then the event a use returns, or why the
@@ -189,6 +189,92 @@ async fn open_discord(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     Ok(interval)
 }
+/// What a person who used a Discord command or button is told, at once and alone. It is true
+/// whatever becomes of the event: this session knows neither the conversations a bridge serves nor
+/// whose account it is.
+const PROPOSED: &str = "If this conversation is bridged to a Ratatoskr space, this is now a proposal there. Nothing has run. It runs only if the member your account is linked to confirms it on one of their own devices. If your account is linked to nobody, or nobody confirms, it lapses.";
+/// Discord shows a command as failed unless it is answered within three seconds, over its API and
+/// not its gateway. The interaction's own short-lived token authorizes the answer, so the bot's
+/// credential takes no part. It carries fixed words about the sender's own action and nothing of a
+/// space, as a session's other acknowledgments do.
+#[derive(Clone)]
+struct Answers {
+    network: rtk_net::Network,
+    origin: String,
+}
+/// Answers being sent at once. More than this in three seconds is not people typing commands.
+const ANSWERING: usize = 16;
+impl Answers {
+    /// The callback path and body of an interaction that needs one.
+    fn to(&self, event: &Value) -> Option<(rtk_net::Destination, Vec<u8>)> {
+        let field = |pointer: &str| {
+            event
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 1024
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.=".contains(&b))
+                })
+        };
+        let body = match event.pointer("/d/type").and_then(Value::as_u64)? {
+            // A command, a component or a submitted form: a message only its sender sees.
+            2 | 3 | 5 => json!({"type": 4, "data": {"content": PROPOSED, "flags": 64}}),
+            // Autocomplete asks for choices while someone types, and there are none to offer.
+            4 => json!({"type": 8, "data": {"choices": []}}),
+            _ => return None,
+        };
+        let url = format!(
+            "{}/api/v10/interactions/{}/{}/callback",
+            self.origin,
+            field("/d/id")?,
+            field("/d/token")?
+        );
+        Some((
+            rtk_net::Destination::parse(&url).ok()?,
+            serde_json::to_vec(&body).ok()?,
+        ))
+    }
+    /// Send it, once more if Discord was busy. A refusal is final: the interaction was answered
+    /// before, or its three seconds are over.
+    async fn send(self, destination: rtk_net::Destination, body: Vec<u8>) {
+        let answer = async {
+            for _ in 0..2 {
+                let mut request = HttpRequest::new(
+                    http::Method::POST,
+                    destination.clone(),
+                    Zeroizing::new(body.clone()),
+                );
+                request.headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                let sent = self
+                    .network
+                    .send(request, Limits::default(), SendProgress::default())
+                    .await;
+                match sent {
+                    Ok(response) if response.status.is_success() => return,
+                    Ok(response)
+                        if response.status.is_server_error()
+                            || response.status == http::StatusCode::TOO_MANY_REQUESTS =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    Ok(response) => {
+                        tracing::debug!(status = %response.status, "interaction answer refused");
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
+            tracing::warn!("a Discord interaction was not answered");
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), answer).await;
+    }
+}
 const NO_EVENT: &[u8] = br#"{"event":null,"acknowledge":null,"cursor":null}"#;
 /// The gateway ended the session for good (Discord op 9, not resumable).
 const INVALID_SESSION: &[u8] =
@@ -377,6 +463,16 @@ impl Custodian {
         let (acknowledgments, acknowledgments_rx) = tokio::sync::mpsc::channel(4);
         let mut tasks = tokio::task::JoinSet::new();
         let slack = plan.platform == "slack";
+        let answers = match dest {
+            Destination::Origin {
+                origin,
+                identity_pin,
+            } if !slack => self.network(Some(*identity_pin)).map(|network| Answers {
+                network,
+                origin: origin.trim_end_matches('/').to_owned(),
+            }),
+            _ => None,
+        };
         let driver_held = held.clone();
         tasks.spawn(async move {
             let connected = Connected {
@@ -391,6 +487,7 @@ impl Custodian {
             if let Err(error) = drive(
                 connected,
                 slack,
+                answers,
                 &events_tx,
                 acknowledgments_rx,
                 &mut frame,
@@ -422,13 +519,17 @@ impl Custodian {
 async fn drive(
     mut state: Connected,
     slack: bool,
+    answers: Option<Answers>,
     events: &tokio::sync::mpsc::Sender<Queued>,
     mut acks: tokio::sync::mpsc::Receiver<String>,
     frame: &mut Vec<u8>,
     held: Option<&Held>,
 ) -> Result<()> {
     let mut outstanding = std::collections::BTreeSet::new();
+    // Dropped with the session, so an answer never outlives it.
+    let mut answering = tokio::task::JoinSet::new();
     loop {
+        while answering.try_join_next().is_some() {}
         let json = tokio::select! {
             acknowledgment=acks.recv() => {
                 let id=acknowledgment.ok_or_else(fixed_error)?;
@@ -525,6 +626,20 @@ async fn drive(
                         hold(held, std::mem::take(frame))?;
                         continue;
                     } else {
+                        let interaction = kind == "INTERACTION_CREATE";
+                        if interaction
+                            && answering.len() < ANSWERING
+                            && let Some(answers) = &answers
+                            && let Some((destination, body)) = answers.to(&json)
+                        {
+                            answering.spawn(answers.clone().send(destination, body));
+                        }
+                        // Someone still typing has asked for nothing.
+                        if interaction && json.pointer("/d/type").and_then(Value::as_u64) == Some(4)
+                        {
+                            hold(held, std::mem::take(frame))?;
+                            continue;
+                        }
                         serde_json::to_vec(
                             &json!({"event":json,"acknowledge":null,"cursor":state.cursor}),
                         )

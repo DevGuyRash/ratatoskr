@@ -2995,3 +2995,74 @@ async fn a_discord_session_that_cannot_resume_is_started_again() {
     .await
     .expect("the sessions finish");
 }
+
+/// Discord shows a command as failed unless it is answered over its API within three seconds. The
+/// session answers at once, to the sender alone and without the bot's credential, whether or not a
+/// use is waiting; a word being typed is offered no choices and is no event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_discord_command_is_answered_at_once_and_says_nothing_has_run() {
+    use futures::SinkExt;
+    let gateway = Gateway::start("discord").await;
+    let interaction = |sequence: u64, kind: u64, id: &str| {
+        ws_text(json!({"op":0,"s":sequence,"t":"INTERACTION_CREATE","d":{
+            "id": id, "token": format!("token-{id}"), "type": kind,
+            "data": {"name": "deploy"},
+        }}))
+    };
+    let server = async {
+        let mut ws = gateway.accept(true).await;
+        for frame in [
+            ws_text(json!({"op":0,"s":1,"t":"READY","d":{"session_id":"session-1"}})),
+            interaction(2, 4, "typing"),
+            interaction(3, 2, "command"),
+        ] {
+            ws.send(frame).await.unwrap();
+        }
+        ws
+    };
+    let uses = async {
+        let read = |answer: &UseAnswer| -> serde_json::Value {
+            serde_json::from_slice(&Output::decode(&done(answer)).unwrap().1).unwrap()
+        };
+        read(&gateway.use_socket(&Gateway::receive()).await);
+        // Nobody asks for the command, and it is answered all the same.
+        let started = std::time::Instant::now();
+        while gateway.fake.seen().len() < 2 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(3));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for seen in gateway.fake.seen() {
+            assert_eq!(seen.authorization, None);
+            let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+            if seen.path == "/api/v10/interactions/typing/token-typing/callback" {
+                assert_eq!(body, json!({"type": 8, "data": {"choices": []}}));
+            } else {
+                assert_eq!(
+                    seen.path,
+                    "/api/v10/interactions/command/token-command/callback"
+                );
+                assert_eq!(
+                    (&body["type"], &body["data"]["flags"]),
+                    (&json!(4), &json!(64))
+                );
+                let told = body["data"]["content"].as_str().unwrap();
+                assert!(told.contains("Nothing has run") && told.contains("confirms"));
+            }
+        }
+        let resumed = Request::Socket {
+            acknowledge: None,
+            resume: Some(rtk_custodian::adapter::platform::Cursor {
+                session: "session-1".into(),
+                sequence: 1,
+            }),
+        };
+        let event = read(&gateway.use_socket(&resumed).await);
+        assert_eq!(event["event"]["d"]["id"], "command");
+    };
+    // A hang guard only.
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(server, uses);
+    })
+    .await
+    .expect("the session finishes");
+}
