@@ -3,8 +3,6 @@
 #![cfg(unix)]
 #[path = "../../rtkd-core/tests/support/ops_l_api.rs"]
 mod api;
-#[path = "../../rtkd-core/tests/support/static_kt.rs"]
-mod static_kt;
 #[path = "support/authority.rs"]
 mod support;
 use rtk_authority::{EnrollmentBearer, IssueTicket};
@@ -277,7 +275,7 @@ async fn enrollment_endpoint(
         origin: format!("rtk.{}/kt/1", pins.namespace),
         log_key: pins.kt_log.clone(),
         vrf: pins.kt_vrf,
-        ..static_kt::trust()
+        ..support::static_kt::trust()
     };
     let keys = Arc::new(MemoryKeyStore::new());
     let release = SigningKey::generate(&mut org.rng, KeyClass::ReleaseSigner);
