@@ -191,6 +191,10 @@ impl Drop for BrokerSession {
 pub enum EnrollAs {
     /// A local agent whose keys it holds itself.
     Agent,
+    /// The person who founds the installation (PRD §4.2, "One command, locally"). They are the
+    /// org's identity authority here, so there is nobody else to authenticate to; a person who
+    /// joins somebody else's org enrolls with a ticket and a passkey instead.
+    Person,
     /// A bridge: a service whose device keys a named operator holds (PRD §17.6, §4.1), so it can
     /// never be a member of a direct or note-to-self space.
     Bridge(rtk_types::OperatingParty),
@@ -309,7 +313,7 @@ impl EndpointRuntime {
                     principal,
                     ClientClass::Native,
                     match who {
-                        EnrollAs::Agent => KeyCustody::PrincipalHeld,
+                        EnrollAs::Agent | EnrollAs::Person => KeyCustody::PrincipalHeld,
                         EnrollAs::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
                     },
                     now,
@@ -322,6 +326,7 @@ impl EndpointRuntime {
                     principal_id: principal,
                     kind: match who {
                         EnrollAs::Agent => PrincipalKind::Agent,
+                        EnrollAs::Person => PrincipalKind::Human,
                         EnrollAs::Bridge(_) => PrincipalKind::Service,
                     },
                     org,
@@ -388,6 +393,13 @@ impl EndpointRuntime {
             )?));
         }
         if let Ok(identity) = runtime.endpoint.identity().await {
+            if *who == EnrollAs::Person
+                && identity.credential.statement.kind != PrincipalKind::Human
+            {
+                return Err(Error::denied(
+                    "this installation already belongs to an agent: a person starts with a new state directory",
+                ));
+            }
             runtime.save_bootstrap(identity)?;
         }
         // Only a daemon with another org's broker and log pinned enrolls there.

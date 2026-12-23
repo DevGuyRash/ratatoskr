@@ -91,23 +91,7 @@ impl ReviewedManifest {
             },
         )
         .map_err(|e| Error::Refused(rtk_types::HasOutcome::outcome(&e)))?;
-        let loosenings: Vec<_> = self
-            .manifest
-            .rules
-            .iter()
-            .filter(|rule| {
-                let mut candidate = reference.clone();
-                candidate.version = reference.version + 1;
-                candidate.base_version = Some(reference.version);
-                candidate.rules.retain(|old| {
-                    old.subject() != rule.subject()
-                        || old.action() != rule.action()
-                        || old.scope() != rule.scope()
-                });
-                candidate.rules.push((*rule).clone());
-                rtk_policy::validate_narrowing(&reference, &candidate).is_err()
-            })
-            .collect();
+        let loosenings = rtk_policy::loosenings(&reference, &self.manifest);
         let rendered = serde_json::to_string_pretty(&(
             "Proposed version and permitted statements",
             self,

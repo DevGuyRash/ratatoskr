@@ -81,9 +81,6 @@ struct State {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Positions(BTreeMap<DeviceId, Vec<(u64, u64)>>);
 impl Positions {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
     fn count(&self) -> u64 {
         let ranges = self.0.values().flatten();
         ranges.map(|(from, to)| to - from + 1).sum()
@@ -274,9 +271,14 @@ pub(crate) fn joined(
     heads: &[rtk_proto::ChainHead],
 ) -> Result<()> {
     let left = space::find(ctx.tx, space)?.map_or(Seq(0), |record| record.cursor);
-    let (from, mut owed) = match ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? {
-        Some(before) if !before.owed.is_empty() => (before.from, before.owed),
-        _ => (left, Positions::default()),
+    let (from, mut owed, omitted) = match ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? {
+        Some(before) => {
+            let answered = |device: &DeviceId| before.answered.contains_key(device);
+            let finished = !before.declared.is_empty() && before.first.iter().all(answered);
+            let from = if finished { left } else { before.from };
+            (from, before.owed, before.omitted)
+        }
+        None => (left, Positions::default(), Positions::default()),
     };
     for head in heads {
         let known = crate::chain::load(ctx.tx, space, head.sender)?.map_or(0, |held| held.position);
@@ -291,7 +293,7 @@ pub(crate) fn joined(
         &Fetch {
             from,
             owed,
-            omitted: Positions::default(),
+            omitted,
             declared: Vec::new(),
             first: BTreeSet::new(),
             answered: BTreeMap::new(),
