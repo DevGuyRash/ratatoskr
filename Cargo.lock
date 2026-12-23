@@ -6843,6 +6843,7 @@ dependencies = [
  "rtk-testkit",
  "rtk-types",
  "rtkd-core",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -9681,6 +9682,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "proc-macro2",
  "proptest",
  "rtk-codec",

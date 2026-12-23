@@ -27,6 +27,8 @@ The SDK's optional `gateway` feature exposes the existing API, IPC, links, custo
 
 rtk-links uses the existing age 0.11.5 pin with armor. The age 0.12.0/0.12.1 recommendation in `docs/notes/age-linkbox.md` was attempted, but its ml-kem 0.2 dependency requires kem 0.3.0-pre.0 while the adopted hpke-rs-rust-crypto 0.7 requires the incompatible kem 0.3 release API. Cargo cannot resolve both semver-compatible versions; the older ml-kem 0.2.1 resolves but does not compile with kem 0.3.0. Updating another owner's HPKE implementation or vendoring cryptography is outside this crate's scope. Consequently the existing age pin retains the build-time, unmaintained proc-macro-error2 advisory RUSTSEC-2026-0173. The exception in `deny.toml` applies to the required age localization macros. Its localization macros also require unmaintained basic-toml through i18n-config 0.4.8, covered by the maintenance-only RUSTSEC-2026-0374 exception documented under age below. The direct bech32 encoder uses age’s 0.9 version. Exact-version duplicate exceptions cover rustc-hash 1.1.0 (required by Fluent at runtime) and toml 0.5.11 (find-crate at build time); these mandatory age 0.11 dependencies cannot converge with current consumers. The exceptions do not permit a third version. The age X25519 plus inner Argon2id composition remains unreviewed. rtk-links calls the existing checked `rtk_crypto::Argon2Params::derive_key` wrapper for the inner identity. It has no direct Argon2 dependency or duplicate primitive implementation. All large serving/deposit/ticket digests and signature checks run on the bounded ComputePool.
 
+[COMPONENTS.md](COMPONENTS.md) assesses the first-party crates on the same dimensions.
+
 Every external entry of the root `[workspace.dependencies]` has one section here (PRD §22.2, §22.8 ED-20; docs/ARCHITECTURE.md §3.1 rule 9): why it is needed, what was considered instead, its attack-surface assessment on the six §22.2 dimensions, the features enabled, and its license as resolved by `cargo-deny`. `cargo xtask deps` fails when an entry has no section, or a section names a crate that is no longer an entry. A section is a heading whose whole text is the crate name in backticks.
 
 ## How the facts were gathered
@@ -861,9 +863,9 @@ The `cell-hypervisor` feature constructs T-CELL (§7.11) on Linux x86-64 hosts w
 ### `flate2`
 
 - **Version · license:** 1.1.10 · `MIT OR Apache-2.0`.
-- **Why:** The §21.2 echoing destination returns gzip-compressed planted values so the extraction suite can prove reveal-equivalent behavior. Reuses the version already present in Cargo.lock.
+- **Why:** The §21.2 echoing destination returns gzip-compressed planted values so the extraction suite can prove reveal-equivalent behavior. `xtask` compresses release packages with it, so that every signer gets the same bytes whatever `gzip` they have. Reuses the version already present in Cargo.lock.
 - **Alternatives considered:** A handcrafted gzip encoder would duplicate a standard implementation; launching gzip for each response would add a process dependency to an HTTPS fixture.
-- **Attack surface:** Dev-only compression of bounded request-header bytes; no production decompressor or compression negotiation is added.
+- **Attack surface:** Dev-only compression of bounded request-header bytes and of the packages this repository builds; no production decompressor or compression negotiation is added.
 - **Features:** No defaults; `rust_backend` uses flate2’s pure Rust miniz backend and adds `miniz_oxide`, `adler2` and `simd-adler32` to Cargo.lock.
 
 The workspace declaration of `rtk-broker` disables its default features so embedding surfaces choose PostgreSQL and Raft explicitly. The broker package itself keeps its own default features. `rtkd` enables its optional broker process by default and forwards PostgreSQL/Raft explicitly; its minimal build omits the broker and bound-adapter surfaces. Before the SDK is made an unconditional daemon dependency, `rtk-identity` must gate its currently unconditional OpenPGP verifier dependency to preserve the minimal-build contract.
