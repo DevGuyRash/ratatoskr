@@ -76,6 +76,18 @@ An installation remembers its trust and the newest version in three files: `rele
 - **Gateway.** Stop it with `rtk gateway stop`. Move the three files and the program `rtk-gateway` out of `gateway`, put the new `rtk-gateway.rce` there as `channel.rce`, and run `rtk gateway install`. Leave everything else in that directory.
 - **System install.** There is no safe way yet. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services, which its custodian refuses to back up. Do not uninstall to get around this. The services keep running on the installed version, without updates ([follow-up](FOLLOWUPS.md#integration-and-evidence)).
 
+## What each party could do alone
+
+| Party | Alone |
+|---|---|
+| Download server | Withhold an update for at most 24 hours. Then the check fails visibly |
+| One signer | Nothing |
+| One witness | Nothing |
+| Log operator, or a thief of the log key | Stop every update. Bring back a signed release that a later one replaced, for installations that have not seen the later one. An installation that has is safe, also after a downgrade |
+| Log operator with one of three witnesses, where two are required | Show one victim a log of their own and keep them on an older signed release, with fresh confirmations. The victim never gets anything the signers did not release |
+
+Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses fewer than a majority of the witnesses, because the log operator could then split the witnesses between two logs without any accomplice.
+
 ## Set up the channel once
 
 1. Each signer runs `rtkd release signer-key --state-dir DIR` and sends the printed key to the log operator.
@@ -145,7 +157,7 @@ Keep the files in that state directory. They remember the newest version seen, a
 
 ## Go back to an older version
 
-Each signer adds `--downgrade-from NEWER` when they sign the older package again. Installations of `NEWER` and of versions before it then accept the older one.
+Each signer adds `--downgrade-from NEWER` when they sign the older package again. Installations of `NEWER` and of versions before it then accept the older one. From then on they refuse every version up to `NEWER`, except the one they hold, because the signatures of a withdrawn release stay valid. Number the repaired release higher than `NEWER`.
 
 ## Replace a signer
 

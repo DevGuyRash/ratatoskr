@@ -186,8 +186,23 @@ fn release_acceptance_persists_exact_artifact_and_never_allows_an_unsigned_rollb
             .unwrap()
             .accepted()
             .unwrap(),
-        Some(old.artifact)
+        Some(old.artifact.clone())
     );
+    // The log's operator logs it once more, as the newest entry. Its signatures still hold.
+    let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
+    let head = old.checkpoint.head().clone();
+    let again = update(&mut log, 2, b"version two", Some(&head), now);
+    assert_eq!(
+        channel.accept(&again, b"version two", now),
+        Err(KtError::ReleaseRollbackRefused)
+    );
+    // What is installed is still accepted, and so is what comes after the withdrawn version.
+    let mut held = update(&mut log, 1, b"version one", Some(&head), now);
+    held.downgrade = old.downgrade.clone();
+    channel.accept(&held, b"version one", now).unwrap();
+    let head = held.checkpoint.head().clone();
+    let next = update(&mut log, 3, b"version three", Some(&head), now);
+    channel.accept(&next, b"version three", now).unwrap();
     let mut other = trust();
     other.origin = "untrusted.example/log".into();
     assert!(ReleaseChannel::open(&path, other).is_err());

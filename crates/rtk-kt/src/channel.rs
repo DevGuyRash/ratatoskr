@@ -235,6 +235,11 @@ impl ReleaseChannel {
     /// The release must be the last entry of its log, which serves one package line. An earlier
     /// entry is as genuine, and its place under today's head can be proven just as well, so a
     /// download server could otherwise offer a release that a later one replaced.
+    ///
+    /// A downgrade that this installation accepted withdraws every version up to the one it names.
+    /// Their signatures still hold, and the log's operator could log one again as the newest, so
+    /// all of them stay refused, except the release that is installed. Another downgrade
+    /// statement from at least that version is the only way to one of them.
     pub fn accept(
         &mut self,
         update: &ReleaseUpdate,
@@ -278,6 +283,24 @@ impl ReleaseChannel {
         }) {
             return Err(KtError::ReleaseRollbackRefused);
         }
+        let withdrawn: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT value FROM release_state WHERE key='withdrawn'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let withdrawn = withdrawn
+            .as_deref()
+            .map(rtk_codec::from_slice::<u64>)
+            .transpose()?
+            .unwrap_or(0);
+        let held = installed == Some(&update.artifact);
+        let floor = installed.map_or(0, |artifact| artifact.version);
+        let floor = if held { floor } else { floor.max(withdrawn) };
+        if !held && withdrawn != 0 && update.artifact.version == withdrawn {
+            return Err(KtError::ReleaseRollbackRefused);
+        }
         let signers: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT value FROM release_state WHERE key='signers'",
@@ -292,7 +315,7 @@ impl ReleaseChannel {
             .unwrap_or_else(|| self.trust.signers.clone());
         crate::verify_release_update(
             update,
-            installed.map_or(0, |artifact| artifact.version),
+            floor,
             &signers,
             &self.trust.witnesses,
             old.as_ref().map(|s| &s.checkpoint),
@@ -309,6 +332,16 @@ impl ReleaseChannel {
             now,
             self.trust.max_staleness,
         );
+        // The statement counts even where this installation never had the withdrawn version.
+        if let Some(downgrade) = &update.downgrade {
+            if downgrade.to_version != update.artifact.version
+                || downgrade.digest != update.artifact.digest
+            {
+                return Err(KtError::ReleaseRollbackRefused);
+            }
+            downgrade.verify(&signers, &self.trust.origin)?;
+            tx.execute("INSERT INTO release_state(key,value) VALUES('withdrawn',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [rtk_codec::to_vec(&withdrawn.max(downgrade.from_version))?])?;
+        }
         let accepted = rtk_codec::to_vec(&Accepted {
             artifact: update.artifact.clone(),
             checkpoint: update.checkpoint.clone(),

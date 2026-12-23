@@ -616,17 +616,23 @@ fn accept(
     if let Some(statement) = &current.downgrade {
         statement.verify(&signers, &trust.origin).map_err(domain)?;
     }
+    // As installations judge it: a downgrade withdrew every version up to the one it names.
     if let Some(previous) = &previous
         && current.artifact != previous.artifact
-        && current.artifact.version <= previous.artifact.version
-        && current
-            .downgrade
-            .as_ref()
-            .is_none_or(|statement| statement.from_version < previous.artifact.version)
     {
-        return Err(Error::denied(
-            "an older release needs a downgrade statement",
-        ));
+        let withdrawn = previous.downgrade.as_ref().map_or(0, |d| d.from_version);
+        let newest = previous.artifact.version.max(withdrawn);
+        if current.artifact.version == previous.artifact.version
+            || current.artifact.version <= newest
+                && current
+                    .downgrade
+                    .as_ref()
+                    .is_none_or(|statement| statement.from_version < newest)
+        {
+            return Err(Error::denied(
+                "a version up to the newest needs a downgrade statement from it",
+            ));
+        }
     }
     if changed {
         write(
