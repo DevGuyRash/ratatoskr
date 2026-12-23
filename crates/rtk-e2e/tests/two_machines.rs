@@ -559,37 +559,45 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     hears(&bob, "after the move");
     running.stop();
 
-    // The earlier copy lacks everything said since, and its journals were on the same disk: the
-    // broker says that it cannot prove otherwise, and accepts nothing.
+    // Restored once more, the same backup would bring back everything that changed since.
+    let (again, said) = keep(&["restore", "--from", &path("last"), "--dir", &path("again")]);
+    assert!(again && said.contains("may miss"), "{said}");
+
+    // The earlier copy lacks everything said since, and its journals were on the same disk.
     let (restored, said) = keep(&["restore", "--from", &path("copy"), "--dir", &path("old")]);
     assert!(restored && said.contains("may miss"), "{said}");
-    let mut broker = server
-        .machine
-        .command(rtkd())
-        .args([
-            "broker",
-            "--config",
-            &format!("{}/broker/broker.toml", path("old")),
-        ])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut said = String::new();
-    for line in BufReader::new(broker.stderr.take().unwrap()).lines() {
-        said.push_str(&line.unwrap());
-        said.push('\n');
-        if said.contains("start it again") {
-            break;
+    for (stale, text) in [("again", "into a used backup"), ("old", "into an old copy")] {
+        let mut broker = server
+            .machine
+            .command(rtkd())
+            .args(["broker", "--config"])
+            .arg(format!("{}/broker/broker.toml", path(stale)))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        for line in BufReader::new(broker.stderr.take().unwrap()).lines() {
+            said.push_str(&line.unwrap());
+            said.push('\n');
+            if said.contains("invite them again") {
+                break;
+            }
         }
+        assert!(
+            said.contains("lets members read and accepts nothing else"),
+            "{said}"
+        );
+        let (_, answering) = keep(&["check", "--dir", &path(stale)]);
+        assert!(answering.contains("The broker answers at"), "{answering}");
+        ada.rtk(&["send", "--space", &space, "--text", text]);
+        // Both daemons attach again within seconds, as they did after the restart.
+        std::thread::sleep(Duration::from_secs(30));
+        let query = json!({"query": text, "page": {"limit": 10}}).to_string();
+        let found = bob.done(&["message", "search", "--args", &query]);
+        assert_eq!(found["items"], json!([]), "{found}");
+        broker.kill().unwrap();
+        broker.wait().unwrap();
     }
-    assert!(
-        said.contains("lets members read and accepts nothing else"),
-        "{said}"
-    );
-    let refused = ada.rtk(&["send", "--space", &space, "--text", "into an old copy"]);
-    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
-    broker.kill().unwrap();
-    broker.wait().unwrap();
     ada_daemon.stop();
     bob_daemon.stop();
 }

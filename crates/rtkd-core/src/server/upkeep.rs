@@ -13,6 +13,8 @@ use std::{
 /// Marks a directory that was put back from a copy: the broker has to prove its journals complete
 /// before it serves (§19).
 const RESTORED: &str = "restored";
+/// In a final backup: nobody restored it yet.
+const FINAL: &str = "final";
 /// Marks a server that moved away, whose directory must not run again.
 const MOVED: &str = "moved";
 /// Where the heads the witnesses signed are kept. They have to outlive the state they vouch for, so
@@ -337,6 +339,7 @@ pub fn set_witnesses(layout: &Layout, witnesses: Vec<Witness>, required: u8) -> 
 /// copy whose journals are the newer part is one the broker completes at its next start.
 pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
     layout.require_here()?;
+    require_whole(layout)?;
     let _lock = last.then(|| layout.lock()).transpose()?;
     if target.try_exists()? {
         return Err(Error::refused(
@@ -354,12 +357,45 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
         if last { None } else { Some(WITNESSED) },
     )?;
     if last {
-        std::fs::write(partial.join("final"), b"")?;
+        std::fs::write(partial.join(FINAL), b"")?;
         std::fs::write(layout.root.join(MOVED), b"")?;
         rtk_crypto::private_fs::sync_directory(&layout.root)?;
     }
     std::fs::rename(&partial, target)?;
     Ok(())
+}
+
+/// Refuse to copy a server whose database is not in its directory: the copy would look complete.
+/// Journals on another machine belong there, outside every backup (§19).
+fn require_whole(layout: &Layout) -> Result<()> {
+    use rtk_broker::config::{JournalTarget, StoreConfig};
+    let config = rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
+    let mut files = Vec::new();
+    for journal in [&config.journal.authority, &config.journal.evidence] {
+        if let Some(JournalTarget::Sqlite { path }) = journal {
+            files.push(path);
+        }
+    }
+    let copied = match &config.store {
+        StoreConfig::Sqlite { path, spaces } => {
+            files.push(path);
+            files.extend(spaces.iter().filter_map(|space| space.database.as_ref()));
+            true
+        }
+        StoreConfig::Postgres { .. } => false,
+    };
+    let broker = layout.broker();
+    if copied
+        && files
+            .iter()
+            .all(|path| config.state_path(path).parent() == Some(broker.as_path()))
+    {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::PolicyDenied,
+        "broker.toml keeps a database outside this directory, and this command copies only what is in it: back that one up with its own tools",
+    ))
 }
 
 fn copy(from: &Path, to: &Path, without: Option<&str>) -> Result<()> {
@@ -425,11 +461,26 @@ fn copy_database(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Put a backup into the new directory `layout` describes. Returns whether it was a final one: then
-/// it is the whole server and serves at once. Any other copy may miss what happened after it was
-/// made, revocations included, so its broker serves only once it has proved its journals complete.
+/// What a restored directory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restored {
+    /// The whole server, from a final backup nobody restored before. It serves at once.
+    Whole,
+    /// A copy that may miss what happened after it was made, revocations included. Its broker lets
+    /// members read and serves only if it can prove its journals complete.
+    Copy,
+    /// From a final backup that could not be marked as used, so it counts as a copy: whoever kept it
+    /// could restore it again later, over everything that happened since.
+    Unmarked,
+}
+
+/// Put a backup into the new directory `layout` describes. A final one is used up by that.
 /// `witnessed` holds the heads the witnesses signed last, for a server that has witnesses.
-pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Result<bool> {
+pub fn restore(
+    backup: &Path,
+    layout: &Layout,
+    witnessed: Option<&Path>,
+) -> Result<Restored> {
     let source = Layout::new(backup)?;
     source.require()?;
     layout.require_short()?;
@@ -447,12 +498,13 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
     if let Some(witnessed) = witnessed {
         copy(witnessed, &partial.join(WITNESSED), None)?;
     }
-    let last = partial.join("final").try_exists()?;
+    let last = partial.join(FINAL).try_exists()?;
     if last {
-        std::fs::remove_file(partial.join("final"))?;
-    } else {
-        std::fs::write(partial.join("broker").join(RESTORED), b"")?;
+        std::fs::remove_file(partial.join(FINAL))?;
     }
+    // Until the backup is known to be used up, the new directory is a copy like any other.
+    let marker = partial.join("broker").join(RESTORED);
+    std::fs::write(&marker, b"")?;
     let witnessing = partial.join("broker/witnessing.rce");
     if witnessing.try_exists()? {
         let mut value: rtk_broker::witnessing::JournalWitnessing =
@@ -481,8 +533,20 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
     let text = text.replace(&format!("dir = {old}"), &format!("dir = {new}"));
     rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
     crate::connection::replace(&partial.join("broker"), "broker.toml", text.as_bytes())?;
+    let restored = match last {
+        false => Restored::Copy,
+        true => match std::fs::remove_file(source.root.join(FINAL))
+            .and_then(|()| rtk_crypto::private_fs::sync_directory(&source.root))
+        {
+            Ok(()) => {
+                std::fs::remove_file(&marker)?;
+                Restored::Whole
+            }
+            Err(_) => Restored::Unmarked,
+        },
+    };
     std::fs::rename(&partial, &layout.root)?;
-    Ok(last)
+    Ok(restored)
 }
 
 /// Read a witness's record as `rtkd witness-configure` prints it.
