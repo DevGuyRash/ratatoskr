@@ -1864,6 +1864,36 @@ impl EffectRunner {
     }
 }
 
+/// Why a reconciler settled a request as it did, in its own words: `(request, note)`. The signed
+/// resolution is journaled where the host reads it, so the words travel apart from it, sealed.
+pub(crate) const RECONCILIATION_NOTE_CONTROL: &str = "rtk-sdk.reconciliation-note";
+
+impl Endpoint {
+    /// Tell `space` why this principal settled `request` as it did.
+    pub async fn note_reconciliation(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        note: String,
+    ) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let main = space::load(ctx.tx, space)?.main_thread;
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    main,
+                    Payload::Control(ControlPayload::Domain {
+                        name: RECONCILIATION_NOTE_CONTROL.into(),
+                        body: rtk_codec::to_vec(&(request, note))?,
+                    }),
+                ),
+            )
+        })
+        .await
+    }
+}
+
 /// Record a reconciler's resolution received in the space. The reconciler must hold
 /// `reconcile` there and the record must verify under its device key.
 pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) -> Result<()> {

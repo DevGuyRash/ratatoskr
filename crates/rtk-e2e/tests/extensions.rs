@@ -2100,6 +2100,25 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
             .await;
     assert_eq!(settled["reply"]["outcome"], "durably-queued", "{settled}");
     assert!(inbox(&n.e.daemon).await.effects.is_empty());
+    // Why it was settled so is kept in the space, sealed, where its members read it.
+    let space = n.e.space;
+    let state = n.e.daemon.state.path().to_owned();
+    drop(n.e.daemon.process.take());
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(&state)
+        .await
+        .unwrap();
+    let mut noted = false;
+    for entry in runtime.endpoint().history(space).await.unwrap() {
+        if entry.kind == rtk_types::Kind::Control
+            && let Ok(held) = runtime.endpoint().visible_message(entry.message).await
+            && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
+                held.payload
+            && let Ok((of, note)) = rtk_codec::from_slice::<(RequestId, String)>(&body)
+        {
+            noted |= of == request && note == "the sink shows the delivery";
+        }
+    }
+    assert!(noted, "the reconciler's note is not dropped");
 }
 
 /// PRD §16.4, §3.5: removing an extension ends its process and takes back what it declared, so

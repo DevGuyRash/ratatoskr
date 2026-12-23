@@ -860,24 +860,9 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             if !input.note.trim().is_empty() {
-                // The journal is the host's to keep, so the words go into the space, sealed.
-                let info = endpoint
-                    .endpoint()
-                    .space_info(space)
-                    .await
-                    .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .send_text(
-                        space,
-                        info.main_thread,
-                        format!(
-                            "Reconciled {} as {}: {}",
-                            input.request,
-                            super::security::kebab(&input.resolution)?,
-                            input.note
-                        ),
-                    )
+                    .note_reconciliation(space, input.request, input.note)
                     .await
                     .map_err(domain)?;
             }
