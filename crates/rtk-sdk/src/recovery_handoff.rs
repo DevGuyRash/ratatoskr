@@ -157,7 +157,12 @@ impl Endpoint {
                 }
                 _ => return Err(Outcome::PolicyDenied.into()),
             };
-            confirmed(ctx, principal, &proposal, &confirmation)?;
+            crate::ceremony::complete_own(
+                ctx,
+                &proposal,
+                &confirmation,
+                crate::ceremony::Separation::Required,
+            )?;
             seal(ctx, principal, id, key, &recipient)
         })
         .await
@@ -233,7 +238,12 @@ impl Endpoint {
             else {
                 return Err(Outcome::PolicyDenied.into());
             };
-            confirmed(ctx, principal, &proposal, &confirmation)?;
+            crate::ceremony::complete_own(
+                ctx,
+                &proposal,
+                &confirmation,
+                crate::ceremony::Separation::Required,
+            )?;
             take(ctx, principal, key)
         })
         .await
@@ -261,25 +271,6 @@ fn setup(
             Ok(proposal)
         }
     }
-}
-
-/// The confirmation completes `proposal` on a separated device of this principal.
-fn confirmed(
-    ctx: &Ctx<'_>,
-    principal: PrincipalId,
-    proposal: &rtk_proto::Proposal,
-    confirmation: &Signed<CeremonyConfirmation>,
-) -> Result<()> {
-    let facts =
-        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    crate::ceremony::complete(
-        proposal,
-        confirmation,
-        &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
-        crate::ceremony::Separation::Required,
-        ctx.now,
-    )?;
-    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)
 }
 
 /// Keep the presentation the org's authority accepted for a person's first device.

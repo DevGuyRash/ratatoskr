@@ -119,26 +119,15 @@ impl Endpoint {
                 let in_shell = matches!(decision, IdentityDecision::LinkDevice { .. })
                     && confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell
                     && !crate::declaration::has_separate_device(ctx, principal)?;
-                if !in_shell {
-                    crate::ceremony::separated_device(
-                        ctx,
-                        principal,
-                        confirmation.statement.device,
-                    )?;
-                }
-                let devices = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-                crate::ceremony::complete(
+                crate::ceremony::complete_own(
+                    ctx,
                     &pending,
                     &confirmation,
-                    &devices,
                     if in_shell {
                         crate::ceremony::Separation::Labeled
                     } else {
                         crate::ceremony::Separation::Required
                     },
-                    ctx.now,
                 )?;
                 let confirmed = match decision {
                     IdentityDecision::LinkDevice { invitation, offer } => {

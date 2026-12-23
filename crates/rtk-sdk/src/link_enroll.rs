@@ -688,22 +688,12 @@ pub(crate) fn confirm(
     if held.decision.is_some() || held.proposal != Some(pending.id) {
         return Err(Outcome::CasConflict.into());
     }
-    let principal = ctx.principal()?;
-    let devices = crate::facts::load(ctx.tx, principal)?
-        .ok_or(Outcome::NotAdmitted)?
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let decision = match crate::ceremony::complete(
-        &pending,
-        &confirmation,
-        &devices,
-        Separation::Required,
-        ctx.now,
-    ) {
-        Ok(_) => Decision::Admit,
-        Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => Decision::Refuse,
-        Err(error) => return Err(error),
-    };
-    crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+    let decision =
+        match crate::ceremony::complete_own(ctx, &pending, &confirmation, Separation::Required) {
+            Ok(_) => Decision::Admit,
+            Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => Decision::Refuse,
+            Err(error) => return Err(error),
+        };
     let seen = view(ctx, &held.declaration, &held.redemption.statement, None)?;
     ctx.tx
         .delete(crate::store::kind::PROPOSAL, pending.id.as_bytes())?;

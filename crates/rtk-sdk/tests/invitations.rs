@@ -790,6 +790,54 @@ async fn an_invitee_checks_what_it_is_told_and_decides_where_it_can() {
     team.close().await;
 }
 
+/// Bob has a laptop whose key his agents can use, and a phone. What the laptop signs is not the
+/// phone's word, whatever channel it names (§20.1), although the space asks for no separation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_machine_does_not_confirm_as_the_separated_device() {
+    use rtk_crypto::KeyStore;
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7471, 2).await;
+    let phone = team.link(BOB, 7478).await;
+    let laptop = &team.members[BOB];
+    let phone = &team.members[phone];
+    let separated = phone.endpoint.posture(phone.device).await.unwrap().unwrap();
+    laptop.endpoint.record_posture(separated).await.unwrap();
+    let posture = laptop.endpoint.posture(laptop.device).await.unwrap();
+    let mut posture = posture.unwrap().statement;
+    posture.generation = rtk_types::Generation(posture.generation.0 + 1);
+    posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for controller in &mut posture.controllers {
+        controller.separation = rtk_types::ControllerSeparation::Cc3;
+        controller.on_agent_host = true;
+    }
+    let posture = rtk_proto::Signed::sign(posture, &team.world.pki.root).unwrap();
+    laptop.endpoint.record_posture(posture).await.unwrap();
+
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    // The laptop says that a separated device confirmed, and signs that itself.
+    let claimed = sdk::confirm_airlock(laptop, team.space).await;
+    let mut confirmed = claimed.statement.clone();
+    let refused = laptop.endpoint.accept_from_airlock(team.space, claimed);
+    assert_eq!(
+        refused.await.unwrap_err().outcome(),
+        Outcome::SeparationRequired
+    );
+    // The same decision from the phone counts.
+    confirmed.device = phone.device;
+    let key = phone.keystore.signing_key(rtk_sdk::DEVICE_KEY);
+    let confirmed = rtk_proto::Signed::sign(confirmed, &key.unwrap().unwrap()).unwrap();
+    let accepted = laptop.endpoint.accept_from_airlock(team.space, confirmed);
+    assert!(matches!(
+        accepted.await.unwrap(),
+        rtk_sdk::JoinDecision::Offer(_)
+    ));
+    team.close().await;
+}
+
 /// Two members invite the same person at the same moment, and it accepts both: it is added once,
 /// and both read that it joined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2159,21 +2159,12 @@ impl Endpoint {
                 destinations,
             } = crate::ceremony::decision(&pending)?
             {
-                let principal = ctx.principal()?;
-                if pending.principal != principal {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                let devices = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(Outcome::NotAdmitted)?
-                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-                crate::ceremony::complete(
+                crate::ceremony::complete_own(
+                    ctx,
                     &pending,
                     &confirmation,
-                    &devices,
                     crate::ceremony::Separation::Required,
-                    ctx.now,
                 )?;
-                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
                 crate::egress::acknowledge(ctx, space, sequence, &destinations)?;
                 ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
                 let record = space::load(ctx.tx, space)?;
@@ -2196,20 +2187,11 @@ impl Endpoint {
                 group,
             } = crate::ceremony::decision(&pending)?
             {
-                let principal = ctx.principal()?;
-                if pending.principal != principal {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
-                let devices = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(Outcome::NotAdmitted)?
-                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-                crate::ceremony::complete(
+                crate::ceremony::complete_own(
+                    ctx,
                     &pending,
                     &confirmation,
-                    &devices,
                     crate::ceremony::Separation::Required,
-                    ctx.now,
                 )?;
                 let planned: space::ProposedSpace = ctx
                     .tx
@@ -2243,23 +2225,13 @@ impl Endpoint {
             else {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             };
-            crate::ceremony::separated_device(
+            crate::ceremony::complete_own(
                 ctx,
-                decision.approval.approver_principal,
-                confirmation.statement.device,
-            )?;
-            let approval = decision.approval;
-            let principal = ctx.principal()?;
-            let devices = crate::facts::load(ctx.tx, principal)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            crate::ceremony::complete(
                 &pending,
                 &confirmation,
-                &devices,
                 crate::ceremony::Separation::Required,
-                ctx.now,
             )?;
+            let approval = decision.approval;
             let space = approval.space_id;
             let thread = space::load(ctx.tx, space)?.main_thread;
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;

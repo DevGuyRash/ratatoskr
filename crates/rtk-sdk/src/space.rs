@@ -3815,18 +3815,14 @@ fn accept_from_airlock(
     let proposal = crate::ceremony::pending(ctx.tx, entry.proposal)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let me = ctx.principal()?;
-    let facts = facts::load(ctx.tx, me)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     // The inviter's policy says what the space asks of its members. It takes nothing from an
     // invitee that has a separated device to decide on (§20.1).
-    let mut separation = separation_for(&entry.invitation.statement.policy);
-    for device in devices.active_devices() {
-        let separated = crate::ceremony::separated_device(ctx, me, device);
-        if crate::receive::verdict(separated)?.is_ok() {
-            separation = crate::ceremony::Separation::Required;
-        }
-    }
-    crate::ceremony::complete(&proposal, &confirmation, &devices, separation, ctx.now)?;
+    let separation = if crate::declaration::has_separate_device(ctx, me)? {
+        crate::ceremony::Separation::Required
+    } else {
+        separation_for(&entry.invitation.statement.policy)
+    };
+    crate::ceremony::complete_own(ctx, &proposal, &confirmation, separation)?;
     verify_invitation(ctx, &entry.invitation)?;
     burn(ctx, &key, &entry)?;
     // A deny since the entry was held still declines.
