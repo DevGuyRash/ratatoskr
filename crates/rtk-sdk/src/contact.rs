@@ -937,7 +937,7 @@ impl Endpoint {
                 .await;
         }
         let next = match &sent.phase {
-            Phase::Done(_) => return Ok(None),
+            Phase::Done(_) | Phase::Unheard(_) => return Ok(None),
             Phase::Seal(invitation) => {
                 let keys = self.introduction_keys(client, kt, space, recipient).await?;
                 match keys {
