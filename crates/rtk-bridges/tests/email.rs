@@ -341,3 +341,89 @@ fn a_revoked_encryption_subkey_listed_first_gives_way_to_the_current_one() {
             .map(|error| rtk_types::HasOutcome::outcome(&error))
     );
 }
+
+/// PRD §17.6, §4.11: mail is encrypted only to X25519 and RSA subkeys. An ECDH key on a NIST
+/// curve or an X448 key would put each message's secrets through
+/// `crypto-bigint` 0.5 (RUSTSEC-2026-0387), so a certificate that offers nothing else is refused,
+/// and one that also offers an accepted key is served with that one, whichever is newer.
+#[cfg(feature = "openpgp")]
+#[test]
+fn mail_is_never_encrypted_to_a_key_on_a_curve_whose_arithmetic_leaks() {
+    use pgp::{composed::KeyType, crypto::ecc_curve::ECCCurve, types::KeyDetails};
+    let now = rtk_types::Timestamp::from_millis(5_000);
+    let expires_at = rtk_types::Timestamp::from_millis(10_000);
+    let principal = rtk_types::PrincipalId::from_bytes([5; 16]);
+    let mut rng = rtk_crypto::SeededRng::from_u64(13);
+    // What the binding of a certificate gives, and what naming its last subkey outright gives.
+    let mut keys = |subkeys: Vec<KeyType>| {
+        let certificate = mail::recipient_with(&mut rng, subkeys).to_public_key();
+        let armored = certificate.to_armored_string(Default::default()).unwrap();
+        let primary = certificate.primary_key.fingerprint().as_bytes().to_vec();
+        let binding = rtk_sdk::MailEncryptionBinding {
+            principal,
+            fingerprint: rtk_proto::KeyMaterial::OpenPgp {
+                fingerprint: primary.clone(),
+                primary,
+            }
+            .id()
+            .unwrap()
+            .0
+            .to_vec(),
+            expires_at: Some(expires_at),
+        };
+        let subkeys: Vec<Vec<u8>> = certificate
+            .public_subkeys
+            .iter()
+            .map(|subkey| subkey.key.fingerprint().as_bytes().to_vec())
+            .collect();
+        let outcome = |key: rtk_bridges::Result<rtk_bridges::email::BoundEncryptionKey>| {
+            key.map(|_| ())
+                .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+        };
+        let bound = rtk_bridges::email::BoundEncryptionKey::from_binding(&armored, &binding, now);
+        let named = rtk_bridges::email::BoundEncryptionKey::parse(
+            &armored,
+            subkeys.last().unwrap(),
+            principal,
+            expires_at,
+        );
+        let chosen = rtk_crypto::OpenPgpCert::from_armored(&armored)
+            .unwrap()
+            .encryption_subkey(std::time::UNIX_EPOCH)
+            .map(|(fingerprint, _)| subkeys.iter().position(|key| *key == fingerprint));
+        (outcome(bound), outcome(named), chosen)
+    };
+    let refused = Err(rtk_types::Outcome::PolicyDenied);
+    for leaking in [
+        KeyType::ECDH(ECCCurve::P256),
+        KeyType::ECDH(ECCCurve::P384),
+        KeyType::ECDH(ECCCurve::P521),
+        KeyType::X448,
+    ] {
+        assert_eq!(
+            keys(vec![leaking.clone()]),
+            (
+                refused.clone(),
+                refused.clone(),
+                Err(rtk_crypto::CryptoError::UnsupportedAlgorithm)
+            ),
+            "{leaking:?}"
+        );
+        assert_eq!(
+            keys(vec![KeyType::X25519, leaking.clone()]),
+            (Ok(()), refused.clone(), Ok(Some(0))),
+            "{leaking:?} beside X25519"
+        );
+    }
+    for accepted in [
+        KeyType::ECDH(ECCCurve::Curve25519Legacy),
+        KeyType::X25519,
+        KeyType::Rsa(2048),
+    ] {
+        assert_eq!(
+            keys(vec![accepted.clone()]),
+            (Ok(()), Ok(()), Ok(Some(0))),
+            "{accepted:?}"
+        );
+    }
+}

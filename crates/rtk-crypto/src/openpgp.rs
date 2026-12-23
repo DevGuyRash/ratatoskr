@@ -24,7 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
 use pgp::packet::{PublicKey, PublicSubkey, Signature, SignatureType};
 use pgp::types::{
-    EcdsaPublicParams, EddsaLegacyPublicParams, KeyDetails, PublicParams, Tag, Timestamp,
+    EcdhPublicParams, EcdsaPublicParams, EddsaLegacyPublicParams, KeyDetails, PublicParams, Tag,
+    Timestamp,
 };
 use rsa::traits::PublicKeyParts;
 use serde::Serialize;
@@ -172,8 +173,13 @@ impl OpenPgpCert {
     /// The subkey mail to this certificate's holder is encrypted to at `now`, with when it stops
     /// being valid: of the subkeys whose current binding signature flags them for encryption,
     /// that no verified revocation names and that have not expired (nor has the primary), the
-    /// most recently created one. A revoked or expired encryption subkey listed first never
-    /// decides (§17.6 relay-sealed: ciphertext to the human's own key).
+    /// most recently created one on the encryption list. A revoked or expired encryption subkey
+    /// listed first never decides (§17.6 relay-sealed: ciphertext to the human's own key).
+    ///
+    /// `UnsupportedAlgorithm` when every such subkey is off the encryption list: X25519
+    /// (RFC 9580 or the older ECDH form) and RSA. ECDH on the NIST curves and X448 are off it,
+    /// because encrypting to them computes on the message's secrets with `crypto-bigint` 0.5,
+    /// whose timing can depend on them (RUSTSEC-2026-0387).
     pub fn encryption_subkey(
         &self,
         now: SystemTime,
@@ -186,7 +192,8 @@ impl OpenPgpCert {
         let primary_signature =
             current_primary_signature(cert).ok_or(CryptoError::VerificationFailed)?;
         let primary_expiry = expiry(primary.created_at(), primary_signature);
-        cert.public_subkeys
+        let current: Vec<_> = cert
+            .public_subkeys
             .iter()
             .filter_map(|subkey| {
                 let revoked = subkey.signatures.iter().any(|sig| {
@@ -202,17 +209,29 @@ impl OpenPgpCert {
                 (!revoked
                     && (flags.encrypt_comms() || flags.encrypt_storage())
                     && until.is_none_or(|until| now < until))
-                .then(|| {
-                    (
-                        subkey.key.created_at().as_secs(),
-                        subkey.key.fingerprint().as_bytes().to_vec(),
-                        until,
-                    )
-                })
+                .then_some((&subkey.key, until))
             })
-            .max_by_key(|(created, _, _)| *created)
-            .map(|(_, fingerprint, until)| (fingerprint, until))
+            .collect();
+        if current.is_empty() {
+            return Err(CryptoError::VerificationFailed);
+        }
+        current
+            .into_iter()
+            .filter(|(key, _)| check_encryption(key.public_params()).is_ok())
+            .max_by_key(|(key, _)| key.created_at().as_secs())
+            .map(|(key, until)| (key.fingerprint().as_bytes().to_vec(), until))
+            .ok_or(CryptoError::UnsupportedAlgorithm)
+    }
+
+    /// Whether mail may be encrypted to the subkey with this fingerprint, by its algorithm alone:
+    /// the encryption list of [`encryption_subkey`](Self::encryption_subkey).
+    pub fn check_encryption_algorithm(&self, subkey: &[u8]) -> Result<(), CryptoError> {
+        self.0
+            .public_subkeys
+            .iter()
+            .find(|key| key.key.fingerprint().as_bytes() == subkey)
             .ok_or(CryptoError::VerificationFailed)
+            .and_then(|key| check_encryption(key.key.public_params()))
     }
 }
 
@@ -312,6 +331,15 @@ fn check_allowed(params: &PublicParams) -> Result<(), CryptoError> {
         Ok(())
     } else {
         Err(CryptoError::UnsupportedAlgorithm)
+    }
+}
+
+fn check_encryption(params: &PublicParams) -> Result<(), CryptoError> {
+    match params {
+        PublicParams::X25519(_)
+        | PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. })
+        | PublicParams::RSA(_) => Ok(()),
+        _ => Err(CryptoError::UnsupportedAlgorithm),
     }
 }
 
