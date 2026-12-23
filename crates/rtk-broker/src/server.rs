@@ -1654,7 +1654,7 @@ where
         return not_found();
     };
     let upgraded = hyper::upgrade::on(&mut request);
-    let shared = server.shared.clone();
+    let (shared, ip) = (server.shared.clone(), conn.ip);
     shared.tracker.spawn(async move {
         let _permit = permit;
         let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
