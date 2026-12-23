@@ -168,6 +168,7 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
                         at: held.at,
                     },
                     held.body,
+                    None,
                 )
             })
             .collect::<Result<_>>()?,

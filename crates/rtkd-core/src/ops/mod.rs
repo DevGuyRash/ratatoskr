@@ -20,6 +20,7 @@ pub mod config;
 pub mod daemon;
 pub mod device;
 pub mod diagnostics;
+mod directory;
 pub mod extension;
 pub mod gateway;
 pub mod governance;
@@ -374,6 +375,9 @@ pub async fn dispatch_with_caller(
             daemon::dispatch(operation, request, context).await
         }
         Up => up::dispatch(operation, request, context).await,
+        DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
+            directory::dispatch(operation, request, context).await
+        }
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }

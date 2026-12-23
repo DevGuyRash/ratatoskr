@@ -158,7 +158,7 @@ Nothing else is sent. Timing is disclosed by the act of sending; digests coarsen
 | **Slack** | Bot and events APIs | The platform's request-signing secret (HMAC) | Everything mirrored | Threads map to threads. Mentions map only for linked accounts. |
 | **Discord** | Bot gateway and interactions | Ed25519 signatures on interactions | Everything mirrored | Channels map to threads. Slash commands become proposed operations. |
 | **Microsoft Teams** | Bot framework and Graph APIs | The platform's signed bearer tokens, verified against its published keys | Everything mirrored | The customer tenant's own retention and compliance rules also apply there |
-| **Email** | SMTP, and IMAP or JMAP | OpenPGP or S/MIME signatures from a key bound to the principal give `member-verified`. DKIM authenticates a domain, not a person, and gives `bridge-asserted`. | Mirror: every provider on the path sees everything. Relay-sealed: the listed fields. | Relay-sealed is the default for a human with a bound OpenPGP or S/MIME key |
+| **Email** | SMTP, and IMAP or JMAP | OpenPGP or S/MIME signatures from a key bound to the principal give `member-verified`, if made within `mail-signature-window` (§3.9) and, where the signature covers the recipients, addressed to the bridge. Any other signature gives `bridge-asserted`, with the reason shown. DKIM authenticates a domain, not a person, and gives `bridge-asserted`. | Mirror: every provider on the path sees everything. Relay-sealed: the listed fields. | Relay-sealed is the default for a human with a bound OpenPGP or S/MIME key |
 | **GitHub and other forges** | App webhooks and APIs | The forge's webhook HMAC | Everything mirrored into issues or comments | Usually notify or ingest-only, because forge content is often public |
 | **Phone: SMS and MMS** | A telephony provider's messaging API | The provider's request signature | The carrier and the provider see every message | Short replies; attachments by MMS |
 | **Phone: voice** | A telephony provider's voice API, into a call (§6.14) | The provider's request signature | The carrier, the provider, and any speech-to-text service hear everything | Speech recognition is a declared plaintext recipient |
@@ -514,7 +514,7 @@ All operations are reachable from every surface (§2.5) with identical typed out
 53. The bridge MUST NOT fall back to a cleartext subject for a client that lacks header protection.
 54. Every relay-sealed attachment approval and every label MUST list the unprotected fields (addresses, Date, size, outer MIME structure, `Message-ID`, `In-Reply-To`, `References`, transport path, timing).
 55. `Message-ID`, `In-Reply-To`, and `References` MUST be random per message.
-56. Email inbound: an OpenPGP or S/MIME signature from a key bound to the principal gives `member-verified`; DKIM gives only `bridge-asserted`.
+56. Email inbound: an OpenPGP or S/MIME signature from a key bound to the principal gives `member-verified` when it was made within `mail-signature-window` (§3.9) and does not name other recipients; otherwise it gives `bridge-asserted` with the reason. DKIM gives only `bridge-asserted`.
 57. Slack mentions MUST map only for linked accounts.
 58. Discord slash commands MUST become proposed operations.
 59. Voice: any speech-recognition service MUST be a declared plaintext recipient.

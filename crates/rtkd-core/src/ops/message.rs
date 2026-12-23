@@ -827,6 +827,16 @@ pub(super) async fn read_endpoint(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))?;
+    // Who vouches for what came from outside depends on who sealed it.
+    let external = match &body.payload {
+        Payload::External(payload) => Some(
+            endpoint
+                .external(message.space, entry.sender, payload.clone())
+                .await
+                .map_err(domain)?,
+        ),
+        _ => None,
+    };
     view(
         Shown {
             message: entry.message,
@@ -836,6 +846,7 @@ pub(super) async fn read_endpoint(
             at: entry.at,
         },
         body,
+        external,
     )
 }
 
@@ -971,40 +982,6 @@ async fn search(
     )
 }
 
-/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
-/// mode", §17.6). `None` is content this build cannot read.
-pub(crate) fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
-    if rtk_webhooks::ingest::Sender::records(&external.source) {
-        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
-        let statement = sealed.statement();
-        return Some((sealed.body, statement));
-    }
-    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
-    // word.
-    if rtk_links::dropbox::deposited(&external.source) {
-        return Some((
-            external.content.clone(),
-            "left in a drop box by whoever held its link, not by a member".into(),
-        ));
-    }
-    // A bridge seals what someone wrote with the account it came from.
-    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
-        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
-        && let Some(user) = said
-            .pointer("/account/user")
-            .and_then(serde_json::Value::as_str)
-    {
-        return Some((
-            text.as_bytes().to_vec(),
-            format!("asserted by its bridge: {user} on {}", external.source),
-        ));
-    }
-    Some((
-        external.content.clone(),
-        "asserted by the member that brought it in, not by its author".into(),
-    ))
-}
-
 /// The public facts of a message a read shows beside its content.
 pub(super) struct Shown {
     pub message: rtk_types::MessageRef,
@@ -1014,7 +991,13 @@ pub(super) struct Shown {
     pub at: rtk_types::Timestamp,
 }
 
-pub(super) fn view(shown: Shown, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
+/// `external` is this endpoint's own reading of who vouches for a message from outside. A copy has
+/// none, and claims nothing.
+pub(super) fn view(
+    shown: Shown,
+    body: SealedBodyView,
+    external: Option<rtk_sdk::external::External>,
+) -> Result<rtk_api::dto::MessageView> {
     let SealedBodyView {
         payload,
         reply_to,
@@ -1033,11 +1016,9 @@ pub(super) fn view(shown: Shown, body: SealedBodyView) -> Result<rtk_api::dto::M
             (content.text().map_err(domain)?, None)
         }
         Payload::External(value) => {
-            let text = outside(&value).and_then(|(content, statement)| {
-                provenance = Some(statement);
-                String::from_utf8(content).ok()
-            });
-            (text, None)
+            let external = external.unwrap_or_else(|| rtk_sdk::external::copied(&value));
+            provenance = Some(external.statement());
+            (String::from_utf8(external.body).ok(), None)
         }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::SUMMARY_CONTROL =>

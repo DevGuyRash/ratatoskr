@@ -2353,10 +2353,11 @@ where
         }
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
             use rtk_proto::RegistrationKind;
-            let (input, kind) = if op == wire::ops::WEBHOOK_GET {
+            let (input, kind, after) = if op == wire::ops::WEBHOOK_GET {
                 let wire::WebhookGet {
                     space,
                     registration,
+                    after,
                 } = frame.open()?;
                 (
                     wire::NotifyGet {
@@ -2364,9 +2365,10 @@ where
                         registration,
                     },
                     RegistrationKind::Webhook,
+                    Some(after),
                 )
             } else {
-                (frame.open()?, RegistrationKind::Notify)
+                (frame.open()?, RegistrationKind::Notify, None)
             };
             member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
@@ -2384,6 +2386,10 @@ where
                         .registration_removed(input.space, input.registration)
                         .await?
                         .is_some(),
+                    through: match after {
+                        Some(after) => crate::ping_hook::tail(shared, input.space, after).await?,
+                        None => rtk_types::Seq(0),
+                    },
                 },
             )?])
         }
@@ -2520,8 +2526,18 @@ where
         }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
             let publish: wire::CardPublish = frame.open()?;
-            let ack = crate::authority::publish_card(shared, &caller, publish).await?;
+            let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_EDIT) => {
+            let edit: wire::CardEdit = frame.open()?;
+            let ack = crate::authority::publish_card(shared, &caller, edit.card, false).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::CARD_READ) => {
+            let _: wire::CardRead = frame.open()?;
+            let state = crate::authority::card_state(shared, &caller).await?;
+            Ok(vec![Frame::wrap(0, &state)?])
         }
         (AUTHORITY_CAP, wire::ops::CARD_UNLIST) => {
             let unlist: wire::CardUnlist = frame.open()?;

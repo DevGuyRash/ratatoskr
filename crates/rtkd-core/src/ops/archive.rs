@@ -59,6 +59,7 @@ async fn read(input: ArchiveReadRequest, sdk: &rtk_sdk::Endpoint) -> Result<Arch
                         at: held.at,
                     },
                     held.body,
+                    None,
                 )
             })
             .collect::<Result<_>>()?,

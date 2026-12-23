@@ -466,6 +466,12 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
+            crate::bridge_approval::ATTACHMENT => {
+                crate::bridge_approval::record_announcement(ctx, record, sender, at, bytes)?;
+            }
+            crate::external::INGEST_DECLARED => {
+                crate::external::record_ingest(ctx, record, sender, bytes)?;
+            }
             crate::links::REVOKED_CONTROL => {
                 if let Err(error) =
                     crate::links::receive_revocation(ctx, record.space, sender, bytes)

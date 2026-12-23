@@ -434,6 +434,37 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the space's policy allows webhooks (PRD §17.3 "Who can register").
+    pub async fn webhooks_allowed(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(crate::space::load(ctx.tx, space)?
+                .policy
+                .policy
+                .webhooks_allowed)
+        })
+        .await
+    }
+
+    /// Whether a service placed at `placement` is the host's as far as `space` knows (PRD §3.4). A
+    /// host-run service is refused where the space lets its host read nothing, and to a member the
+    /// space does not let disclose to it (§3.5).
+    pub async fn host_disclosure(
+        &self,
+        space: SpaceId,
+        placement: rtk_labels::inventory::Placement,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+            let hosted = placement.host_operated(&host);
+            if hosted {
+                crate::space::host_export_gate(ctx, &record)?;
+            }
+            Ok(hosted)
+        })
+        .await
+    }
+
     /// Declare or withdraw this member's bridge destination in the plaintext inventory
     /// (PRD §7.5, §17.6). The bridge is the declared plaintext recipient: its own device signs.
     pub async fn publish_bridge_destination(

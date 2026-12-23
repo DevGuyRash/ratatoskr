@@ -13,6 +13,7 @@ const SECURITY_BOUNDS: &[Param] = &[
     Param::RevocationFeedFreshness,
     Param::ConsentFreshness,
     Param::BurnSyncMaxStaleness,
+    Param::MailSignatureWindow,
     Param::DedupRetention,
     Param::ControllerObjectionWindow,
     Param::ExternalKeyRoleBindingLifetime,
