@@ -430,12 +430,9 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
         .as_str()
         .to_owned();
     let network = holder_trusting(fixture.env.ca.cert_der().to_vec(), &origin);
-    let status = post_to_box(
-        &network,
-        device(fixture.importing),
-        url,
-        link,
-        |descriptor| {
+    let key = &fixture.keys.confirming_device;
+    let post = |value: Vec<u8>| {
+        let seal = move |descriptor: &rtk_links::dropbox::OpenedDropBox| {
             let recipient: age::x25519::Recipient =
                 descriptor.receiver.age_recipient.parse().unwrap();
             let deposit = rtk_links::dropbox::Deposit {
@@ -443,22 +440,26 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
                 receiver: descriptor.receiver.principal,
                 depositor: Some(principal),
                 secret: true,
-                ciphertext: age::encrypt(&recipient, canary.value()).unwrap(),
+                ciphertext: age::encrypt(&recipient, &value).unwrap(),
             };
-            let authorization = deposit
-                .authorize(depositor, &fixture.keys.confirming_device)
-                .unwrap();
+            let authorization = deposit.authorize(depositor, key).unwrap();
             rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
                 deposit,
                 authorization,
+                introduction: Default::default(),
             })
             .unwrap()
-        },
-    )
-    .await;
+        };
+        post_to_box(&network, device(fixture.importing), url, link, seal)
+    };
     let diagnostics =
         || String::from_utf8_lossy(&fixture.daemon.process.as_ref().unwrap().stderr()).into_owned();
-    assert_eq!(status, Ok(200), "{}", diagnostics());
+    assert_eq!(
+        post(canary.value().to_vec()).await,
+        Ok(200),
+        "{}",
+        diagnostics()
+    );
 
     // The room learns that a value is held and which proposal activates it, never the value.
     let notices = search(&fixture.daemon, space, "custodian").await;
@@ -522,6 +523,56 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
         diagnostics_of(&fixture.daemon)
     );
     assert_eq!(fixture.api.authorized(), 1);
+
+    // A poster that hangs up before the daemon took its deposit leaves it to the receiver, and
+    // keeps nothing of the creator's waiting.
+    let records = || {
+        let records = fixture.daemon.state.path().join("secret-policies");
+        std::fs::read_dir(records).unwrap().count()
+    };
+    let before = records();
+    let left = b"left behind by a poster that hung up".to_vec();
+    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(500), post(left)).await;
+    if let Ok(status) = gave_up {
+        assert_eq!(status, Ok(200), "{}", diagnostics());
+    }
+    let sent = MessageSendRequest {
+        space,
+        thread: None,
+        text: "ordinarymessage".into(),
+        idempotency_key: rtk_types::RequestId::from_bytes([71; 16]),
+        reply_to: None,
+        quote: None,
+        mentions: Vec::new(),
+        refs: Vec::new(),
+        attachments: Vec::new(),
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Vec::new(),
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    };
+    let started = tokio::time::Instant::now();
+    fixture.daemon.call::<ops::MessageSend>(&sent).await;
+    search(&fixture.daemon, space, "ordinarymessage").await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the creator's own send waited {:?}",
+        started.elapsed()
+    );
+    // It is redeemed and announced with nobody there to be told.
+    tokio::time::timeout(support::WAIT, async {
+        while search(&fixture.daemon, space, "custodian").await.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the deposit left behind is taken: {}", diagnostics()));
+    assert_eq!(records(), before + 1);
+    // The box's two uses are gone, and with them what the daemon kept to receive for it.
+    let late = post(b"one too many".to_vec()).await;
+    assert!(matches!(late, Err(Outcome::NotFound) | Ok(404)), "{late:?}");
+    assert_eq!(records(), before + 1);
     fixture.stop().await;
 }
 

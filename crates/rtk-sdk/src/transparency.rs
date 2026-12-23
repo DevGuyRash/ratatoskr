@@ -300,21 +300,7 @@ impl Endpoint {
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
         let (network, broker) = (&source.network, source.broker.as_str());
-        // The log can grow between the two reads; the pair is retried once before giving up.
-        let mut attempt = 0;
-        let proof = loop {
-            let lookup = fetch_lookup(network, broker, principal).await?;
-            let checkpoint = CheckpointNote::from_note(
-                fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
-            )?;
-            if checkpoint.head() == &lookup.head {
-                break crate::KtProof { checkpoint, lookup };
-            }
-            attempt += 1;
-            if attempt == 2 {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-        };
+        let proof = fetch_proof(network, broker, principal).await?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -600,6 +586,25 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// `principal`'s current lookup with the checkpoint it was answered at; every caller verifies
+/// both. The log can grow between the two reads; the pair is retried once before giving up.
+pub(crate) async fn fetch_proof(
+    network: &rtk_net::Network,
+    broker: &str,
+    principal: rtk_types::PrincipalId,
+) -> Result<crate::KtProof> {
+    for _ in 0..2 {
+        let lookup = fetch_lookup(network, broker, principal).await?;
+        let checkpoint = CheckpointNote::from_note(
+            fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
+        )?;
+        if checkpoint.head() == &lookup.head {
+            return Ok(crate::KtProof { checkpoint, lookup });
+        }
+    }
+    Err(Outcome::PolicyInputStale.into())
 }
 
 /// `principal`'s exact-match lookup as the broker answers it; every caller verifies it.
