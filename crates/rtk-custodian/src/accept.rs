@@ -7,33 +7,16 @@ use crate::cells::leak_slice;
 use crate::custodian::Custodian;
 use crate::envelope::PolicyBundle;
 use crate::error::{Error, Result};
-use crate::ingest::{activation_digest, version_id};
-use crate::protocol::{AcceptFacts, DeviceActivation};
+use crate::ingest::{activates, version_id};
+use crate::protocol::AcceptFacts;
 use crate::state::{HandleRecord, LedgerEvent, UseLedgerEntry};
 use rtk_proto::{IngestOrigin, SecretPayload};
 use rtk_secrets::ledger::LeakageLedger;
 use rtk_secrets::machine::UseState;
-use rtk_secrets::policy::{UseClause, UseForm, UsePolicy};
+use rtk_secrets::policy::{PolicyCredential, UseClause, UseForm, UsePolicy};
 use rtk_secrets::registry::{Fingerprint, Registration};
 use rtk_types::{MraClass, Outcome, SecretHandle, UseClass, defaults};
 use std::collections::BTreeSet;
-
-/// Whether `activation` is the creator's separate ceremony over this exact import: confirmed on
-/// a separated channel by the device whose key KT names, over the rendered activation digest.
-fn ceremony_completed(activation: Option<&DeviceActivation>, policy: &UsePolicy) -> bool {
-    let Some(activation) = activation else {
-        return false;
-    };
-    let version = version_id(policy.handle, policy.generation);
-    activation
-        .confirmation
-        .verify(&activation.device_key)
-        .is_ok_and(|c| {
-            c.decision == rtk_proto::CeremonyDecision::Confirm
-                && c.channel != rtk_proto::CeremonyChannel::SharedShell
-                && c.rendered == activation_digest(policy.handle, version, policy.creator)
-        })
-}
 
 fn mra2_clause(policy: &UsePolicy) -> Option<&UseClause> {
     policy.uses.iter().find(|u| {
@@ -171,20 +154,22 @@ impl Custodian {
         if payload.handle.id() != policy.handle {
             return Err(Error::malformed("handle and policy disagree"));
         }
-        // The creator's signature over the policy token (§7.11 S1: verified before accepting).
-        rtk_policy::CapabilityToken::from_bytes(bundle.token.clone())?
-            .revocation_ids(facts.creator_root)?;
-        for certificate in &bundle.relays {
-            let key = facts
-                .relay_signers
-                .iter()
-                .find(|(c, _)| rtk_secrets::CustodianId::from(*c) == certificate.statement.source)
-                .map(|(_, k)| k)
-                .ok_or_else(|| Error::denied("relay custodian key missing from KT evidence"))?;
-            certificate
-                .verify(key)
-                .map_err(|_| Error::new(Outcome::SignatureInvalid, "relay certificate"))?;
+        // The creator's signature over exactly this policy, or over the root policy every relay
+        // narrowed (§7.11 S1: verified before accepting). Later uses rest on it.
+        let token = rtk_policy::CapabilityToken::from_bytes(bundle.token.clone())?;
+        let signers = facts
+            .relay_signers
+            .iter()
+            .map(|(key, signer)| (rtk_secrets::CustodianId::from(*key), *signer))
+            .collect();
+        let credential = match &bundle.root {
+            Some(root) => PolicyCredential::from_relay(root.clone(), bundle.relays.clone(), token)?,
+            None => PolicyCredential::from_parts(policy.clone(), token),
+        };
+        if credential.policy() != &policy || bundle.root.is_none() && !bundle.relays.is_empty() {
+            return Err(Error::denied("the relay chain ends at another policy"));
         }
+        credential.verify_signed(facts.creator_root, &signers, now)?;
         // A relayed child carries its relayer's signed grant of leakage bits.
         let granted = match (bundle.relays.last(), &bundle.grant) {
             (None, _) => None,
@@ -305,11 +290,19 @@ impl Custodian {
         // An import from another device: this custodian is the first in the deployment to hold
         // the value, so it registers the keyed fingerprint (CI-3′) and the import is usable only
         // after the creator's separate activation ceremony.
-        let device_import =
-            (facts.origin == IngestOrigin::ImportFromDevice && !restored).then(|| {
+        // A relayed child of one was registered and activated by the custodian that relayed it.
+        let device_import = (facts.origin == IngestOrigin::ImportFromDevice
+            && bundle.relays.is_empty()
+            && !restored)
+            .then(|| {
                 (
                     keys.fingerprint(value.expose()),
-                    ceremony_completed(facts.activation.as_ref(), &policy),
+                    facts.activation.as_ref().is_some_and(|activation| {
+                        activation
+                            .confirmation
+                            .verify(&activation.device_key)
+                            .is_ok_and(|confirmed| activates(confirmed, &policy, &bundle.grants))
+                    }),
                 )
             });
         let fingerprint = keys.fingerprint(value.expose());
@@ -521,6 +514,8 @@ impl Custodian {
                             old.lineage = policy.lineage;
                             old.leak_slice = slice;
                             old.sequencer = facts.sequencer.or(old.sequencer);
+                            old.recipient_root = facts.recipient_root;
+                            old.relay_signers = facts.relay_signers.clone();
                             // The new generation's count is its own: its private replay
                             // starts again under the new policy digest.
                             old.spend = None;
@@ -549,6 +544,7 @@ impl Custodian {
                             display_name: display_name.clone(),
                             space: facts.space,
                             creator_root: facts.creator_root,
+                            recipient_root: facts.recipient_root,
                             bundle: bundle.clone(),
                             envelope: Some(envelope.clone()),
                             version,

@@ -177,6 +177,30 @@ impl Endpoint {
         })
         .await
     }
+    /// The members of a space that hold `role` now: its latest published epoch, less whoever left
+    /// since. Empty where the role was never published.
+    pub async fn role_members(
+        &self,
+        space: SpaceId,
+        role: String,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| {
+            crate::space::require_sendable(&crate::space::load(ctx.tx, space)?)?;
+            let Some(epoch) = ctx.tx.get::<u64>(CURRENT, &key(space, &role, None)?)? else {
+                return Ok(BTreeSet::new());
+            };
+            let held: Option<RoleMembership> =
+                ctx.tx.get(ROLE, &key(space, &role, Some(epoch))?)?;
+            let roster: BTreeSet<_> = crate::space::roster(ctx, space)?
+                .iter()
+                .map(|member| member.principal)
+                .collect();
+            Ok(held
+                .map(|held| held.members.intersection(&roster).copied().collect())
+                .unwrap_or_default())
+        })
+        .await
+    }
     /// Resolve one principal in the threads granted to a gateway/bridge delegate. This lookup
     /// exposes no roster. The surface supplies its verified read scope, never user-selected
     /// thread IDs; a principal must have appeared in that scope to resolve.

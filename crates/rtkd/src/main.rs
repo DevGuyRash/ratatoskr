@@ -1302,6 +1302,7 @@ async fn run(
         };
         let admission = tokio::spawn(context.clone().run_admission());
         let reminders = tokio::spawn(context.clone().run_reminders());
+        let secrets = tokio::spawn(context.clone().run_secret_reception());
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
@@ -1375,6 +1376,7 @@ async fn run(
         }
         let _ = admission.await;
         let _ = reminders.await;
+        let _ = secrets.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }

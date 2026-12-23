@@ -17,7 +17,7 @@ use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_custodian::{
     CellKind,
     adapter::platform::{Profile, Request},
-    protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
+    protocol::{GateAnswer, GateCall, GateFacts, UseCall},
 };
 use rtk_proto::{Signed, UseEffect, UseRequest};
 use rtk_secrets::policy::{Destination, ParameterRule, UseClause};
@@ -155,7 +155,7 @@ async fn deliver<G: Gate + 'static>(
         .config()
         .credential
         .ok_or_else(|| Error::refused(Outcome::CapabilityAbsent, "notify credential handle"))?;
-    let (profile, origin) = profile(&secret_state::load(&context.state_dir, handle)?, "notify")?;
+    let (profile, origin) = profile(&usable(context, handle)?, "notify")?;
     let sender = Sender::new(
         runtime.endpoint().clone(),
         client,
@@ -178,10 +178,24 @@ async fn deliver<G: Gate + 'static>(
     Ok(())
 }
 
+/// The platform credential `handle`, created here or received from whoever holds the account.
+pub(crate) fn usable(
+    context: &DispatchContext,
+    handle: SecretHandleId,
+) -> Result<secret_state::Usable> {
+    let runtime = context.endpoint()?;
+    secret_state::Usable::load(
+        &context.state_dir,
+        handle,
+        runtime.principal(),
+        runtime.endpoint().secret_sequencer_key(),
+    )
+}
+
 /// The creator-fixed routing facts of a platform credential: the exact values its policy
 /// allows for the `notify` use, and the origin it may reach.
 pub(crate) fn profile(
-    record: &secret_state::Record,
+    record: &secret_state::Usable,
     use_name: &str,
 ) -> Result<(Profile, rtk_net::Origin)> {
     let name = format!("{CLAUSE}{use_name}");
@@ -256,7 +270,7 @@ impl<G: Gate> SecretUse<G> {
     /// (PRD §7.11 S1: the creator's endpoint delivers the message to its own custodian). Handing
     /// it over again is the custodian's no-op, so this is done once for each handle a process
     /// uses and again after a restart.
-    async fn hold(&self, handle: SecretHandleId, record: &secret_state::Record) -> Result<()> {
+    async fn hold(&self, handle: SecretHandleId, record: &secret_state::Usable) -> Result<()> {
         let mut held = self.held.lock().await;
         if held.contains(&handle) {
             return Ok(());
@@ -265,20 +279,11 @@ impl<G: Gate> SecretUse<G> {
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
-        let runtime = self.context.endpoint()?;
         match self
             .gate
             .call(GateCall::Accept {
                 payload,
-                facts: AcceptFacts {
-                    creator_root: record.creator.root,
-                    space: record.space,
-                    sequencer: Some(runtime.endpoint().secret_sequencer_key()),
-                    twin_of: None,
-                    origin: rtk_proto::IngestOrigin::Import,
-                    relay_signers: Vec::new(),
-                    activation: None,
-                },
+                facts: record.facts.clone(),
             })
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential acceptance"))?
@@ -338,10 +343,10 @@ impl<G: Gate> SecretUse<G> {
         request: &Request,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
-    ) -> Result<(UseCall, secret_state::Record)> {
+    ) -> Result<(UseCall, secret_state::Usable)> {
         let runtime = self.context.endpoint()?;
         let endpoint = runtime.endpoint();
-        let record = secret_state::load(&self.context.state_dir, handle)?;
+        let record = usable(&self.context, handle)?;
         self.hold(handle, &record).await?;
         let name = format!("{CLAUSE}{}", request.operation());
         let clause: &UseClause = record
@@ -393,9 +398,10 @@ impl<G: Gate> SecretUse<G> {
             &key,
         )
         .map_err(|error| Error::refused(error.outcome(), "credential passport"))?;
-        let token = secret_state::credential(
-            self.context.endpoint()?.policy_keys(false).await?.as_ref(),
-            &record,
+        let revoked = runtime.revoked_among(record.sources.clone()).await?;
+        let token = record.credential(
+            runtime.policy_keys(false).await?.as_ref(),
+            runtime.principal(),
             key.verifying_key().to_bytes(),
             now,
         )?;
@@ -412,13 +418,9 @@ impl<G: Gate> SecretUse<G> {
                 authority_allowed: state.authority_allowed,
                 approvals_satisfied: state.approvals_satisfied,
                 andon_clear: state.andon_clear,
-                revoked: state.revoked,
+                revoked: [state.revoked, revoked].concat(),
                 revocation_as_of: state.revocation_as_of,
-                grant: record
-                    .grants
-                    .iter()
-                    .find(|grant| grant.grant.statement.use_name == clause.name)
-                    .cloned(),
+                grant: record.grant(&clause.name).cloned(),
             },
             content: Some(content.into()),
             register: None,
@@ -482,7 +484,7 @@ impl<G: Gate> SecretUse<G> {
 
     async fn publish(&self, ledger: &Signed<rtk_custodian::UseLedgerEntry>) -> Result<()> {
         let runtime = self.context.endpoint()?;
-        let record = secret_state::load(&self.context.state_dir, ledger.statement.handle)?;
+        let record = usable(&self.context, ledger.statement.handle)?;
         let client = runtime.sequencer().await?;
         crate::ops::secret::post_ledger(runtime.endpoint(), &client, record.space, ledger)
             .await

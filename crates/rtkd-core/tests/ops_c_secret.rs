@@ -334,6 +334,9 @@ async fn seed(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
+        authority: None,
+        activation: None,
+        grants: Vec::new(),
     }
     .encode()
     .unwrap();
@@ -381,6 +384,7 @@ async fn seed(
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
+                recipient_root: None,
             },
         )
         .await
@@ -1602,6 +1606,9 @@ async fn remote_secret(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
+        authority: None,
+        activation: None,
+        grants: Vec::new(),
     }
     .encode()
     .unwrap();
@@ -1645,6 +1652,7 @@ async fn remote_secret(
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
+                recipient_root: None,
             },
         )
         .await

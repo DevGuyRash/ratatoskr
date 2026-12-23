@@ -14,7 +14,7 @@ use rtk_custodian::{
 use rtk_env::{Clock, SystemClock};
 use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
-use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId};
+use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 mod service;
@@ -541,6 +541,18 @@ impl CustodianPeer {
                 Outcome::CapabilityAbsent,
                 "a remote custodian takes gate calls only; its ingest and cells stay on its own host",
             )),
+        }
+    }
+    /// The class this custodian's KT entry states toward any caller, where no maintenance round
+    /// certifies it: SC-3 for one that runs as its agents' own user (§17.5), and SC-1 for a remote
+    /// one, whose conformance statement earned it before the first call.
+    pub(crate) fn published_class(&self) -> Option<CustodianClass> {
+        match self {
+            Self::Local(_) => Some(CustodianClass::Sc3),
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => None,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Some(CustodianClass::Sc1),
         }
     }
     /// One command to the custodian on this host, for what only it can do: ingest from a local
@@ -1438,9 +1450,31 @@ impl Calls {
 }
 
 /// What a user install's custodian states: it runs as the agents' own user (§17.5).
-fn user_install(build_digest: [u8; 32]) -> ConformanceInput {
+/// When this build's statement was first made here: KT carries its digest, so a restart of the
+/// same build states the same thing.
+fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
+    let path = state.join("custodian").join("conformance-stated.rce");
+    let held = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| rtk_codec::from_slice::<([u8; 32], Timestamp)>(&bytes).ok());
+    if let Some((stated, at)) = held
+        && stated == build
+    {
+        return at;
+    }
+    let now = SystemClock.now();
+    let kept = rtk_codec::to_vec(&(build, now))
+        .map_err(domain)
+        .and_then(|bytes| Ok(std::fs::write(&path, bytes)?));
+    if let Err(error) = kept {
+        tracing::warn!(%error, "this custodian's statement changes at its next start");
+    }
+    now
+}
+
+fn user_install(issued_at: Timestamp, build_digest: [u8; 32]) -> ConformanceInput {
     ConformanceInput {
-        issued_at: SystemClock.now(),
+        issued_at,
         facts: Conformance {
             claimed: CustodianClass::Sc3,
             signed_build_statement: true,
@@ -1466,7 +1500,13 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         custodian,
         info,
         restores,
-    } = open_role(&state, None, user_install, context.cancellation.clone()).await?;
+    } = open_role(
+        &state,
+        None,
+        |build| user_install(stated_at(&state, build), build),
+        context.cancellation.clone(),
+    )
+    .await?;
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Calls {
         custodian: custodian.clone(),

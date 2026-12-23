@@ -437,6 +437,14 @@ impl Endpoint {
         .await
     }
 
+    /// Whether `message` is burned here: its envelope is then deleted from custody too (§7.11).
+    pub async fn secret_burned(&self, message: MessageRef) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(crate::dispatch::retention_gate(ctx, message)? == Err(Outcome::TargetBurned))
+        })
+        .await
+    }
+
     /// Record that the custodian took `message`'s secret or definitely refused it.
     pub async fn secret_handed_over(&self, message: MessageRef) -> Result<()> {
         self.run(move |ctx| {

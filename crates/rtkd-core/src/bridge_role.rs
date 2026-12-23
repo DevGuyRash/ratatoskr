@@ -225,7 +225,7 @@ async fn round<G: Gate + 'static>(
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
     let handle = role.credential(context)?;
-    let record = secret_state::load(&context.state_dir, handle)?;
+    let record = crate::notify_worker::usable(context, handle)?;
     let (profile, origin) = profile(&record, "send")?;
     let transport = Arc::new(CustodianPlatform::with_gate(
         uses.gate.clone(),

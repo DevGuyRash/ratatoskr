@@ -3,7 +3,7 @@ use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError};
 use rtk_broker::endpoint_feeds::FeedCursor;
 use rtk_crypto::VerifyingKey;
-use rtk_types::{DeviceId, Outcome, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use zeroize::Zeroizing;
 
 pub struct SecretGateState {
@@ -200,6 +200,96 @@ impl Endpoint {
             Ok(device.current_key())
         })
         .await
+    }
+    /// The identifiers revoked among those a received secret descends from: a creator or relayer
+    /// whose identity ended, and a creating device that is no longer its principal's (§4.7). What
+    /// this endpoint's identity journals say decides; of a principal it holds nothing about, KT
+    /// does, and without a fresh proof this fails closed.
+    pub async fn revoked_among(
+        &self,
+        sources: Vec<(PrincipalId, Option<DeviceId>)>,
+        source: Option<&crate::KtSource>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut revoked = Vec::new();
+        for (principal, device) in sources {
+            // Whether the principal and the device still stand, where this endpoint knows.
+            let known = self
+                .run(move |ctx| {
+                    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                        return Ok(None);
+                    };
+                    let ended = crate::identity_journal::ended(
+                        ctx.tx,
+                        &ctx.inner.trust,
+                        ctx.now,
+                        principal,
+                    )?;
+                    let Some(device) = device else {
+                        return Ok(Some((!ended, true)));
+                    };
+                    if !ended && facts.entry(device).is_none() {
+                        return Ok(None);
+                    }
+                    let active = crate::receive::verdict(crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        &ctx.inner.trust,
+                        principal,
+                        device,
+                    ))?
+                    .is_ok();
+                    Ok(Some((!ended, active)))
+                })
+                .await?;
+            let (stands, active) = match known {
+                Some(known) => known,
+                None => {
+                    let entry = self.proven_kt_entry(principal, source).await?;
+                    let listed =
+                        |device| entry.devices.iter().any(|listed| listed.device == device);
+                    (!entry.devices.is_empty(), device.is_none_or(listed))
+                }
+            };
+            if !stands {
+                revoked.push(principal.as_bytes().to_vec());
+            }
+            if let Some(device) = device.filter(|_| !active) {
+                revoked.push(device.as_bytes().to_vec());
+            }
+        }
+        Ok(revoked)
+    }
+    /// Check a creator's confirmation that came with a secret (§7.11 CI-3′, §25 D4, §20.1): signed
+    /// by a device its KT entry lists, on a separate-device channel, where the creator's org
+    /// declares that device out of its agents' reach. Returns that device's key and the
+    /// controller set in force for the creator; the caller compares what was confirmed.
+    pub async fn check_creator_ceremony(
+        &self,
+        creator: PrincipalId,
+        confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+        source: Option<&crate::KtSource>,
+    ) -> Result<(VerifyingKey, rtk_proto::ControllerSet)> {
+        let entry = self.proven_kt_entry(creator, source).await?;
+        let device = confirmation.statement.device;
+        let key = entry
+            .devices
+            .iter()
+            .find(|listed| listed.device == device)
+            .map(|listed| listed.device_key)
+            .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
+        let confirmed = confirmation.verify(&key)?;
+        if confirmed.decision != rtk_proto::CeremonyDecision::Confirm
+            || confirmed.channel != rtk_proto::CeremonyChannel::SeparateDevice
+            || confirmed.class != rtk_proto::CeremonyClass::SecretActivation
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        self.run(move |ctx| crate::ceremony::separated_device(ctx, creator, device))
+            .await?;
+        let controllers = entry
+            .controller_set
+            .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
+        Ok((key, controllers))
     }
     /// Durable handle revocations observed in the authenticated native feed.
     pub async fn secret_is_revoked(&self, handle: rtk_types::SecretHandleId) -> Result<bool> {

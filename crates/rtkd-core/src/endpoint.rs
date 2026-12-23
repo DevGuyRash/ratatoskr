@@ -589,6 +589,32 @@ impl EndpointRuntime {
             .map(crate::monitoring::Monitor::kt_source)
     }
 
+    /// Where a lookup of a recipient's custodian or a creator's device is read: the monitoring
+    /// source where one is provisioned, else the attached broker's own KT surface. Either way the
+    /// SDK proves the answer against the pinned log and witnesses (§7.6).
+    pub(crate) async fn kt_lookups(&self) -> Option<rtk_sdk::KtSource> {
+        if let Some(source) = self.kt_source().await {
+            return Some(source);
+        }
+        let (broker, ..) = self.broker_http_parameters().await.ok()?;
+        let network = self.link_network(&broker).await.ok()?;
+        Some(rtk_sdk::KtSource { network, broker })
+    }
+
+    /// The revoked identifiers among those a received secret descends from (§4.7).
+    pub(crate) async fn revoked_among(
+        &self,
+        sources: Vec<(PrincipalId, Option<DeviceId>)>,
+    ) -> Result<Vec<Vec<u8>>> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.endpoint
+            .revoked_among(sources, self.kt_lookups().await.as_ref())
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "the secret's sources"))
+    }
+
     /// The extension service, when the operator provisioned modules for this endpoint.
     pub fn extensions(&self) -> Result<&Arc<crate::extension::Extensions>> {
         self.extensions.as_ref().ok_or_else(|| {
