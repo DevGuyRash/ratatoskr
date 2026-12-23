@@ -2049,6 +2049,71 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
     assert_eq!(person.endpoint().controller_set().await.unwrap(), after.0);
 }
 
+/// Moving the controllers replaces the keys the daemon holds. One that an agent put into the set
+/// before stays in force, so the person is told of it by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_an_agent_left_among_the_controllers_is_named() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{
+        ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial,
+        SignedControllerStatement,
+    };
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (dir, runtime, d) = enroll_by_ticket(&f, &a).await;
+    let principal = runtime.principal();
+    d.close().await;
+    drop(runtime);
+    let controllers = {
+        let keys = support::keys(dir.path()).await;
+        ["daemon-working-controller", "daemon-recovery-controller"]
+            .map(|name| keys.signing_key(name).unwrap().unwrap())
+    };
+    let runtime = std::sync::Arc::new(support::open_runtime(dir.path()).await);
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let left = KeyMaterial::Ed25519(
+        rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(77),
+            rtk_crypto::KeyClass::Controller,
+        )
+        .verifying_key(),
+    );
+    let endpoint = runtime.endpoint();
+    let now = endpoint.now();
+    let added = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: endpoint.controller_set().await.unwrap().version(),
+                change: ControllerSetChange::AddKey(left.clone()),
+                proposed_at: now,
+            },
+            signed_at: now,
+        },
+        &controllers.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    endpoint
+        .submit_controller_statement(&runtime.sequencer().await.unwrap(), added)
+        .await
+        .unwrap();
+    assert_eq!(endpoint.controller_set().await.unwrap().keys().len(), 3);
+    let (_second_dir, _second, admitted) = move_controllers(&f, &d, elsewhere(principal)).await;
+    let note = admitted.note.unwrap();
+    let named = rtk_policy::render_key(&left).unwrap();
+    assert!(
+        note.contains("stay in force") && note.contains(&named),
+        "{note}"
+    );
+    // Nothing is said where nothing is left.
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let member = f.members[1].principal();
+    let (_third_dir, _third, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
+    let note = admitted.note.unwrap();
+    assert!(!note.contains("stay in force"), "{note}");
+}
+
 /// The other member of a shared space reads the change of the set and the declaration from the
 /// principal's identity journal, and grants a high-authority right to it on their strength.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

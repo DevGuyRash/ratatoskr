@@ -536,6 +536,16 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     let (mut note, mut pending) = ("The device is linked.".to_owned(), None);
     if !answer.changes.is_empty() {
         (note, pending) = change_controllers(runtime, &client, &answer.changes).await?;
+        if pending.is_none() {
+            let set = endpoint.controller_set().await.map_err(domain)?;
+            let stayed = strangers(&set, &answer.keys().cloned().collect::<Vec<_>>())?;
+            if !stayed.is_empty() {
+                note.push_str(&format!(
+                    " These controller keys were there before and stay in force: {}. Whoever holds one decides as you do. Remove each you do not know: sign the change on your device with `rtkd device sign` and hand it to `rtk controller change`.",
+                    stayed.join(", ")
+                ));
+            }
+        }
     }
     // The class of every device is declared anew, at the next round if another device of the
     // principal is publishing now.
@@ -664,14 +674,26 @@ async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
     Ok(())
 }
 
+/// The keys of `set` that are none of `known`, as a person can compare them: an agent may have put
+/// one of its own there before the controllers moved, and it stays.
+fn strangers(set: &ControllerSet, known: &[KeyMaterial]) -> Result<Vec<String>> {
+    set.keys()
+        .iter()
+        .filter(|key| !known.contains(key))
+        .map(|key| rtk_policy::render_key(key).map_err(domain))
+        .collect()
+}
+
 /// On the second device: take on the identity the daemon's approval admits it to, and print which
-/// of its keys are controllers in force.
+/// of its keys are controllers in force, and which others are.
 pub async fn finish(state: &Path) -> Result<()> {
     let text = read().await?;
     let runtime = second_device(state).await?;
     take_on(&runtime, &text).await?;
     let set = runtime.endpoint().controller_set().await;
+    let own: Vec<_> = held(&runtime)?.iter().map(material).collect();
     print(&serde_json::json!({
+        "other_controllers": set.as_ref().map_or(Ok(Vec::new()), |set| strangers(set, &own))?,
         "principal": runtime.endpoint().identity().await.map_err(domain)?.certificate.statement.principal,
         "device": runtime.device(),
         "controllers": held(&runtime)?
