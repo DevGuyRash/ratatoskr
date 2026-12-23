@@ -271,6 +271,57 @@ pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId, person: Option<PrincipalI
     crate::join_flow::end_requests(ctx, space, person)
 }
 
+/// The sequenced control that ends what other devices permitted a person. The broker orders every Add
+/// after it, so one that was made without it is refused.
+pub(crate) const ENDED_CONTROL: &str = "rtk-sdk.admissions-ended/1";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionsEnded {
+    person: PrincipalId,
+}
+
+/// End every way into `space` that is open to `person`, whichever device opened it. A holder of
+/// `space:admin` ends everybody's, anybody else what this person's other devices permitted.
+/// `not-found` where no other device would heed it.
+pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: PrincipalId) -> Result<()> {
+    let (me, record) = (ctx.principal()?, space::load(ctx.tx, space)?);
+    let everybodys = record.policy.holds_at(me, "space:admin", ctx.now);
+    let heeded = space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.device != ctx.inner.device && (everybodys || member.principal == me));
+    if !heeded {
+        return Err(Outcome::NotFound.into());
+    }
+    end(ctx, space, Which::Person(person))?;
+    let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: ENDED_CONTROL.into(),
+        body: rtk_codec::to_vec(&AdmissionsEnded { person })?,
+    });
+    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload))?;
+    crate::join_flow::end_requests(ctx, space, Some(person))
+}
+/// Another member ended what lets a person in. It changes nothing members agree on: whether it is
+/// heeded is each device's own matter.
+pub(crate) fn apply_ended(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    author: &crate::state_control::Author,
+    bytes: &[u8],
+) -> Result<()> {
+    let AdmissionsEnded { person } = rtk_codec::from_slice(bytes)?;
+    // This device ended its own when it sent this, and may have said yes to them again since.
+    if author.device == ctx.inner.device {
+        return Ok(());
+    }
+    let policy = space::load(ctx.tx, space)?.policy;
+    if author.principal == ctx.principal()?
+        || policy.holds_at(author.principal, "space:admin", ctx.now)
+    {
+        ended_for(ctx, space, Some(person))?;
+    }
+    Ok(())
+}
+
 /// A commit of `committer` was applied that took out the leaves in `removes`. Nobody whose device
 /// was taken out comes back by a yes from before, and a yes the new state no longer allows ends.
 pub(crate) fn follow_roster(

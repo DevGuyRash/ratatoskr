@@ -54,12 +54,13 @@ fn is_named(name: &str) -> bool {
         crate::join_link::CREATED_CONTROL,
         crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
+        crate::permission::ENDED_CONTROL,
     ]
     .contains(&name)
         || is_call_control(name)
 }
-/// Whether the control `name` may change what a member may do in the space, and with it whether a
-/// commit counts.
+/// Whether the control `name` may change what a member may do in the space or whom it may let in, and
+/// with it whether a commit counts.
 pub(crate) fn changes_authority(name: &str) -> bool {
     [
         crate::authority::CONTROL,
@@ -67,6 +68,7 @@ pub(crate) fn changes_authority(name: &str) -> bool {
         crate::governance::GRANT_CONTROL,
         crate::governance::GRANT_REVOKE_CONTROL,
         crate::space_management::CONTROL,
+        crate::permission::ENDED_CONTROL,
     ]
     .contains(&name)
 }
@@ -195,6 +197,9 @@ pub(crate) fn apply(
         }
         crate::newcomer::REQUEST_CONTROL => {
             return crate::newcomer::receive_request(ctx, space, author.device);
+        }
+        crate::permission::ENDED_CONTROL => {
+            return crate::permission::apply_ended(ctx, space, &author, bytes);
         }
         crate::space_management::LEAVE_CONTROL => {
             return crate::space_management::apply_leave(ctx, space, &roster, &author, bytes);
