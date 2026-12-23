@@ -1526,8 +1526,7 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
     // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
     // an executable of its own, root runs that one.
-    let own = Path::new(rtkd_core::service::PREFIX).join("rtkd");
-    if own.exists() {
+    if let Some(own) = rtkd_core::service::own_installer() {
         let reason = format!(
             "already installed: upgrade or remove it with `sudo {} install --system …`, which only root can change",
             own.display()

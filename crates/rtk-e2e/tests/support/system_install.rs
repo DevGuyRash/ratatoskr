@@ -527,20 +527,19 @@ impl Release {
 fn install(options: &[String]) -> Value {
     let mut arguments = vec!["install", "--system"];
     arguments.extend(options.iter().map(String::as_str));
-    let own = Path::new("/opt/ratatoskr/rtkd");
-    if !own.exists() {
+    let Some(own) = rtkd_core::service::own_installer() else {
         return rtk(0, &arguments, b"");
-    }
+    };
     let sent_there = rtk(0, &arguments, b"");
     refused(&sent_there, "policy-denied");
     assert!(
         sent_there["reply"]["reason"]
             .as_str()
             .unwrap()
-            .contains("sudo /opt/ratatoskr/rtkd install --system"),
+            .contains(&format!("sudo {} install --system", own.display())),
         "{sent_there}"
     );
-    let (status, _, said) = run(Command::new(own).args(&arguments));
+    let (status, _, said) = run(Command::new(&own).args(&arguments));
     if status.success() {
         return json!({"reply": {"status": "completed", "result": {}}});
     }
@@ -1301,7 +1300,9 @@ async fn upgrades(world: &World, report: &mut Report) {
         "install.files_in_place",
         "install.complete",
     ] {
-        let cut_off = run(Command::new("/opt/ratatoskr/rtkd")
+        // The version that is in place by then cannot run, and so cannot finish anything either.
+        let own = rtkd_core::service::own_installer().unwrap();
+        let cut_off = run(Command::new(own)
             .args(["install", "--system"])
             .args(release.options(&broken, true))
             .env("RTK_FAILPOINTS", format!("{point}=crash")));
@@ -1310,6 +1311,19 @@ async fn upgrades(world: &World, report: &mut Report) {
         let (started, _, _) =
             run(Command::new("/usr/bin/systemctl").args(["start", "rtkd-custodian.service"]));
         assert!(!started.success(), "{point}");
+        let asked = rtk(
+            OPERATOR,
+            &["--service", "endpoint", "daemon", "status"],
+            b"",
+        );
+        refused(&asked, "target-unavailable");
+        assert!(
+            asked["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("run it again as root"),
+            "{asked}"
+        );
     }
     installed(&release.options(rtkd, true));
     earns_sc2("endpoint");

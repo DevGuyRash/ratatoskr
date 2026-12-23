@@ -26,6 +26,17 @@ const RECEIPT_VERSION: u32 = 2;
 pub(super) fn executable() -> PathBuf {
     Path::new(PREFIX).join("rtkd")
 }
+/// The executable an upgrade replaced, beside the new one until that served.
+pub(super) fn previous() -> PathBuf {
+    Path::new(PREFIX).join("rtkd.previous")
+}
+/// Root's own installer, once something is installed. While an upgrade is not finished that is the
+/// previous executable: the new one may be the one that does not run.
+pub fn own_installer() -> Option<PathBuf> {
+    [previous(), executable()]
+        .into_iter()
+        .find(|path| path.exists())
+}
 
 /// T-CELL's init, beside the executable that starts it (§7.11).
 #[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
@@ -258,9 +269,15 @@ impl Installation {
     pub fn for_service() -> Result<Self> {
         let installation = Self::load()?;
         if installation.receipt.progress != Progress::Complete {
+            if let Some(installer) = own_installer() {
+                eprintln!(
+                    "rtkd: an installation or upgrade was cut off, and nothing starts until it is settled; run `sudo {} install --system`",
+                    installer.display()
+                );
+            }
             return Err(Error::refused(
                 Outcome::TargetUnavailable,
-                "a run of the installer was cut off; run it again",
+                "a run of the installer was cut off; run it again as root",
             ));
         }
         Ok(installation)
@@ -369,7 +386,7 @@ impl Access {
     /// Read the operator's credential for `service`. Only the installed operator account, or
     /// root, can.
     pub fn load(service: Service) -> Result<Self> {
-        let installation = Installation::load()?;
+        let installation = Installation::for_service()?;
         let server_uid = installation.service_uid(service)?;
         let mut authorization = Zeroizing::new(String::new());
         File::open(operator_file(service))?

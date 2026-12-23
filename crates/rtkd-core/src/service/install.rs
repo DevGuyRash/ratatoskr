@@ -881,9 +881,8 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
     Ok(())
 }
 
-/// The executable an upgrade replaced, until the new one is up.
 fn previous(root: &Path) -> PathBuf {
-    within(root, &Path::new(PREFIX).join("rtkd.previous"))
+    within(root, &super::installation::previous())
 }
 
 /// Where the services' stores are kept while an upgrade can still go back.
