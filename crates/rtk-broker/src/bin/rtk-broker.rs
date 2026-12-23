@@ -48,6 +48,7 @@ fn serve() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_env::STACK)
         .enable_all()
         .build()
     {

@@ -1364,6 +1364,7 @@ fn install(args: InstallArgs) -> Result<()> {
 }
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_env::STACK)
         .enable_all()
         .build()
         .map_err(Error::from)
