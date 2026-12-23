@@ -1,7 +1,101 @@
 //! Ordered native authority catch-up before freshness claims (PRD §6.7, §8.5–§8.6).
+use crate::endpoint::Ctx;
 use crate::store::{kind, seq_key};
 use crate::{BrokerClient, Result, SdkError};
-use rtk_types::{HasOutcome, Outcome};
+use rtk_retention::integrity::VerifiedTombstone;
+use rtk_types::{HasOutcome, Outcome, SpaceId};
+
+/// Burns of messages held here that could not be judged yet, by message.
+const UNVERIFIED: &str = "burn-unverified";
+/// Messages said to be burned that no complete pass of the feed settled: nothing discloses them.
+const PENDING: &str = "native-burn-pending";
+
+type Entry = rtk_proto::Signed<rtk_retention::feed::BurnFeedRecord>;
+
+enum Judged {
+    /// Authorized; none when the policy it burned under predates what this endpoint knows.
+    Verified(Option<Box<VerifiedTombstone>>),
+    /// Something it needs is not here yet.
+    Waits,
+    /// Nothing authorizes it: the entry is kept as evidence and the space contradicted.
+    Contradicted,
+}
+
+fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Judged> {
+    let Some((tombstone, annotation)) = &entry.statement.proof else {
+        return Ok(Judged::Verified(None));
+    };
+    match crate::facts::verify_tombstone_with(ctx, tombstone, Some(annotation)) {
+        Ok(verified) => Ok(Judged::Verified(verified.map(Box::new))),
+        // The log says who may burn. Until it is applied up to the burn, a right given since may
+        // be missing here.
+        Err(SdkError::Retention(rtk_retention::Error::Contradicted(_)))
+            if crate::receive::applied_until(ctx.tx, space)?
+                .is_some_and(|at| at <= tombstone.statement.time) =>
+        {
+            Ok(Judged::Waits)
+        }
+        Err(SdkError::Retention(rtk_retention::Error::Contradicted(_))) => {
+            ctx.tx.put(
+                "burn-feed-conflict",
+                &seq_key(space, tombstone.statement.seq),
+                entry,
+            )?;
+            crate::space::contradict_with(ctx, space, "invalid-burn-authorization")?;
+            Ok(Judged::Contradicted)
+        }
+        Err(error) if error.outcome() == Outcome::PolicyInputStale => Ok(Judged::Waits),
+        Err(error) => Err(error),
+    }
+}
+
+/// Delete the copy that a verified burn names.
+fn commit(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    verified: &VerifiedTombstone,
+    annotation: Option<&rtk_proto::SignedAnnotation>,
+) -> Result<()> {
+    let notice = verified.notice()?;
+    let key = seq_key(space, notice.seq);
+    ctx.tx.put("burn-tombstone", &key, verified.record())?;
+    if let Some(annotation) = annotation {
+        ctx.tx.put("burn-annotation", &key, annotation)?;
+    }
+    crate::receive::apply_burn_notice(ctx, &notice)?;
+    ctx.tx.put(kind::BURN, &key, &notice)
+}
+
+fn unverified(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, Entry)>> {
+    ctx.tx.scan(UNVERIFIED, space.as_bytes())
+}
+
+/// Judge again what waited.
+fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<std::result::Result<(), Outcome>> {
+    for (key, entry) in unverified(ctx, space)? {
+        entry
+            .verify(&ctx.inner.trust.broker)
+            .map_err(|_| crate::store::corrupt("unverified burn"))?;
+        let settled = match &entry.statement.proof {
+            Some((tombstone, _)) => crate::facts::has_verified_tombstone(ctx.tx, tombstone)?,
+            None => true,
+        };
+        if !settled {
+            match judge(ctx, space, &entry)? {
+                Judged::Verified(Some(verified)) => {
+                    let annotation = entry.statement.proof.as_ref().map(|(_, a)| a);
+                    commit(ctx, space, &verified, annotation)?;
+                }
+                Judged::Verified(None) => {}
+                Judged::Waits => continue,
+                Judged::Contradicted => return Ok(Err(Outcome::PolicyDenied)),
+            }
+        }
+        ctx.tx.delete(UNVERIFIED, &key)?;
+        ctx.tx.delete(PENDING, &key)?;
+    }
+    Ok(Ok(()))
+}
 
 impl BrokerClient {
     pub async fn synchronize_burns(&self) -> Result<()> {
@@ -62,6 +156,10 @@ impl BrokerClient {
             }
         };
         let _replay = lock.lock().await;
+        self.endpoint
+            .run_changed(move |ctx| settle(ctx, space))
+            .await?
+            .map_err(SdkError::Outcome)?;
         loop {
             let query = self
                 .endpoint
@@ -145,7 +243,7 @@ impl BrokerClient {
                         }
                         let proof = &record.proof;
                         let verified = match proof {
-                            Some((tombstone, annotation))
+                            Some((tombstone, _))
                                 if crate::receive::message(
                                     ctx.tx,
                                     space,
@@ -156,44 +254,31 @@ impl BrokerClient {
                                         ctx.tx, tombstone,
                                     )? =>
                             {
-                                match crate::facts::verify_tombstone_with(
-                                    ctx,
-                                    tombstone,
-                                    Some(annotation),
-                                ) {
-                                    Ok(verified) => verified,
-                                    // The log says who may burn. Until it is applied up to the
-                                    // burn, a right given since may be missing here.
-                                    Err(SdkError::Retention(
-                                        rtk_retention::Error::Contradicted(_),
-                                    )) if crate::receive::applied_until(ctx.tx, space)?
-                                        .is_some_and(|at| at <= tombstone.statement.time) =>
-                                    {
-                                        return Err(Outcome::PolicyInputStale.into());
-                                    }
-                                    Err(SdkError::Retention(
-                                        rtk_retention::Error::Contradicted(_),
-                                    )) => {
+                                match judge(ctx, space, entry)? {
+                                    Judged::Verified(verified) => verified.map(|v| *v),
+                                    // The rest of the feed does not wait for it. The copy is
+                                    // disclosed to nobody meanwhile, and the entry is judged
+                                    // again at every pass.
+                                    Judged::Waits => {
+                                        let key = seq_key(space, tombstone.statement.seq);
+                                        ctx.tx.put(UNVERIFIED, &key, entry)?;
                                         ctx.tx.put(
-                                            "burn-feed-conflict",
-                                            &seq_key(space, tombstone.statement.seq),
-                                            entry,
+                                            PENDING,
+                                            &key,
+                                            &tombstone.statement.notice()?,
                                         )?;
-                                        crate::space::contradict_with(
-                                            ctx,
-                                            space,
-                                            "invalid-burn-authorization",
-                                        )?;
+                                        None
+                                    }
+                                    Judged::Contradicted => {
                                         return Ok(Err(Outcome::PolicyDenied));
                                     }
-                                    Err(error) => return Err(error),
                                 }
                             }
                             // An identical stored proof already committed its erasure.
                             // Old stores need no new authorization to replay it (§8.6).
                             _ => None,
                         };
-                        if let Some(effects) = match feed.apply_record(
+                        if match feed.apply_record(
                             entry,
                             &ctx.inner.trust.broker,
                             verified.as_ref(),
@@ -214,26 +299,13 @@ impl BrokerClient {
                                 return Ok(Err(Outcome::PolicyDenied));
                             }
                             Err(error) => return Err(error.into()),
-                        } {
+                        }
+                        .is_some()
+                        {
                             let verified = verified
                                 .as_ref()
                                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                            let notice = verified.notice()?;
-                            ctx.tx.put(
-                                "burn-tombstone",
-                                &seq_key(space, effects.target.seq),
-                                verified.record(),
-                            )?;
-                            if let Some((_, annotation)) = proof {
-                                ctx.tx.put(
-                                    "burn-annotation",
-                                    &seq_key(space, effects.target.seq),
-                                    annotation,
-                                )?;
-                            }
-                            crate::receive::apply_burn_notice(ctx, &notice)?;
-                            ctx.tx
-                                .put(kind::BURN, &seq_key(space, effects.target.seq), &notice)?;
+                            commit(ctx, space, verified, proof.as_ref().map(|(_, a)| a))?;
                         } else if let Some(notice) = &record.notice {
                             // Legacy proof-less burns and messages never held are notices,
                             // never deletion authority. They cannot stall the ordered pass.
@@ -266,8 +338,12 @@ impl BrokerClient {
                         }
                         ctx.tx
                             .delete("native-burn-anchor-floor", space.as_bytes())?;
-                        ctx.tx
-                            .delete_prefix("native-burn-pending", space.as_bytes())?;
+                        ctx.tx.delete_prefix(PENDING, space.as_bytes())?;
+                        for (key, entry) in unverified(ctx, space)? {
+                            if let Some(notice) = &entry.statement.notice {
+                                ctx.tx.put(PENDING, &key, notice)?;
+                            }
+                        }
                     } else if page.entries.is_empty() {
                         return Err(Outcome::PolicyInputStale.into());
                     }

@@ -561,6 +561,8 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
     let held = away.send(away.compose("everybody read this").await).await;
     away.reads(1, held).await;
     away.reads(2, held).await;
+    let own = away.send(away.compose("and this").await).await;
+    away.reads(1, own).await;
     away.leave().await;
     moderate(
         &owner,
@@ -573,6 +575,10 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
     let request = away.endpoint(2).request_burn(held).await.unwrap();
     let client = away.f.members[2].sequencer().await.unwrap();
     client.burn(request).await.unwrap();
+    // Its author burned the other one, which nothing has to wait for.
+    let request = away.endpoint(0).request_burn(own).await.unwrap();
+    let client = away.f.members[0].sequencer().await.unwrap();
+    client.burn(request).await.unwrap();
     let after = away.send(away.compose("after").await).await;
 
     // As the daemon does: the feed first, then the cursors.
@@ -582,6 +588,8 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
         away.endpoint(1).space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
+    assert_eq!(away.status(1, own).await, Some(HistoryStatus::Burned));
+    assert_ne!(away.status(1, held).await, Some(HistoryStatus::Burned));
     client.flush();
     away.reads(1, after).await;
     until(async || away.status(1, held).await == Some(HistoryStatus::Burned)).await;
