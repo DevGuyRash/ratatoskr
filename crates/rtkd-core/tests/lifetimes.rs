@@ -73,8 +73,12 @@ async fn serve(directory: &Path, clock: &ManualClock, port: u16) -> LocalSequenc
 
 impl Installation {
     async fn new() -> Self {
+        Self::founded_at(SystemClock.now()).await
+    }
+
+    async fn founded_at(now: Timestamp) -> Self {
         let state = rtk_testkit::private_tempdir().unwrap();
-        let clock = ManualClock::new(SystemClock.now());
+        let clock = ManualClock::new(now);
         let founder = open(state.path(), &clock).await;
         let directory = state.path().join("broker");
         let anchor = founder.broker_anchor().await.unwrap();
@@ -172,6 +176,27 @@ impl Installation {
             let expiry = runtime.endpoint().credential_expiry().await.unwrap();
             assert!(expiry > now, "certified until {expiry:?}, now {now:?}");
         }
+    }
+
+    /// After the clock was put right: what certifies both begins in the past and lasts no longer
+    /// than a renewal, wherever it is read.
+    async fn corrected(&self) {
+        until("both are certified as of now", async || {
+            let _ = maintain(&self.founder, &self.founder).await;
+            let _ = maintain(&self.agent, &self.founder).await;
+            let now = self.clock.now();
+            let mut right = true;
+            for runtime in [&self.founder, &self.agent] {
+                let endpoint = runtime.endpoint();
+                let ends = endpoint.credential_expiry().await.unwrap();
+                right &= endpoint.credential_begins().await.unwrap() <= now
+                    && ends <= now.saturating_add(days(31))
+                    && self.expiry_of(runtime.principal()).await == ends;
+            }
+            right
+        })
+        .await;
+        self.works().await;
     }
 
     async fn expiry_of(&self, principal: PrincipalId) -> Timestamp {
@@ -291,23 +316,61 @@ async fn a_revoked_principal_is_left_to_lapse() {
     home.close().await;
 }
 
-/// A clock set years ahead certifies until then, and once it is right again that is taken back:
-/// nobody stays certified for longer than a renewal gives.
+/// A clock set years ahead certifies until then, and once it is right again that is taken back: by
+/// the founder, and by the agent that had taken it on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_that_ran_ahead_leaves_nothing_certified_for_years() {
     let home = Installation::new().await;
     let now = home.clock.now();
     home.clock.advance(days(4 * 365));
-    // Only what needs no broker is certain to work with such a clock.
-    let _ = maintain(&home.founder, &home.founder).await;
-    assert!(home.expiry_of(home.founder.principal()).await > now.saturating_add(days(4 * 365)));
-    home.clock.set(now);
     let home = home.off(DurationMs::from_mins(1)).await;
     home.round().await;
-    for principal in [home.founder.principal(), home.agent.principal()] {
-        let expiry = home.expiry_of(principal).await;
-        assert!(expiry <= home.clock.now().saturating_add(days(31)));
-    }
-    home.works().await;
+    let ahead = now.saturating_add(days(4 * 365));
+    assert!(home.agent.endpoint().credential_expiry().await.unwrap() > ahead);
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.corrected().await;
+    home.close().await;
+}
+
+/// An installation founded, and an agent enrolled, while the clock was more than a month ahead:
+/// both work once it is right, and not only when that day comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_right() {
+    let now = SystemClock.now();
+    let home = Installation::founded_at(now.saturating_add(days(40))).await;
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.corrected().await;
+    let space = home
+        .agent
+        .endpoint()
+        .create_space(
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await;
+    assert!(space.is_ok(), "{space:?}");
+    home.close().await;
+}
+
+/// Whoever runs this machine is told that its clock is wrong, because the broker refuses whom it
+/// adds to a space then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_ahead_of_the_brokers_is_noticed() {
+    let mut home = Installation::new().await;
+    assert_eq!(home.founder.endpoint().clock_difference(), None);
+    let port = home.broker.local_addr().port();
+    home.broker.shutdown().await;
+    let behind = ManualClock::new(home.clock.now());
+    home.clock.advance(DurationMs::from_mins(10));
+    home.broker = serve(&home.state.path().join("broker"), &behind, port).await;
+    until("the new session", async || {
+        let _ = home.founder.start_remote_broker(&home.address).await;
+        home.founder.endpoint().clock_difference().is_some()
+    })
+    .await;
+    let (by, ahead) = home.founder.endpoint().clock_difference().unwrap();
+    assert!(ahead && by >= DurationMs::from_mins(9) && by <= DurationMs::from_mins(11));
     home.close().await;
 }

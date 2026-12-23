@@ -826,7 +826,11 @@ where
             .entry(held.principal_id)
             .into_iter()
             .flat_map(|entry| entry.credentials)
-            .find(|listed| listed == held || rtk_identity::renews(held, listed));
+            .find(|listed| {
+                listed == held
+                    || rtk_identity::renews(held, listed)
+                    || rtk_identity::replaces(held, listed, now)
+            });
         let (root, authorities) = trust.known(listed.is_some())?;
         for authority in authorities {
             if let Ok(verified) =

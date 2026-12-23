@@ -85,3 +85,31 @@ async fn nobody_who_was_revoked_or_has_no_device_left_is_renewed() {
     let nobody = PrincipalId::from_bytes([99; 16]);
     assert!(a.renew_credential(nobody).await.is_err());
 }
+
+#[tokio::test]
+async fn what_the_authority_dated_ahead_is_taken_back_once_its_clock_is_right() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (renewed, _) = f.enroll(&a, 7, PrincipalKind::Agent).await;
+    let renewed = renewed.credential.statement.principal_id;
+    let right = f.clock.now();
+    f.clock.advance(DurationMs::from_days(60));
+    // One credential is renewed, and one first issued, two months ahead.
+    a.renew_credential(renewed).await.unwrap();
+    let (issued, _) = f.enroll(&a, 8, PrincipalKind::Agent).await;
+    let issued = issued.credential.statement.principal_id;
+    f.clock.set(right);
+    for principal in [renewed, issued] {
+        let record = a.renew_credential(principal).await.unwrap();
+        let held = record.enrollment.credential.statement;
+        assert!(held.issued_at <= right && !overlong(held.expiry, right));
+        // Asking again changes nothing any more.
+        let again = a.renew_credential(principal).await.unwrap();
+        assert_eq!(again.enrollment.credential.statement, held);
+    }
+}

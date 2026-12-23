@@ -110,7 +110,7 @@ impl IdentityCard {
             return Err(Outcome::NotAdmitted.into());
         }
         let facts = match &held {
-            Some(held) => self.facts.joined(held),
+            Some(held) => self.facts.joined(held, ctx.now),
             None => self.facts,
         };
         match facts::record_at(ctx.tx, &ctx.inner.trust, ctx.now, at, facts) {

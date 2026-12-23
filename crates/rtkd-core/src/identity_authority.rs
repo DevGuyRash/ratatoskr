@@ -222,10 +222,7 @@ async fn open_local(
     };
     // The root renewed the certificate of the key this authority signs with (§4.1).
     let named = &config.statement.authority;
-    let config = if named != &identity.authority
-        && named.key == identity.authority.key
-        && named.issued_at == identity.authority.issued_at
-    {
+    let config = if named != &identity.authority && named.key == identity.authority.key {
         let renewed = Signed::sign(
             OrgConfiguration {
                 version: config.statement.version.saturating_add(1),
@@ -281,9 +278,7 @@ async fn open_local(
         Ok(record) => {
             let held = &record.enrollment.credential.statement;
             let now = runtime.endpoint().now();
-            if rtk_identity::replaces(held, &identity.credential.statement, now)
-                && held.expiry != identity.credential.statement.expiry
-            {
+            if rtk_identity::replaces(held, &identity.credential.statement, now) {
                 // The handle lives here alone, so the renewal is said again with it.
                 let mut next = identity.credential.statement.clone();
                 next.handle.clone_from(&held.handle);

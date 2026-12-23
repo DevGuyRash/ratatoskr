@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{BrokerId, DeviceCertificate, JoinConsent, Signed, Statement};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::context::Shared;
@@ -62,6 +62,13 @@ impl Statement for AdmissionReceipt {
     }
 }
 
+/// How long a join-consent is valid (§4.3).
+const CONSENT: DurationMs = DurationMs::from_hours(1);
+/// How far the clock of whoever made a KeyPackage may be ahead: members, who judge the Add at the
+/// time it is sequenced, accept no more (`rtk-mls`, `Validation::leaf`). Its maker signed the
+/// consent right after it.
+const CLOCK_SKEW: DurationMs = DurationMs::from_mins(1);
+
 /// The signed consent is live for the actual inviter and one of the Welcome's addressed
 /// KeyPackages at the sequencer's admission point (§4.3).
 pub(crate) fn check_join(
@@ -81,6 +88,12 @@ pub(crate) fn check_join(
         || !references.contains(&value.key_package_ref)
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    // Made on a machine whose clock is ahead. Every member would refuse the Add for that, and a
+    // refused commit ends the space for them, so it is refused here, before it has an effect.
+    let latest = now.saturating_add(CLOCK_SKEW).saturating_add(CONSENT);
+    if value.expiry > latest {
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
     Ok(())
 }
