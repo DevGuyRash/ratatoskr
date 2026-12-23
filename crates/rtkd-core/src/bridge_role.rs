@@ -333,7 +333,7 @@ async fn receiver<G: Gate + 'static>(
     let url = inbound.destination()?;
     // The host could obtain a certificate for a name of its own, and so read what the platform
     // sends (PRD §17.3 I-1).
-    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    let broker = runtime.broker_origin().await?;
     if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.host() == url.host()) {
         return Err(Error::denied("a bridge callback on the broker's host"));
     }
@@ -629,6 +629,9 @@ async fn round<G: Gate + 'static>(
     }
     if let Err(error) = &report.adopted {
         tracing::warn!(outcome = %error.0, "bridge adoption failed");
+    }
+    if let Err(error) = &report.media {
+        tracing::warn!(outcome = %error.0, "files kept for the provider may have burned");
     }
     for attachment in &report.attachments {
         match &attachment.mirror {

@@ -1,11 +1,11 @@
 //! Supervised native broker and its bounded authority channel (§4.2, §17.5).
-use super::{AuthorityResponse, BROKER, STANDING, Secret, protocol};
+use super::{AuthorityResponse, BROKER, LISTING, STANDING, Secret, protocol};
 use crate::{Error, Result as DaemonResult};
-use rtk_broker::{BrokerError, BrokerResult, DeviceCodeReply, Pending};
+use rtk_broker::{BrokerError, BrokerResult, DeviceCodeReply, Listing, Pending};
 use rtk_types::{Outcome, PrincipalId};
 use zeroize::Zeroizing;
 
-/// The parent only relays the broker's two private message types. It never
+/// The parent only relays the broker's three private message types. It never
 /// accepts an authority operation chosen by a network client.
 pub(crate) async fn relay(
     authority: &crate::supervisor::RoleHandle,
@@ -13,7 +13,7 @@ pub(crate) async fn relay(
 ) -> DaemonResult<()> {
     loop {
         let request = channel.recv_secret(8192 + 33).await?;
-        if !matches!(request.first(), Some(&BROKER | &STANDING)) {
+        if !matches!(request.first(), Some(&BROKER | &STANDING | &LISTING)) {
             return Err(Error::malformed("broker request"));
         }
         let reply = match authority.call_private(request).await {
@@ -106,6 +106,35 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             }
         })
     }
+    fn listing(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Pending<'_, BrokerResult<Option<Listing>>> {
+        Box::pin(async move {
+            let mut request = Zeroizing::new(vec![LISTING]);
+            request.extend(rtk_codec::to_vec(&(principal, device))?);
+            let body = self.call(request).await?;
+            match protocol::decode_reply(&body) {
+                Ok((
+                    AuthorityResponse::Listing {
+                        authority,
+                        entry,
+                        recovery,
+                    },
+                    None,
+                )) => Ok(Some(Listing {
+                    authority: *authority,
+                    device,
+                    entry: *entry,
+                    recovery: recovery.map(|record| *record),
+                })),
+                Err(e) if matches!(e.outcome, Outcome::NotAdmitted | Outcome::NotFound) => Ok(None),
+                Err(e) => Err(BrokerError::from_outcome(&e)),
+                _ => Err(BrokerError::refused(Outcome::Malformed)),
+            }
+        })
+    }
     fn exchange(
         &self,
         address: std::net::IpAddr,
@@ -130,21 +159,24 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                             proof,
                         }),
                         None,
-                    ) => Some((
-                        *authority,
-                        result.certificate.statement.device,
-                        proof.lookup.entry,
-                    )),
+                    ) => Some(Listing {
+                        authority: *authority,
+                        device: result.certificate.statement.device,
+                        entry: proof.lookup.entry,
+                        recovery: None,
+                    }),
                     (
                         protocol::Reply::Completed(AuthorityResponse::MemberDeclared {
                             posture,
                             entry,
                         }),
                         None,
-                    ) => posture
-                        .statement
-                        .issued
-                        .map(|issued| (issued.authority, posture.statement.device, *entry)),
+                    ) => posture.statement.issued.map(|issued| Listing {
+                        authority: issued.authority,
+                        device: posture.statement.device,
+                        entry: *entry,
+                        recovery: None,
+                    }),
                     _ => None,
                 };
             Ok(DeviceCodeReply { body, admission })

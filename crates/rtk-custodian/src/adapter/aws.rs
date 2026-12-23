@@ -10,7 +10,8 @@ use super::schema::{AdapterManifest, aws_sigv4, fixed_error, outside};
 use super::{BoundAdapter, Finish, HttpPlan, Plan, PlanInput, Projection, StepResult};
 use crate::value::SecretValue;
 use crate::{Error, Result};
-use http::{HeaderName, HeaderValue, Method, header};
+use http::{HeaderName, HeaderValue, Method};
+use rtk_net::sigv4::{self, Credentials};
 use rtk_secrets::policy::Destination;
 use rtk_types::{MraClass, Timestamp, UseClass};
 use serde::{Deserialize, Serialize};
@@ -294,9 +295,7 @@ impl BoundAdapter for Adapter {
 
 /// The secret part of a well-formed AWS credential triple: its secret-access key.
 pub(crate) fn secret_access_key(value: &[u8]) -> Option<&[u8]> {
-    let owned = SecretValue::new(Zeroizing::new(value.to_vec()));
-    credentials(&owned).ok()?;
-    value.split(|b| *b == b'\n').nth(1)
+    Some(Credentials::parse(value).ok()?.secret_access_key)
 }
 
 /// Add the credential's components to `scrubber`: the access-key ID, the secret-access key and
@@ -306,10 +305,10 @@ pub(crate) fn extend_scrubber(
     scrubber: &mut crate::scrub::Scrubber,
     value: &SecretValue,
 ) -> Result<()> {
-    let (id, key, token) = credentials(value)?;
-    scrubber.extend(id.as_bytes());
-    scrubber.extend(key);
-    match token {
+    let credentials = credentials(value)?;
+    scrubber.extend(credentials.access_key_id.as_bytes());
+    scrubber.extend(credentials.secret_access_key);
+    match credentials.session_token {
         Some(token) => scrubber.extend(token.as_bytes()),
         None => scrubber.extend_missing(),
     }
@@ -318,136 +317,30 @@ pub(crate) fn extend_scrubber(
 
 /// Secret fields are borrowed directly from the zeroizing value. No Deserialize, Debug or
 /// standalone credential configuration exists for AWS.
-fn credentials(value: &SecretValue) -> Result<(&str, &[u8], Option<&str>)> {
-    let mut fields = value.expose().split(|b| *b == b'\n');
-    let id = fields
-        .next()
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .ok_or_else(outside)?;
-    let key = fields.next().ok_or_else(outside)?;
-    let token = fields
-        .next()
-        .map(std::str::from_utf8)
-        .transpose()
-        .map_err(|_| outside())?;
-    if fields.next().is_some()
-        || !(16..=128).contains(&id.len())
-        || !(16..=256).contains(&key.len())
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-        || token.is_some_and(|s| s.len() > 16384 || !s.bytes().all(|b| b.is_ascii_graphic()))
-    {
-        return Err(Error::denied("AWS credential format"));
-    }
-    Ok((id, key, token))
+fn credentials(value: &SecretValue) -> Result<Credentials<'_>> {
+    Credentials::parse(value.expose()).map_err(|_| Error::denied("AWS credential format"))
 }
 
 // Called only on ComputePool. The signature stays attached to the gate's own HTTP plan.
 fn sign(mut plan: AwsPlan, value: &SecretValue) -> Result<HttpPlan> {
-    let (id, key, token) = credentials(value)?;
     let url = rtk_net::Destination::parse(&format!("{}{}", plan.origin, plan.http.path))?;
     if url.origin().as_str() != plan.origin {
         return Err(outside());
     }
-    let host = plan.origin.strip_prefix("https://").ok_or_else(outside)?;
-    let seconds = i64::try_from(plan.at.as_millis() / 1000).map_err(|_| outside())?;
-    let at = time::OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| outside())?;
-    let date = format!("{:04}{:02}{:02}", at.year(), u8::from(at.month()), at.day());
-    let timestamp = format!(
-        "{date}T{:02}{:02}{:02}Z",
-        at.hour(),
-        at.minute(),
-        at.second()
-    );
-    let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&plan.http.body));
-    plan.http.headers.extend([
-        (
-            HeaderName::from_static("x-amz-date"),
-            HeaderValue::from_str(&timestamp).map_err(|_| outside())?,
-        ),
-        (
-            HeaderName::from_static("x-amz-content-sha256"),
-            HeaderValue::from_str(&hash).map_err(|_| outside())?,
-        ),
-    ]);
-    if let Some(token) = token {
-        let mut header = HeaderValue::from_maybe_shared(bytes::Bytes::from_owner(Zeroizing::new(
-            token.as_bytes().to_vec(),
-        )))
-        .map_err(|_| outside())?;
-        header.set_sensitive(true);
-        plan.http
-            .headers
-            .push((HeaderName::from_static("x-amz-security-token"), header));
-    }
-    let mut canonical = BTreeMap::new();
-    canonical.insert("host".to_owned(), Zeroizing::new(host.to_owned()));
-    for (name, value) in &plan.http.headers {
-        let value = value
-            .to_str()
-            .map_err(|_| outside())?
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        canonical.insert(name.to_string(), Zeroizing::new(value));
-    }
-    let signed_headers = canonical.keys().cloned().collect::<Vec<_>>().join(";");
-    // This string may contain a session token and must be erased on every return path.
-    let mut header_block = Zeroizing::new(String::new());
-    for (key, value) in &canonical {
-        use std::fmt::Write;
-        writeln!(&mut *header_block, "{key}:{}", value.as_str()).map_err(|_| outside())?;
-    }
-    for value in canonical.values_mut() {
-        zeroize::Zeroize::zeroize(value);
-    }
-    let (path, query) = plan
-        .http
-        .path
-        .split_once('?')
-        .unwrap_or((&plan.http.path, ""));
-    let path = path
-        .split('/')
-        .map(|s| decode_percent(s).map(|s| super::schema::encode_segment(&s)))
-        .collect::<Result<Vec<_>>>()?
-        .join("/");
-    let mut query = query_pairs(query)?
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                super::schema::encode_segment(&k),
-                super::schema::encode_segment(&v),
-            )
-        })
-        .collect::<Vec<_>>();
-    query.sort();
-    let query = query
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let canonical = Zeroizing::new(format!(
-        "{}\n{path}\n{query}\n{}\n{signed_headers}\n{hash}",
-        plan.http.method, *header_block
-    ));
-    let scope = format!("{date}/{}/{}/aws4_request", plan.region, plan.service);
-    let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
-        data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(canonical.as_bytes()))
-    );
-    let mut prefixed = Zeroizing::new(b"AWS4".to_vec());
-    prefixed.extend_from_slice(key);
-    let date_key = Zeroizing::new(rtk_crypto::hmac_sha256(&prefixed, date.as_bytes()));
-    let region_key = Zeroizing::new(rtk_crypto::hmac_sha256(&*date_key, plan.region.as_bytes()));
-    let service_key = Zeroizing::new(rtk_crypto::hmac_sha256(
-        &*region_key,
-        plan.service.as_bytes(),
-    ));
-    let signing_key = Zeroizing::new(rtk_crypto::hmac_sha256(&*service_key, b"aws4_request"));
-    let signature =
-        data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&*signing_key, to_sign.as_bytes()));
-    let mut auth = HeaderValue::from_str(&format!("AWS4-HMAC-SHA256 Credential={id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}")).map_err(|_| outside())?;
-    auth.set_sensitive(true);
-    plan.http.headers.push((header::AUTHORIZATION, auth));
+    let added = sigv4::sign(
+        &credentials(value)?,
+        &sigv4::Scope {
+            region: &plan.region,
+            service: &plan.service,
+            at: plan.at,
+        },
+        &plan.http.method,
+        &url,
+        plan.http.headers.iter().map(|(name, value)| (name, value)),
+        &plan.http.body,
+    )
+    .map_err(|_| outside())?;
+    plan.http.headers.extend(added);
     Ok(plan.http)
 }
 
@@ -464,10 +357,10 @@ impl crate::Custodian {
         let (status, body) = self
             .send_http(&aws_sigv4::MANIFEST, destination, &http, value, received)
             .await?;
-        let (id, key, token) = credentials(value)?;
-        let mut scrubber = crate::scrub::Scrubber::new(key);
-        scrubber.extend(id.as_bytes());
-        if let Some(token) = token {
+        let credentials = credentials(value)?;
+        let mut scrubber = crate::scrub::Scrubber::new(credentials.secret_access_key);
+        scrubber.extend(credentials.access_key_id.as_bytes());
+        if let Some(token) = credentials.session_token {
             scrubber.extend(token.as_bytes());
         }
         let body = received.scrub(&scrubber, &body, b"[sealed credential]");

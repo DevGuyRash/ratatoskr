@@ -763,4 +763,23 @@ fn quiet_hours_follow_the_recipients_clock_and_pass_midnight() {
     assert_eq!(quiet_hours_ceiling(None, at(6, 30)), open);
     assert!(!hours(60, 60, 0).is_valid() && !hours(0, 1440, 0).is_valid());
     assert!(night.is_valid() && !hours(0, 60, 900).is_valid());
+
+    // Longer, or stricter, or the same hours on another clock tighten; anything else does not.
+    let tightens = |old: Option<&_>, new: Option<&_>| rtk_wake::quiet_hours_tighten(old, new);
+    let longer = hours(21 * 60, 8 * 60, -420);
+    let stricter = rtk_types::QuietHours {
+        ceiling: WakeLevel::None,
+        ..night
+    };
+    let same = hours(5 * 60, 14 * 60, 0);
+    for new in [&night, &longer, &stricter, &same] {
+        assert!(tightens(Some(&night), Some(new)), "{new:?}");
+        assert!(tightens(None, Some(new)), "{new:?}");
+    }
+    assert!(tightens(None, None));
+    let shifted = hours(23 * 60, 8 * 60, -420);
+    for new in [None, Some(&shifted), Some(&noon)] {
+        assert!(!tightens(Some(&night), new), "{new:?}");
+    }
+    assert!(!tightens(Some(&stricter), Some(&longer)));
 }

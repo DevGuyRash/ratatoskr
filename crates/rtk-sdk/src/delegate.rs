@@ -107,8 +107,9 @@ impl Endpoint {
         self.run(move |ctx| {
             if !revoked {
                 crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                return ctx.tx.put(REVOKED, principal.as_bytes(), &false);
             }
-            ctx.tx.put(REVOKED, principal.as_bytes(), &revoked)
+            hold(ctx, principal)
         })
         .await
     }
@@ -132,6 +133,10 @@ impl Endpoint {
         })
         .await
     }
+}
+/// Refuse everything this principal does from now on, its queued work included.
+pub(crate) fn hold(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    ctx.tx.put(REVOKED, principal.as_bytes(), &true)
 }
 impl DelegatedEndpoint {
     pub async fn request(
@@ -271,6 +276,32 @@ impl DelegatedEndpoint {
             .await?;
         self.endpoint
             .send_result(space, thread, request, status, output)
+            .await
+    }
+    /// Extend the delegate's own claim, with a note.
+    pub async fn renew_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        note: String,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
+        self.endpoint
+            .renew_for(space, thread, request, note, generation, lease)
+            .await
+    }
+    /// Give the delegate's own claim back.
+    pub async fn release_claim(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+    ) -> Result<OutboxId> {
+        self.endpoint
+            .release_claim(space, thread, request, generation)
             .await
     }
     /// Check authority immediately before a separate public service boundary (for example
@@ -436,14 +467,24 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
         }
     }
 
-    if let Payload::Result(result) = &compose.payload {
+    // The claim is this device's to everybody else. Among its delegates it is the one's that took
+    // it: nobody else extends it, gives it back or reports its result.
+    let own_claim = match (&compose.payload, &compose.state_change) {
+        (Payload::Result(result), change) => Some((result.request, change.as_ref())),
+        (_, Some(change)) if !change.0.is_claim() => Some((
+            compose
+                .request
+                .as_ref()
+                .ok_or(Outcome::Malformed)?
+                .request_id,
+            Some(change),
+        )),
+        _ => None,
+    };
+    if let Some((request, change)) = own_claim {
         let owner: Option<PrincipalId> = ctx.tx.get(
             "delegate-claim",
-            &rtk_codec::to_vec(&(
-                compose.space,
-                result.request,
-                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
-            ))?,
+            &rtk_codec::to_vec(&(compose.space, request, change.ok_or(Outcome::Fenced)?.1))?,
         )?;
         if owner != Some(delegate.principal) {
             return Err(Outcome::Fenced.into());

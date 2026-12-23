@@ -1,6 +1,6 @@
 //! A deployment with the real broker over WSS and HTTPS, for tests of links (PRD §13.4–13.8).
 #![allow(dead_code)]
-
+#![allow(dead_code)]
 use std::sync::Arc;
 
 use crate::common::{Member, WAIT, loopback_network};
@@ -109,6 +109,7 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),

@@ -353,8 +353,18 @@ where
     );
     assert_eq!(
         bob.endpoint.dispatch(message).await.unwrap().level,
-        rtk_types::WakeLevel::None,
-        "a role mention has no claimant and cannot create a multicast wake"
+        rtk_types::WakeLevel::Normal,
+        "a role mention does not take away the wake of the one member its sender names"
+    );
+    let mut several = text(space, thread, thread_text, mention("reviewers", 0));
+    several.wake = rtk_types::WakeLevel::Normal;
+    several.wake_targets = [alice.principal, bob.principal].into();
+    assert_eq!(
+        alice.endpoint.send(several).await.unwrap_err().outcome(),
+        Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        },
+        "waking several members of a role needs `wake:multicast`, and the sender is told"
     );
     let agent = Member::enroll(pki, 4803, PrincipalKind::Agent).await;
     introduce(&alice, &agent).await;
@@ -371,7 +381,7 @@ where
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::CeremonyRequired
+        Outcome::CapabilityAbsent
     );
     agent
         .endpoint

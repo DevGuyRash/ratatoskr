@@ -458,7 +458,7 @@ pub(crate) fn epoch_started(
         &mut open,
     );
     put_admissions(ctx, space, &open)?;
-    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
+    crate::governance::follow_roster(ctx, space, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members)?;
@@ -699,6 +699,7 @@ fn check_documents(ctx: &Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
         return Err(Outcome::HeaderMismatch.into());
     }
     space::verify_policy(ctx, space, policy, &state.statement)?;
+    crate::transparent::check_agreement(policy, &space::load(ctx.tx, space)?.group)?;
     for (device, change) in &state.pending {
         crate::space_management::verify_pending(ctx, space, *device, change)?;
     }

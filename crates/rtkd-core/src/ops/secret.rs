@@ -2547,15 +2547,15 @@ pub(crate) async fn queue_ledger(
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
     queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
 }
-/// The same for several records, as one message.
+/// The same for a summary of uses that judged a signature and refused it.
 #[cfg(all(any(unix, windows), feature = "notify"))]
-pub(crate) async fn queue_ledgers(
+pub(crate) async fn queue_rejections(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
-    ledgers: &[rtk_proto::Signed<rtk_custodian::UseLedgerEntry>],
+    uses: &impl serde::Serialize,
 ) -> Result<rtk_sdk::OutboxId> {
-    let body = rtk_codec::to_vec(ledgers).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.use-ledger-batch/1", body).await
+    let body = rtk_codec::to_vec(uses).map_err(domain)?;
+    queue_record(endpoint, space, "rtk.secret.uses-rejected/1", body).await
 }
 async fn queue_record(
     endpoint: &rtk_sdk::Endpoint,

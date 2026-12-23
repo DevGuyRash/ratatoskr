@@ -216,6 +216,80 @@ pub(crate) fn root(ctx: &Ctx<'_>, org: OrgId) -> Result<OrgRoot> {
     root_in(ctx.tx, &ctx.inner.trust, org)
 }
 
+/// The last moment `authority` certifies anything at.
+pub(crate) fn last_valid(authority: &IdentityAuthorityKeyCertificate) -> Timestamp {
+    Timestamp::from_millis(authority.expiry.as_millis().saturating_sub(1))
+}
+
+impl LiveRoot {
+    /// The roots of the org's succession this endpoint followed, the live one first, for reading
+    /// what each said while it was in force.
+    fn succession(&self) -> impl Iterator<Item = OrgRoot> {
+        let live = self.root.clone().for_history();
+        let earlier = self
+            .rotations
+            .iter()
+            .rev()
+            .filter_map(|statement| match statement {
+                OrgRootStatement::Rotation { rotation } => Some(live.before(rotation)),
+                OrgRootStatement::Compromise(_) => None,
+            })
+            .collect::<Vec<_>>();
+        std::iter::once(live).chain(earlier)
+    }
+}
+
+/// The root of `org` behind `authority`, for reading what that key signed while it was valid: the
+/// live one, also where it certified the key again and while it is compromised (§18.6), or the one
+/// that was in force before a rotation. The live one for a certificate no root here made, which
+/// then fails to verify.
+pub(crate) fn root_behind(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    org: OrgId,
+    authority: &IdentityAuthorityKeyCertificate,
+) -> Result<OrgRoot> {
+    let live = live(tx, trust, org)?;
+    let behind = live.succession().find(|root| {
+        let certificate = root.certified(authority);
+        certificate.verify(root, certificate.issued_at).is_ok()
+    });
+    Ok(behind.unwrap_or_else(|| live.root.for_history()))
+}
+
+/// Verify the credential of somebody who left, for reading what they signed: at the last moment it
+/// and the certificate of its authority were both valid, under whichever root of the org's
+/// succession made that certificate. It admits nobody.
+///
+/// While the org's root is compromised nothing is read this way either: whoever holds the root can
+/// make an authority and, with it, a signer who was never there.
+pub(crate) fn verify_departed(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    credential: &Signed<rtk_proto::PrincipalCredential>,
+    authority: &IdentityAuthorityKeyCertificate,
+    now: Timestamp,
+) -> Result<rtk_proto::PrincipalCredential> {
+    let live = live(tx, trust, credential.statement.org)?;
+    if live.root.is_compromised() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    // The certificate as it came, before one the key was given again later: that may begin only
+    // after the credential ran out.
+    let made = live
+        .succession()
+        .find(|root| authority.verify(root, authority.issued_at).is_ok());
+    let root = made.unwrap_or_else(|| live.root.clone());
+    let authority = root.certified(authority);
+    let ends = credential.statement.expiry.as_millis().saturating_sub(1);
+    let at = now
+        .min(last_valid(authority))
+        .min(Timestamp::from_millis(ends));
+    Ok(rtk_identity::verify_principal_credential(
+        credential, authority, &root, at,
+    )?)
+}
+
 /// Verify a principal credential under the live pinned root of its org. An identity-authority
 /// key the org re-certified under a rotated root verifies through its new certificate; any
 /// credential of an org whose root is compromised is `policy-input-stale` until it is re-pinned.
@@ -269,10 +343,20 @@ pub(crate) fn receive(ctx: &Ctx<'_>, space: rtk_types::SpaceId, bytes: &[u8]) ->
     if installed(&ctx.inner.trust, statement.org()).is_err() {
         return Ok(());
     }
+    apply(ctx, &statement)?;
+    // The space knows this rotation, whether or not it was news here. Only one this endpoint
+    // followed itself, or that ended in the root it pins, proves that the space has it.
+    let OrgRootStatement::Rotation { rotation } = &statement else {
+        return Ok(());
+    };
     let org = statement.org();
-    if apply(ctx, &statement)? && matches!(statement, OrgRootStatement::Rotation { .. }) {
-        ctx.tx
-            .put(TOLD, &told_key(space, org), &root(ctx, org)?.generation())?;
+    let live = live(ctx.tx, &ctx.inner.trust, org)?;
+    let key = told_key(space, org);
+    let told: u64 = ctx.tx.get(TOLD, &key)?.unwrap_or(0);
+    if (live.rotations.contains(&statement) || live.root.ends_here(&statement))
+        && rotation.rotation.generation > told
+    {
+        ctx.tx.put(TOLD, &key, &rotation.rotation.generation)?;
     }
     Ok(())
 }
@@ -309,7 +393,8 @@ impl Endpoint {
     }
 
     /// Bring a statement about an org's root to the broker, which gives it to every device of the
-    /// org that asks, and then to this endpoint and its spaces. Repeating it changes nothing.
+    /// org that asks, and to this endpoint and its spaces, which need no broker's consent to
+    /// follow it. Repeating it changes nothing.
     pub async fn publish_org_root(
         &self,
         client: &BrokerClient,
@@ -322,15 +407,17 @@ impl Endpoint {
             Ok(())
         })
         .await?;
-        let _: AuthorityAck = client
+        let answer: Result<AuthorityAck> = client
             .request(
                 &OrgRootSubmit {
                     statement: statement.clone(),
                 },
                 REQUEST_TIMEOUT,
             )
-            .await?;
-        self.relay_org_root(statement).await
+            .await;
+        let changed = self.relay_org_root(statement).await?;
+        answer?;
+        Ok(changed)
     }
 
     /// Follow what the broker holds about the roots pinned here. Each statement proves itself;

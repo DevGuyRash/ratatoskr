@@ -76,7 +76,11 @@ impl Statement for RecoveryAgreement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReinitializationDecision {
     pub plan: ReinitializationPlan,
+    /// Who creates the new space, and administers it from then on.
+    pub owner: PrincipalId,
     pub excluded: PrincipalId,
+    /// Members no evidence names who are not to go on either.
+    pub left_out: BTreeSet<PrincipalId>,
     pub evidence: [u8; 32],
 }
 /// What the proposer hands one member.
@@ -129,6 +133,7 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     crate::recovery_evidence::require_ready(ctx)?;
     let (excluded, limit, evidence) = at_fault(ctx, plan.source)?;
+    space::verify_template(ctx, &plan.template)?;
     let source = space::load(ctx.tx, plan.source)?;
     let checkpoint = &plan.checkpoint.statement;
     if plan.survivors.len() > MAX_SURVIVORS
@@ -172,9 +177,13 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         }
         crate::dispatch::retention_gate(ctx, *message)?.map_err(SdkError::Outcome)?;
     }
+    let mut left_out: BTreeSet<_> = source.policy.rights.keys().copied().collect();
+    left_out.retain(|member| *member != excluded && !plan.survivors.contains(member));
     Ok(ReinitializationDecision {
         plan: plan.clone(),
+        owner: signer,
         excluded,
+        left_out,
         evidence,
     })
 }
@@ -336,19 +345,29 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let plan = &invited.plan;
             let invitation = &invited.invitation.statement;
+            let Some(offered) = &invitation.policy.recovery else {
+                return Err(Outcome::PolicyDenied.into());
+            };
             if invitation.space != plan.destination
                 || invitation.invitee != ctx.principal()?
-                || !plan.survivors.contains(&invitation.inviter)
                 || invitation.inviter_device != plan.checkpoint.statement.signer
-                || invitation.policy.recovery.as_ref().is_none_or(|recovery| {
-                    recovery.source != plan.source || recovery.participants != plan.survivors
-                })
             {
                 return Err(Outcome::PolicyDenied.into());
             }
             space::verify_invitation(ctx, &invited.invitation)?;
             let decision = check(ctx, plan)?;
-            if invitation.policy.recovery.as_ref().map(|r| r.excluded) != Some(decision.excluded) {
+            // What this member's human is shown is the plan. The space it joins is that one.
+            let recovery = RecoveryMembership {
+                source: plan.source,
+                checkpoint: plan.checkpoint.statement.position,
+                excluded: decision.excluded,
+                participants: plan.survivors.clone(),
+                // Each device keeps its own evidence of the same fault.
+                evidence: offered.evidence,
+            };
+            if invitation.inviter != decision.owner
+                || !space::offers_recovery(ctx, invitation, &plan.template, recovery)?
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             let Some(agreement) = agreement(ctx, plan)? else {

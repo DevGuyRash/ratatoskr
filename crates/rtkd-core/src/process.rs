@@ -42,6 +42,15 @@ pub enum BridgePlatform {
     Voice,
 }
 impl BridgePlatform {
+    pub const ALL: [Self; 7] = [
+        Self::Email,
+        Self::Slack,
+        Self::Github,
+        Self::Discord,
+        Self::Sms,
+        Self::Teams,
+        Self::Voice,
+    ];
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Email => "email",

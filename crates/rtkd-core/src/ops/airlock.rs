@@ -27,6 +27,7 @@ pub(super) async fn dispatch(
                             org: item.org,
                             introduction: item.introduction,
                             direct: item.direct,
+                            confidentiality: item.confidentiality,
                             note: item.note,
                             until: item.until,
                             proposal: item.proposal,

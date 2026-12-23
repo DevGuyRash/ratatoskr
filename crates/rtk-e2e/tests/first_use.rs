@@ -348,6 +348,130 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         json!({"text": "done"}),
         "{closed}"
     );
+
+    // What the operator types into the file while the daemon runs is never written over, also by
+    // a document that leaves [consent] as this daemon knows it.
+    let tightened = "[consent]\noperations = []\n";
+    operator_edits(machine.state.path(), tightened);
+    let known = machine.done(None, &["config", "get"])["toml"].clone();
+    let rewritten = json!({ "toml": known }).to_string();
+    for agent in [None, Some("bob")] {
+        assert_eq!(
+            machine.refused(agent, &["config", "set", "--args", &rewritten]),
+            "cas-conflict"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(machine.state.path().join("daemon.toml")).unwrap(),
+        tightened
+    );
+    machine.stop_daemon();
+}
+
+/// §6.7 rule 6 and §11.2, §12.9: two agents that answer each other stop by themselves; an agent
+/// can ask for more quiet and not for less, which is for whoever owns the installation; and the
+/// sender of a wake that quiet hours held back is told so.
+#[test]
+fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let bob = text(&bob, "principal").to_owned();
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", &bob]);
+    let space = text(&space, "space").to_owned();
+
+    let first = ["send", "--space", &space, "--text", "turn 0"];
+    machine.done(None, &first);
+    let mut turns = 0;
+    loop {
+        let (from, to) = if turns % 2 == 0 {
+            (Some("bob"), None)
+        } else {
+            (None, Some("bob"))
+        };
+        let target = machine.receives(from, &format!("turn {turns}"))["message"].to_string();
+        let answer = format!("turn {}", turns + 1);
+        let args = [
+            "send",
+            "--space",
+            &space,
+            "--text",
+            &answer,
+            "--reply-to",
+            &target,
+        ];
+        let reply = machine.rtk(from, &args);
+        if reply["status"] != "completed" {
+            assert_eq!(reply["outcome"], "policy-denied", "{reply}");
+            assert!(text(&reply, "reason").contains("Ask your controller"));
+            // What a person asked for still goes out.
+            machine.done(from, &[&args[..], &["--directed"]].concat());
+            machine.receives(to, &answer);
+            break;
+        }
+        turns += 1;
+        assert!(turns <= 8, "the agents never stop");
+    }
+    assert_eq!(turns, 8);
+
+    let minute = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() / 60_000;
+    let clock = |minute: u64| format!("{:02}:{:02}", minute % 1440 / 60, minute % 60);
+    let hours = |before: u64, after: u64| {
+        json!({"from": clock(minute + 1440 - before), "until": clock(minute + after),
+            "utc_offset_minutes": 0, "ceiling": "none"})
+    };
+    let set = |agent: Option<&str>, args: Value| {
+        machine.rtk(
+            agent,
+            &["wake", "set-quiet-hours", "--args", &args.to_string()],
+        )
+    };
+    let applied = |reply: Value, hours: &Value| {
+        assert_eq!(reply["result"]["hours"], *hours, "{reply}");
+        assert_eq!(
+            reply["result"]["broker"],
+            json!({"state": "applied", "hours": hours}),
+            "{reply}"
+        );
+    };
+    let (short, long) = (hours(60, 120), hours(120, 180));
+    applied(set(Some("bob"), json!({"hours": short})), &short);
+    applied(set(Some("bob"), json!({"hours": long})), &long);
+    for less in [short, Value::Null] {
+        let refused = set(Some("bob"), json!({"hours": less}));
+        assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    }
+    let wake = |id: u8, words: &str| {
+        let args = json!({"space": space, "thread": null, "text": words,
+            "idempotency_key": rtk_types::RequestId::from_bytes([id; 16]), "reply_to": null,
+            "quote": null, "wake": "normal", "wake_targets": [bob], "retention": null,
+            "burn": null, "derivative_policy": null});
+        machine.done(None, &["send", "--args", &args.to_string()])
+    };
+    let held = wake(1, "are you awake?");
+    assert_eq!(held["granted"], "none", "{held}");
+    assert_eq!(held["wake_outcome"], "wake-denied: recipient-policy");
+    let message = json!({"kind": "wake", "value": held["message"]});
+    let explain = json!({"target": message, "diagram": false}).to_string();
+    let explained = machine.done(None, &["explain", "--args", &explain]);
+    assert_eq!(
+        explained["wake"]["outcome"],
+        "wake-denied: recipient-policy"
+    );
+
+    // The owner clears them for the agent, and Bob can say that he acted on what he read.
+    applied(
+        set(None, json!({"principal": bob, "hours": null})),
+        &Value::Null,
+    );
+    let woken = wake(2, "good morning");
+    assert_eq!(woken["granted"], "normal", "{woken}");
+    assert_eq!(woken["wake_outcome"], Value::Null);
+    let read = machine.receives(Some("bob"), "good morning");
+    let acted = json!({"message": read["message"], "acted_upon": true}).to_string();
+    let sent = machine.refused(Some("bob"), &["ack", "--args", &acted]);
+    assert_eq!(sent, "durably-queued");
     machine.stop_daemon();
 }
 
