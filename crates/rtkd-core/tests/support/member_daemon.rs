@@ -86,6 +86,27 @@ impl Daemon {
         custodian: Option<CustodianPeer>,
         keys: Option<Arc<rtk_crypto::FileKeyStore>>,
     ) -> Self {
+        Self::start_under(
+            &base.world.pki,
+            member,
+            client,
+            state,
+            separated,
+            custodian,
+            keys,
+        )
+        .await
+    }
+    /// The daemon of a member of `pki`, which need share no world with others.
+    pub async fn start_under(
+        pki: &sdk::Pki,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        separated: bool,
+        custodian: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
         let installed = custodian.is_some();
         // A failing test shows the daemon's log as `RUST_LOG` selects it.
         let _ = tracing_subscriber::fmt()
@@ -93,7 +114,6 @@ impl Daemon {
             .with_test_writer()
             .try_init();
         let path = state.join("api.sock");
-        let pki = &base.world.pki;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let (changes, _) = watch::channel(0);
@@ -154,6 +174,7 @@ impl Daemon {
             state_dir: state,
             embedded_broker: false,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),

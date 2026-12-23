@@ -35,7 +35,10 @@ fn holders_key(space: SpaceId, role: &str, version: u64) -> Result<Vec<u8>> {
 }
 
 /// The version of `role` in force and the principals it names that are still its holders.
-fn current_holders(policy: &SpacePolicy, role: &str) -> Option<(u64, BTreeSet<PrincipalId>)> {
+pub(crate) fn current_holders(
+    policy: &SpacePolicy,
+    role: &str,
+) -> Option<(u64, BTreeSet<PrincipalId>)> {
     let edit = &policy.roles.get(role)?.statement;
     let holders = edit
         .holders

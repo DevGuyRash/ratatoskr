@@ -157,6 +157,13 @@ pub enum AuthorityResponse {
         authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
         proof: Box<rtk_sdk::KtProof>,
     },
+    /// For the broker: an enrolled device's principal as KT names it, certified by `authority`, and
+    /// the announcement of the recovery that admitted the device.
+    Listing {
+        authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
+        entry: Box<rtk_kt::KtEntry>,
+        recovery: Option<Box<rtk_identity::IdentityRecord>>,
+    },
     /// The org's declaration of an enrolled device, and its principal's KT entry.
     MemberDeclared {
         posture: Box<Signed<rtk_sdk::MemberPosture>>,

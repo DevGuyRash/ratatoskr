@@ -118,6 +118,7 @@ pub(crate) fn complete_link(
     };
     facts.chain.push(entry.clone());
     crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
+    crate::transparency::expect_device(ctx, &certificate.statement)?;
     crate::identity_journal::journal_device_set(
         ctx,
         rtk_identity::DeviceSetChange::Admitted {

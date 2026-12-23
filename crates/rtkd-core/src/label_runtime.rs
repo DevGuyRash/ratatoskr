@@ -35,7 +35,7 @@ impl EndpointRuntime {
     /// Monitor the attached broker once per pass, rather than fetching once per space.
     /// The SDK projects the authenticated observation into every space's history (§3.8).
     pub async fn refresh_broker_operator_labels(&self) -> Result<()> {
-        let (origin, certificate, addresses) = self.broker_http_parameters().await?;
+        let origin = self.broker_origin().await?;
         let mut url =
             url::Url::parse(&origin).map_err(|_| crate::Error::malformed("broker origin"))?;
         url.set_path("/v1/operator-statement");
@@ -46,7 +46,7 @@ impl EndpointRuntime {
             .map_err(domain)?;
         let destination =
             rtk_net::Destination::parse_with_defaults(url.as_str(), &settings).map_err(domain)?;
-        let network = crate::endpoint::pinned_network(&destination, certificate, addresses)?;
+        let network = self.broker_network().await?;
         let response = network
             .send(
                 rtk_net::HttpRequest::new(

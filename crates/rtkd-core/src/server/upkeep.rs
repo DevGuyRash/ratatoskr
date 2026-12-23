@@ -185,6 +185,7 @@ async fn reach(connection: &Connection) -> Result<()> {
         &destination,
         connection.broker.ca.clone(),
         connection.broker.addresses.clone(),
+        None,
     )?;
     let response = network
         .send(

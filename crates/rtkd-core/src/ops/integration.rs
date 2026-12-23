@@ -62,12 +62,12 @@ async fn directory(
         return Err(Error::malformed("directory query"));
     }
     let endpoint = context.endpoint()?;
-    let (origin, certificate, addresses) = endpoint.broker_http_parameters().await?;
+    let origin = endpoint.broker_origin().await?;
     let mut url = url::Url::parse(&origin).map_err(|_| Error::malformed("broker origin"))?;
     url.set_path("/v1/directory");
     url.query_pairs_mut().append_pair("q", &input.query);
     let destination = rtk_net::Destination::parse(url.as_str()).map_err(domain)?;
-    let network = crate::endpoint::pinned_network(&destination, certificate, addresses)?;
+    let network = endpoint.broker_network().await?;
     let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
         network,
         context.state_dir.clone(),

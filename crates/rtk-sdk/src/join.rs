@@ -121,7 +121,8 @@ pub struct JoinRequestInfo {
     /// Where the device declares it sends what it reads, and whether the host operates it as far
     /// as this endpoint knows (§3.4 path 4).
     pub destinations: Vec<(rtk_labels::inventory::Destination, bool)>,
-    /// This endpoint approved it, and nobody came in by it yet: a decline still takes that back.
+    /// This endpoint approved it, and nobody came in by it yet. A decline takes that back until
+    /// the requester's answer is being carried out.
     pub approved: bool,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
@@ -157,7 +158,10 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         client_class: pending.client_class,
         note: pending.note,
         expires: pending.expires,
-        approved: crate::join_flow::decision(ctx, pending.request)? == Decision::Approved,
+        approved: matches!(
+            crate::join_flow::decision(ctx, pending.request)?,
+            Decision::Approved | Decision::Admitting
+        ),
     })
 }
 
@@ -165,7 +169,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum JoinHandoff {
-    /// The invitation, and who the requester has to know to judge it.
+    /// The invitation, and who signed it.
     Invitation(Signed<Invitation>, Vec<crate::IdentityCard>),
     Offer(JoinOffer),
     Welcome(Welcome),
@@ -343,11 +347,7 @@ impl Endpoint {
                 pending.requester,
                 pending.intent,
             )?;
-            let cards = crate::identity_card::for_invitation(
-                ctx,
-                &invitation.statement,
-                crate::identity_card::HANDOFF,
-            )?;
+            let cards = crate::identity_card::for_invitation(ctx, &invitation.statement)?;
             Ok(JoinHandoff::Invitation(invitation, cards))
         })
         .await
@@ -402,6 +402,10 @@ pub(crate) fn store_join_request(
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    // What was decided stays as it was when it was decided.
+    if crate::join_flow::decision(ctx, request)? != Decision::None {
+        return Ok(());
+    }
     ctx.tx.put(
         kind::JOIN_REQUEST,
         request.as_bytes(),
@@ -442,7 +446,7 @@ pub(crate) fn receive_join_notice(
     let record = crate::space::load(ctx.tx, space)?;
     let holder = record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
         || record.policy.holds_at(ctx.principal()?, "admit", ctx.now);
-    if !holder || requester == record.policy.creator {
+    if !holder {
         return Ok(());
     }
     // Rejected airlock items do not hold the ordered cursor. The shared notice handler
@@ -454,6 +458,10 @@ pub(crate) fn receive_join_notice(
         || sealed_request.sealed.requester != requester
     {
         return Err(Outcome::Malformed.into());
+    }
+    // This device's own request, from before it came in.
+    if sealed_request.sealed.device == ctx.inner.device {
+        return Ok(());
     }
     open_and_store_join_request(ctx, sealed_request)
 }

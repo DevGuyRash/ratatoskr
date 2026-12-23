@@ -5905,6 +5905,7 @@ dependencies = [
  "rtk-testkit",
  "rtk-types",
  "rtkd-core",
+ "seccompiler",
  "serde",
  "serde_json",
  "tempfile",
@@ -6021,7 +6022,6 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
@@ -6156,13 +6156,18 @@ dependencies = [
 name = "rtk-ffi"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "ct-merkle",
+ "data-encoding",
  "deadpool-postgres",
  "futures",
+ "h2",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "proptest",
+ "rcgen",
  "rtk-api",
  "rtk-broker",
  "rtk-codec",
@@ -6183,9 +6188,11 @@ dependencies = [
  "rtk-testkit",
  "rtk-types",
  "rtkd-core",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
  "tokio-postgres",
@@ -6388,6 +6395,7 @@ dependencies = [
  "rtk-crypto",
  "rtk-proto",
  "rtk-types",
+ "schemars",
  "serde",
 ]
 
@@ -6449,6 +6457,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix 0.30.1",
  "proptest",
  "rand_core 0.6.4",
  "rtk-api",
@@ -6521,6 +6530,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -6655,6 +6665,8 @@ dependencies = [
 name = "rtk-store"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
+ "http",
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
@@ -6682,6 +6694,7 @@ name = "rtk-store-pg"
 version = "0.1.0"
 dependencies = [
  "deadpool-postgres",
+ "http",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "reqwest",

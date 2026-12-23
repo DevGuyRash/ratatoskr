@@ -1,0 +1,746 @@
+//! Transparent spaces at the broker (§6.2, §6.9, §12.7, §13.1, §17.5): it takes in the clear exactly
+//! what travels that way and checks who wrote it, searches and ranks the posts, serves them in a
+//! feed, and drops what is burned or moderated. A sealed space takes nothing in the clear and is
+//! never searched or fed. Every scenario runs on SQLite and on PostgreSQL.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::*;
+use rtk_broker::SpacePolicy;
+use rtk_broker::wire::{
+    Accepted, AuthorityAck, BurnSubmit, PolicyChange, PostModeration, PostOrder, SpaceCreate,
+    SpaceSearch, SpaceSearchResults,
+};
+use rtk_proto::{
+    Audience, BurnRequest, ClearMessage, JoinMode, Payload, Reaction, ReactionToken, SendAccepted,
+    SendMessage, Signed, TextPayload,
+};
+use rtk_types::{
+    Confidentiality, Discoverability, Kind, MessageRef, Outcome, PrincipalId, SpaceId,
+};
+
+on_both! {
+    a_transparent_space_takes_only_what_its_sender_signed => admission;
+    a_sealed_space_takes_nothing_in_the_clear => sealed;
+    feeds_exist_only_for_listed_transparent_spaces => feeds;
+    search_answers_only_who_may_read => search_access;
+    a_long_search_continues_where_it_stopped => paging;
+    edits_and_reactions_follow_their_post => standing;
+    a_burn_takes_a_post_out_of_everything => burns;
+    the_operators_moderator_hides_a_post_from_the_public => moderation;
+    whether_a_space_is_transparent_never_changes => fixed;
+}
+
+fn text(text: &str) -> Payload {
+    Payload::Text(TextPayload {
+        text: text.into(),
+        supersedes: None,
+    })
+}
+
+fn edit(of: MessageRef, text: &str) -> Payload {
+    Payload::Text(TextPayload {
+        text: text.into(),
+        supersedes: Some(of),
+    })
+}
+
+fn reaction(target: MessageRef, token: ReactionToken) -> Payload {
+    Payload::Reaction(Reaction { target, token })
+}
+
+fn reference(accepted: &SendAccepted) -> MessageRef {
+    accepted.annotation.statement.message_ref()
+}
+
+/// Create a space of `owner`'s with these two axes (§6.2) and add `members`.
+async fn space(
+    owner: &mut Client,
+    visibility: Discoverability,
+    confidentiality: Confidentiality,
+    members: &[&Identity],
+) -> SpaceId {
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(owner.id.principal);
+    policy.confidentiality = confidentiality;
+    policy.visibility = visibility;
+    if visibility == Discoverability::Listed {
+        policy.join_mode = JoinMode::RequestToJoin;
+        policy.card = Some(space_card(&owner.id, space, "Open Forum", "in the clear"));
+    }
+    let reply = owner
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
+    if !members.is_empty() {
+        add_members(owner, space, 0, members).await;
+    }
+    space
+}
+
+async fn post(client: &mut Client, space: SpaceId, payload: Payload) -> MessageRef {
+    let message = clear_message(&client.id, space, 1, &Spec::text(), payload);
+    reference(&open_or_refusal(&client.call(&message).await).unwrap())
+}
+
+async fn refusal(client: &mut Client, message: &SendMessage) -> Outcome {
+    refused(&client.call(message).await)
+}
+
+fn query(space: SpaceId, query: &str) -> SpaceSearch {
+    SpaceSearch {
+        space,
+        query: query.into(),
+        order: PostOrder::Newest,
+        before: None,
+        limit: 50,
+    }
+}
+
+async fn found(client: &mut Client, search: &SpaceSearch) -> SpaceSearchResults {
+    open_or_refusal(&client.call(search).await).unwrap()
+}
+
+/// The texts found, each read from content that verifies under `author`'s key.
+fn texts(results: &SpaceSearchResults, authors: &[&Identity]) -> Vec<String> {
+    results
+        .posts
+        .iter()
+        .map(|found| {
+            let device = found.post.header.statement.sender_device;
+            let author = authors.iter().find(|id| id.device == device).unwrap();
+            let clear = ClearMessage::decode(&found.post.mls).unwrap();
+            let body = clear
+                .open(&found.post.header, &author.key.verifying_key())
+                .unwrap();
+            assert_eq!(
+                found.post.annotation.statement.header_digest,
+                found.post.header.digest().unwrap()
+            );
+            let Payload::Text(text) = body.payload else {
+                panic!("a post is a text here")
+            };
+            text.text
+        })
+        .collect()
+}
+
+async fn feed(env: &Env, broker: &TestBroker, space: SpaceId, format: &str) -> Reply {
+    let hex = data_encoding::HEXLOWER.encode(space.as_bytes());
+    Https::new(broker.addr, &env.ca)
+        .request("GET", &format!("/v1/feeds/{hex}.{format}"), Vec::new(), &[])
+        .await
+}
+
+async fn feed_items(env: &Env, broker: &TestBroker, space: SpaceId) -> Vec<serde_json::Value> {
+    let reply = feed(env, broker, space, "json").await;
+    assert_eq!(reply.status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    json["items"].as_array().unwrap().clone()
+}
+
+async fn admission(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let elsewhere = space(
+        &mut alice,
+        Discoverability::Private,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    resume(&mut bob, forum, 0).await;
+
+    let sent = clear_message(&alice_id, forum, 1, &Spec::text(), text("in the open"));
+    let accepted: SendAccepted = open_or_refusal(&alice.call(&sent).await).unwrap();
+    let seq = accepted.annotation.statement.seq.0;
+    let delivered = items_through(&mut bob, seq, WAIT).await;
+    let Some(Item::Message(delivered)) = delivered.last() else {
+        panic!("a clear message is delivered: {delivered:?}")
+    };
+    delivered.annotation.verify(&broker.key).unwrap();
+    assert_eq!(delivered.mls, sent.mls, "members get what was sent");
+    assert_eq!(delivered.header, sent.header);
+    assert_eq!(accepted.annotation.statement.epoch, 1);
+
+    // The same send again is the same message, and its content under another header is refused.
+    let again: SendAccepted = open_or_refusal(&alice.call(&sent).await).unwrap();
+    assert!(again.deduplicated);
+    let other = clear_message(&alice_id, forum, 1, &Spec::text(), text("something else"));
+    let mut swapped = other.clone();
+    swapped.mls.clone_from(&sent.mls);
+    assert_ne!(refusal(&mut alice, &swapped).await, Outcome::Failed);
+    // Written in another epoch, or for another space.
+    let stale = clear_message(&alice_id, forum, 0, &Spec::text(), text("late"));
+    assert_eq!(refusal(&mut alice, &stale).await, Outcome::EpochStale);
+    let mut moved = other.clone();
+    moved.header = clear_message(&alice_id, elsewhere, 1, &Spec::text(), text("x")).header;
+    refusal(&mut alice, &moved).await;
+    // Another member cannot send what Alice wrote.
+    assert_eq!(refusal(&mut bob, &other).await, Outcome::SignatureInvalid);
+    // Prose never travels sealed here, and what must stay sealed never travels in the clear.
+    let hidden = message(&alice_id, forum, 1, &Spec::text(), b"ciphertext");
+    // The broker reads content in the form its place requires, and the other form is not that.
+    assert_eq!(refusal(&mut alice, &hidden).await, Outcome::Malformed);
+    let control = Spec {
+        kind: Kind::Control,
+        ..Spec::text()
+    };
+    let sealed = message(&alice_id, forum, 1, &control, b"ciphertext");
+    open_or_refusal::<SendAccepted>(&alice.call(&sealed).await).unwrap();
+    let exposed = clear_message(
+        &alice_id,
+        forum,
+        1,
+        &control,
+        Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.locator-key".into(),
+            body: vec![1; 32],
+        }),
+    );
+    refusal(&mut alice, &exposed).await;
+    // The kind in the header is the body's, whichever of the two is the harmless one.
+    let mut disguised = clear_message(&alice_id, forum, 1, &Spec::text(), text("prose"));
+    let mut statement = disguised.header.statement.clone();
+    statement.kind = Kind::Reaction;
+    disguised.header = Signed::sign(statement, &alice_id.key).unwrap();
+    refusal(&mut alice, &disguised).await;
+
+    assert_eq!(
+        texts(&found(&mut bob, &query(forum, "")).await, &[&alice_id]),
+        ["in the open"],
+        "nothing refused was kept"
+    );
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+async fn sealed(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let club = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Sealed,
+        &[&bob_id],
+    )
+    .await;
+    send_text(&mut alice, club, 1, b"sealed words").await;
+    for payload in [
+        text("in the clear?"),
+        Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "x".into(),
+            body: vec![],
+        }),
+    ] {
+        let clear = clear_message(&alice_id, club, 1, &Spec::text(), payload);
+        refusal(&mut alice, &clear).await;
+    }
+    let clear = clear_message(&alice_id, club, 1, &Spec::text(), text("in the clear?"));
+    assert_eq!(refusal(&mut alice, &clear).await, Outcome::Malformed);
+    let unknown = refused(
+        &alice
+            .call(&query(SpaceId::from_bytes(random16()), "words"))
+            .await,
+    );
+    for order in [PostOrder::Newest, PostOrder::Reactions] {
+        let search = SpaceSearch {
+            order,
+            ..query(club, "words")
+        };
+        assert_eq!(
+            refused(&alice.call(&search).await),
+            unknown,
+            "a sealed space is searched like one that does not exist, also by a member"
+        );
+    }
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn feeds(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    post(&mut alice, forum, text("Hello <world> & friends")).await;
+    post(&mut alice, forum, text("second post\nwith a body")).await;
+    // Addressed to one member: not for everyone.
+    let named = Spec {
+        audience: Audience::Principals([bob_id.principal].into()),
+        ..Spec::text()
+    };
+    let private = clear_message(&alice_id, forum, 1, &named, text("for Bob"));
+    open_or_refusal::<SendAccepted>(&alice.call(&private).await).unwrap();
+    // One that burns when it is read is never listed.
+    let mut once = clear_message(&alice_id, forum, 1, &Spec::text(), text("once"));
+    let body = ClearMessage::decode(&once.mls)
+        .unwrap()
+        .open(&once.header, &alice_id.key.verifying_key())
+        .unwrap();
+    let mut statement = once.header.statement.clone();
+    statement.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]);
+    statement.content_commitment = rtk_crypto::commit(
+        &body.franking_key,
+        &statement.commitment_input().unwrap(),
+        &body.encode().unwrap(),
+    );
+    once.header = Signed::sign(statement, &alice_id.key).unwrap();
+    let plaintext = body.to_plaintext(&[]).unwrap().1.to_vec();
+    once.mls = ClearMessage::sign(&once.header, 1, plaintext, &alice_id.key)
+        .unwrap()
+        .encode()
+        .unwrap();
+    open_or_refusal::<SendAccepted>(&alice.call(&once).await).unwrap();
+
+    let atom = feed(&env, &broker, forum, "atom").await;
+    assert_eq!(atom.status, 200);
+    let atom = String::from_utf8(atom.body).unwrap();
+    assert!(atom.contains("<title>Open Forum</title>"));
+    assert!(atom.contains("Hello &lt;world&gt; &amp; friends"));
+    assert_eq!(atom.matches("<entry>").count(), 2);
+    let items = feed_items(&env, &broker, forum).await;
+    let shown: Vec<_> = items.iter().map(|item| &item["content_text"]).collect();
+    assert_eq!(
+        shown,
+        ["second post\nwith a body", "Hello <world> & friends"],
+        "newest first"
+    );
+
+    let unlisted = space(
+        &mut alice,
+        Discoverability::Unlisted,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    post(&mut alice, unlisted, text("not for the public")).await;
+    let club = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Sealed,
+        &[&bob_id],
+    )
+    .await;
+    send_text(&mut alice, club, 1, b"sealed words").await;
+    let unknown = feed(&env, &broker, SpaceId::from_bytes(random16()), "atom").await;
+    assert_eq!(unknown.status, 404);
+    for other in [club, unlisted] {
+        for format in ["atom", "json"] {
+            let reply = feed(&env, &broker, other, format).await;
+            assert_eq!(reply.status, 404);
+            assert_eq!(reply.body, unknown.body, "uniform not-found");
+        }
+    }
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn search_access(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id, carol_id, dave_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    let mut dave = Client::connect(broker.addr, &env.ca, &dave_id).await;
+    for visibility in [Discoverability::Listed, Discoverability::Private] {
+        let place = space(
+            &mut alice,
+            visibility,
+            Confidentiality::Transparent,
+            &[&bob_id],
+        )
+        .await;
+        post(&mut alice, place, text("Deploy the parser on Monday")).await;
+        post(&mut alice, place, text("the parser is slow")).await;
+        let named = Spec {
+            audience: Audience::Principals([bob_id.principal].into()),
+            ..Spec::text()
+        };
+        let private = clear_message(&alice_id, place, 1, &named, text("parser password hint"));
+        open_or_refusal::<SendAccepted>(&alice.call(&private).await).unwrap();
+        // Carol joins after all of it.
+        add_members(&mut alice, place, 1, &[&carol_id]).await;
+
+        let parser = query(place, "PARSER");
+        let all = texts(&found(&mut bob, &parser).await, &[&alice_id]);
+        assert_eq!(
+            all,
+            [
+                "parser password hint",
+                "the parser is slow",
+                "Deploy the parser on Monday"
+            ]
+        );
+        assert_eq!(
+            texts(
+                &found(&mut bob, &query(place, "monday, parser!")).await,
+                &[&alice_id]
+            ),
+            ["Deploy the parser on Monday"],
+            "every word, in any order"
+        );
+        let public = ["the parser is slow", "Deploy the parser on Monday"];
+        if visibility == Discoverability::Listed {
+            for reader in [&mut carol, &mut dave] {
+                assert_eq!(texts(&found(reader, &parser).await, &[&alice_id]), public);
+            }
+        } else {
+            assert_eq!(
+                texts(&found(&mut carol, &parser).await, &[&alice_id]),
+                [""; 0],
+                "nothing from before it joined (§7.3)"
+            );
+            assert_eq!(
+                refused(&dave.call(&parser).await),
+                refused(
+                    &dave
+                        .call(&query(SpaceId::from_bytes(random16()), "parser"))
+                        .await
+                ),
+                "to a stranger it does not exist"
+            );
+        }
+        let long = "word ".repeat(300);
+        for malformed in ["...", long.as_str()] {
+            assert_eq!(
+                refused(&bob.call(&query(place, malformed)).await),
+                Outcome::Malformed
+            );
+        }
+    }
+    for client in [alice, bob, carol, dave] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+async fn paging(env: Env) {
+    let broker = env
+        .start(Start {
+            limits: rtk_broker::config::Limits {
+                catch_up_page: 4,
+                compute_threads: 2,
+                ..Default::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let mut expected = Vec::new();
+    for n in 0..25 {
+        let kind = if n % 3 == 0 { "apple" } else { "pear" };
+        let line = format!("{kind} number {n}");
+        post(&mut alice, forum, text(&line)).await;
+        if kind == "apple" {
+            expected.push(line);
+        }
+    }
+    expected.reverse();
+    let mut search = SpaceSearch {
+        limit: 2,
+        ..query(forum, "apple")
+    };
+    let mut seen = Vec::new();
+    for _ in 0..expected.len() + 2 {
+        let page = found(&mut alice, &search).await;
+        assert!(page.posts.len() <= 2);
+        seen.extend(texts(&page, &[&alice_id]));
+        search.before = page.continue_before;
+        if search.before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, expected, "every match once, newest first");
+    assert_eq!(search.before, None, "and then it ends");
+    alice.close().await;
+    broker.stop().await;
+}
+
+async fn standing(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id, carol_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    let authors = [&alice_id, &bob_id, &carol_id];
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id, &carol_id],
+    )
+    .await;
+    let quiet = post(&mut alice, forum, text("a quiet post")).await;
+    let liked = post(&mut alice, forum, text("a liked post")).await;
+    let noted = post(&mut bob, forum, text("a noted post")).await;
+    use ReactionToken::{Agree, Thanks};
+    post(&mut bob, forum, reaction(liked, Agree)).await;
+    post(&mut carol, forum, reaction(liked, Thanks)).await;
+    // A second reaction replaces the first (§6.9: coalesced).
+    post(&mut bob, forum, reaction(liked, Thanks)).await;
+    post(&mut carol, forum, reaction(noted, Agree)).await;
+    // One that names a post that is not there counts for nothing.
+    let mut elsewhere = quiet;
+    elsewhere.header_digest = liked.header_digest;
+    post(&mut carol, forum, reaction(elsewhere, Agree)).await;
+
+    let ranked = SpaceSearch {
+        order: PostOrder::Reactions,
+        ..query(forum, "")
+    };
+    let results = found(&mut bob, &ranked).await;
+    assert_eq!(texts(&results, &authors), ["a liked post", "a noted post"]);
+    assert_eq!(results.posts[0].reactions, BTreeMap::from([(Thanks, 2)]));
+    assert_eq!(results.posts[1].reactions, BTreeMap::from([(Agree, 1)]));
+
+    // An edit takes the post's place with its reactions, and an edit of the edit takes that one's.
+    let first = post(&mut alice, forum, edit(liked, "a liked post, edited")).await;
+    post(&mut alice, forum, edit(first, "a liked post, edited twice")).await;
+    // Nobody supersedes another's post.
+    post(&mut bob, forum, edit(liked, "Bob was here")).await;
+    let results = found(&mut bob, &ranked).await;
+    assert_eq!(
+        texts(&results, &authors),
+        ["a liked post, edited twice", "a noted post"]
+    );
+    assert_eq!(results.posts[0].reactions, BTreeMap::from([(Thanks, 2)]));
+    assert_eq!(
+        texts(&found(&mut bob, &query(forum, "")).await, &authors),
+        [
+            "Bob was here",
+            "a liked post, edited twice",
+            "a noted post",
+            "a quiet post"
+        ]
+    );
+    let items = feed_items(&env, &broker, forum).await;
+    assert_eq!(items[1]["content_text"], "a liked post, edited twice");
+    assert_eq!(items[1]["_ratatoskr"]["reactions"]["thanks"], 2);
+
+    // Only Listed spaces are counted and ranked (§6.9).
+    let private = space(
+        &mut alice,
+        Discoverability::Private,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let there = post(&mut alice, private, text("inside")).await;
+    post(&mut bob, private, reaction(there, Agree)).await;
+    let results = found(&mut bob, &query(private, "")).await;
+    assert_eq!(texts(&results, &authors), ["inside"]);
+    assert!(results.posts[0].reactions.is_empty());
+    let ranked = SpaceSearch {
+        space: private,
+        ..ranked
+    };
+    assert_eq!(refused(&bob.call(&ranked).await), Outcome::PolicyDenied);
+    for client in [alice, bob, carol] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+fn burn(by: &Identity, target: MessageRef) -> BurnSubmit {
+    BurnSubmit {
+        request: Signed::sign(
+            BurnRequest {
+                target,
+                requester: by.device,
+                requested_at: now(),
+            },
+            &by.key,
+        )
+        .unwrap(),
+    }
+}
+
+async fn burns(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let [alice_id, bob_id, carol_id] = std::array::from_fn(|_| env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    let authors = [&alice_id, &bob_id, &carol_id];
+    // Alice administers the forum and holds `burn`; Bob and Carol are members.
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id, &carol_id],
+    )
+    .await;
+    let spam = post(&mut bob, forum, text("buy now")).await;
+    let kept = post(&mut bob, forum, text("a question")).await;
+    let changed = post(&mut bob, forum, edit(kept, "a better question")).await;
+    let liking = post(&mut carol, forum, reaction(kept, ReactionToken::Agree)).await;
+    post(&mut carol, forum, reaction(spam, ReactionToken::Agree)).await;
+
+    // A member burns its own messages (§6.10) and nobody else's.
+    assert_eq!(
+        refused(&carol.call(&burn(&carol_id, spam)).await),
+        Outcome::PolicyDenied
+    );
+    let done = |frame: rtk_proto::Frame| open_or_refusal::<AuthorityAck>(&frame).map(|_| ());
+    done(alice.call(&burn(&alice_id, spam)).await).unwrap();
+    let ranked = SpaceSearch {
+        order: PostOrder::Reactions,
+        ..query(forum, "")
+    };
+    for search in [query(forum, ""), ranked.clone()] {
+        assert_eq!(
+            texts(&found(&mut bob, &search).await, &authors),
+            ["a better question"],
+            "a moderator's burn takes the post out of search and ranking"
+        );
+    }
+    let items = feed_items(&env, &broker, forum).await;
+    assert_eq!(items.len(), 1, "and out of the feed");
+
+    done(carol.call(&burn(&carol_id, liking)).await).unwrap();
+    assert!(found(&mut bob, &ranked).await.posts.is_empty());
+    done(bob.call(&burn(&bob_id, changed)).await).unwrap();
+    assert_eq!(
+        texts(&found(&mut bob, &query(forum, "")).await, &authors),
+        ["a question"],
+        "without its edit the post is what it was"
+    );
+    done(bob.call(&burn(&bob_id, kept)).await).unwrap();
+    assert!(found(&mut bob, &query(forum, "")).await.posts.is_empty());
+    for client in [alice, bob, carol] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+async fn moderation(env: Env) {
+    let [alice_id, bob_id, operator_id] = std::array::from_fn(|_| env.org.identity());
+    let moderators: Vec<PrincipalId> = vec![operator_id.principal];
+    let broker = env
+        .start(Start {
+            moderators,
+            ..Start::default()
+        })
+        .await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut operator = Client::connect(broker.addr, &env.ca, &operator_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    let bad = post(&mut alice, forum, text("unlawful")).await;
+    let fine = post(&mut alice, forum, text("lawful")).await;
+    let hide = |post, hidden| PostModeration { post, hidden };
+    // Not even the space's administrator speaks for the operator.
+    assert_eq!(
+        refused(&alice.call(&hide(bad, true)).await),
+        refused(
+            &alice
+                .call(&hide(
+                    MessageRef {
+                        space: SpaceId::from_bytes(random16()),
+                        ..bad
+                    },
+                    true
+                ))
+                .await
+        )
+    );
+    open_or_refusal::<Accepted>(&operator.call(&hide(bad, true)).await).unwrap();
+    // An edit does not bring it back.
+    post(&mut alice, forum, edit(bad, "unlawful, reworded")).await;
+    for reader in [&mut bob, &mut operator] {
+        assert_eq!(
+            texts(&found(reader, &query(forum, "")).await, &[&alice_id]),
+            ["lawful"]
+        );
+    }
+    let items = feed_items(&env, &broker, forum).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["content_text"], "lawful");
+    // The members' log is theirs: what was sequenced is still delivered.
+    resume(&mut bob, forum, 0).await;
+    let log = items_through(&mut bob, fine.seq.0, WAIT).await;
+    assert!(log.iter().any(|item| item.seq() == bad.seq.0));
+    open_or_refusal::<Accepted>(&operator.call(&hide(bad, false)).await).unwrap();
+    assert_eq!(
+        texts(&found(&mut operator, &query(forum, "")).await, &[&alice_id]),
+        ["unlawful, reworded", "lawful"]
+    );
+    for client in [alice, bob, operator] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+async fn fixed(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    for from in [Confidentiality::Sealed, Confidentiality::Transparent] {
+        let place = space(&mut alice, Discoverability::Private, from, &[]).await;
+        let mut policy = SpacePolicy::new_private(alice_id.principal);
+        policy.generation = rtk_types::Generation(2);
+        policy.confidentiality = match from {
+            Confidentiality::Sealed => Confidentiality::Transparent,
+            Confidentiality::Transparent => Confidentiality::Sealed,
+        };
+        let change = PolicyChange {
+            space: place,
+            policy: policy.clone(),
+        };
+        assert_eq!(
+            refused(&alice.call(&change).await),
+            Outcome::PolicyDenied,
+            "{from:?}"
+        );
+        // The same change without that step is an ordinary one.
+        policy.confidentiality = from;
+        let change = PolicyChange {
+            space: place,
+            policy,
+        };
+        open_or_refusal::<AuthorityAck>(&alice.call(&change).await).unwrap();
+    }
+    alice.close().await;
+    broker.stop().await;
+}

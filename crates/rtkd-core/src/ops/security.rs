@@ -1,0 +1,853 @@
+//! The security answers of PRD §20, each read from the state that decides it. The endpoint, the
+//! custodian and the sequencer own the facts and `rtk_labels::ux` the words; this module asks
+//! them and names what they could not establish.
+use super::*;
+use rtk_api::dto::SecurityQuestion;
+use rtk_labels::SecurityAnswer;
+use rtk_labels::ux;
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+/// How long `outcome-unknown` spends reading evidence journals before it answers with the
+/// spaces it did not reach named.
+const EVIDENCE_WAIT: Duration = Duration::from_secs(30);
+
+pub(super) async fn dispatch(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let Request::SecurityAnswer(question) = request else {
+        return Err(Error::malformed("security operation mismatch"));
+    };
+    let answer = answer(question, &context).await?;
+    crate::api::completed(operation, answer)
+}
+
+async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result<SecurityAnswer> {
+    let runtime = context.endpoint()?;
+    let endpoint = runtime.endpoint();
+    Ok(match question {
+        SecurityQuestion::DeviceOrigin { device } => {
+            SecurityAnswer::membership(endpoint.device_origin(device).await.map_err(domain)?)
+        }
+        SecurityQuestion::Growth { space } => SecurityAnswer::pre_send(
+            endpoint
+                .growth_since_last_send(space)
+                .await
+                .map_err(domain)?,
+        ),
+        SecurityQuestion::Readers { space } => readers(&runtime, space).await?,
+        SecurityQuestion::TwoPerson { space } => {
+            SecurityAnswer::conversation(endpoint.conversation(space).await.map_err(domain)?)
+        }
+        SecurityQuestion::Visibility { space: Some(space) } => visibility(&runtime, space).await?,
+        SecurityQuestion::Visibility { space: None } => own_visibility(&runtime).await?,
+        SecurityQuestion::Disclosures { message } => {
+            let evidence = synchronize(&runtime, &[message.space]).await;
+            SecurityAnswer::disclosure(
+                endpoint
+                    .message_disclosures(message)
+                    .await
+                    .map_err(domain)?,
+            )
+            .without(evidence)
+        }
+        SecurityQuestion::Link { link } => link_panel(&runtime, link).await?,
+        SecurityQuestion::Secret { handle } => secret(context, handle).await?,
+        SecurityQuestion::Consent {} => consent(&runtime).await?,
+        SecurityQuestion::ConsentLoosening {} => {
+            let keys = endpoint.controller_separation().await.map_err(domain)?;
+            SecurityAnswer::consent_self_loosening(weakest(&keys))
+        }
+        SecurityQuestion::Controller {} => controller(&runtime).await?,
+        SecurityQuestion::Keys {} => keys(context, &runtime).await?,
+        SecurityQuestion::Verification { space } => {
+            SecurityAnswer::verification(endpoint.verification_answer(space).await.map_err(domain)?)
+        }
+        SecurityQuestion::Burn { message } => {
+            SecurityAnswer::burn(endpoint.burn_consequences(message).await.map_err(domain)?)
+        }
+        SecurityQuestion::Revocation { revocation } => {
+            self::revocation(context, &runtime, revocation.into()).await?
+        }
+        SecurityQuestion::RecoveryLoss {} => recovery_loss(context, &runtime).await?,
+        SecurityQuestion::OutcomeUnknown { space } => {
+            let spaces = match space {
+                Some(space) => {
+                    endpoint.space_position(space).await.map_err(domain)?;
+                    vec![space]
+                }
+                None => endpoint.spaces().await.map_err(domain)?,
+            };
+            let missing = synchronize(&runtime, &spaces).await;
+            SecurityAnswer::outcome_unknown(endpoint.unknown_effects(space).await.map_err(domain)?)
+                .without(missing)
+        }
+        SecurityQuestion::Guarantee { space, guarantee } => {
+            guarantees(&runtime, space, guarantee).await?
+        }
+    })
+}
+
+/// Read the evidence journals of `spaces`, and name those that could not be read: effects of
+/// other executors there may be missing from an answer built on what is held here.
+async fn synchronize(runtime: &EndpointRuntime, spaces: &[rtk_types::SpaceId]) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + EVIDENCE_WAIT;
+    let missing = |space: &rtk_types::SpaceId, why: Outcome| {
+        format!(
+            "the evidence journal of {space} was not read ({why}): what other executors did there since it last was is not included"
+        )
+    };
+    let client = match runtime.sequencer().await {
+        Ok(client) => client,
+        Err(error) => {
+            return spaces
+                .iter()
+                .map(|space| missing(space, error.outcome()))
+                .collect();
+        }
+    };
+    let mut unread = Vec::new();
+    for space in spaces {
+        match tokio::time::timeout_at(deadline, client.synchronize_evidence(*space)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => unread.push(missing(space, error.outcome())),
+            Err(_) => unread.push(missing(space, Outcome::TimedOut)),
+        }
+    }
+    unread
+}
+
+async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result<SecurityAnswer> {
+    let mut unknown = Vec::new();
+    if let Err(error) = runtime.refresh_operator_labels(space).await {
+        unknown.push(format!(
+            "whether the operator changed its statement since it was last read ({})",
+            error.outcome()
+        ));
+    }
+    let inventory = runtime
+        .endpoint()
+        .space_inventories(space)
+        .await
+        .map_err(domain)?;
+    unknown.extend(
+        inventory
+            .plaintext
+            .members
+            .iter()
+            .filter(|member| {
+                member.freshness != rtk_labels::inventory::DeclarationFreshness::Current
+            })
+            .map(|member| {
+                format!(
+                    "where device {} of {} sends what it reads: it has no current declaration",
+                    member.device, member.member
+                )
+            }),
+    );
+    Ok(SecurityAnswer::confidentiality(
+        space,
+        &inventory.history,
+        &inventory.roster,
+        &inventory.plaintext,
+        &inventory.exported,
+        inventory.operator_statements,
+    )
+    .without(unknown))
+}
+
+async fn visibility(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) -> Result<SecurityAnswer> {
+    use rtk_sdk::HeldVisibility;
+    Ok(
+        match runtime
+            .endpoint()
+            .space_visibility(space)
+            .await
+            .map_err(domain)?
+        {
+            HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
+            HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
+                card: Box::new(public_card(*card)?),
+            }),
+            held => {
+                let (handles, mut unknown) = live_handles(runtime, space).await;
+                unknown.push("who holds a handle: whoever was given one can pass it on".to_owned());
+                if held == HeldVisibility::ListingPending {
+                    unknown.push(
+                        "the public card: this space is to be listed and none is published yet"
+                            .to_owned(),
+                    );
+                }
+                SecurityAnswer::visibility(ux::Visibility::Unlisted { handles }).without(unknown)
+            }
+        },
+    )
+}
+
+fn public_card(card: rtk_proto::Card) -> Result<ux::PublicCard> {
+    let availability = card.availability.as_ref();
+    Ok(ux::PublicCard {
+        capabilities: card.capabilities.iter().map(ToString::to_string).collect(),
+        accepts_introductions: availability.map(|declared| declared.accepts_introductions),
+        wake_tier: availability
+            .map(|declared| kebab(&declared.wake_tier))
+            .transpose()?,
+        join_mode: card.join_mode.map(|mode| kebab(&mode)).transpose()?,
+        bridges: card
+            .egress
+            .bridges
+            .iter()
+            .map(|bridge| {
+                Ok(format!(
+                    "{}, {}",
+                    kebab(&bridge.platform)?,
+                    kebab(&bridge.mode)?
+                ))
+            })
+            .collect::<Result<_>>()?,
+        webhooks: card.egress.webhooks,
+        notify_registrations: card.egress.notify_registrations,
+        name: card.name,
+        description: card.description,
+        accepted_operations: card.accepted_operations,
+        gateway: card.gateway,
+        handle: card.handle,
+        label: card.label,
+        label_history: card.label_history,
+        owner: card.owner,
+        issued_at: card.issued_at,
+    })
+}
+
+/// Who can find the caller: the broker holds its listing, so without the broker there is no
+/// answer.
+async fn own_visibility(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
+    let listing = runtime.sequencer().await?.listing().await.map_err(domain)?;
+    Ok(match (listing.visibility, listing.card) {
+        (rtk_types::Discoverability::Listed, Some(card)) => {
+            SecurityAnswer::visibility(ux::Visibility::Listed {
+                card: Box::new(public_card(card)?),
+            })
+        }
+        (rtk_types::Discoverability::Listed, None) => {
+            return Err(Error::refused(Outcome::PolicyInputStale, "directory card"));
+        }
+        (rtk_types::Discoverability::Unlisted, _) => {
+            SecurityAnswer::visibility(ux::Visibility::PrincipalUnlisted)
+                .without(["who knows your handle: whoever was told it can pass it on".to_owned()])
+        }
+        (rtk_types::Discoverability::Private, _) => {
+            SecurityAnswer::visibility(ux::Visibility::PrincipalPrivate)
+        }
+    })
+}
+
+/// The live L0 links of `space`, as the broker lists them.
+async fn live_handles(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) -> (Vec<rtk_types::LinkId>, Vec<String>) {
+    let mut handles = Vec::new();
+    let mut after = None;
+    let read = async {
+        let client = runtime.sequencer().await?;
+        loop {
+            let page = client
+                .link_list(space, after, 256, "https://locator.invalid".into())
+                .await
+                .map_err(domain)?;
+            let Some(last) = page.last() else {
+                return Ok::<_, Error>(());
+            };
+            after = Some(last.declaration.link);
+            let now = runtime.endpoint().now();
+            handles.extend(
+                page.iter()
+                    .filter(|link| {
+                        link.declaration.level == rtk_types::LinkLevel::L0
+                            && link.declaration.expiry > now
+                            && link.state == rtk_links::machine::State::Live
+                    })
+                    .map(|link| link.declaration.link),
+            );
+        }
+    }
+    .await;
+    let unknown = read
+        .err()
+        .map(|error| {
+            format!(
+                "every live handle: the broker's list could not be read ({})",
+                error.outcome()
+            )
+        })
+        .into_iter()
+        .collect();
+    (handles, unknown)
+}
+
+fn kebab(value: &impl serde::Serialize) -> Result<String> {
+    match serde_json::to_value(value) {
+        Ok(Value::String(text)) => Ok(text),
+        Ok(Value::Object(fields)) if fields.len() == 1 => {
+            Ok(fields.keys().next().cloned().unwrap_or_default())
+        }
+        _ => Err(Error::malformed("enumeration name")),
+    }
+}
+
+async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Result<SecurityAnswer> {
+    let (observed, declaration) = diagnostics::observed_link(runtime, link).await?;
+    // §13.5: a fragment is safe only where no page or redirect of an operator can read it.
+    let native = match declaration.level {
+        rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2 => vec![
+            "the native client (`rtk open`)".to_owned(),
+            "`age` with the identity kept in a local file".to_owned(),
+        ],
+        rtk_types::LinkLevel::L0 | rtk_types::LinkLevel::L3 => Vec::new(),
+    };
+    Ok(SecurityAnswer::link(ux::LinkAnswer {
+        link,
+        level: declaration.level.to_string(),
+        verb: kebab(&declaration.verb)?,
+        retrieval_mode: kebab(&declaration.mode)?,
+        expiry: declaration.expiry,
+        live: !observed.revoked && declaration.expiry > runtime.endpoint().now(),
+        uses_allowed: declaration.uses,
+        redemptions: observed.redemptions,
+        fetches: observed.fetches,
+        shortener_sees_clicks: declaration.shortener_disclosure(),
+        readers: declaration.audience().into(),
+        host_proof_paths: native,
+    })
+    .without(["who holds the link: whoever was given it can pass it on".to_owned()]))
+}
+
+async fn secret(
+    context: &DispatchContext,
+    handle: rtk_types::SecretHandleId,
+) -> Result<SecurityAnswer> {
+    let panel = diagnostics::secret_panel(context, handle).await?;
+    let statements = panel
+        .handle
+        .labels()
+        .iter()
+        .chain(&panel.residuals)
+        .chain(&panel.advice)
+        .cloned()
+        .collect();
+    let echoed = panel.ledger.iter().any(|e| e.statement.echo_detected);
+    let answer = SecurityAnswer::secret(ux::SecretAnswer {
+        handle,
+        mode: kebab(&panel.mode)?,
+        custodian_class: panel.custody,
+        attested: panel.attested,
+        uses: panel
+            .handle
+            .uses()
+            .iter()
+            .map(|entry| ux::SecretUseLine {
+                name: entry.name.clone(),
+                class: entry.class,
+                enforcement: entry.enforcement,
+            })
+            .collect(),
+        bits_spent: panel.spent_bits,
+        bits_remaining: panel.remaining_bits,
+        lifetime_cap: panel.cap,
+        statements,
+        use_ledger: panel
+            .ledger
+            .iter()
+            .map(|entry| &entry.statement)
+            .filter(|entry| matches!(entry.event, rtk_custodian::LedgerEvent::Use))
+            .map(|entry| ux::SecretUseEntry {
+                attempt: entry.attempt,
+                at: entry.at,
+                use_name: entry.use_name.clone(),
+                destination: entry.destination.clone(),
+                class: entry.use_class,
+                outcome: entry.outcome.clone(),
+                reveal_equivalent: entry.reveal_equivalent,
+                echo_detected: entry.echo_detected,
+            })
+            .collect(),
+        revoked: panel.revoked,
+        evidence: panel.evidence,
+    });
+    Ok(if echoed {
+        answer
+    } else {
+        answer.without([
+            "whether a destination returned a function of the value the scrubber does not recognize"
+                .to_owned(),
+        ])
+    })
+}
+
+/// The weakest place any controller key is held; `None` when some key's place is not attested.
+fn weakest(
+    keys: &[(
+        rtk_proto::KeyMaterial,
+        Option<rtk_types::ControllerSeparation>,
+    )],
+) -> Option<rtk_types::ControllerSeparation> {
+    keys.iter()
+        .map(|(_, separation)| *separation)
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
+}
+
+async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
+    let endpoint = runtime.endpoint();
+    let manifest = endpoint
+        .consent_manifest(runtime.principal())
+        .await
+        .map_err(domain)?
+        .map(|signed| signed.statement);
+    let allowances = endpoint.standing_allowances().await.map_err(domain)?;
+    let now = endpoint.now();
+    let mut opt_ins = Vec::new();
+    let mut rules = Vec::new();
+    for (index, rule) in manifest.iter().flat_map(|m| &m.rules).enumerate() {
+        use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
+        let allowance = allowances.iter().find(|held| held.index == index);
+        let expired = rule.expiry().is_some_and(|expiry| expiry < now);
+        let what = match rule.action() {
+            ConsentAction::Contact => "first contact",
+            ConsentAction::Admission => "adding me to a space or thread",
+            ConsentAction::Wake => "waking me",
+            ConsentAction::Mention => "mentioning me",
+            ConsentAction::ReplyNotification => "telling me of replies",
+            ConsentAction::Dispatch => "requests to me",
+            ConsentAction::Secrets => "sending me secrets",
+            ConsentAction::Derivatives => "copies made from my messages",
+            ConsentAction::Observation => "read receipts and card details",
+            ConsentAction::SpacePosture => "my staying in a space",
+        };
+        let bridge = rule.bridge().map(|target| match target {
+            rtk_proto::BridgeTarget::Attachment(id) => format!("bridge attachment {id}"),
+            rtk_proto::BridgeTarget::Platform { platform, operator } => {
+                format!("{platform} bridges operated by {operator}")
+            }
+        });
+        if let Some(bridge) = &bridge
+            && allowance.is_some()
+        {
+            opt_ins.push(bridge.clone());
+        }
+        rules.push(ux::ConsentLine {
+            rule: u32::try_from(index).map_err(|_| Error::malformed("consent rule index"))?,
+            who: match rule.subject() {
+                ConsentSubject::Principal(principal) => principal.to_string(),
+                ConsentSubject::Role { space, role } => {
+                    format!("whoever holds the role {role} in {space}")
+                }
+                ConsentSubject::Org(org) => format!("everyone in {org}"),
+                ConsentSubject::Anyone => "anyone".into(),
+                ConsentSubject::ViaBridge => bridge
+                    .as_ref()
+                    .map_or("anyone through a bridge".into(), |bridge| {
+                        format!("people through {bridge}")
+                    }),
+                ConsentSubject::Unknown => "parties nobody vouches for".into(),
+            },
+            what: what.into(),
+            decision: match rule.decision() {
+                ConsentDecision::Allow => "allow",
+                ConsentDecision::Ask => "ask",
+                ConsentDecision::Deny => "deny",
+            }
+            .into(),
+            scope: match rule.scope() {
+                ConsentScope::Global => "everywhere".into(),
+                ConsentScope::Space(space) => format!("in {space}"),
+                ConsentScope::Thread(space, thread) => format!("in {thread} of {space}"),
+            },
+            expiry: rule.expiry(),
+            expired,
+            // This endpoint gives no broker a consent filter, the one way a rule is disclosed.
+            disclosed_to_host: false,
+            grows_with_membership: allowance.is_some_and(|held| held.grows_with_membership),
+            older_than_30_days: allowance.and_then(|held| held.older_than_30_days),
+        });
+    }
+    let separation = weakest(&endpoint.controller_separation().await.map_err(domain)?);
+    let answer = SecurityAnswer::consent(ux::ConsentAnswer {
+        manifest_version: manifest.map(|manifest| manifest.version),
+        rules,
+        bridge_opt_ins: opt_ins,
+        controller_separation: separation,
+    });
+    Ok(if separation.is_none() {
+        answer.without([
+            "where every controller key is held: nobody attested it, so assume your agent can reach one"
+                .to_owned(),
+        ])
+    } else {
+        answer
+    })
+}
+
+async fn controller(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
+    let endpoint = runtime.endpoint();
+    let mut unknown = Vec::new();
+    let read = match runtime.sequencer().await {
+        Ok(client) => endpoint.sync_identity(&client).await.err().map(domain),
+        Err(error) => Some(error),
+    };
+    if let Some(error) = read {
+        unknown.push(format!(
+            "changes other devices proposed since the identity journal was last read ({})",
+            error.outcome()
+        ));
+    }
+    let set = endpoint.controller_set().await.map_err(domain)?;
+    let mut controllers = Vec::new();
+    for (key, separation) in endpoint.controller_separation().await.map_err(domain)? {
+        let id = data_encoding::HEXLOWER.encode(key.id().map_err(domain)?.as_bytes());
+        if separation.is_none() {
+            unknown.push(format!(
+                "where controller key {id} is held: nobody attested it, so it is shown as CC-3"
+            ));
+        }
+        controllers.push(ux::ControllerKeyLine {
+            key: id,
+            separation: separation.unwrap_or(rtk_types::ControllerSeparation::Cc3),
+        });
+    }
+    let state = endpoint.identity_state().await.map_err(domain)?;
+    let pending = state
+        .pending()
+        .filter_map(|record| match &record.state {
+            rtk_identity::StatementState::Pending(change) => Some(ux::PendingControllerChange {
+                proposal: rtk_sdk::proposal_id(&change.digest),
+                objection_until: change.window_ends,
+            }),
+            _ => None,
+        })
+        .collect();
+    Ok(SecurityAnswer::controller(ux::ControllerAnswer {
+        controllers,
+        change_threshold: set.change_threshold(),
+        use_threshold: set.use_threshold(),
+        pending,
+    })
+    .without(unknown))
+}
+
+async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
+    let endpoint = runtime.endpoint();
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let mut unknown = Vec::new();
+    let mut lines = Vec::new();
+    let native = |key: String, role, revoked| ux::KeyMaterialView {
+        key,
+        material: "Ed25519".into(),
+        roles: vec![ux::KeyRoleView {
+            role,
+            binding_expiry: None,
+        }],
+        external_status: ux::ExternalKeyStatus::NotApplicable,
+        revoked,
+        two_way_attested: None,
+    };
+    let facts = endpoint
+        .identity_facts(runtime.principal())
+        .await
+        .map_err(domain)?;
+    for entry in &facts.chain {
+        let certificate = &entry.certificate.statement;
+        let mut line = native(
+            hex(&certificate.device_key.to_bytes()),
+            ux::KeyRole::Device,
+            facts
+                .removals
+                .iter()
+                .any(|removal| removal.removal.statement.device == certificate.device),
+        );
+        line.material = format!("Ed25519 (device {})", certificate.device);
+        lines.push(line);
+    }
+    if let Some(key) = &facts.recovery_key {
+        lines.push(native(
+            hex(&key.to_bytes()),
+            ux::KeyRole::RecoverySigner,
+            false,
+        ));
+    }
+    let controllers: BTreeSet<rtk_proto::ControllerKeyId> = endpoint
+        .controller_separation()
+        .await
+        .map_err(domain)?
+        .iter()
+        .map(|(key, _)| key.id())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(domain)?;
+    let (views, _) = key::views(context, runtime, runtime.principal(), None).await?;
+    for view in views {
+        let id: rtk_proto::ControllerKeyId = view.key.into();
+        let material = view.material.decode().map_err(domain)?;
+        let external = !matches!(material, rtk_proto::KeyMaterial::Ed25519(_));
+        let mut roles = Vec::new();
+        if controllers.contains(&id) {
+            roles.push(ux::KeyRoleView {
+                role: ux::KeyRole::Controller,
+                binding_expiry: None,
+            });
+        }
+        for binding in &view.bindings {
+            let binding = binding.decode().map_err(domain)?;
+            let role = match binding.role {
+                rtk_proto::BindingRole::Controller => ux::KeyRole::Controller,
+                rtk_proto::BindingRole::RecoverySigner => ux::KeyRole::RecoverySigner,
+                rtk_proto::BindingRole::MailEncryption => ux::KeyRole::MailEncryption,
+                rtk_proto::BindingRole::MailSigning => ux::KeyRole::MailSigning,
+            };
+            roles.retain(|held| held.role != role || held.binding_expiry.is_some());
+            roles.push(ux::KeyRoleView {
+                role,
+                binding_expiry: Some(binding.expiry),
+            });
+        }
+        let key = hex(id.as_bytes());
+        if external && !view.revoked && view.external_status_checked_at.is_none() {
+            unknown.push(format!(
+                "whether key {key} was revoked by its own issuer: no status was ever read"
+            ));
+        }
+        lines.push(ux::KeyMaterialView {
+            material: match material {
+                rtk_proto::KeyMaterial::Ed25519(_) => "Ed25519",
+                rtk_proto::KeyMaterial::ExternalEd25519(_) => "external Ed25519",
+                rtk_proto::KeyMaterial::Ssh(_) => "SSH",
+                rtk_proto::KeyMaterial::OpenPgp { .. } => "OpenPGP",
+                rtk_proto::KeyMaterial::Passkey { .. } => "passkey",
+                rtk_proto::KeyMaterial::X509 { .. } => "S/MIME",
+            }
+            .into(),
+            external_status: match view.external_status_checked_at {
+                _ if !external => ux::ExternalKeyStatus::NotApplicable,
+                Some(at) => ux::ExternalKeyStatus::CheckedAt(at),
+                None => ux::ExternalKeyStatus::Missing,
+            },
+            revoked: view.revoked,
+            // A binding is installed only after both directions verified (§4.11).
+            two_way_attested: external.then_some(!view.bindings.is_empty()),
+            roles,
+            key,
+        });
+    }
+    Ok(SecurityAnswer::keys(ux::KeyAnswer { keys: lines }).without(unknown))
+}
+
+/// §4.7: no capability token outlives this, so nothing issued before a revocation does.
+const LONGEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
+
+async fn revocation(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    id: rtk_proto::RevocationId,
+) -> Result<SecurityAnswer> {
+    use rtk_proto::RevocationTarget;
+    let endpoint = runtime.endpoint();
+    let (_, record) = diagnostics::committed_revocation(runtime, id).await?;
+    let effects = rtk_identity::revocation_effects(&record).map_err(domain)?;
+    let mut stopped: Vec<String> = [
+        (effects.end_sessions, "its sessions"),
+        (effects.fence_claims, "its claims"),
+        (effects.revoke_custodian, "uses through its custodian"),
+        (effects.end_links, "links it created"),
+        (effects.remove_registrations, "registrations it created"),
+        (effects.fence_secret_policies, "secret policies it created"),
+    ]
+    .into_iter()
+    .filter(|(applies, _)| *applies)
+    .map(|(_, what)| what.to_owned())
+    .collect();
+    let mut escaped = Vec::new();
+    let mut rotate = Vec::new();
+    let mut unknown = Vec::new();
+    match &record.target {
+        RevocationTarget::Secret { handle, .. } => {
+            stopped.push("new uses of the secret where this revocation has been read".into());
+            match diagnostics::secret_panel(context, *handle).await {
+                Ok(panel) => {
+                    let used = panel
+                        .ledger
+                        .iter()
+                        .filter(|entry| {
+                            matches!(entry.statement.event, rtk_custodian::LedgerEvent::Use)
+                                && entry.statement.outcome.is_none()
+                        })
+                        .count();
+                    if used > 0 {
+                        escaped.push(format!("{used} uses already performed with it here"));
+                    }
+                    let contained = panel.handle.uses().iter().any(|entry| {
+                        entry.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+                    });
+                    let echoed = panel.ledger.iter().any(|e| e.statement.echo_detected);
+                    if contained || echoed {
+                        rotate.push(*handle);
+                    }
+                }
+                Err(error) => unknown.push(format!(
+                    "whether an agent could have read the secret ({}): rotate it at its source",
+                    error.outcome()
+                )),
+            }
+        }
+        RevocationTarget::ExternalBinding { .. } => {
+            stopped.push("statements the key signs that are sequenced after this".into());
+            escaped.extend(crate::identity::suspect_range_actions(endpoint, &record.target).await?);
+        }
+        RevocationTarget::Device { .. } | RevocationTarget::Principal(_) => {
+            let devices: BTreeSet<rtk_types::DeviceId> = match &record.target {
+                RevocationTarget::Device { device, .. } => [*device].into(),
+                RevocationTarget::Principal(principal) => endpoint
+                    .identity_devices(*principal)
+                    .await
+                    .map_err(domain)?
+                    .iter()
+                    .map(|certificate| certificate.statement.device)
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            let mut readable = 0_usize;
+            let mut disclosed = 0_usize;
+            for space in endpoint.spaces().await.map_err(domain)? {
+                let roster = endpoint
+                    .space_inventories(space)
+                    .await
+                    .map_err(domain)?
+                    .roster;
+                readable += usize::from(
+                    roster
+                        .members
+                        .iter()
+                        .any(|member| devices.contains(&member.certificate.device)),
+                );
+                let mut after = None;
+                loop {
+                    let page = endpoint
+                        .disclosures(space, after, 128)
+                        .await
+                        .map_err(domain)?;
+                    let Some(last) = page.last() else { break };
+                    after = Some(last.intent.statement.ledger_id);
+                    disclosed += page
+                        .iter()
+                        .filter(|entry| {
+                            devices.contains(&entry.intent.statement.actor)
+                                && entry.outcome.as_ref().is_none_or(|outcome| {
+                                    outcome.statement.status
+                                        != rtk_proto::OutcomeStatus::FailedDefinite
+                                })
+                        })
+                        .count();
+                }
+            }
+            if readable > 0 {
+                escaped.push(format!(
+                    "whatever it read in {readable} space{} it is still a member of here",
+                    if readable == 1 { "" } else { "s" }
+                ));
+            }
+            if disclosed > 0 {
+                escaped.push(format!("{disclosed} disclosures it made out of the group"));
+            }
+            escaped
+                .push("everything it already received, and the secrets its custodian held".into());
+            unknown.push("which epochs it read before it left a space".into());
+            unknown.push("which secrets its custodian held".into());
+        }
+    }
+    let stops_at = effects
+        .invalidate_tokens
+        .then(|| record.sequenced_at.saturating_add(LONGEST_TOKEN));
+    Ok(SecurityAnswer::revocation(ux::RevocationAnswer {
+        stopped_now: stopped,
+        stops_at,
+        already_escaped: escaped,
+        rotate_at_source: rotate,
+    })
+    .without(unknown))
+}
+
+async fn recovery_loss(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+) -> Result<SecurityAnswer> {
+    let mut answer = runtime.endpoint().recovery_loss().await.map_err(domain)?;
+    let mut unknown =
+        vec!["whether a backup, an archive or another member still holds any of this".to_owned()];
+    let held = match &context.custodian {
+        Some(custodian) => {
+            match custodian
+                .gate(rtk_custodian::protocol::GateCall::Inventory {
+                    principal: runtime.principal(),
+                    space: None,
+                })
+                .await
+            {
+                Ok(rtk_custodian::protocol::GateAnswer::Inventory(handles)) => Some(handles.len()),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    match held {
+        Some(0) => {}
+        Some(count) => answer.lost.push(format!(
+            "{count} secret{} this custodian holds: a custody backup is sealed to the recovery key and is lost with it.",
+            if count == 1 { "" } else { "s" }
+        )),
+        None => unknown.push("how many secrets are in custody: no custodian answered".into()),
+    }
+    Ok(SecurityAnswer::loss(answer).without(unknown))
+}
+
+async fn guarantees(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    selected: Option<String>,
+) -> Result<SecurityAnswer> {
+    use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
+    let checked = runtime
+        .endpoint()
+        .checked_conditions(space)
+        .await
+        .map_err(domain)?;
+    let ids: Vec<&'static str> = match &selected {
+        Some(id) => vec![
+            lookup(id)
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?
+                .id,
+        ],
+        None => catalog().map(|entry| entry.id).collect(),
+    };
+    let mut views = Vec::new();
+    for id in ids {
+        // No verified evidence manifest is consulted, so no assurance is claimed from one.
+        let view = evaluate(id, &Bounds::ok(), &BTreeSet::new(), None).map_err(domain)?;
+        let unmet = view
+            .record
+            .conditions
+            .iter()
+            .filter(|condition| checked.get(&condition.name) == Some(&false))
+            .map(|condition| condition.id.clone())
+            .collect();
+        views.push(evaluate(id, &Bounds::ok(), &unmet, None).map_err(domain)?);
+    }
+    Ok(SecurityAnswer::guarantee(
+        &views,
+        &checked.into_keys().collect(),
+    ))
+}
