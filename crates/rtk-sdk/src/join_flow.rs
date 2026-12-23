@@ -710,11 +710,11 @@ impl Endpoint {
                 }),
                 _ => None,
             };
-            // A step that ends the exchange says itself what there is to say.
-            let ended = result.is_err() && waiting.is_none();
-            if waiting != waited && !ended {
+            if waiting != waited {
                 self.run(move |ctx| {
-                    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
+                    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?
+                        && flow.progress.waiting.as_deref() != Some(DEVICE_GONE)
+                    {
                         flow.progress.waiting = waiting;
                         store(ctx, &flow)?;
                     }
@@ -946,6 +946,8 @@ impl Endpoint {
                             if error.outcome() == Outcome::NotAdmitted {
                                 flow.progress.waiting = Some(DEVICE_GONE.into());
                                 self.run(move |ctx| store(ctx, &flow)).await?;
+                                // The Add stands, so the exchange stays open until it lapses.
+                                return Err(Outcome::PolicyInputStale.into());
                             }
                             return Err(error);
                         }
@@ -1109,8 +1111,8 @@ impl Endpoint {
     }
 }
 
-/// What somebody reads whose join ended because the space holds a device the log no longer lists.
-const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; ask to join again once it did";
+/// What somebody reads whose join waits because the space holds a device the log no longer lists.
+const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; if this request ends before that, ask to join again afterwards";
 
 /// What a step of a join exchange lacks when an input of it is out of date.
 fn waits_for(phase: &Phase) -> &'static str {

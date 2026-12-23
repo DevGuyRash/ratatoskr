@@ -585,7 +585,8 @@ impl Endpoint {
     ///
     /// `policy-input-stale` while the log does not answer for all of them. `not-admitted` when it no
     /// longer lists a device a card shows as active: the Welcome is for a group that had it, so asking
-    /// again helps once the space has removed that device.
+    /// again helps once the space has removed that device. One it lists under another key changed its
+    /// key since the card was made, which the space tells its members.
     pub async fn meet_members<B: BlobTransport>(
         &self,
         welcome: &crate::Welcome,
@@ -625,7 +626,11 @@ impl Endpoint {
                     continue;
                 };
                 for device in devices {
-                    if !facts.lists(ctx.tx, device, ctx.now, &ctx.inner.trust)? {
+                    let listed = facts.newest_lookup().is_some_and(|proof| {
+                        let mut listed = proof.lookup.entry.devices.iter();
+                        listed.any(|listed| listed.device == device)
+                    });
+                    if !listed {
                         tracing::warn!(target: "rtk_sdk", principal = %member, %device, "the log no longer lists a device of a member; asking to join again works once the space has removed it");
                         return Err(Outcome::NotAdmitted.into());
                     }

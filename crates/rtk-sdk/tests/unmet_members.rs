@@ -603,16 +603,22 @@ async fn a_newcomer_asks_the_log_itself_about_members_shown_by_an_old_lookup() {
     answered(bob.principal, pki.kt_current(bob.principal)).await;
     assert_eq!(meet().await, Ok(()));
 
-    // Since then Bob's device was taken out of the log.
-    let gone = rtk_kt::KtEntry {
+    // Since then Bob's device changed its key. Then it was taken out of the log.
+    let listed = |devices| rtk_kt::KtEntry {
         principal: bob.principal,
-        devices: Vec::new(),
+        devices,
         custodian_keys: Vec::new(),
         credentials: Vec::new(),
         controller_set: None,
         attributes: Vec::new(),
     };
-    answered(bob.principal, pki.kt_entry(gone)).await;
+    let rotated = rtk_proto::DeviceCertificate {
+        device_key: carol.endpoint.device_key(),
+        ..bob.facts.chain[0].certificate.statement.clone()
+    };
+    answered(bob.principal, pki.kt_entry(listed(vec![rotated]))).await;
+    assert_eq!(meet().await, Ok(()));
+    answered(bob.principal, pki.kt_entry(listed(Vec::new()))).await;
     assert_eq!(meet().await, Err(rtk_types::Outcome::NotAdmitted));
     client.stop().await.unwrap();
 }
