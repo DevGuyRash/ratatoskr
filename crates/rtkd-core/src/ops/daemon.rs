@@ -254,6 +254,11 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             _ => None,
         };
     }
+    let clock = context
+        .endpoint
+        .as_ref()
+        .and_then(|endpoint| endpoint.endpoint().clock_difference())
+        .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
     for agent in context
         .endpoint
@@ -279,6 +284,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             classes: context.current_classes().await,
             held,
             expiring,
+            clock,
             rejoining,
         },
     )

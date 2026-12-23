@@ -1081,6 +1081,12 @@ async fn handshake<T: FrameTransport>(
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
     statement.check(&hello)?;
+    let (own, broker) = (endpoint.now().as_millis(), statement.issued_at.as_millis());
+    let ahead = i64::try_from(own).unwrap_or(i64::MAX) - i64::try_from(broker).unwrap_or(i64::MAX);
+    endpoint
+        .inner
+        .clock_ahead
+        .store(ahead, std::sync::atomic::Ordering::Relaxed);
     let proof = SessionProof {
         device: endpoint.device(),
         session: statement.session,

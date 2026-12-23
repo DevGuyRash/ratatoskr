@@ -3160,7 +3160,7 @@ fn collect_completion_words(command: &clap::Command, words: &mut BTreeSet<String
 }
 
 /// Tell whoever runs a command that something the installation is certified by was not renewed in
-/// time (PRD §4.7: a failed renewal raises an alert). It goes to the error stream, so what a
+/// time (PRD §4.7: a failed renewal raises an alert), or that its clock is wrong. It goes to the error stream, so what a
 /// script reads stays as it was, and a daemon that does not answer at once delays nothing.
 async fn warn_expiring(client: &SurfaceClient) {
     let spec = rtk_api::ops::DaemonStatus::spec();
@@ -3174,6 +3174,13 @@ async fn warn_expiring(client: &SurfaceClient) {
     else {
         return;
     };
+    if let Some(clock) = result.clock {
+        let minutes = clock.by.as_millis().div_ceil(60_000);
+        let side = if clock.ahead { "ahead of" } else { "behind" };
+        eprintln!(
+            "The clock of this machine is {minutes} minutes {side} the broker's. Set it right: until then nobody can be added to a space from here, and other changes may be refused."
+        );
+    }
     let now = rtk_env::SystemClock.now();
     for item in result.expiring {
         let day = rtk_types::DurationMs::from_days(1).as_millis();

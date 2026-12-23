@@ -311,3 +311,24 @@ async fn a_clock_that_ran_ahead_leaves_nothing_certified_for_years() {
     home.works().await;
     home.close().await;
 }
+
+/// Whoever runs this machine is told that its clock is wrong, because the broker refuses whom it
+/// adds to a space then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_ahead_of_the_brokers_is_noticed() {
+    let mut home = Installation::new().await;
+    assert_eq!(home.founder.endpoint().clock_difference(), None);
+    let port = home.broker.local_addr().port();
+    home.broker.shutdown().await;
+    let behind = ManualClock::new(home.clock.now());
+    home.clock.advance(DurationMs::from_mins(10));
+    home.broker = serve(&home.state.path().join("broker"), &behind, port).await;
+    until("the new session", async || {
+        let _ = home.founder.start_remote_broker(&home.address).await;
+        home.founder.endpoint().clock_difference().is_some()
+    })
+    .await;
+    let (by, ahead) = home.founder.endpoint().clock_difference().unwrap();
+    assert!(ahead && by >= DurationMs::from_mins(9) && by <= DurationMs::from_mins(11));
+    home.close().await;
+}

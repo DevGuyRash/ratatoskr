@@ -104,6 +104,9 @@ pub struct DaemonStatus {
     /// (PRD §4.1, §4.7). Absent while every renewal happens when it is due.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expiring: Vec<Expiring>,
+    /// How far this machine's clock is from its broker's. Absent while they agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<ClockDifference>,
     /// Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).
     /// Until each took it back, no E2/E3 work and no secret use starts in any space. A space where
     /// nobody readmits it, because it was removed there meanwhile or no member it knew is left, is
@@ -111,6 +114,16 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<Via<SpaceId>>")]
     pub rejoining: Vec<SpaceId>,
+}
+
+/// A clock that differs from the broker's by more than members of a space allow each other (one
+/// minute). Whom this machine adds to a space, and what it says is new, is refused then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClockDifference {
+    #[schemars(with = "Via<DurationMs>")]
+    pub by: DurationMs,
+    /// Whether this machine's clock is the one ahead.
+    pub ahead: bool,
 }
 
 /// Something an agent works with that ends soon, or has ended, because its renewal did not happen.
