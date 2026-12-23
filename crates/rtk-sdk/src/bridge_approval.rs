@@ -281,14 +281,16 @@ impl Standing for BridgeAttachment {
     }
 }
 
-/// An attachment someone asked the space to approve, as an approver sees it.
+/// A decision someone asked the space's approvers for, as one of them sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BridgeAsk {
+pub struct ApprovalAsk {
     /// Who asked.
     pub requester: PrincipalId,
     /// The message that asked.
     pub message: MessageRef,
-    pub attachment: BridgeAttachment,
+    /// What they ask for, in this endpoint's words from the typed arguments: for a bridge, which
+    /// one, on which platform, who operates it and what it keeps.
+    pub rendered: String,
     /// What to hand to [`Endpoint::approve`].
     pub request: ApprovalRequest,
 }
@@ -297,7 +299,6 @@ pub struct BridgeAsk {
 struct Ask {
     requester: PrincipalId,
     message: MessageRef,
-    attachment: BridgeAttachment,
 }
 
 /// The approvals an attachment relied on, as the attacher judged them at its commit point and as
@@ -329,25 +330,6 @@ impl StandingApproval {
     }
 }
 
-/// The approvers a registration's approvals are counted against: the space's members who hold
-/// `approval:sign`, never the attacher, who is the requester (as for every other request, PRD
-/// §6.9), and never the bridge being attached.
-fn named_approvers(
-    record: &SpaceRecord,
-    standing: &impl Standing,
-    now: Timestamp,
-) -> BTreeSet<PrincipalId> {
-    let excluded = standing.excluded();
-    record
-        .policy
-        .rights
-        .keys()
-        .filter(|principal| !excluded.contains(principal))
-        .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
-        .copied()
-        .collect()
-}
-
 /// The decision an attachment's approvals are judged against, as the attacher's own commit point
 /// sees it. A bridge judging the same approvals later changes what it cannot know.
 fn decision<'a, S: Standing>(
@@ -365,7 +347,9 @@ fn decision<'a, S: Standing>(
         schema,
         scope: attachment.scope(record.space),
         request: attachment.request_id(),
-        named: named_approvers(record, attachment, ctx.now),
+        // The attacher is the requester, as for every other request, and the bridge being
+        // attached approves nothing.
+        named: approval::named_approvers(record, &attachment.excluded(), ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: true,
         at: ctx.now,
@@ -382,7 +366,24 @@ fn ask_key(space: SpaceId, request: RequestId) -> Vec<u8> {
     crate::request::key(space, request)
 }
 
-/// Remember an approval request for an attachment so the space's approvers can find it.
+/// Whether `ask` is the one request `S`'s arguments name, made by whom they say, that `member` could
+/// decide at `now`. Whether its scope is the one they state, [`render_standing`] says.
+fn decidable<S: Standing + serde::de::DeserializeOwned>(
+    ask: &ApprovalRequest,
+    requester: PrincipalId,
+    member: PrincipalId,
+    now: Timestamp,
+) -> bool {
+    rtk_codec::from_slice::<S>(&ask.args).is_ok_and(|standing| {
+        let excluded = standing.excluded();
+        ask.request == standing.request_id()
+            && matches!(ask.scope, ApprovalScope::Standing { expiry, .. } if now < expiry)
+            && excluded.contains(&requester)
+            && !excluded.contains(&member)
+    })
+}
+
+/// Remember that a decision was asked for, so the space's approvers can find it.
 pub(crate) fn record_ask(
     tx: &Tx<'_>,
     space: SpaceId,
@@ -390,28 +391,47 @@ pub(crate) fn record_ask(
     sender: PrincipalId,
     ask: &ApprovalRequestPayload,
 ) -> Result<()> {
-    if ask.op != OP {
-        return Ok(());
-    }
-    let Ok(attachment) = rtk_codec::from_slice::<BridgeAttachment>(&ask.args) else {
-        return Ok(());
-    };
-    // Only the one request an attachment names, with the scope its arguments state.
-    if ask.request_id != attachment.request_id()
-        || ask.request_generation != ceremony::REQUEST_GENERATION
-        || ask.scope != attachment.scope(space)
-    {
-        return Ok(());
-    }
     tx.put(
-        kind::BRIDGE_ASK,
-        &ask_key(space, ask.request_id),
+        kind::APPROVAL_ASK,
+        &[
+            ask_key(space, ask.request_id),
+            message.seq.0.to_be_bytes().to_vec(),
+        ]
+        .concat(),
         &Ask {
             requester: sender,
             message,
-            attachment,
         },
     )
+}
+
+/// The approval request `message` carries, if it asks for a human's decision.
+fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<ApprovalRequest> {
+    crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
+    let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message && held.has_content())
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let rtk_proto::Payload::ApprovalRequest(ask) =
+        rtk_proto::SealedBody::from_plaintext(&plaintext)?.payload
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    // Only a decision a human confirms is prepared this way: nothing here may turn into a signed
+    // approval on the asking caller's word.
+    if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(ApprovalRequest {
+        space: message.space,
+        thread: held.header.statement.thread,
+        request: ask.request_id,
+        request_generation: ask.request_generation,
+        op: ask.op,
+        args: ask.args,
+        scope: ask.scope,
+    })
 }
 
 /// The registry operation registering an egress webhook is.
@@ -516,34 +536,7 @@ impl Endpoint {
     /// [`approve`](Self::approve). Its typed arguments are what is rendered and signed; nothing
     /// the requester wrote beside them is.
     pub async fn approval_ask(&self, message: MessageRef) -> Result<ApprovalRequest> {
-        self.run_changed(move |ctx| {
-            crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
-            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
-                .filter(|held| held.reference() == message && held.has_content())
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let rtk_proto::Payload::ApprovalRequest(ask) =
-                rtk_proto::SealedBody::from_plaintext(&plaintext)?.payload
-            else {
-                return Err(Outcome::Malformed.into());
-            };
-            // Only a decision a human confirms is prepared this way: nothing here may turn into a
-            // signed approval on the asking caller's word.
-            if !ctx.inner.registry.resolve(&ask.op).ceremony_required {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            Ok(ApprovalRequest {
-                space: message.space,
-                thread: held.header.statement.thread,
-                request: ask.request_id,
-                request_generation: ask.request_generation,
-                op: ask.op,
-                args: ask.args,
-                scope: ask.scope,
-            })
-        })
-        .await
+        self.run_changed(move |ctx| read_ask(ctx, message)).await
     }
 
     async fn standing_request<S: Standing>(
@@ -567,29 +560,49 @@ impl Endpoint {
         .await
     }
 
-    /// The attachments members have asked this space to approve.
-    pub async fn bridge_attach_asks(&self, space: SpaceId) -> Result<Vec<BridgeAsk>> {
-        self.run(move |ctx| {
+    /// What members have asked this space's approvers to decide and this one has not: bridge
+    /// attachments, egress webhooks and every other operation that needs a human's approval
+    /// (§6.9). A member the space's policy does not name as an approver is asked nothing.
+    pub async fn approval_asks(&self, space: SpaceId) -> Result<Vec<ApprovalAsk>> {
+        self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            let asks: Vec<(Vec<u8>, Ask)> = ctx.tx.scan(kind::BRIDGE_ASK, space.as_bytes())?;
-            asks.into_iter()
-                .map(|(_, ask)| {
-                    Ok(BridgeAsk {
-                        requester: ask.requester,
-                        message: ask.message,
-                        request: ApprovalRequest {
-                            space,
-                            thread: record.main_thread,
-                            request: ask.attachment.request_id(),
-                            request_generation: ceremony::REQUEST_GENERATION,
-                            op: OP.into(),
-                            args: ask.attachment.args()?,
-                            scope: ask.attachment.scope(space),
-                        },
-                        attachment: ask.attachment,
-                    })
-                })
-                .collect()
+            let me = ctx.principal()?;
+            if !approval::named_approvers(&record, &[], ctx.now).contains(&me) {
+                return Ok(Vec::new());
+            }
+            let asks: Vec<(Vec<u8>, Ask)> = ctx.tx.scan(kind::APPROVAL_ASK, space.as_bytes())?;
+            let mut open = Vec::new();
+            for (_, ask) in asks {
+                // One that burned, or that asks for no human's decision, asks for nothing now.
+                let Ok(request) = read_ask(ctx, ask.message) else {
+                    continue;
+                };
+                let askable = match request.op.as_str() {
+                    OP => decidable::<BridgeAttachment>(&request, ask.requester, me, ctx.now),
+                    EGRESS_OP => decidable::<EgressWebhook>(&request, ask.requester, me, ctx.now),
+                    _ => true,
+                } && ask.requester != me
+                    && request.request_generation == ceremony::REQUEST_GENERATION;
+                if !askable || approval::decided(ctx, &record, request.request, me)? {
+                    continue;
+                }
+                let shown = crate::ops::human_approval(
+                    ctx,
+                    &request,
+                    rtk_proto::ApprovalDecision::Approve,
+                    ctx.now,
+                )?;
+                let Ok(rendered) = ceremony::render_arguments(&shown) else {
+                    continue;
+                };
+                open.push(ApprovalAsk {
+                    requester: ask.requester,
+                    message: ask.message,
+                    rendered,
+                    request,
+                });
+            }
+            Ok(open)
         })
         .await
     }

@@ -866,6 +866,7 @@ impl Fixture {
         let burned = completed(
             self.daemon
                 .call::<ops::Burn>(&BurnRequest {
+                    preserve_for_report: None,
                     message: sent.message,
                 })
                 .await,

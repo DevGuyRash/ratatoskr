@@ -77,7 +77,7 @@ pub struct ListingView {
 /// Whole hours of the day in UTC, from the first up to but not including the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct QuietHours {
+pub struct DeclaredQuietHours {
     #[schemars(range(max = 23))]
     pub from: u8,
     #[schemars(range(max = 23))]
@@ -94,7 +94,7 @@ pub struct AvailabilityRequest {
     pub principal: Option<PrincipalId>,
     /// The principal can be started for a wake: a static capability, never a live state.
     pub dormant_capable: bool,
-    pub quiet_hours: Option<QuietHours>,
+    pub quiet_hours: Option<DeclaredQuietHours>,
 }
 
 /// What a member declares to those it shares a space with.
@@ -103,7 +103,7 @@ pub struct AvailabilityView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub dormant_capable: bool,
-    pub quiet_hours: Option<QuietHours>,
+    pub quiet_hours: Option<DeclaredQuietHours>,
     #[schemars(with = "Via<Timestamp>")]
     pub declared_at: Timestamp,
 }

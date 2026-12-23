@@ -68,7 +68,9 @@ pub(super) async fn preflight(
 #[cfg(feature = "notify")]
 pub(crate) mod enabled {
     use super::*;
-    use rtk_api::dto::{BridgeView, Committed, PageRequest, Platform, ProposalView, Rce};
+    use rtk_api::dto::{
+        BridgeProposalView, BridgeView, Committed, PageRequest, Platform, ProposalView, Rce,
+    };
     use rtk_bridges::{
         attach::{self, AttachPlan},
         identity::Account,
@@ -368,6 +370,7 @@ pub(crate) mod enabled {
             }
             Request::BridgeList(page) => list(operation, page, &runtime).await,
             Request::BridgeLink(input) => link(operation, input, &runtime).await,
+            Request::BridgeProposals(page) => proposals(operation, page, &context, &runtime).await,
             Request::BridgeConfirm(input) => confirm(operation, input, &context, &runtime).await,
             _ => Err(Error::malformed("bridge operation mismatch")),
         }
@@ -729,9 +732,64 @@ pub(crate) mod enabled {
         }
     }
 
-    /// Confirm a typed operation a linked platform account proposed. It runs under this
-    /// principal's own authority and only if this endpoint can mint the capability for it (it
-    /// created the space); the bridge's authority is never used (PRD §17.6).
+    /// Every operation a visible bridge proposed to this principal that nobody has confirmed.
+    async fn proposed(
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+        only: Option<SpaceId>,
+    ) -> Result<
+        Vec<(
+            BridgeView,
+            rtk_proto::Proposal,
+            rtk_bridges::identity::Operation,
+        )>,
+    > {
+        let store = store(context)?;
+        let mut found = Vec::new();
+        for view in visible(runtime, only).await? {
+            let held = principal::operation_proposals(
+                runtime.endpoint(),
+                &store,
+                view.space,
+                view.principal,
+            )
+            .await
+            .map_err(domain)?;
+            found.extend(
+                held.into_iter()
+                    .map(|(proposal, operation)| (view.clone(), proposal, operation)),
+            );
+        }
+        Ok(found)
+    }
+
+    async fn proposals(
+        operation: OperationId,
+        page: PageRequest,
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        super::super::thread::offset(&page)?;
+        let now = runtime.endpoint().now();
+        let items = proposed(context, runtime, page.space)
+            .await?
+            .into_iter()
+            .filter(|(_, proposal, _)| now < proposal.expiry)
+            .map(|(view, proposal, _)| {
+                Ok(BridgeProposalView {
+                    registration: view.registration,
+                    space: view.space,
+                    rendered: rtk_bridges::identity::render(&proposal).map_err(domain)?,
+                    proposal: Rce::new(&proposal).map_err(|_| Error::malformed("proposal"))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        crate::api::completed(operation, super::super::thread::page(items, &page)?)
+    }
+
+    /// Confirm a typed operation from a platform: one this principal's own linked account sent, or
+    /// one the space's policy routes to them as an approver. It runs under this principal's own
+    /// authority, with the rights they hold now; the bridge's authority is never used (PRD §17.6).
     async fn confirm(
         operation: OperationId,
         input: rtk_api::dto::ConfirmRequest,
@@ -739,25 +797,11 @@ pub(crate) mod enabled {
         runtime: &EndpointRuntime,
     ) -> Result<Value> {
         let endpoint = runtime.endpoint();
-        let store = store(context)?;
-        let mut found = None;
-        for view in visible(runtime, None).await? {
-            for (proposal, _) in
-                principal::operation_proposals(endpoint, &store, view.space, view.principal)
-                    .await
-                    .map_err(domain)?
-            {
-                if proposal.id == input.proposal {
-                    found = Some((view.clone(), proposal));
-                }
-            }
-        }
-        let Some((view, proposal)) = found else {
-            return Err(Error::refused(
-                Outcome::NotFound,
-                "bridge-proposed operation",
-            ));
-        };
+        let (view, proposal, asked) = proposed(context, runtime, None)
+            .await?
+            .into_iter()
+            .find(|(_, proposal, _)| proposal.id == input.proposal)
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge-proposed operation"))?;
         let Some(confirmation) = input.confirmation else {
             return crate::api::reported(
                 operation,
@@ -769,9 +813,22 @@ pub(crate) mod enabled {
         let confirmation = confirmation
             .decode()
             .map_err(|_| Error::malformed("ceremony confirmation"))?;
+        let info = endpoint.space_info(view.space).await.map_err(domain)?;
+        // Asked for before the confirmation is spent: an operation this principal has no right to
+        // is left to whoever has.
+        let capability = endpoint
+            .request_capability(
+                view.space,
+                asked.name.clone(),
+                rtk_types::DurationMs::from_mins(30),
+            )
+            .await
+            .map_err(domain)?;
+        let client = runtime.sequencer().await?;
         let confirmed = principal::confirm_operation(
             endpoint,
-            &store,
+            &client,
+            &store(context)?,
             view.space,
             view.principal,
             proposal.id,
@@ -780,17 +837,6 @@ pub(crate) mod enabled {
         )
         .await
         .map_err(domain)?;
-        let name = confirmed.operation().name.clone();
-        let info = endpoint.space_info(view.space).await.map_err(domain)?;
-        let capability = endpoint
-            .grant_capability(
-                view.space,
-                endpoint.device_key(),
-                [rtk_policy::Right::new(&name).map_err(domain)?].into(),
-                rtk_types::DurationMs::from_mins(30),
-            )
-            .await
-            .map_err(domain)?;
         let now = rtk_env::SystemClock.now();
         let (outbox, _) = confirmed
             .submit(
@@ -798,7 +844,7 @@ pub(crate) mod enabled {
                 rtk_sdk::RequestSpec {
                     space: view.space,
                     thread: info.main_thread,
-                    op: name,
+                    op: asked.name,
                     args: Vec::new(),
                     capability,
                     deadline: now.saturating_add(rtk_types::DurationMs::from_hours(1)),
@@ -810,7 +856,6 @@ pub(crate) mod enabled {
             )
             .await
             .map_err(domain)?;
-        let client = runtime.sequencer().await?;
         let seq = client
             .wait_accepted(outbox, Duration::from_secs(30))
             .await

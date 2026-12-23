@@ -47,6 +47,14 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::LocatorRotate, Request::LocatorRotate(input)) => {
+            super::message::queued(
+                operation,
+                endpoint.endpoint().rotate_locator_key(input.space).await,
+                &context,
+            )
+            .await
+        }
         (OperationId::LocatorResolve, Request::LocatorResolve(input)) => {
             let locator = input
                 .locator
@@ -783,7 +791,7 @@ async fn open(
     let items = snapshot
         .messages
         .into_iter()
-        .map(snapshot_view)
+        .map(|message| endpoint.endpoint().snapshot_view(message).map_err(domain))
         .collect::<Result<Vec<_>>>()?;
     crate::api::completed(
         operation,
@@ -792,58 +800,6 @@ async fn open(
             next_cursor: None,
         },
     )
-}
-
-fn snapshot_view(
-    message: rtk_links::snapshot::SnapshotMessage,
-) -> Result<rtk_api::dto::MessageView> {
-    let kind = message.payload.kind();
-    let mut provenance = None;
-    let text = match message.payload {
-        rtk_proto::Payload::Text(payload) => Some(payload.text),
-        rtk_proto::Payload::External(payload) => {
-            let external = rtk_sdk::external::copied(&payload);
-            provenance = Some(external.statement());
-            String::from_utf8(external.body).ok()
-        }
-        // A secret is never a snapshot's content (§13.5).
-        rtk_proto::Payload::Secret(_) => {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "a snapshot holds no secret",
-            ));
-        }
-        _ => None,
-    };
-    Ok(rtk_api::dto::MessageView {
-        message: message.message,
-        author: message.author,
-        thread: message.thread,
-        kind,
-        text,
-        provenance,
-        secret: None,
-        reply_to: message.reply_to,
-        refs: message
-            .refs
-            .iter()
-            .map(|locator| {
-                rtk_api::dto::Rce::new(locator).map_err(|_| Error::malformed("message locator"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        attachments: message
-            .attachments
-            .into_iter()
-            .enumerate()
-            .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                name: attachment.name,
-                media_type: attachment.media_type,
-                size: attachment.size,
-            })
-            .collect(),
-        at: message.at,
-    })
 }
 
 /// `link.post` (§13.5): deposit the caller's age ciphertext, sealed to the box's receiver,
@@ -879,12 +835,7 @@ async fn post(
     let network = endpoint.link_network(&origin).await?;
     let annotation = endpoint
         .endpoint()
-        .post_deposit(
-            input.link,
-            input.ciphertext,
-            input.idempotency_key,
-            &network,
-        )
+        .post_deposit(input.link, input.ciphertext, &network)
         .await
         .map_err(domain)?;
     context

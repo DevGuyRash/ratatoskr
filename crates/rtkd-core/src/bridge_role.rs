@@ -100,7 +100,7 @@ pub struct ConnectorKeys {
     pub addresses: Vec<std::net::IpAddr>,
 }
 impl InboundConfig {
-    fn destination(&self) -> Result<rtk_net::Destination> {
+    pub(crate) fn destination(&self) -> Result<rtk_net::Destination> {
         let url = rtk_net::Destination::parse(&self.url)
             .map_err(|_| Error::malformed("bridge callback URL"))?;
         if url.protocol() != rtk_net::Protocol::Https {
@@ -548,6 +548,13 @@ async fn round<G: Gate + 'static>(
     ));
     let store = store(context)?;
     let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
+    // Twilio takes no files: it fetches them, from the endpoint it calls (PRD §17.6).
+    let media = match &role.config.inbound {
+        Some(inbound) if platform == rtk_bridges::Platform::Sms && inbound.public_key.is_none() => {
+            Some(crate::bridge_callback::media_base(inbound)?)
+        }
+        _ => None,
+    };
     let bridge = Arc::new(
         Bridge::new(
             runtime.endpoint().clone(),
@@ -569,7 +576,8 @@ async fn round<G: Gate + 'static>(
             runtime.bridge_signer()?,
             crate::ops::notify::milestones()?,
         )
-        .with_kt(runtime.kt_source().await),
+        .with_kt(runtime.kt_source().await)
+        .with_media(media),
     );
     if let Some(callback) = callback
         && !callback.taking()

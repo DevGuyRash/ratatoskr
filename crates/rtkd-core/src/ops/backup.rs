@@ -144,9 +144,9 @@ async fn restore(
 
 async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<BackupHistoryView> {
     let limit = input.limit as usize;
-    let mut messages = context
-        .endpoint()?
-        .endpoint()
+    let runtime = context.endpoint()?;
+    let sdk = runtime.endpoint();
+    let mut messages = sdk
         .restored_messages(input.after, limit + 1)
         .await
         .map_err(domain)?;
@@ -159,17 +159,15 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
         messages: messages
             .into_iter()
             .map(|held| {
-                super::message::view(
-                    super::message::Shown {
-                        message: held.message,
-                        author: held.sender,
-                        thread: held.thread,
-                        kind: held.kind,
-                        at: held.at,
-                    },
-                    held.body,
-                    None,
-                )
+                sdk.archived_view(rtk_sdk::HistoricalMessage {
+                    message: held.message,
+                    author: held.sender,
+                    thread: held.thread,
+                    kind: held.kind,
+                    at: held.at,
+                    body: held.body,
+                })
+                .map_err(domain)
             })
             .collect::<Result<_>>()?,
     })

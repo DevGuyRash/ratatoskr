@@ -80,6 +80,8 @@ pub struct PolicyChange {
     pub verified_within: Option<crate::VerifiedWithin>,
     /// How many distinct named approvers an operation that needs approval requires (§6.9).
     pub approval_threshold: Option<usize>,
+    /// Who may write which register (§6.13): the complete table.
+    pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
     /// The auto-admit rule to set, with the label its author was shown for it (§13.2). It sets
     /// the join mode with it; any other join mode ends the rule.
     pub auto_admit: Option<(crate::AutoAdmitRule, rtk_types::ConfidentialityLabel)>,
@@ -93,6 +95,9 @@ pub(crate) struct Change {
     group: GroupPolicy,
     statement: Signed<space::PolicyStatement>,
 }
+
+/// The most registers one space restricts.
+const MAX_RESTRICTED_REGISTERS: usize = 256;
 
 fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy
@@ -127,6 +132,15 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy.card.check()?;
     rtk_types::defaults::Param::KtWitnessK
         .check(rtk_types::defaults::Value::Count(policy.witness_k))?;
+    if policy.register_writers.len() > MAX_RESTRICTED_REGISTERS
+        || policy.register_writers.iter().any(|(register, writers)| {
+            !crate::ops::is_register_name(register)
+                || writers.roles.len() > crate::governance::MAX_ROLES
+                || writers.principals.len() > crate::governance::MAX_HOLDERS
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
     let envelope = policy.envelope()?;
     if let Some(options) = &policy.retention_options {
         let example = options.allowed_triggers.iter().map(|kind| match kind {
@@ -495,6 +509,17 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 next.approval_threshold = value;
+            }
+            if let Some(value) = options.register_writers {
+                // Judged here alone: members apply the table as it was sequenced.
+                if value
+                    .values()
+                    .flat_map(|writers| &writers.roles)
+                    .any(|role| !next.roles.contains_key(role))
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+                next.register_writers = value;
             }
             let lists = |policy: &TemplatePolicy| {
                 policy.discoverability == rtk_types::Discoverability::Listed
@@ -1022,7 +1047,7 @@ pub(crate) fn replace_pending(
 
 /// A policy change replaces the policy bundle, never what changes only by its own sequenced,
 /// signed controls (§12.2): who is a member, the authority snapshots, named roles, grants,
-/// revocations, replacement authority and issuer keys. Its author's copy of those says nothing.
+/// revocations, replacement authority, issuer keys and the moderator. Its author's copy of those says nothing.
 fn keep_governance(
     current: &space::SpacePolicy,
     mut next: space::SpacePolicy,
@@ -1040,6 +1065,7 @@ fn keep_governance(
     next.unsequenced = current.unsequenced.clone();
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
+    next.reporting = current.reporting.clone();
     next
 }
 pub(crate) fn check_commit(

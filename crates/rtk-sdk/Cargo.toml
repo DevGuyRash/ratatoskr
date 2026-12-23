@@ -19,7 +19,9 @@ ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
 smime = ["rtk-identity/smime"]
 # B2: optional public service surfaces used by the separately built gateway.
-gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-custodian", "dep:rtk-secrets"]
+gateway = ["surface", "dep:rtk-ipc", "dep:rtk-custodian", "dep:rtk-secrets"]
+# Held messages as the surface contract returns them (the daemon's local API and the gateway).
+surface = ["dep:rtk-api"]
 
 [dependencies]
 rtk-broker = { workspace = true, features = ["gateway-links"] }

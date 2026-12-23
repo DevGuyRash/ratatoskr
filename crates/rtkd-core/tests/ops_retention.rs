@@ -17,8 +17,10 @@ async fn native_attachment_retention_and_burn_survive_restart() {
         text: "retention attachment proof".into(),
         idempotency_key: RequestId::from_bytes([119; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![AttachmentInput {
             name: "proof.txt".into(),
@@ -133,7 +135,10 @@ async fn native_attachment_retention_and_burn_survive_restart() {
     assert!(accepted.accepted);
     completed(
         daemon
-            .call::<ops::Burn>(&BurnRequest { message: target })
+            .call::<ops::Burn>(&BurnRequest {
+                message: target,
+                preserve_for_report: None,
+            })
             .await,
     );
     outcome(
@@ -155,6 +160,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
                 })
                 .await
         )
+        .status
         .accepted
     );
     daemon.stop();
@@ -212,7 +218,14 @@ async fn native_burn_without_epoch_update_registers_state_before_restart() {
         &text_request(space, 130, "register the deletion generation"),
     )
     .await;
-    completed(daemon.call::<ops::Burn>(&BurnRequest { message }).await);
+    completed(
+        daemon
+            .call::<ops::Burn>(&BurnRequest {
+                message,
+                preserve_for_report: None,
+            })
+            .await,
+    );
     daemon.restart().await;
     daemon.up().await;
     outcome(
@@ -294,8 +307,10 @@ fn text_request(space: rtk_types::SpaceId, key: u8, text: &str) -> MessageSendRe
         text: text.into(),
         idempotency_key: RequestId::from_bytes([key; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: vec![],
+        role_mentions: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::None,
@@ -487,6 +502,7 @@ async fn native_reproducible_contract_survives_restart_and_checks_each_citation(
                 .call::<ops::RequestGet>(&RequestRef { space, request })
                 .await
         )
+        .status
         .accepted
     );
     assert!(
