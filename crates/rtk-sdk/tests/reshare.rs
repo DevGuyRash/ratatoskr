@@ -62,10 +62,17 @@ async fn a_newcomer_refuses_words_the_author_did_not_send() {
     }
     let space = shared_space(&pki, &author).await;
     join(&pki, &author, &a, &sharer, space).await;
+    common::confirm_growth(&author, space).await;
     let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
     let said = send(&author, &a, Compose::new(space, thread, text("said"))).await;
     received(&sharer, space, said).await;
     join(&pki, &author, &a, &newcomer, space).await;
+    // The sharer sees who joined before it may send to them.
+    common::eventually(&sharer.endpoint, || async {
+        let info = sharer.endpoint.space_info(space).await.unwrap();
+        info.members.contains(&newcomer.principal)
+    })
+    .await;
     common::confirm_growth(&sharer, space).await;
 
     let to = std::collections::BTreeSet::from([newcomer.principal]);
@@ -180,10 +187,17 @@ async fn a_newcomer_refuses_a_copy_that_drops_what_the_author_asked() {
     }
     let space = shared_space(&pki, &author).await;
     join(&pki, &author, &a, &sharer, space).await;
+    common::confirm_growth(&author, space).await;
     let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
     let said = send(&author, &a, Compose::new(space, thread, text("a model"))).await;
     received(&sharer, space, said).await;
     join(&pki, &author, &a, &newcomer, space).await;
+    // The sharer sees who joined before it may send to them.
+    common::eventually(&sharer.endpoint, || async {
+        let info = sharer.endpoint.space_info(space).await.unwrap();
+        info.members.contains(&newcomer.principal)
+    })
+    .await;
     common::confirm_growth(&sharer, space).await;
     let item = broker
         .log(space)
