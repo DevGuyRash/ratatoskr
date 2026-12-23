@@ -4,6 +4,7 @@
 //! separately. Nothing a request, a guest or an API caller supplies can add a module, change a
 //! signer, or widen a budget.
 use super::read_provision;
+use crate::operator_files::{OperatorFile, Writer};
 use crate::{Error, Result};
 use rtk_crypto::{KeyClass, SigningKey, VerifyingKey};
 use rtk_policy::{OperationDescriptor, OperationRegistry, Right};
@@ -213,7 +214,11 @@ impl Catalog {
 /// made for this write and kept nowhere, so nothing signed with it can be added later. A running
 /// daemon keeps the catalog it started with.
 pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<[u8; 32]> {
+    rtk_ipc::ensure_secure_socket_dir(state_dir)
+        .map_err(|_| Error::denied("extension state directory"))?;
     let path = state_dir.join(FILE);
+    let writer = Writer::open(&path)?;
+    let before = writer.read()?;
     let held = read_provision::<EndpointProvision>(&path)?
         .map(Catalog::check)
         .transpose()?
@@ -258,43 +263,36 @@ pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<
         packages,
         network,
     })?;
-    // A module its runtime cannot load is refused here, not when somebody installs it in a space.
-    if let Some(added) = catalog
-        .provision()
-        .packages
-        .iter()
-        .find(|held| held.pin == pin)
-    {
-        runtime
-            .host()
-            .and_then(|host| {
-                host.compile(
-                    &added.package,
-                    &signer.verifying_key(),
-                    pin,
-                    Placement::Endpoint,
-                )
-            })
-            .map_err(|error| {
-                Error::refused(
-                    error.outcome(),
-                    "this build cannot load the extension module",
-                )
-            })?;
-    }
     let bytes = rtk_codec::to_vec(catalog.provision())
         .map_err(|_| Error::malformed("extension provision"))?;
-    rtk_ipc::ensure_secure_socket_dir(state_dir)
-        .map_err(|_| Error::denied("extension state directory"))?;
-    crate::operator_files::OperatorFile::Extensions.replace(&path, &bytes)?;
+    let before = before.as_ref().map(|before| before.as_slice());
+    OperatorFile::Extensions.replace(&writer, before, &bytes)?;
     Ok(pin)
 }
 
-/// Whether the catalog in `state_dir` is one a daemon starts with.
+/// Whether the catalog in `state_dir` is one a daemon starts with, and whether its runtime can
+/// load every module: a module it cannot is refused here, not when somebody installs it in a
+/// space.
 pub(crate) fn check(state_dir: &Path) -> Result<()> {
-    Catalog::load(state_dir)?
-        .map(drop)
-        .ok_or_else(|| Error::malformed("extension provision"))
+    let catalog =
+        Catalog::load(state_dir)?.ok_or_else(|| Error::malformed("extension provision"))?;
+    let provision = catalog.provision();
+    let host = provision.runtime.host().map_err(refused)?;
+    for held in &provision.packages {
+        host.compile(
+            &held.package,
+            &provision.signer,
+            held.pin,
+            Placement::Endpoint,
+        )
+        .map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "this build cannot load the extension module",
+            )
+        })?;
+    }
+    Ok(())
 }
 
 impl EndpointProvision {

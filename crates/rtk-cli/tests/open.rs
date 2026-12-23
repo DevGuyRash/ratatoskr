@@ -629,8 +629,16 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         (output.status.success(), value)
     };
+    // What `show` prints with another value in it, as an operator edits it.
+    let edited = async |kind: &str, value: &serde_json::Value| {
+        let (shown, mut file) = run(&["show", kind], None).await;
+        assert!(shown, "{file}");
+        file["value"] = value.clone();
+        file
+    };
     let (shown, trust) = run(&["show", "kt-trust"], None).await;
     assert!(shown, "{trust}");
+    let trust = trust["value"].clone();
     assert!(trust["vrf"].as_str().unwrap().starts_with("base64:"));
 
     let monitoring = serde_json::json!({
@@ -642,9 +650,11 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
             {"origin": "https://broker.example", "addresses": ["127.0.0.1"]}
         ],
     });
-    let (written, stored) = run(&["write", "monitoring"], Some(&monitoring)).await;
+    let first = edited("monitoring", &monitoring).await;
+    assert!(first["digest"].is_null(), "there is no such file yet");
+    let (written, stored) = run(&["write", "monitoring"], Some(&first)).await;
     assert!(written, "{stored}");
-    assert_eq!(stored, monitoring);
+    assert_eq!(stored["value"], monitoring);
     let file = state.join("monitoring.rce");
     let bytes = std::fs::read(&file).unwrap();
     let decoded: rtkd_core::monitoring::MonitoringConfiguration =
@@ -657,9 +667,24 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
         weak,
         serde_json::json!({"broker": "https://broker.example"}),
     ] {
+        let refused = edited("monitoring", &refused).await;
         assert!(!run(&["write", "monitoring"], Some(&refused)).await.0);
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
     }
+
+    // Two people read the same file. The second to write it is told, and the first one's edit
+    // stays.
+    let (mut one, mut other) = (stored.clone(), stored);
+    one["value"]["broker"] = "https://one.example".into();
+    other["value"]["broker"] = "https://other.example".into();
+    assert!(run(&["write", "monitoring"], Some(&one)).await.0);
+    for stale in [&other, &first] {
+        let (written, reply) = run(&["write", "monitoring"], Some(stale)).await;
+        assert!(!written, "{reply}");
+        assert_eq!(reply["reply"]["outcome"], "cas-conflict", "{reply}");
+    }
+    let (_, now) = run(&["show", "monitoring"], None).await;
+    assert_eq!(now["value"]["broker"], "https://one.example");
 
     let network = serde_json::json!({
         "ca": format!("base64:{}", data_encoding::BASE64.encode(
@@ -667,9 +692,10 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
         )),
         "internal": [{"origin": "https://status.example", "addresses": ["10.0.0.7"]}],
     });
-    let (written, stored) = run(&["write", "monitor-network"], Some(&network)).await;
+    let file = edited("monitor-network", &network).await;
+    let (written, stored) = run(&["write", "monitor-network"], Some(&file)).await;
     assert!(written, "{stored}");
-    assert_eq!(stored, network);
+    assert_eq!(stored["value"], network);
     let custodian = serde_json::json!({
         "ca": network["ca"],
         "destinations": [{
@@ -679,12 +705,14 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
         }],
         "postgres": null,
     });
-    let (written, stored) = run(&["write", "custodian-network"], Some(&custodian)).await;
+    let file = edited("custodian-network", &custodian).await;
+    let (written, stored) = run(&["write", "custodian-network"], Some(&file)).await;
     assert!(written, "{stored}");
-    assert_eq!(stored, custodian);
+    assert_eq!(stored["value"], custodian);
     // A custodian refuses to start without a destination.
     let mut empty = custodian;
     empty["destinations"] = serde_json::json!([]);
+    let empty = edited("custodian-network", &empty).await;
     assert!(!run(&["write", "custodian-network"], Some(&empty)).await.0);
     for name in ["monitoring", "monitor-network", "custodian-network"] {
         std::fs::remove_file(state.join(format!("{name}.rce"))).unwrap();

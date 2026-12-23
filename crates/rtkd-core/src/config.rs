@@ -1,6 +1,10 @@
 //! Bounded handle-only TOML. No parser diagnostic echoes input; serialization goes through the
 //! same validator as file/API input. Bounds come only from rtk-types' registry (§3.9).
-use crate::{Error, Result, platform::InstallType};
+use crate::{
+    Error, Result,
+    operator_files::{self, Writer},
+    platform::InstallType,
+};
 use rtk_types::{
     DurationMs, Param, SecretHandleId, WakeLevel, WakeTier,
     defaults::{Unit, Value},
@@ -8,7 +12,6 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -452,7 +455,9 @@ impl DaemonConfig {
         raw.try_into()
     }
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_bytes(&bounded(std::fs::File::open(path)?)?)
+        let bytes = operator_files::read(path.as_ref())?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        Self::from_bytes(&bytes)
     }
     fn from_bytes(bytes: &[u8]) -> Result<Self> {
         Self::from_toml(
@@ -754,19 +759,6 @@ fn quantity(text: &str, units: &[(&str, u64)]) -> Result<u64> {
 
 /// Persistent configuration shared by file and API callers (§17.5). Replacement is atomic and
 /// durable; listener/process settings are applied at restart, never half-applied to a live role.
-fn bounded(file: std::fs::File) -> Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take((MAX_CONFIG + 1) as u64).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-fn read_config(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    match std::fs::File::open(path) {
-        Ok(file) => bounded(file).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
 #[derive(Clone)]
 pub struct ConfigStore {
     path: PathBuf,
@@ -788,7 +780,7 @@ impl ConfigStore {
         active: DaemonConfig,
         pool: std::sync::Arc<rtk_crypto::ComputePool>,
     ) -> Result<Self> {
-        let file = read_config(&path)?;
+        let file = operator_files::read(&path)?;
         let config = match &file {
             Some(bytes) => DaemonConfig::from_bytes(bytes)?,
             None => active.clone(),
@@ -943,20 +935,17 @@ impl ConfigStore {
                 {
                     return Err(Error::denied("configuration must be a regular file"));
                 }
+                let writer = Writer::open(&this.path)?;
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
                 file.write_all(toml.as_bytes())?;
                 file.as_file().sync_all()?;
                 // The file is the operator's. What was typed into it since this daemon read it is
-                // in no document a caller could have started from, so nothing is written over it. Compared last,
-                // so that what is typed while this runs is not lost either.
-                if read_config(&this.path)? != current.file {
-                    return Err(Error::refused(
-                        rtk_types::Outcome::CasConflict,
-                        "daemon.toml changed since this daemon read it; restart the daemon first",
-                    ));
-                }
-                file.persist(&this.path)
-                    .map_err(|error| Error::from(error.error))?;
+                // in no document a caller could have started from, so nothing is written over it.
+                writer.replace(
+                    current.file.as_ref().map(|file| file.as_slice()),
+                    file.into_temp_path(),
+                    "daemon.toml changed since this daemon read it; restart the daemon first",
+                )?;
                 *current = Current {
                     config: next,
                     file: Some(Zeroizing::new(toml.clone().into_bytes())),

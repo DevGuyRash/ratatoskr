@@ -702,10 +702,12 @@ simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, G
 
 #[derive(Subcommand, Debug)]
 pub enum OperatorCommand {
-    /// Print a file as JSON, in which a byte string is `base64:…`.
+    /// Print a file as JSON: its `value`, in which a byte string is `base64:…`, and the `digest`
+    /// of the file it was read from.
     Show(OperatorFileArgs),
-    /// Replace a file with JSON, once the program that reads it accepts it; restart that program
-    /// to use it.
+    /// Replace a file with what `show` printed, after you edited its `value`, once the program
+    /// that reads it accepts it. Refused when the file changed since. Restart that program to use
+    /// it.
     Write {
         #[command(flatten)]
         target: OperatorFileArgs,
@@ -783,10 +785,11 @@ fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, Local
                 .read_to_end(&mut text),
         }
         .map_err(|_| Outcome::TargetUnavailable)?;
-        let value = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
-        file.write(&path, value)?;
+        let shown = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
+        file.write(&path, shown)?;
     }
-    Ok(file.show(&path)?)
+    let shown = file.show(&path)?;
+    Ok(serde_json::to_value(shown).map_err(|_| Outcome::Failed)?)
 }
 /// A 1 MiB file, all of it bytes, as JSON.
 const MAX_OPERATOR_JSON: u64 = 8 * 1024 * 1024;
