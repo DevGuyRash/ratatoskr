@@ -693,6 +693,51 @@ async fn a_newcomer_counts_a_role_whose_editor_left_since() {
     t.close(vec![c, e]).await;
 }
 
+/// The policy bundle in force may be the work of a member that no longer administers the space.
+/// Its signature shows who wrote it; that it could then is what the members' log showed them, so
+/// it keeps nobody out who is admitted later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_takes_a_policy_whose_author_no_longer_administers_the_space() {
+    let t = team(9971).await;
+    let (carol, c) = carol_of(&t, 9973).await;
+    let both = [&t.alice, &t.bob];
+    t.role(
+        RoleMutation::Create,
+        write("deputy", 0, &["space:admin"], &[t.bob.principal]),
+        &both,
+    )
+    .await;
+    let info = t.bob.endpoint.space_info(t.space).await.unwrap();
+    let (id, generation) = t
+        .bob
+        .endpoint
+        .change_space_policy(
+            t.space,
+            info.policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                kt_max_staleness: Some(DurationMs::from_mins(30)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.b.as_ref().unwrap().wait_accepted(id, WAIT).await.unwrap();
+    t.caught_up(&both).await;
+    t.role(
+        RoleMutation::Edit,
+        write("deputy", 1, &["space:admin"], &[]),
+        &both,
+    )
+    .await;
+    t.admit(&carol).await;
+    let held = carol.endpoint.managed_policy(t.space).await.unwrap();
+    assert_eq!(held.generation, generation);
+    assert_eq!(held.kt_max_staleness, DurationMs::from_mins(30));
+    t.confirmed(&carol).await;
+    t.agree(&[&t.alice, &t.bob, &carol]).await;
+    t.close(vec![c]).await;
+}
+
 /// A committer that keeps to its lie, in the handoff and in an anchor, gains nothing while
 /// another member holds the state: the newcomer takes no confirmation from it, and stops when
 /// the honest member states its digest, even though the liar spoke first and ends the epoch at

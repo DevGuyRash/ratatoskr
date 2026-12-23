@@ -801,8 +801,11 @@ pub(crate) fn policy_digest(policy: &SpacePolicy) -> Result<[u8; 32]> {
     )?)
 }
 
-/// Check a policy against its creator's statement: signed by a device of the creator, for this
-/// space and exactly this policy, with every member's rights the ones the policy derives.
+/// Check a policy against its author's statement: signed by a device of the author, for this space
+/// and exactly this policy, with every member's rights the ones the policy derives. The author may
+/// have rotated its key, or lost its right to administer the space, since: that it held the right
+/// then is what its sequencing shows, checked where a change is applied and confirmed to a
+/// newcomer by a second holder ([`crate::newcomer`]).
 pub(crate) fn verify_policy(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -811,17 +814,9 @@ pub(crate) fn verify_policy(
 ) -> Result<()> {
     let issuer = facts::principal_of(ctx.tx, statement.statement.creator_device)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    if issuer != policy.creator && !policy.holds_at(issuer, "space:admin", ctx.now) {
-        return Err(Outcome::PolicyDenied.into());
+    if !crate::governance::signed_by(ctx, issuer, |key| Ok(statement.verify(key).map(|_| ())?))? {
+        return Err(Outcome::HeaderMismatch.into());
     }
-    let key = facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        issuer,
-        statement.statement.creator_device,
-    )?;
-    statement.verify(&key)?;
     for (principal, snapshot) in &policy.authority {
         crate::authority::verify(ctx, space, policy.creator, snapshot)?;
         if *principal != snapshot.statement.principal {

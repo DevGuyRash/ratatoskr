@@ -392,7 +392,7 @@ pub(crate) fn handoff(
         .map(|member| member.principal)
         .collect();
     let mut departed = Vec::new();
-    for principal in signers(&state).difference(&present) {
+    for principal in signers(ctx, &state)?.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
     let signed = Signed::sign(
@@ -412,15 +412,20 @@ pub(crate) fn handoff(
 }
 
 /// The principals whose signatures the documents in `state` carry.
-fn signers(state: &State) -> BTreeSet<PrincipalId> {
+fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
     let policy = &state.policy;
-    policy
+    let mut signers: BTreeSet<_> = policy
         .roles
         .values()
         .map(|role| role.statement.editor)
         .chain(policy.grants.iter().map(|grant| grant.statement.issuer))
         .chain([policy.creator])
-        .collect()
+        .collect();
+    signers.extend(crate::facts::principal_of(
+        ctx.tx,
+        state.statement.statement.creator_device,
+    )?);
+    Ok(signers)
 }
 
 /// This device joined `space` through the Welcome of the Add at `commit`, committed by
@@ -763,8 +768,6 @@ const FALSIFIED: &str = "newcomer-falsified";
 pub struct FalseState {
     /// Role versions put in place of the held ones.
     pub roles: BTreeMap<String, Signed<crate::RoleEdit>>,
-    /// Roles left out.
-    pub omitted_roles: BTreeSet<String>,
     /// A speaking policy put in place of the held one.
     #[cfg(feature = "calls")]
     pub speaking: Option<crate::calls::SpeakingPolicy>,
@@ -777,10 +780,6 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     for (name, role) in lie.roles {
         state.audits.remove(&name);
         state.policy.roles.insert(name, role);
-    }
-    for name in lie.omitted_roles {
-        state.audits.remove(&name);
-        state.policy.roles.remove(&name);
     }
     #[cfg(feature = "calls")]
     if let Some(policy) = lie.speaking {

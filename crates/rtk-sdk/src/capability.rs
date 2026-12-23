@@ -316,6 +316,17 @@ pub(crate) fn receive(
         Some(_) => return Err(Outcome::CasConflict.into()),
         None => {}
     }
+    // One key has one issuer: a copy of another's would leave whose word a token is open.
+    let root = signed.statement.root;
+    if root == record.policy.capability_root
+        || record
+            .policy
+            .issuers
+            .values()
+            .any(|held| held.statement.root == root)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     record.policy.issuers.insert(device, signed);
     crate::space::store(ctx.tx, &record)
 }

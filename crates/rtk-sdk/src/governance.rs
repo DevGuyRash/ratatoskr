@@ -1254,6 +1254,16 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
             return Err(mismatch());
         }
     }
+    // As at each certificate: one key has one issuer.
+    let roots: Vec<_> = policy
+        .issuers
+        .values()
+        .map(|signed| signed.statement.root)
+        .chain([policy.capability_root])
+        .collect();
+    if (1..roots.len()).any(|index| roots[index..].contains(&roots[index - 1])) {
+        return Err(mismatch());
+    }
     let mut generation = Generation(1);
     for (name, signed) in &policy.roles {
         let edit = &signed.statement;
@@ -1344,7 +1354,7 @@ pub(crate) fn authentic(ctx: &Ctx<'_>, mut policy: SpacePolicy) -> Result<SpaceP
 /// Whether `verify` accepts a key `principal` certified for one of its devices at any time: a
 /// document stays authentic when the device that signed it has rotated its key or left. No
 /// recorded history is no signature; a fault of this endpoint's own storage is an error.
-fn signed_by(
+pub(crate) fn signed_by(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     verify: impl Fn(&VerifyingKey) -> Result<()>,

@@ -919,6 +919,37 @@ async fn a_member_issues_under_its_own_key_what_it_may_do_itself() {
         None
     );
 
+    // A member that certifies Bob's key as its own does not become the issuer of what he signs.
+    let copied = {
+        use rtk_crypto::KeyStore;
+        let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
+        let mut statement = policy.issuers[&t.bob.device].statement.clone();
+        statement.principal = carol.principal;
+        statement.device = carol.device;
+        let key = carol
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        rtk_proto::Signed::sign(statement, &key).unwrap()
+    };
+    let id = carol
+        .endpoint
+        .send(Compose::new(
+            t.space,
+            t.thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.capability-issuer/1".into(),
+                body: rtk_codec::to_vec(&copied).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        c.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+
     // What Bob may no longer do, nothing he signed does either: not his own request under way,
     // and not the grant.
     t.role(

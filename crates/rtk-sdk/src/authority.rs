@@ -140,8 +140,9 @@ pub(crate) fn verify(
     signed: &Signed<AuthoritySnapshot>,
 ) -> Result<()> {
     let value = &signed.statement;
-    let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, creator, value.issuer)?;
-    signed.verify(&key)?;
+    if !crate::governance::signed_by(ctx, creator, |key| Ok(signed.verify(key).map(|_| ())?))? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if value.space != space
         || value.at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         || value.generation <= Generation(1)
@@ -496,8 +497,17 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, body: &[u8]) -> Result<()
         postures,
     } = rtk_codec::from_slice::<Conferral<AuthoritySnapshot>>(body)?;
     let mut record = crate::space::load(ctx.tx, space)?;
-    verify(ctx, space, record.policy.creator, &signed)?;
+    let creator = record.policy.creator;
     let statement = &signed.statement;
+    // A new revision comes from a device the creator still has.
+    signed.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        creator,
+        statement.issuer,
+    )?)?;
+    verify(ctx, space, creator, &signed)?;
     let conferred = validate_rules(ctx, &record, statement.principal, &statement.rules)?;
     let roster = crate::space::roster(ctx, space)?;
     check_floor(ctx, &record, &roster, &conferred, &postures)?;
