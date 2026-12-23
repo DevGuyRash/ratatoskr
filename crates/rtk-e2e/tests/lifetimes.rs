@@ -500,8 +500,17 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
     );
     assert!(decides["objection_until"].is_null(), "{decides}");
 
-    // Now the person takes the lost phone out of their devices.
+    // An agent on the daemon's machine cannot take the new device away: that is asked on it.
+    let taken = json!({"device": decides["device"]}).to_string();
+    let (asked, _) = home.rtk(None, &["device", "revoke", "--args", &taken]);
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    // The lost phone holds no controller any more, so nobody is asked on it. The broker knows that
+    // from the transparency log, which `up` brings up to date.
     let lost = json!({"device": recipient["device"]}).to_string();
-    home.done(None, &["device", "revoke", "--args", &lost]);
+    home.eventually("the lost phone is removed", || {
+        home.rtk(None, &["up"]);
+        let (reply, _) = home.rtk(None, &["device", "revoke", "--args", &lost]);
+        (reply["status"] == "completed").then_some(())
+    });
     home.stop();
 }
