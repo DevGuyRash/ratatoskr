@@ -7,7 +7,7 @@ use rtk_proto::{
     rendered_digest,
 };
 use rtk_types::{
-    DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
+    DeviceId, DurationMs, HasOutcome, LinkId, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp,
 };
 use rtkd_core::secret_confirmation::render;
 
