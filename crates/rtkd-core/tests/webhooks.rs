@@ -1821,10 +1821,26 @@ async fn stopped() {
             .is_some_and(|row| row.reason.is_some())
     })
     .await;
-    // The sink has it, and the next attempts never leave: what is known of the last one alone would
-    // say that it did not arrive.
+    // The sink has it, and the next attempts never leave, even once it is sent again by hand: what
+    // is known of the last one alone would say that it did not arrive.
     r.road.is(CLOSED);
-    r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    r.base.pass_time(&r.clock, DurationMs::from_hours(25)).await;
+    r.becomes(id, message, WebhookUndeliveredState::DeadLettered)
+        .await;
+    r.bob_allows().await;
+    awaited("the redrive", || async {
+        matches!(
+            r.alice
+                .call::<ops::WebhookRedrive>(&WebhookRedriveRequest {
+                    registration: id,
+                    message,
+                })
+                .await
+                .reply,
+            Reply::Completed { .. }
+        )
+    })
+    .await;
     tokio::time::sleep(ROUND).await;
     r.base
         .grant(&r.base.alice, |held| {
@@ -2174,6 +2190,21 @@ async fn ingest() {
     );
     let github_url = view.callback_url.clone().unwrap();
     let comment = github.comment("created", known::ISSUE, 9, 42, "please look");
+    // Whoever knows of the registration, as each member does, does not know where its events go.
+    let (known_part, address) = github_url.rsplit_once('/').unwrap();
+    let guess = format!("{known_part}/{}", "0".repeat(address.len()));
+    for elsewhere in [known_part, &guess] {
+        assert_eq!(comment.deliver(&ca, elsewhere).await, 404);
+    }
+    let listed = completed(
+        r.bob
+            .call::<ops::WebhookList>(&page(r.base.space))
+            .await
+            .reply,
+    );
+    let listed = serde_json::to_string(&listed).unwrap();
+    assert!(listed.contains(&view.registration.to_string()));
+    assert!(!listed.contains(address), "{listed}");
     assert_eq!(comment.deliver(&ca, &github_url).await, 200);
     let mut forged = comment.clone();
     forged.body.push(b' ');
