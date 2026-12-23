@@ -1363,6 +1363,37 @@ impl Endpoint {
         Ok(())
     }
 
+    /// This principal's identity journal as this device holds it, for a device of the same
+    /// principal that reads no broker: which controller set is in force follows from it. The
+    /// authority's declarations are left out, because each is about a device that has it already.
+    pub async fn identity_notices(&self) -> Result<Vec<IdentityNotice>> {
+        self.run(|ctx| {
+            Ok(entries_of(ctx.tx, ctx.principal()?, true)?
+                .into_iter()
+                .filter(|notice| {
+                    !matches!(
+                        IdentityEvent::from_authority(&notice.event),
+                        Ok(Some(IdentityEvent::Record(IdentityRecord::Posture { .. })))
+                    )
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Take on what [`Self::identity_notices`] gave on another device of this principal. Each
+    /// entry carries the sequencer's receipt and its authors' signatures, which are checked here
+    /// as for one this device read itself.
+    pub async fn take_identity_notices(&self, notices: Vec<IdentityNotice>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            for notice in &notices {
+                accept_own(ctx, notice)?;
+            }
+            settle(ctx).map(drop)
+        })
+        .await
+    }
+
     /// Where each controller key of `principal`'s set is, as seen from `device`, from the journal
     /// entries held here (§12.9).
     pub async fn controller_custody(
