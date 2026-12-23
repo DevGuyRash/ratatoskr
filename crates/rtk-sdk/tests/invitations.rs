@@ -458,6 +458,24 @@ async fn either_side_may_be_away_for_hours() {
     team.close().await;
 }
 
+/// A daemon that ran for a while without doing anything else holds stale authority. It reads what
+/// counts now before it admits somebody, and does not wait for a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inviter_that_was_idle_admits_all_the_same() {
+    let _serial = FAILPOINTS.lock().await;
+    let start = SystemClock.now().as_millis() - DurationMs::from_hours(1).as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let team = Team::new_on(clock.clone(), 7491, 2).await;
+    clock.advance(DurationMs::from_mins(20));
+    let alice = &team.members[ALICE].endpoint;
+    assert!(alice.require_fresh_authority().await.is_err());
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expired_invitation_admits_nobody() {
     let _serial = FAILPOINTS.lock().await;

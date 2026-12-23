@@ -157,20 +157,20 @@ impl DispatchContext {
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let pass = async |runtime: &EndpointRuntime| {
             let Ok(client) = runtime.sequencer().await else {
-                return;
+                return None;
             };
             let kt = runtime.kt_reader().await.ok();
-            if let Err(error) = runtime
-                .endpoint()
-                .drive_introductions(&client, kt.as_ref())
-                .await
-            {
-                tracing::debug!(outcome = %error.outcome(), "an introduction waits for the next pass");
-            }
+            let endpoint = runtime.endpoint();
+            let pass = endpoint.drive_introductions(&client, kt.as_ref()).await;
+            let outcome = pass.err()?.outcome();
+            tracing::debug!(%outcome, "an introduction waits for the next pass");
+            Some(outcome)
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
         // does when a controller decides; what another principal did is looked for less often.
         let mut asked = std::collections::HashMap::new();
+        // Since when an endpoint's passes fail, until its operator was told once.
+        let mut failing = std::collections::HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -180,8 +180,9 @@ impl DispatchContext {
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
+                let device = runtime.device();
                 let (changes, idle) = asked
-                    .entry(runtime.device())
+                    .entry(device)
                     .or_insert_with(|| (runtime.endpoint().changes(), IDLE_BEATS));
                 *idle += 1;
                 if !changes.has_changed().unwrap_or(true) && *idle < IDLE_BEATS {
@@ -190,9 +191,20 @@ impl DispatchContext {
                 changes.mark_unchanged();
                 *idle = 0;
                 // A stop ends a pass midway: every step it interrupts is committed or not.
-                tokio::select! {
+                let failed = tokio::select! {
                     () = stop.cancelled() => return,
-                    () = pass(runtime) => {}
+                    failed = pass(runtime) => failed,
+                };
+                let Some(outcome) = failed else {
+                    failing.remove(&device);
+                    continue;
+                };
+                let since = failing
+                    .entry(device)
+                    .or_insert_with(|| Some(std::time::Instant::now()));
+                if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
+                    *since = None;
+                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, "an invitation or introduction makes no progress");
                 }
             }
         }
