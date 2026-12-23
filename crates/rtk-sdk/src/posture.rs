@@ -150,8 +150,9 @@ pub(crate) fn floor(
     }
     Ok(())
 }
-/// Check and record a posture declaration in the caller's transaction.
-pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
+/// Check a posture and keep it: classifier and deployment facts authenticated by the principal's
+/// pinned org root.
+pub(crate) fn keep(ctx: &crate::endpoint::Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
     let value = &signed.statement;
     let facts = crate::facts::load(ctx.tx, value.principal)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -222,19 +223,18 @@ pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result
     {
         return Err(Outcome::PolicyInputStale.into());
     }
-    ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)?;
-    ctx.next_generation()?;
-    crate::receive::retry_waiting(ctx)
-}
-/// The declaration held for `device`, whatever its age: its reader judges that.
-pub(crate) fn held(ctx: &Ctx<'_>, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
-    ctx.tx.get(POSTURE, device.as_bytes())
+    ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)
 }
 impl Endpoint {
     /// Record classifier/deployment facts authenticated by the principal's pinned org root.
     /// An absent or expired declaration never grants a stronger enforcement class.
     pub async fn record_posture(&self, signed: Signed<MemberPosture>) -> Result<()> {
-        self.run_changed(move |ctx| record(ctx, signed)).await
+        self.run_changed(move |ctx| {
+            keep(ctx, signed)?;
+            ctx.next_generation()?;
+            crate::receive::retry_waiting(ctx)
+        })
+        .await
     }
     /// Current signed declaration for an exact known device.
     pub async fn posture(&self, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
