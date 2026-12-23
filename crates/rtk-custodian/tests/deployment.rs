@@ -37,6 +37,7 @@ async fn shared_register(store: Option<StoreConfig>) {
     let creator = Creator::new(1);
     let source_env = Env::new();
     let source = source_env.open().await;
+    source.vouch_for_recipients();
     let mut clause = bound(
         "acme-http",
         "verify_key_prefix",
@@ -394,6 +395,7 @@ async fn concurrent_uses(store: Option<StoreConfig>) {
     let creator = Creator::new(1);
     let source_env = Env::new();
     let source = source_env.open().await;
+    source.vouch_for_recipients();
     let mut clause = bound(
         "acme-http",
         "verify_key_prefix",

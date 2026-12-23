@@ -158,6 +158,7 @@ fn authority_record(
     event: &AuthorityEvent,
     principal: rtk_types::PrincipalId,
     access: &AuthorityAccess,
+    now: rtk_types::Timestamp,
 ) -> bool {
     use rtk_identity::{AnnouncementSigner, IdentityRecord, RecoveryEventKind};
     let AuthorityEvent::IdentityRecord { record, .. } = event else {
@@ -189,7 +190,7 @@ fn authority_record(
             announcement,
             authority: None,
             certificate: Some(certificate),
-        }) => announces_recovery(&announcement, &certificate, principal),
+        }) => announces_recovery(&announcement, &certificate, principal, now),
         Ok(IdentityRecord::Renewal(renewal)) => {
             renewal.credential.statement.principal_id == principal
                 && renewal.authority == access.authority
@@ -214,47 +215,131 @@ fn renewed_credential(event: &AuthorityEvent) -> Option<rtk_proto::PrincipalCred
     }
 }
 
-/// Whether `announcement` is what the device `certificate` admits says of its own recovery.
+/// Whether `announcement`, journaled `at`, is what the device `certificate` admits says of its own
+/// recovery. One dated later than that opens no window, whoever reads it.
 fn announces_recovery(
     announcement: &rtk_proto::Signed<rtk_identity::RecoveryAnnouncement>,
     certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
     principal: rtk_types::PrincipalId,
+    at: rtk_types::Timestamp,
 ) -> bool {
     certificate.statement.principal == principal
+        && announcement.statement.proposed_at <= at
         && rtk_identity::RecoveryAnnouncement::of_recovered(announcement, &certificate.statement)
             .is_ok()
 }
 
-/// Journal the announcement of a recovery this broker's own authority admitted (§4.6).
+/// The devices of `entry` that a recovery signer admitted and this broker's log does not name yet.
+fn newly_recovered<P, J>(
+    shared: &Shared<P, J>,
+    entry: &rtk_kt::KtEntry,
+) -> Vec<rtk_proto::DeviceCertificate>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let held = shared.kt.entry(entry.principal);
+    entry
+        .devices
+        .iter()
+        .filter(|device| {
+            matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+                && !held.as_ref().is_some_and(|held| {
+                    held.devices
+                        .iter()
+                        .any(|listed| listed.device == device.device)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Journal the announcements among `records` of the devices that `entry` newly names and a
+/// recovery signer admitted, and refuse the entry if one of those stays unannounced (§4.6).
 pub(crate) async fn announce<P, J>(
     shared: &Arc<Shared<P, J>>,
-    principal: rtk_types::PrincipalId,
-    record: rtk_identity::IdentityRecord,
+    entry: &rtk_kt::KtEntry,
+    records: Vec<rtk_identity::IdentityRecord>,
 ) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let refused = || BrokerError::refused(Outcome::PolicyDenied);
-    let rtk_identity::IdentityRecord::Recovery {
-        announcement,
-        authority: None,
-        certificate: Some(certificate),
-    } = &record
-    else {
-        return Err(refused());
-    };
-    // One dated after this broker's clock would be refused by every reader and open no window.
-    if !announces_recovery(announcement, certificate, principal)
-        || announcement.statement.proposed_at > shared.now()
-    {
-        return Err(refused());
+    let new = newly_recovered(shared, entry);
+    if new.is_empty() {
+        return Ok(());
     }
-    let event = rtk_identity::IdentityEvent::Record(record)
-        .to_authority()
-        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
     shared.journals.require_not_fail_closed()?;
-    journal(shared, principal, &event).await.map(|_| ())
+    for record in records {
+        let rtk_identity::IdentityRecord::Recovery {
+            announcement,
+            authority: None,
+            certificate: Some(certificate),
+        } = &record
+        else {
+            continue;
+        };
+        if !new
+            .iter()
+            .any(|device| device.device == certificate.statement.device)
+            || !announces_recovery(announcement, certificate, entry.principal, shared.now())
+        {
+            continue;
+        }
+        let event = rtk_identity::IdentityEvent::Record(record)
+            .to_authority()
+            .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+        journal(shared, entry.principal, &event).await?;
+    }
+    require_announced(shared, entry).await
+}
+
+/// Refuse `entry` where it newly names a device that a recovery signer admitted and no
+/// announcement of that is in the principal's journal, which the principal's devices and the
+/// members of its spaces read (§4.6). [`crate::kt::list`] says which ways lead here.
+pub(crate) async fn require_announced<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    entry: &rtk_kt::KtEntry,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut missing: std::collections::BTreeSet<_> = newly_recovered(shared, entry)
+        .into_iter()
+        .map(|device| device.device)
+        .collect();
+    let scope = Scope::Principal(entry.principal);
+    let mut after = 0u64;
+    while !missing.is_empty() {
+        let page = shared
+            .journals
+            .authority
+            .read_from(scope, after.saturating_add(1), LOG_PAGE)
+            .await?;
+        let Some(last) = page.last().map(|entry| entry.position()) else {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        };
+        for journaled in &page {
+            let Some((AuthorityEvent::IdentityRecord { record, .. }, data)) =
+                crate::journal::recorded_event(journaled.body())?
+            else {
+                continue;
+            };
+            if let Ok(rtk_identity::IdentityRecord::Recovery {
+                announcement,
+                authority: None,
+                certificate: Some(certificate),
+            }) = rtk_identity::IdentityRecord::decode(&record)
+                && let Some(at) = data.sequenced_at
+                && announces_recovery(&announcement, &certificate, entry.principal, at)
+            {
+                missing.remove(&certificate.statement.device);
+            }
+        }
+        after = last;
+    }
+    Ok(())
 }
 
 /// Journal one identity event of the caller's own principal, or a record of the identity
@@ -280,8 +365,9 @@ where
             .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
         authority_access(shared, &access, principal).await?;
         let event = submit.event.clone();
+        let now = shared.now();
         let allowed = crate::space::run_compute(shared, move || {
-            Ok(authority_record(&event, principal, &access))
+            Ok(authority_record(&event, principal, &access, now))
         })
         .await?;
         if !allowed {
@@ -669,16 +755,17 @@ where
     if publication.journal != journal.position {
         return Err(BrokerError::refused(Outcome::CasConflict));
     }
-    let kt = shared.kt.clone();
-    let (head, digest) = crate::space::run_compute(shared, move || {
-        kt.publish(
-            publication.org,
-            publication.previous,
-            publication.entry.clone(),
-            now,
-        )
-    })
-    .await?;
+    require_announced(shared, &publication.entry).await?;
+    let digest = crate::wire::kt_entry_digest(&publication.entry)?;
+    let head = crate::kt::publish(
+        shared,
+        crate::kt::Replaces::Exactly(publication.org, publication.previous),
+        rtk_kt::LookupIdentifier::Principal(principal),
+        publication.entry.clone(),
+        now,
+    )
+    .await?
+    .head;
     tracing::info!(%principal, size = head.size, "identity authority KT publication");
     Ok(KtPublished {
         size: head.size,

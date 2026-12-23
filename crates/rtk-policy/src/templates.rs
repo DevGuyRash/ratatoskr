@@ -332,8 +332,9 @@ impl Default for TemplatePolicy {
     }
 }
 
-/// F1's controller/separation floor for built-in multi-party templates. A template never sets less;
-/// a space may, by its own signed policy ([`check`](Self::check)). The product floor, which nobody
+/// F1's controller/separation floor for built-in multi-party templates. A template never sets less.
+/// A space may do without the separation, but not without the keys, by its own signed policy
+/// ([`check`](Self::check)). The product floor, which nobody
 /// can lower, is another rule: an approval that needs a human always needs a separated one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateFloor {
@@ -346,10 +347,11 @@ pub struct TemplateFloor {
 }
 
 impl TemplateFloor {
-    /// Check the floor a space's own policy sets: it covers every right F1 names, and asks for a
-    /// controller.
+    /// Check the floor a space's own policy sets: it covers every right F1 names, and asks for the
+    /// two controller keys. What is left to lower is the separation, which
+    /// [`without_separation`](Self::without_separation) tells.
     pub fn check(&self) -> Result<(), PolicyError> {
-        if self.min_controller_keys == 0 || !self.covers_every_right() {
+        if self.min_controller_keys < 2 || !self.covers_every_right() {
             return Err(PolicyError::InvalidTemplate);
         }
         Ok(())
@@ -466,13 +468,10 @@ impl TemplateDocument {
         {
             return Err(PolicyError::InvalidTemplate);
         }
-        if self.policy.floor.min_controller_keys < 2
-            || self.policy.floor.max_separation > ControllerSeparation::Cc2
-            || !self.policy.floor.covers_every_right()
-        {
+        if self.policy.floor.without_separation() {
             return Err(PolicyError::InvalidTemplate);
         }
-        Ok(())
+        self.policy.floor.check()
     }
 
     /// Verify and validate a document as one atomic load operation.

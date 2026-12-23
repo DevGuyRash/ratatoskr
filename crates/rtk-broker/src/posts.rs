@@ -19,17 +19,19 @@ use rtk_store::{
     StoreResult,
 };
 use rtk_types::{
-    Generation, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq, SpaceId, Timestamp, WakeLevel,
+    Confidentiality, Generation, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq, SpaceId,
+    Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
+use crate::policy::SpacePolicy;
 use crate::session::ask;
 use crate::space::{Command, handle, run_compute};
 use crate::wire::{
-    FoundPost, LogRecord, MessageRecord, PostOrder, SpaceSearch, SpaceSearchResults, decode,
-    encode, state_key,
+    FoundPost, LogRecord, MessageRecord, PostOrder, ShownPost, SpaceSearch, SpaceSearchResults,
+    decode, encode, state_key,
 };
 
 /// The most posts a feed carries.
@@ -38,12 +40,16 @@ const FEED_POSTS: usize = 50;
 const SEARCH_POSTS: usize = 50;
 /// The most log positions one search reads; the reader continues from where it stopped.
 const SEARCH_WINDOW: u64 = 4096;
+/// The most log positions it reads at a time, and about how many bytes in all, whatever it finds.
+const SEARCH_PAGE: usize = 16;
+const SEARCH_BYTES: usize = 16 * 1024 * 1024;
+/// The posts kept at hand for the feed: more than it carries, for those that burn or are hidden.
+const RECENT: usize = 2 * FEED_POSTS;
+/// About how many bytes a feed reads below those when too many of them are gone.
+const REFILL_BYTES: usize = 2 * 1024 * 1024;
 /// The most posts a space ranks. A post that drops out returns with its next reaction, because
 /// its own standing keeps the count.
 const RANKED: usize = 1024;
-/// The most versions of one post that are told apart; the newest always counts.
-const VERSIONS: usize = 64;
-
 /// Where a post, an edit or a reaction belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Place {
@@ -52,23 +58,29 @@ struct Place {
     root: Seq,
 }
 
-/// What came after a post's first version.
+/// A post as it stands. It is gone once its current version burned: a version that was superseded
+/// is history (§6.10), and is never shown again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Standing {
     author: PrincipalId,
-    /// The first version is gone.
-    burned: bool,
+    /// The version to show: the post itself, or the last edit of it.
+    current: Seq,
     /// A moderator the operator named took it out of what the broker shows.
     hidden: bool,
-    edits: BTreeSet<Seq>,
     /// Each principal's current reaction and where it was sequenced.
     reactions: BTreeMap<PrincipalId, (ReactionToken, Seq)>,
 }
 
 impl Standing {
-    /// The version to show: an edit replaces what came before it (§6.10).
-    fn current(&self, root: Seq) -> Seq {
-        self.edits.last().copied().unwrap_or(root)
+    /// What the post is ranked by: how many principals but its author reacted to it, other than to
+    /// disagree. The PRD leaves the formula open (§6.9); nobody lifts their own post, and what
+    /// everyone rejects does not come out on top. Who left the space since still counts: they
+    /// reacted as members.
+    fn rank(&self) -> usize {
+        self.reactions
+            .iter()
+            .filter(|(who, (token, _))| **who != self.author && *token != ReactionToken::Disagree)
+            .count()
     }
 
     fn counts(&self) -> BTreeMap<ReactionToken, u32> {
@@ -92,6 +104,64 @@ fn ranking_key() -> rtk_proto::DedupKey {
     state_key("post-ranking", &[])
 }
 
+/// The newest posts anyone may read where the space is Listed, in their current versions. A feed
+/// reads these first, so what it costs seldom depends on what else is in the space.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Recent {
+    posts: BTreeSet<Seq>,
+    /// There were more, which are not here.
+    older: bool,
+}
+
+fn recent_key() -> rtk_proto::DedupKey {
+    state_key("post-recent", &[])
+}
+
+fn public_key() -> rtk_proto::DedupKey {
+    state_key("post-public-since", &[])
+}
+
+/// A policy takes effect while `next` is the next position. A space that becomes Listed is public
+/// from there on: what was said before was said to the members and the host, and stays with them.
+/// Part of the transaction that applies the policy, also on a restore, where a later position than
+/// the first time only shows less.
+pub(crate) async fn policy_applied<T: ApplyTxn>(
+    tx: &mut T,
+    before: Option<&SpacePolicy>,
+    policy: &SpacePolicy,
+    next: Seq,
+) -> StoreResult<()> {
+    if policy.confidentiality != Confidentiality::Transparent {
+        return Ok(());
+    }
+    let listed = before.is_some_and(SpacePolicy::lists);
+    match (listed, policy.lists()) {
+        (false, true) => {
+            let bytes = rtk_codec::to_vec(&next)
+                .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?;
+            tx.put_sequenced(StateTable::Registers, public_key(), bytes)
+                .await
+        }
+        (true, false) => {
+            tx.delete_sequenced(StateTable::Registers, public_key())
+                .await
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Where the space became Listed, if it is.
+pub(crate) async fn public_since<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+) -> BrokerResult<Option<Seq>> {
+    primary
+        .read_register(space, public_key())
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
 /// Put `root` in the ranking with `count` reactions, or out of it without any.
 fn rank(ranking: &mut BTreeMap<Seq, u32>, root: Seq, count: usize) {
     let count = u32::try_from(count).unwrap_or(u32::MAX);
@@ -110,14 +180,59 @@ fn rank(ranking: &mut BTreeMap<Seq, u32>, root: Seq, count: usize) {
     }
 }
 
-/// Take a clear message into account, in the transaction that sequences it at `seq`.
+/// A clear message being sequenced.
+#[derive(Clone, Copy)]
+pub(crate) struct Sequenced<'a> {
+    pub(crate) seq: Seq,
+    pub(crate) digest: HeaderDigest,
+    pub(crate) author: PrincipalId,
+    pub(crate) header: &'a rtk_proto::PublicHeader,
+}
+
+/// A version of a post at `seq` takes the place of `replaced` among the recent ones, if anyone may
+/// read it and it has something to read.
+async fn recent<T: SequencedTxn>(
+    txn: &mut T,
+    message: Sequenced<'_>,
+    body: &SealedBody,
+    replaced: Option<Seq>,
+) -> BrokerResult<()> {
+    const TABLE: StateTable = StateTable::Registers;
+    let readable = shows(message.header, None)
+        && matches!(rtk_delivery::readable_text(&body.payload), Ok(Some(_)));
+    if !readable && replaced.is_none() {
+        return Ok(());
+    }
+    let mut recent: Recent = match txn.get(TABLE, recent_key()).await? {
+        Some(bytes) => decode(&bytes)?,
+        None => Recent::default(),
+    };
+    if let Some(replaced) = replaced {
+        recent.posts.remove(&replaced);
+    }
+    if readable {
+        recent.posts.insert(message.seq);
+        if recent.posts.len() > RECENT {
+            recent.posts.pop_first();
+            recent.older = true;
+        }
+    }
+    txn.put(TABLE, recent_key(), encode(&recent)?).await?;
+    Ok(())
+}
+
+/// Take a clear message into account, in the transaction that sequences it.
 pub(crate) async fn sequenced<T: SequencedTxn>(
     txn: &mut T,
-    seq: Seq,
-    digest: HeaderDigest,
-    author: PrincipalId,
+    message: Sequenced<'_>,
     body: &SealedBody,
 ) -> BrokerResult<()> {
+    let Sequenced {
+        seq,
+        digest,
+        author,
+        ..
+    } = message;
     const TABLE: StateTable = StateTable::Registers;
     let about = match &body.payload {
         Payload::Reaction(reaction) => Some(reaction.target),
@@ -147,17 +262,15 @@ pub(crate) async fn sequenced<T: SequencedTxn>(
                 Some(bytes) => decode(&bytes)?,
                 None => BTreeMap::new(),
             };
-            rank(&mut ranking, target.root, standing.reactions.len());
+            rank(&mut ranking, target.root, standing.rank());
             txn.put(TABLE, ranking_key(), encode(&ranking)?).await?;
         } else if standing.author == author {
-            standing.edits.insert(seq);
-            if standing.edits.len() > VERSIONS {
-                standing.edits.pop_first();
-            }
+            recent(txn, message, body, Some(standing.current)).await?;
+            standing.current = seq;
         } else {
             // Only the author's principal supersedes a post (§6.10). The members refuse this one;
             // here it is nothing but a message of its own.
-            return first(txn, seq, digest, author).await;
+            return first(txn, message, body).await;
         }
         txn.put(TABLE, standing_key(target.root), encode(&standing)?)
             .await?;
@@ -171,21 +284,26 @@ pub(crate) async fn sequenced<T: SequencedTxn>(
     if reaction.is_some() {
         return Ok(());
     }
-    first(txn, seq, digest, author).await
+    first(txn, message, body).await
 }
 
 /// File a post under itself.
 async fn first<T: SequencedTxn>(
     txn: &mut T,
-    seq: Seq,
-    digest: HeaderDigest,
-    author: PrincipalId,
+    message: Sequenced<'_>,
+    body: &SealedBody,
 ) -> BrokerResult<()> {
+    let Sequenced {
+        seq,
+        digest,
+        author,
+        ..
+    } = message;
+    recent(txn, message, body, None).await?;
     let standing = Standing {
         author,
-        burned: false,
+        current: seq,
         hidden: false,
-        edits: BTreeSet::new(),
         reactions: BTreeMap::new(),
     };
     txn.put(
@@ -225,9 +343,9 @@ pub(crate) async fn moderate<T: SequencedTxn>(
     Ok(())
 }
 
-/// The message at `seq` burned: a post goes with its reactions, an edit gives way to the version
-/// before it, and a reaction no longer counts. Part of the transaction that removes its content,
-/// whatever burned it.
+/// The message at `seq` burned: a post whose current version it was goes with its reactions, a
+/// version that was superseded changes nothing, and a reaction no longer counts. Part of the
+/// transaction that removes its content, whatever burned it.
 pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()> {
     const TABLE: StateTable = StateTable::Registers;
     let invalid = |e: rtk_codec::Error| rtk_store::StoreError::Invalid(e.to_string());
@@ -240,15 +358,19 @@ pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()>
         return Ok(());
     };
     let mut standing: Standing = rtk_codec::from_slice(&bytes).map_err(invalid)?;
-    if seq == place.root {
-        standing.burned = true;
-    } else if !standing.edits.remove(&seq) {
-        standing.reactions.retain(|_, (_, at)| *at != seq);
-    }
-    let gone = standing.burned && standing.edits.is_empty();
+    // Without a standing, nothing the earlier versions are filed under is shown.
+    let gone = standing.current == seq;
     if gone {
         tx.delete_sequenced(TABLE, standing_key(place.root)).await?;
+        if let Some(bytes) = tx.get_sequenced(TABLE, recent_key()).await? {
+            let mut recent: Recent = rtk_codec::from_slice(&bytes).map_err(invalid)?;
+            if recent.posts.remove(&seq) {
+                let bytes = rtk_codec::to_vec(&recent).map_err(invalid)?;
+                tx.put_sequenced(TABLE, recent_key(), bytes).await?;
+            }
+        }
     } else {
+        standing.reactions.retain(|_, (_, at)| *at != seq);
         let bytes = rtk_codec::to_vec(&standing).map_err(invalid)?;
         tx.put_sequenced(TABLE, standing_key(place.root), bytes)
             .await?;
@@ -259,7 +381,7 @@ pub(crate) async fn burned<T: ApplyTxn>(tx: &mut T, seq: Seq) -> StoreResult<()>
         rank(
             &mut ranking,
             place.root,
-            if gone { 0 } else { standing.reactions.len() },
+            if gone { 0 } else { standing.rank() },
         );
         if ranking != before {
             let bytes = rtk_codec::to_vec(&ranking).map_err(invalid)?;
@@ -290,6 +412,8 @@ pub(crate) struct Post {
     pub(crate) record: MessageRecord,
     pub(crate) text: String,
     pub(crate) reactions: BTreeMap<ReactionToken, u32>,
+    /// The signed message says no more than the reader may know.
+    pub(crate) signed: bool,
 }
 
 /// A feed's source: the space's card and its newest posts, newest first.
@@ -306,19 +430,20 @@ pub(crate) struct FeedPost {
     pub(crate) reactions: BTreeMap<ReactionToken, u32>,
 }
 
-impl Reading {
-    /// Whether the reader may see a message with this header in a list. One that burns when it is
-    /// read, or that its sender hides, is shown only by the endpoints that count its reads (§8.4).
-    fn shows(&self, header: &rtk_proto::PublicHeader) -> bool {
-        let addressed = match &header.audience {
-            rtk_proto::Audience::ThreadSubscribers => true,
-            rtk_proto::Audience::Principals(named) => {
-                self.member.is_some_and(|member| named.contains(&member))
-            }
-        };
-        addressed && !header.burn_class.is_per_principal() && !header.burn_class.hide_until_floor
-    }
+/// Whether `member`, or a reader who is none, may see a message with this header in a list. One
+/// that burns when it is read, or that its sender hides, is shown only by the endpoints that count
+/// its reads (§8.4).
+fn shows(header: &rtk_proto::PublicHeader, member: Option<PrincipalId>) -> bool {
+    let addressed = match &header.audience {
+        rtk_proto::Audience::ThreadSubscribers => true,
+        rtk_proto::Audience::Principals(named) => {
+            member.is_some_and(|member| named.contains(&member))
+        }
+    };
+    addressed && !header.burn_class.is_per_principal() && !header.burn_class.hide_until_floor
+}
 
+impl Reading {
     /// The post `item` is, if the reader may see it and it is its current version.
     async fn post<P: PrimaryStore>(
         &self,
@@ -335,7 +460,7 @@ impl Reading {
         };
         // The space is transparent, or there would be no `Reading` of it.
         let header = &record.header.statement;
-        if !rtk_proto::travels_clear(&header.kind) || !self.shows(header) {
+        if !rtk_proto::travels_clear(&header.kind) || !shows(header, self.member) {
             return Ok(None);
         }
         let clear = rtk_proto::ClearMessage::decode(&record.mls)?;
@@ -358,10 +483,13 @@ impl Reading {
             return Ok(None);
         };
         let standing: Standing = decode(&standing)?;
-        if standing.hidden || standing.current(place.root) != item.seq {
+        if standing.hidden || standing.current != item.seq {
             return Ok(None);
         }
+        let signed = self.member.is_some()
+            || header.wake_targets.is_empty() && body.mentions.is_empty() && body.quote.is_none();
         Ok(Some(Post {
+            signed,
             seq: item.seq,
             generation: item.generation,
             record,
@@ -383,17 +511,24 @@ async fn newest<P: PrimaryStore>(
     reading: &Reading,
     before: Option<Seq>,
     limit: usize,
-    (page, budget): (usize, usize),
+    (budget, most): (usize, usize),
     wanted: impl Fn(&str) -> bool,
 ) -> BrokerResult<(Vec<Post>, Option<Seq>)> {
     let first = reading.since.max(Seq(1));
     let mut end = before.map_or(reading.next, |before| before.min(reading.next));
     let stop = Seq(end.0.saturating_sub(SEARCH_WINDOW)).max(first);
     let mut posts = Vec::new();
-    let mut size = 0usize;
+    let (mut size, mut read) = (0usize, 0usize);
     while end > stop {
-        let from = Seq(end.0.saturating_sub(page as u64)).max(stop);
-        let items = primary.read_space_from(space, from, page).await?;
+        if read >= most {
+            return Ok((posts, Some(end)));
+        }
+        let from = Seq(end.0.saturating_sub(SEARCH_PAGE as u64)).max(stop);
+        let items = primary.read_space_from(space, from, SEARCH_PAGE).await?;
+        read += items
+            .iter()
+            .map(|item| item.ciphertext.len())
+            .sum::<usize>();
         for item in items.into_iter().rev().filter(|item| item.seq < end) {
             let (seq, bytes) = (item.seq, item.ciphertext.len());
             if let Some(post) = reading.post(primary, space, item, &wanted).await? {
@@ -412,7 +547,7 @@ async fn newest<P: PrimaryStore>(
     Ok((posts, (stop > first).then_some(stop)))
 }
 
-/// The posts with the most reactions that are `wanted`, most first; of two with as many, the newer.
+/// The posts with the highest rank that are `wanted`, highest first; of two alike, the newer.
 async fn ranked<P: PrimaryStore>(
     primary: &P,
     space: SpaceId,
@@ -434,7 +569,7 @@ async fn ranked<P: PrimaryStore>(
         let Some(standing) = primary.read_register(space, standing_key(root)).await? else {
             continue;
         };
-        let seq = decode::<Standing>(&standing)?.current(root);
+        let seq = decode::<Standing>(&standing)?.current;
         let item = primary
             .read_space_from(space, seq, 1)
             .await?
@@ -529,7 +664,7 @@ where
                 &reading,
                 search.before,
                 limit,
-                (shared.limits.catch_up_page, budget),
+                (budget, SEARCH_BYTES),
                 wanted,
             )
             .await?
@@ -550,8 +685,9 @@ where
         posts
             .iter()
             .map(|post| {
-                Ok(FoundPost {
-                    post: rtk_proto::Deliver {
+                let header = &post.record.header;
+                let shown = if post.signed {
+                    ShownPost::Signed(Box::new(rtk_proto::Deliver {
                         annotation: signer.annotation(
                             space,
                             post.seq,
@@ -559,9 +695,24 @@ where
                             &LogRecord::Message(post.record.clone()),
                             WakeLevel::None,
                         )?,
-                        header: post.record.header.clone(),
+                        header: header.clone(),
                         mls: post.record.mls.clone(),
-                    },
+                    }))
+                } else {
+                    ShownPost::Told {
+                        message: MessageRef {
+                            space,
+                            seq: post.seq,
+                            header_digest: header.digest()?,
+                        },
+                        thread: header.statement.thread,
+                        device: header.statement.sender_device,
+                        text: post.text.clone(),
+                        at: post.record.accepted_at,
+                    }
+                };
+                Ok(FoundPost {
+                    post: shown,
                     reactions: post.reactions.clone(),
                 })
             })
@@ -582,16 +733,42 @@ where
     J: JournalStore + Clone + 'static,
 {
     let reading = reading(shared, space, None).await?;
-    let (posts, _) = newest(
-        &shared.journals.primary,
-        space,
-        &reading,
-        None,
-        FEED_POSTS,
-        (shared.limits.catch_up_page, shared.limits.max_body_bytes),
-        |_| true,
-    )
-    .await?;
+    let primary = &shared.journals.primary;
+    let recent: Recent = match primary.read_register(space, recent_key()).await? {
+        Some(bytes) => decode(&bytes)?,
+        None => Recent::default(),
+    };
+    let mut posts = Vec::new();
+    let mut read = 0usize;
+    for seq in recent.posts.range(reading.since..).rev() {
+        let items = primary.read_space_from(space, *seq, 1).await?;
+        let Some(item) = items.into_iter().find(|item| item.seq == *seq) else {
+            continue;
+        };
+        // Every byte read counts, whether or not it is shown.
+        read += item.ciphertext.len();
+        if !posts.is_empty() && read > shared.limits.max_body_bytes {
+            break;
+        }
+        posts.extend(reading.post(primary, space, item, |_| true).await?);
+        if posts.len() == FEED_POSTS {
+            break;
+        }
+    }
+    // What was burned or hidden must not take the older posts with it.
+    if recent.older && posts.len() < FEED_POSTS && read <= shared.limits.max_body_bytes {
+        let (older, _) = newest(
+            primary,
+            space,
+            &reading,
+            recent.posts.first().copied(),
+            FEED_POSTS - posts.len(),
+            (shared.limits.max_body_bytes - read, REFILL_BYTES),
+            |_| true,
+        )
+        .await?;
+        posts.extend(older);
+    }
     Ok(Feed {
         card: reading.card,
         posts: posts

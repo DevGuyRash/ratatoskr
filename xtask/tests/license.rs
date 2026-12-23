@@ -117,10 +117,11 @@ fn exact_license_is_required_and_both_license_texts_are_staged() {
     .unwrap();
     let archive = root.join("release.tar");
     let missing = license::archive(root, &packages, &out, &archive).unwrap_err();
-    assert!(missing.contains("fixture-1.0.0"), "{missing}");
+    assert!(missing.contains("THIRD-PARTY-NOTICES.txt"), "{missing}");
     assert!(!archive.exists());
-    std::fs::write(dependency.join("legal/LICENSE"), "").unwrap();
+    std::fs::write(out.join("THIRD-PARTY-NOTICES.txt"), "").unwrap();
     assert!(license::archive(root, &packages, &out, &archive).is_err());
+    std::fs::write(out.join("THIRD-PARTY-NOTICES.txt"), "fixture notices").unwrap();
     std::fs::write(dependency.join("legal/LICENSE"), "fixture license text").unwrap();
     license::archive(root, &packages, &out, &archive).unwrap();
     let original = std::fs::read(&archive).unwrap();
@@ -213,7 +214,7 @@ fn own_license_symlinks_cannot_copy_host_contents_into_a_release() {
 
 #[cfg(unix)]
 #[test]
-fn release_staging_refuses_destination_and_vendor_symlinks() {
+fn release_staging_refuses_destination_and_notice_symlinks() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     std::fs::write(
@@ -236,10 +237,10 @@ fn release_staging_refuses_destination_and_vendor_symlinks() {
     );
     assert_eq!(std::fs::read_to_string(&host).unwrap(), "untouched");
     std::fs::remove_file(staging.join("LICENSE-MIT")).unwrap();
-    std::os::unix::fs::symlink(dir, staging.join("vendor")).unwrap();
+    std::os::unix::fs::symlink(&host, staging.join("THIRD-PARTY-NOTICES.txt")).unwrap();
     assert!(
         license::archive(dir, &[], &staging, &dir.join("release.tar"))
             .unwrap_err()
-            .contains("symlink")
+            .contains("complete notice set")
     );
 }

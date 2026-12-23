@@ -20,6 +20,8 @@ use zeroize::Zeroizing;
 
 pub mod upkeep;
 
+/// What the broker pins of the organization.
+const TRUST: &str = "trust.rce";
 const CONNECTION: &str = "connection.toml";
 /// What a new server says about a practice its operator has not declared yet.
 const UNDECLARED: &str = "not declared by the operator";
@@ -159,11 +161,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
         witness_routes: Default::default(),
     };
     let text = connection.to_toml().map_err(domain)?;
-    crate::connection::replace(
-        &broker,
-        "trust.rce",
-        &rtk_codec::to_vec(&anchor).map_err(domain)?,
-    )?;
+    crate::connection::replace(&broker, TRUST, &rtk_codec::to_vec(&anchor).map_err(domain)?)?;
     let configuration = configuration(setup, &broker, &tls)?;
     crate::connection::replace(&broker, "broker.toml", configuration.as_bytes())?;
     enter_operator(&layout, &runtime).await?;
@@ -203,8 +201,7 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
             endpoint: format!("wss://{listen}/v1/ws"),
             ca: std::fs::read(broker.join("tls.der"))?,
             broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
-            anchor: rtk_codec::from_slice(&std::fs::read(broker.join("trust.rce"))?)
-                .map_err(domain)?,
+            anchor: rtk_codec::from_slice(&std::fs::read(broker.join(TRUST))?).map_err(domain)?,
             addresses: vec![listen.ip()],
         },
         kt: rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?,

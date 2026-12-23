@@ -1,7 +1,8 @@
 //! Two shipped `rtkd` of one org on a standalone broker, through their local APIs alone: a person
 //! joins a space while a call runs in it, joins the call and is heard (PRD §6.14, §4.3, §7.7), and
 //! a space that requires a recent verification holds what is written there while nobody answers
-//! (§7.7, SEC-7.7-VERIFY-STATES).
+//! (§7.7, SEC-7.7-VERIFY-STATES). A daemon that was off while the space changed goes on in it, and
+//! one started from an older copy of its state is readmitted (§4.6).
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
@@ -53,6 +54,11 @@ async fn up(daemon: &Daemon, remote: &str) -> UpResult {
 
 /// Alice's and Bob's daemons, and a space of Alice's that anybody who knows its ID may ask to join.
 async fn pair() -> Pair {
+    pair_and(0).await.0
+}
+
+/// [`pair`], with `more` daemons of the same org that are in no space of theirs.
+async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -60,7 +66,13 @@ async fn pair() -> Pair {
         "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
         media.parent().unwrap()
     );
-    let (mut daemons, broker, remote) = provisioned::team(&env, &[&config, &config]).await;
+    let configs = vec![config.as_str(); 2 + more];
+    let (mut daemons, broker, remote) = provisioned::team(&env, &configs).await;
+    let mut others = Vec::new();
+    for other in daemons.split_off(2) {
+        let principal = up(&other, &remote).await.principal;
+        others.push((other, principal));
+    }
     let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
     let people = [up(&alice, &remote).await, up(&bob, &remote).await];
     let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
@@ -84,7 +96,7 @@ async fn pair() -> Pair {
         verified_within: None,
     };
     let space = completed(alice.call::<ops::SpaceCreate>(&space).await).space;
-    Pair {
+    let pair = Pair {
         _env: env,
         _broker: broker,
         remote,
@@ -92,22 +104,28 @@ async fn pair() -> Pair {
         bob,
         people: people.map(|up| (up.principal, up.device)),
         space,
-    }
+    };
+    (pair, others)
 }
 
 impl Pair {
     /// Bob asks to join, Alice approves, and Bob's daemon is a member.
     async fn bob_joins(&self) {
+        self.joins(&self.bob).await;
+    }
+
+    /// `who` asks to join, Alice approves, and its daemon is a member.
+    async fn joins(&self, who: &Daemon) {
         let ask = JoinRequest {
             space: Some(self.space),
             link: None,
-            note: "it is Bob".into(),
+            note: "it is me".into(),
             introduction: None,
         };
         // The space takes requests once Alice's daemon has published the key they are sealed to.
         let request = std::cell::Cell::new(None);
         until("the space takes requests to join", || async {
-            match self.bob.call::<ops::Join>(&ask).await.reply {
+            match who.call::<ops::Join>(&ask).await.reply {
                 Reply::Completed { result } => {
                     request.set(Some(result.request));
                     true
@@ -118,6 +136,7 @@ impl Pair {
         .await;
         let request: RequestId = request.get().unwrap();
         let approval = JoinDecisionRequest {
+            space: None,
             request,
             approve: true,
             proposal: None,
@@ -137,8 +156,8 @@ impl Pair {
             space: self.space,
             request,
         };
-        until("Bob is admitted", || async {
-            let progress = completed(self.bob.call::<ops::RequestGet>(&asked).await);
+        until("the newcomer is admitted", || async {
+            let progress = completed(who.call::<ops::RequestGet>(&asked).await);
             assert_eq!(progress.status.outcome, None, "{progress:?}");
             progress.status.accepted
         })
@@ -152,6 +171,10 @@ impl Pair {
 
     /// Alice's daemon seals `text`, or says why it does not.
     async fn alice_says(&self, text: &str, key: u8) -> Outcome {
+        self.says(&self.alice, text, key).await
+    }
+
+    async fn says(&self, who: &Daemon, text: &str, key: u8) -> Outcome {
         let message = MessageSendRequest {
             automatic: None,
             role_mentions: Vec::new(),
@@ -170,29 +193,62 @@ impl Pair {
             burn: None,
             derivative_policy: None,
         };
-        match self.alice.call::<ops::MessageSend>(&message).await.reply {
+        match who.call::<ops::MessageSend>(&message).await.reply {
             Reply::Reported { outcome, .. } => outcome,
             reply => panic!("a message is queued: {reply:?}"),
         }
     }
 
+    /// Alice admits Carol, changes a role, writes, and removes Carol again, all of it while Bob's
+    /// daemon is off.
+    async fn a_night_without_bob(&self, (carol, principal): &(Daemon, PrincipalId), night: u8) {
+        self.joins(carol).await;
+        let role = RoleWriteRequest {
+            space: self.space,
+            role: format!("night-{night}"),
+            if_generation: rtk_types::Generation(0),
+            rights: vec![rtk_policy::Right::new("wake:urgent").unwrap()],
+            constraints: vec![],
+            holders: vec![self.people[1].0],
+            parents: vec![],
+            expires: None,
+            reason: "decided while Bob slept".into(),
+            stop: vec![],
+        };
+        self.alice.call::<ops::RoleCreate>(&role).await;
+        self.alice_says(&format!("written in night {night}"), night)
+            .await;
+        let gone = MemberRequest {
+            space: self.space,
+            principal: *principal,
+        };
+        completed(self.alice.call::<ops::SpaceRemove>(&gone).await);
+    }
+
+    async fn rejoining(&self, daemon: &Daemon) -> Vec<SpaceId> {
+        completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await).rejoining
+    }
+
     async fn bob_reads(&self, text: &str) {
-        until(text, || async {
-            let search = SearchRequest {
+        self.reads(&self.bob, text).await;
+    }
+
+    async fn reads(&self, who: &Daemon, text: &str) {
+        until(text, || self.has(who, text)).await;
+    }
+
+    async fn has(&self, who: &Daemon, text: &str) -> bool {
+        let search = SearchRequest {
+            space: Some(self.space),
+            query: text.into(),
+            page: PageRequest {
                 space: Some(self.space),
-                query: text.into(),
-                page: PageRequest {
-                    space: Some(self.space),
-                    ..Default::default()
-                },
-            };
-            let found = completed(self.bob.call::<ops::MessageSearch>(&search).await);
-            found
-                .items
-                .iter()
-                .any(|item| item.text.as_deref() == Some(text))
-        })
-        .await;
+                ..Default::default()
+            },
+        };
+        let found = completed(who.call::<ops::MessageSearch>(&search).await);
+        let mut items = found.items.iter();
+        items.any(|item| item.text.as_deref() == Some(text))
     }
 
     async fn may(&self, who: PrincipalId, operation: &str, daemon: &Daemon) -> bool {
@@ -226,7 +282,7 @@ async fn heard(speaker: &Daemon, from: DeviceId, listener: &Daemon, call: &CallR
     until("the voice is heard", || async {
         let capture = CallAudioInput {
             announcement: call.announcement,
-            samples: tone(),
+            samples: tone().repeat(2),
         };
         speaker.call::<ops::CallAudioWrite>(&capture).await;
         let played = listener.call::<ops::CallAudioRead>(call).await.reply;
@@ -382,6 +438,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         witnesses: None,
         kt_max_staleness: None,
         verified_within: Some(VerifiedWithinPolicy::Within(minute)),
+        goes_public: false,
         register_writers: None,
     };
     completed(pair.alice.call::<ops::SpaceUpdate>(&update).await);
@@ -408,4 +465,67 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
     pair.bob.restart().await;
     up(&pair.bob, &pair.remote).await;
     pair.bob_reads("while bob is away").await;
+}
+
+/// Everything an installation keeps, without the sockets and what its last run captured.
+fn copy_state(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (kind, target) = (entry.file_type().unwrap(), to.join(entry.file_name()));
+        if kind.is_dir() {
+            copy_state(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// PRD §4.6 step 1: an epoch that commits still waiting for the device explain is no sign of a
+/// restore. Bob's daemon is off for a night in which somebody joins and leaves, a role changes and
+/// Alice writes. It starts and goes on: it reads what was written that night, which a device
+/// readmitted with a fresh leaf could not, and no space has to take it back. An older copy of its
+/// whole state is still found out, with another such night waiting for it at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_off_overnight_goes_on_and_an_older_copy_of_it_is_readmitted() {
+    let (mut pair, others) = pair_and(1).await;
+    let [carol] = &others[..] else { unreachable!() };
+    pair.bob_joins().await;
+    pair.alice_says("before the night", 100).await;
+    pair.bob_reads("before the night").await;
+    drop(pair.bob.process.take());
+    let older = tempfile::tempdir().unwrap();
+    copy_state(pair.bob.state.path(), older.path());
+
+    pair.a_night_without_bob(carol, 1).await;
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    assert!(pair.rejoining(&pair.bob).await.is_empty());
+    pair.bob_reads("written in night 1").await;
+    let bob = pair.people[1].0;
+    until("Bob's new role reached him", || async {
+        pair.may(bob, "wake:urgent", &pair.bob).await
+    })
+    .await;
+    pair.alice_says("in the morning", 101).await;
+    pair.bob_reads("in the morning").await;
+    pair.says(&pair.bob, "from Bob", 103).await;
+    pair.reads(&pair.alice, "from Bob").await;
+    assert!(pair.rejoining(&pair.bob).await.is_empty());
+
+    // His disk comes back from before that night, keys and counters with it.
+    drop(pair.bob.process.take());
+    pair.a_night_without_bob(carol, 2).await;
+    copy_state(older.path(), pair.bob.state.path());
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    until("Alice's daemon readmits him", || async {
+        pair.rejoining(&pair.bob).await.is_empty()
+    })
+    .await;
+    pair.alice_says("after the restore", 102).await;
+    pair.bob_reads("after the restore").await;
+    // His fresh leaf opens nothing from before it: had he passed for a device that was merely off,
+    // he would have read this.
+    assert!(!pair.has(&pair.bob, "written in night 2").await);
 }

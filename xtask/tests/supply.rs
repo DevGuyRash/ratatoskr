@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use xtask::{supply, vendor};
+use xtask::{package::program, supply, vendor};
 
 fn fixture(root: &Path) {
     let package = root.join("vendor/fixture-1.0.0");
@@ -83,14 +83,21 @@ fn missing_tools_and_failed_binary_audits_fail_closed() {
     std::fs::write(&cargo, r#"#!/bin/sh
 case "$*" in
   'auditable --version'|'audit bin --help') exit 0 ;;
-  'auditable build --offline --locked --workspace --bins --all-features --release --message-format=json --target-dir '*)
+  'tree '*) exit 0 ;;
+  'auditable build --offline --locked --package rtkd --bin rtkd --features  --release --message-format=json --config '*' --target-dir '*)
     printf '%s\n' '{"reason":"compiler-artifact","profile":{"test":false},"executable":"/fixture/release/rtkd"}' ;;
   'audit --no-fetch --no-yanked bin --max-binary-size 7 /fixture/release/rtkd') echo 'fixture: vulnerable-crate 1.0.0 RUSTSEC advisory details'; echo 'audit failed' >&2; exit 2 ;;
   *) echo 'unexpected or online command' >&2; exit 7 ;;
 esac
 "#.replace("/fixture/release/rtkd", &binary.display().to_string())).unwrap();
     std::fs::write(dir.path().join("deny.toml"), "[advisories]\nignore = []\n").unwrap();
-    let failure = supply::auditable(&cargo, dir.path(), &dir.path().join("target")).unwrap_err();
+    let failure = supply::auditable(
+        &cargo,
+        dir.path(),
+        &dir.path().join("target"),
+        &[&program("rtkd", "rtkd")],
+    )
+    .unwrap_err();
     assert!(
         failure.contains("vulnerable-crate 1.0.0 RUSTSEC advisory details")
             && failure.contains("audit failed"),
@@ -112,7 +119,12 @@ esac
             &format!("echo \"{report}\" >&2; exit 0"),
         );
         std::fs::write(&cargo, script).unwrap();
-        let result = supply::auditable(&cargo, dir.path(), &dir.path().join("target"));
+        let result = supply::auditable(
+            &cargo,
+            dir.path(),
+            &dir.path().join("target"),
+            &[&program("rtkd", "rtkd")],
+        );
         if report == embedded {
             assert_eq!(result.unwrap().as_slice(), std::slice::from_ref(&binary));
         } else {
@@ -125,9 +137,14 @@ esac
     }
     std::fs::remove_file(&binary).unwrap();
     assert!(
-        supply::auditable(&cargo, dir.path(), &dir.path().join("target"))
-            .unwrap_err()
-            .contains("cannot measure")
+        supply::auditable(
+            &cargo,
+            dir.path(),
+            &dir.path().join("target"),
+            &[&program("rtkd", "rtkd")]
+        )
+        .unwrap_err()
+        .contains("cannot measure")
     );
 }
 
@@ -216,7 +233,13 @@ fn real_auditable_pipeline_requires_embedded_data_and_names_advisories() {
     )
     .unwrap();
     let target = root.join("target");
-    let binaries = supply::auditable(&cargo, root, &target).unwrap();
+    let binaries = supply::auditable(
+        &cargo,
+        root,
+        &target,
+        &[&program("audit-fixture", "audit-fixture")],
+    )
+    .unwrap();
     assert_eq!(binaries.len(), 1);
     // A valid ELF may exceed cargo-audit's default 100 MiB input bound. Trailing
     // sparse padding preserves its real embedded dependency section.
@@ -247,7 +270,13 @@ fn real_auditable_pipeline_requires_embedded_data_and_names_advisories() {
     std::fs::write(&padded_cargo, script).unwrap();
     std::fs::set_permissions(&padded_cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
-        supply::auditable(&padded_cargo, root, &target).unwrap(),
+        supply::auditable(
+            &padded_cargo,
+            root,
+            &target,
+            &[&program("audit-fixture", "audit-fixture")]
+        )
+        .unwrap(),
         binaries
     );
     // Cargo-audit may recover dependencies from panic strings or fail outright; the gate
@@ -272,7 +301,15 @@ fn real_auditable_pipeline_requires_embedded_data_and_names_advisories() {
     );
     std::fs::write(&bypass, script).unwrap();
     std::fs::set_permissions(&bypass, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(supply::auditable(&bypass, root, &target).is_err());
+    assert!(
+        supply::auditable(
+            &bypass,
+            root,
+            &target,
+            &[&program("audit-fixture", "audit-fixture")]
+        )
+        .is_err()
+    );
     let advisories = root.join("advisories/crates/itoa");
     std::fs::create_dir(&advisories).unwrap();
     std::fs::write(
@@ -292,9 +329,14 @@ This advisory exists only in the isolated test database.
     )
     .unwrap();
     assert_eq!(
-        supply::auditable(&padded_cargo, root, &target)
-            .unwrap()
-            .len(),
+        supply::auditable(
+            &padded_cargo,
+            root,
+            &target,
+            &[&program("audit-fixture", "audit-fixture")]
+        )
+        .unwrap()
+        .len(),
         1
     );
     std::fs::write(
@@ -313,7 +355,13 @@ This advisory is not accepted by the fixture deny list.
 "#,
     )
     .unwrap();
-    let failure = supply::auditable(&padded_cargo, root, &target).unwrap_err();
+    let failure = supply::auditable(
+        &padded_cargo,
+        root,
+        &target,
+        &[&program("audit-fixture", "audit-fixture")],
+    )
+    .unwrap_err();
     assert!(
         failure.contains("itoa")
             && failure.contains("RUSTSEC-2026-0002")
@@ -325,7 +373,13 @@ This advisory is not accepted by the fixture deny list.
         "fn main() { missing_function_for_fixture(); }\n",
     )
     .unwrap();
-    let failure = supply::auditable(&cargo, root, &target).unwrap_err();
+    let failure = supply::auditable(
+        &cargo,
+        root,
+        &target,
+        &[&program("audit-fixture", "audit-fixture")],
+    )
+    .unwrap_err();
     assert!(
         failure.contains("error[E0425]")
             && failure.contains("missing_function_for_fixture")

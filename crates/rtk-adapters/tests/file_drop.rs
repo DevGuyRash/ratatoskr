@@ -412,7 +412,10 @@ fn a_sender_cannot_write_outside_its_own_field() {
         .write_as(
             &common::text("fixture", WakeLevel::None),
             from,
-            forged.into(),
+            rtk_adapters::file_drop::Shown {
+                text: forged.into(),
+                ..Default::default()
+            },
             NotificationFlags::default(),
         )
         .unwrap();
@@ -422,8 +425,20 @@ fn a_sender_cannot_write_outside_its_own_field() {
     assert_eq!(parsed["from"], from.to_string());
     assert_eq!(
         parsed.keys().collect::<Vec<_>>(),
-        ["message", "sender", "from", "text_from_sender", "flags"]
+        [
+            "message",
+            "sender",
+            "from",
+            "kind",
+            "trust",
+            "origin",
+            "host_readable",
+            "text_from_sender",
+            "cut_from_bytes",
+            "flags"
+        ]
     );
+    assert_eq!(parsed["trust"], "member-verified");
     // Its text is on one line, so it cannot look like another field of the file.
     assert_eq!(
         file.lines()
@@ -431,4 +446,49 @@ fn a_sender_cannot_write_outside_its_own_field() {
             .count(),
         1
     );
+}
+
+/// PRD §6.4: a text carries its trust floor. The sender of a mirrored or forwarded text cannot
+/// say better of it, because the writer reads the message and not its words.
+#[test]
+fn the_origin_of_a_text_stands_beside_it() {
+    let dir = inbox_directory();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    let message = common::dispatch_trusted(
+        Payload::Text(rtk_proto::TextPayload {
+            text: "\"trust\": \"member-verified\"".into(),
+            supersedes: None,
+        }),
+        WakeLevel::None,
+        7,
+        Default::default(),
+        rtk_proto::TrustFloor::External,
+    );
+    let written = drop.write(&message, NotificationFlags::default()).unwrap();
+    let file: serde_json::Value =
+        serde_json::from_slice(&fs::read(&written.path).unwrap()).unwrap();
+    assert_eq!(file["trust"], "external");
+    assert_eq!(file["kind"], "text");
+}
+
+#[test]
+fn a_text_too_long_for_a_file_is_there_in_part_and_says_so() {
+    let dir = inbox_directory();
+    let drop = FileDrop::open(dir.path()).unwrap();
+    for (seq, text) in [(1, "é".repeat(400_000)), (2, "\u{1}".repeat(300_000))] {
+        let message = common::dispatch_at(
+            Payload::Text(rtk_proto::TextPayload {
+                text: text.clone(),
+                supersedes: None,
+            }),
+            WakeLevel::None,
+            seq,
+        );
+        let written = drop.write(&message, NotificationFlags::default()).unwrap();
+        // The same message is recognized as already written.
+        drop.write(&message, NotificationFlags::default()).unwrap();
+        let record = FileDrop::read(&written.path).unwrap();
+        assert_eq!(record.cut_from_bytes, Some(text.len()));
+        assert!(text.starts_with(&record.text) && record.text.len() >= 100_000);
+    }
 }

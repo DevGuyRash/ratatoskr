@@ -301,6 +301,10 @@ pub struct GuestOfView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JoinDecisionRequest {
+    /// Needed only where the ID names requests into several spaces: whoever asks chooses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
     pub approve: bool,
@@ -395,6 +399,13 @@ pub enum EnrollLink {
             description = "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
+    },
+    /// At the org's identity authority: expel a principal it certified (§4.1, §4.7). Its sessions
+    /// end, nothing it sends is taken any more, and its credential is not renewed. What it already
+    /// received stays with it.
+    Expel {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
     },
     /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
     CancelTicket {

@@ -74,6 +74,9 @@ pub struct EndpointRuntime {
     /// identity maintenance publishes (§4.1, §25 F2).
     #[cfg(target_os = "linux")]
     custodian: Arc<std::sync::OnceLock<Arc<crate::custody::ServicePeer>>>,
+    /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
+    /// the service made. Whoever calls it has a credential the operator's agents hold too.
+    installed: bool,
     pub(crate) identity_authority: Arc<
         Mutex<
             Option<(
@@ -536,6 +539,7 @@ impl EndpointRuntime {
             own_space: Default::default(),
             #[cfg(target_os = "linux")]
             custodian: Default::default(),
+            installed: false,
             monitor: Default::default(),
             kt_reader: Default::default(),
             identity_authority: Default::default(),
@@ -561,14 +565,20 @@ impl EndpointRuntime {
 
     /// Publish `custodian` as this device's from now on.
     #[cfg(target_os = "linux")]
-    pub fn with_installed_custodian(self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
+    pub fn with_installed_custodian(mut self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
+        self.installed = true;
         self
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
         self.custodian.get()
+    }
+    /// Whether this is a runtime of an installed service, where nobody's own word is worth more than
+    /// their agents' and what a person decides needs root or their own device.
+    pub(crate) fn is_installed(&self) -> bool {
+        self.installed
     }
     /// The remote broker this daemon attaches to, if any: the one its configuration names, or
     /// the one an installed service's administrator provisioned for it.
@@ -760,9 +770,6 @@ impl EndpointRuntime {
                 crate::calls::CallDriver::start(runtime, config)
             })
             .await
-    }
-    pub(crate) fn state_dir(&self) -> &Path {
-        &self.state_dir
     }
     pub async fn stop_monitoring(&self) {
         if let Some(extensions) = &self.extensions {
@@ -1266,16 +1273,14 @@ impl EndpointRuntime {
         Ok(())
     }
 
-    /// Open or create another agent of `owner`'s installation in `state_dir` (§4.9): its own
-    /// device, controllers and spaces, enrolled in the org the installation founded.
+    /// Make another agent of `owner`'s installation in `state_dir` (§4.9), or go on where making it
+    /// stopped: its own device, controllers and spaces, enrolled in the org the installation
+    /// founded, or in the org whose authority gave the `ticket`.
     pub async fn open_agent(
         state_dir: &Path,
         owner: &Self,
         ticket: Option<rtk_sdk::TicketHandoff>,
     ) -> Result<Self> {
-        let trust = owner.trust.clone().ok_or_else(|| {
-            Error::refused(Outcome::TargetUnavailable, "installation trust anchors")
-        })?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
         #[cfg(unix)]
@@ -1284,30 +1289,83 @@ impl EndpointRuntime {
         for name in crate::second_device::CONTROLLER_KEYS {
             signing_key(keystore.as_ref(), name, KeyClass::Controller)?;
         }
-        let endpoint = open_endpoint(
-            state_dir,
-            &keystore,
-            &owner.release,
-            trust.clone(),
-            builtin_operations()?,
-            owner.endpoint.clock(),
-        )
-        .await?;
-        if endpoint.identity().await.is_err() {
-            crate::identity::enroll_agent(owner, &endpoint, &keystore, ticket).await?;
-        } else if let Some(replaced) = &owner.replaced {
-            crate::founded_root::take_on(&endpoint, replaced).await?;
+        let endpoint = owner.agent_endpoint(state_dir, &keystore).await?;
+        match endpoint.identity().await {
+            Ok(_) => owner.take_on_replaced(&endpoint).await?,
+            // Only an endpoint that says it has none gets one.
+            Err(error) if error.outcome() == Outcome::NotAdmitted => {
+                crate::identity::enroll_agent(owner, &endpoint, &keystore, ticket).await?;
+            }
+            Err(error) => return Err(domain(error)),
         }
-        let mut runtime = Self::from_endpoint(
-            endpoint,
-            owner.release.clone(),
-            owner.root,
-            state_dir.to_owned(),
-            None,
+        owner.agent_runtime(state_dir, keystore, endpoint).await
+    }
+
+    /// Open the agent that lives in `state_dir`. This makes nothing: where its keys, its state or
+    /// its identity are gone it is `not-found`, and never enrolled as somebody new.
+    pub async fn reopen_agent(state_dir: &Path, owner: &Self) -> Result<Self> {
+        let gone = || Error::refused(Outcome::NotFound, "agent identity is missing");
+        for file in ["endpoint/machine.key", "endpoint/keys.rce", "endpoint.db"] {
+            if !state_dir.join(file).try_exists()? {
+                return Err(gone());
+            }
+        }
+        let keystore = open_keystore(state_dir)?;
+        let endpoint = owner.agent_endpoint(state_dir, &keystore).await?;
+        if let Err(error) = endpoint.identity().await {
+            return Err(match error.outcome() {
+                Outcome::NotAdmitted | Outcome::NotFound => gone(),
+                _ => domain(error),
+            });
+        }
+        owner.take_on_replaced(&endpoint).await?;
+        owner.agent_runtime(state_dir, keystore, endpoint).await
+    }
+
+    /// Bring an agent over to the org root that replaced the one it was enrolled under.
+    async fn take_on_replaced(&self, agent: &Endpoint) -> Result<()> {
+        match &self.replaced {
+            Some(replaced) => crate::founded_root::take_on(agent, replaced).await,
+            None => Ok(()),
+        }
+    }
+
+    fn agent_trust(&self) -> Result<TrustAnchors> {
+        self.trust
+            .clone()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "installation trust anchors"))
+    }
+
+    async fn agent_endpoint(
+        &self,
+        state_dir: &Path,
+        keystore: &Arc<FileKeyStore>,
+    ) -> Result<Endpoint> {
+        let trust = self.agent_trust()?;
+        open_endpoint(
+            state_dir,
+            keystore,
+            &self.release,
+            trust,
+            builtin_operations()?,
+            self.endpoint.clock(),
         )
-        .await?;
+        .await
+    }
+
+    async fn agent_runtime(
+        &self,
+        state_dir: &Path,
+        keystore: Arc<FileKeyStore>,
+        endpoint: Endpoint,
+    ) -> Result<Self> {
+        let directory = state_dir.to_owned();
+        let release = self.release.clone();
+        let mut runtime =
+            Self::from_endpoint(endpoint, release, self.root, directory, None).await?;
         runtime.keystore = Some(keystore);
-        runtime.trust = Some(trust);
+        runtime.installed = self.installed;
+        runtime.trust = Some(self.agent_trust()?);
         runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;
         Ok(runtime)
     }

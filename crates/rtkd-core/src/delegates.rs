@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 /// The environment variable that names a delegate's credential file.
 pub const CREDENTIAL_ENV: &str = "RTK_CREDENTIAL_FILE";
+/// Live delegates of one agent.
 const MAX_LIVE: usize = 32;
 /// How many finished programs keep their exit code and the end of their output.
 const MAX_FINISHED: usize = 32;
@@ -322,11 +323,12 @@ impl Delegates {
 
     /// End every delegate and wait until their processes are gone.
     pub async fn shutdown(&self) {
+        // Closed first: a creation still under way sees it and ends its own delegate.
+        self.0.tasks.close();
         let live: Vec<_> = locked(&self.0.live).values().cloned().collect();
         for live in live {
             self.record(&live, DelegateEnd::Stopped).await;
         }
-        self.0.tasks.close();
         self.0.tasks.wait().await;
     }
 }
@@ -382,18 +384,32 @@ pub(crate) struct Plan {
 
 impl Delegates {
     /// Create a delegate of the endpoint `parent` acts for, of the class the environment earns.
+    /// It is finished even when the caller stops waiting, so that no half-made delegate is left.
     pub(crate) async fn create(
         &self,
         parent: Arc<DispatchContext>,
         plan: Plan,
     ) -> Result<Arc<Live>> {
+        let delegates = self.clone();
+        self.0
+            .tasks
+            .spawn(async move { delegates.make(parent, plan).await })
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "delegate creation task"))?
+    }
+    async fn make(&self, parent: Arc<DispatchContext>, plan: Plan) -> Result<Arc<Live>> {
         let endpoint = parent.endpoint()?;
         let socket = self
             .0
             .socket
             .get()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "local API"))?;
-        if locked(&self.0.live).len() >= MAX_LIVE {
+        let device = endpoint.device();
+        let live = locked(&self.0.live)
+            .values()
+            .filter(|live| live.endpoint.device() == device)
+            .count();
+        if live >= MAX_LIVE {
             return Err(Error::refused(Outcome::Overloaded, "local delegates"));
         }
         let client = endpoint.sequencer().await?;
@@ -422,6 +438,16 @@ impl Delegates {
                 Err(cell::Unavailable::Refused(error)) => return Err(error),
             },
         };
+        // The credential file is this account's. An installed service serves another one (§17.5).
+        if cell.is_none()
+            && parent
+                .caller
+                .is_some_and(|caller| caller.uid != rtk_ipc::current_user_id())
+        {
+            return Err(Error::absent(
+                "an installed service hands no credential to another account",
+            ));
+        }
         let class = cell
             .as_ref()
             .map_or(rtk_types::DelegateClass::D2, |cell| cell.class());
@@ -464,6 +490,24 @@ impl Delegates {
             parent,
         });
         locked(&self.0.live).insert(live.token, live.clone());
+        // Whoever revoked the agent or stopped the daemon meanwhile did not see this delegate yet.
+        let revoked = live
+            .parent
+            .caller
+            .is_some_and(|caller| !live.parent.tokens.is_active(caller.token));
+        if revoked || self.0.tasks.is_closed() {
+            live.gone.cancel();
+            let (reason, error) = if revoked {
+                (DelegateEnd::Revoked, Error::denied("the agent was revoked"))
+            } else {
+                (
+                    DelegateEnd::Stopped,
+                    Error::refused(Outcome::TargetUnavailable, "the daemon is stopping"),
+                )
+            };
+            self.end(&live, reason).await?;
+            return Err(error);
+        }
         let credential = |route| DelegateCredential {
             route,
             authorization: Zeroizing::new(token.authorization_header().as_str().to_owned()),

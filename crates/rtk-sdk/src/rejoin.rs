@@ -94,13 +94,13 @@ pub(crate) fn rejoining(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
     Ok(!awaited(ctx)?.is_empty())
 }
 
-/// Whether this endpoint reads `record`'s authority feeds: a space it is an active member of, or
+/// Whether this endpoint reads `record`'s authority feeds: a space it is a member of, closed or not, or
 /// one it can no longer rejoin but whose burns it still owes its own copies.
 pub(crate) fn reads_feeds(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &space::SpaceRecord,
 ) -> Result<bool> {
-    Ok(record.state == SpaceState::Active || stranded(ctx, record)?)
+    Ok(record.is_followed() || stranded(ctx, record)?)
 }
 
 /// The spaces whose execution evidence a resynchronization needs: all this device still belongs

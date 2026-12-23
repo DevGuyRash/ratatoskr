@@ -46,37 +46,40 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     Ok(record)
 }
 
-/// What the broker's log says of an enrolled device's principal, for a device it does not list
-/// yet, with the announcement of the recovery that admitted it: the broker journals that first
-/// (§4.6). Enrollment itself never passes the broker, except by device code.
+/// The announcement of every recovery this authority admitted for the principal of `record`, for
+/// whoever is given its KT entry (§4.6).
+fn announcements(record: &rtk_authority::PrincipalRecord) -> Vec<rtk_identity::IdentityRecord> {
+    record
+        .recoveries
+        .iter()
+        .filter_map(|recovery| {
+            Some(rtk_identity::IdentityRecord::Recovery {
+                announcement: recovery.announcement.clone()?,
+                authority: None,
+                certificate: Some(recovery.certificate.clone()),
+            })
+        })
+        .collect()
+}
+
+/// What the broker's log is to say of the principal of a device it does not list yet. Enrollment
+/// itself never passes the broker, except by device code.
 pub(super) async fn listing<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     query: &[u8],
 ) -> Result<AuthorityResponse, AuthorityFailure> {
     let record = standing(service, query).await?;
-    let (principal, device): (PrincipalId, rtk_types::DeviceId) =
-        rtk_codec::from_slice(query).map_err(|_| AuthorityFailure::of(Outcome::Malformed))?;
+    let principal = record.enrollment.credential.statement.principal_id;
     let rtk_kt::LookupResult::Found(lookup) = service
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
         .await?
     else {
         return Err(AuthorityFailure::of(Outcome::NotAdmitted));
     };
-    let recovery = record
-        .recoveries
-        .into_iter()
-        .find(|recovery| recovery.certificate.statement.device == device)
-        .and_then(|recovery| {
-            Some(Box::new(rtk_identity::IdentityRecord::Recovery {
-                announcement: recovery.announcement?,
-                authority: None,
-                certificate: Some(recovery.certificate),
-            }))
-        });
     Ok(AuthorityResponse::Listing {
         authority: Box::new(service.configuration().authority.clone()),
         entry: Box::new(lookup.entry),
-        recovery,
+        recoveries: announcements(&record),
     })
 }
 
@@ -106,6 +109,9 @@ enum Step {
     /// The credential of a principal as it stands (§4.1). Anybody may ask, because a member whose
     /// credential lapsed has nothing left to prove itself with, and the answer says what KT says.
     Credential(PrincipalId),
+    /// A device redeems the org's ticket for an agent the org manages, and the org admits it by
+    /// itself (§4.2). The bearer secret is the private part.
+    Redeem(PrincipalId, Box<EnrollmentProof>),
 }
 impl FrameBody for Step {
     const CAP: &'static str = "identity.device-code";
@@ -124,7 +130,16 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     if service.is_fail_closed() {
         return Err(AuthorityFailure::of(Outcome::TargetUnavailable));
     }
+    let mut redeemed = None;
     let request = match step {
+        Step::Redeem(principal, proof) => {
+            redeemed = Some((principal, proof.device, proof.device_key));
+            AuthorityRequest::Enroll {
+                ticket: proof.ticket,
+                proof: *proof,
+                certificate: None,
+            }
+        }
         Step::Declare(standing, custodian) => {
             return declare(service, *standing, custodian.map(|custodian| *custodian))
                 .await
@@ -138,7 +153,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
         Step::Recover(admission) => {
             return recover(service, *admission)
                 .await
-                .map(|approval| (AuthorityResponse::Recovered(Box::new(approval)), None));
+                .map(|response| (response, None));
         }
         Step::RecoverySigner(binding) => AuthorityRequest::BindRecoverySigner(*binding),
         Step::Begin(principal) => AuthorityRequest::BeginDeviceCode(principal),
@@ -154,15 +169,36 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             certificate: Some(*certificate),
         },
     };
-    let (response, secret) = dispatch(
+    let answered = dispatch(
         service,
         sessions,
         RequesterKey::from_bytes(*peer),
         request,
         secret,
     )
-    .await?;
-    let AuthorityResponse::DeviceCodeResult(Some(result)) = response else {
+    .await;
+    let (response, secret) = match (answered, redeemed) {
+        (Ok(answer), _) => answer,
+        // A device that lost the answer asks again, and the ticket is used up. What it gets is
+        // what the log shows of it anyway.
+        (Err(error), Some((principal, device, key))) => {
+            let Ok(record) = service.principal(principal).await else {
+                return Err(error.into());
+            };
+            let certificate = &record.enrollment.certificate.statement;
+            if (certificate.device, certificate.device_key) != (device, key) {
+                return Err(error.into());
+            }
+            (
+                AuthorityResponse::Enrolled(Box::new(record.enrollment)),
+                None,
+            )
+        }
+        (Err(error), None) => return Err(error.into()),
+    };
+    let (AuthorityResponse::DeviceCodeResult(Some(result)) | AuthorityResponse::Enrolled(result)) =
+        response
+    else {
         return Ok((response, secret));
     };
     // The archived approval survives restarts and can outlive the device's membership.
@@ -196,6 +232,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     Ok((
         AuthorityResponse::DeviceCodeAdmission {
             result,
+            recoveries: announcements(&record),
             authority: Box::new(record.authority_certificate),
             proof: Box::new(rtk_sdk::KtProof {
                 lookup: *lookup,
@@ -211,7 +248,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
 async fn recover<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     admission: rtk_identity::RecoveryAdmission,
-) -> Result<rtk_identity::LinkApproval, AuthorityFailure> {
+) -> Result<AuthorityResponse, AuthorityFailure> {
     let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
     let certificate = admission.certificate.clone();
     // The new device can check its principal's first signer only by the first device's own word.
@@ -278,6 +315,8 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         .find(|entry| entry.certificate == certificate)
         .map(|entry| entry.signer)
         .ok_or_else(denied)?;
+    let recoveries = announcements(&record);
+    let entry = Box::new(lookup.entry.clone());
     let recovery_key = record.first_recovery_key();
     let credential = record.enrollment.credential;
     let authority = record.authority_certificate;
@@ -295,12 +334,17 @@ async fn recover<P: JournalApplier, J: JournalStore>(
         removals: Vec::new(),
         rotations: Vec::new(),
     };
-    Ok(rtk_identity::LinkApproval {
-        certificate,
-        certificate_signer: signer,
-        credential,
-        authority,
-        facts: rtk_codec::to_vec(&facts).map_err(super::domain)?,
+    Ok(AuthorityResponse::Recovered {
+        approval: Box::new(rtk_identity::LinkApproval {
+            certificate,
+            certificate_signer: signer,
+            credential,
+            authority,
+            facts: rtk_codec::to_vec(&facts).map_err(super::domain)?,
+        }),
+        authority: Box::new(service.configuration().authority.clone()),
+        entry,
+        recoveries,
     })
 }
 
@@ -342,7 +386,7 @@ pub(crate) async fn recover_here(
         .call(Step::Recover(Box::new(admission.clone())), None)
         .await
     {
-        Ok((AuthorityResponse::Recovered(approval), None)) => Ok(Some(*approval)),
+        Ok((AuthorityResponse::Recovered { approval, .. }, None)) => Ok(Some(*approval)),
         Ok(_) => Err(Error::malformed("recovery approval")),
         // The broker has no such route.
         Err(failure) if failure.outcome == Outcome::NotFound => Ok(None),
@@ -375,6 +419,7 @@ async fn certified<P: JournalApplier, J: JournalStore>(
         return Err(denied());
     };
     Ok(AuthorityResponse::Certified {
+        recoveries: announcements(&record),
         renewal: Box::new(rtk_identity::CredentialRenewal {
             credential: record.enrollment.credential,
             authority: record.authority_certificate,
@@ -448,6 +493,7 @@ async fn declare<P: JournalApplier, J: JournalStore>(
     Ok(AuthorityResponse::MemberDeclared {
         posture: Box::new(posture),
         entry: Box::new(lookup.entry),
+        recoveries: announcements(&record),
     })
 }
 
@@ -570,6 +616,7 @@ pub(crate) async fn enroll(
                     result,
                     authority,
                     proof,
+                    ..
                 },
                 None,
             ) => {
@@ -717,6 +764,56 @@ pub(crate) async fn credential(
             "the organization's credential",
         )),
     }
+}
+
+/// Redeem the org's `ticket` at its enrollment service with the `bearer` secret that opens it, and
+/// take on the identity it makes (§4.2). Asking again after a lost answer is safe.
+pub(crate) async fn redeem_org_ticket(
+    runtime: &EndpointRuntime,
+    ticket: &rtk_identity::EnrollmentTicket,
+    bearer: &[u8],
+) -> Result<(), AuthorityFailure> {
+    let endpoint = runtime.endpoint();
+    let provision = runtime.enrollment()?;
+    let denied = || Error::refused(Outcome::NotAdmitted, "org enrollment");
+    let principal = ticket.principal.ok_or_else(denied)?;
+    let proof = endpoint
+        .enrollment_proof(ticket, &bearer_token(bearer)?)
+        .map_err(super::domain)?;
+    let client = Client::new(provision)?;
+    let step = Step::Redeem(principal, Box::new(proof));
+    let (
+        AuthorityResponse::DeviceCodeAdmission {
+            result,
+            authority,
+            proof,
+            ..
+        },
+        None,
+    ) = client.call(step, Some(bearer)).await?
+    else {
+        return Err(Error::malformed("org enrollment exchange").into());
+    };
+    if result.certificate.statement.principal != principal
+        || result.credential.statement.org != provision.anchor.org
+        || result.credential.statement.kind != rtk_proto::PrincipalKind::Agent
+        || !provision.anchor.authorities.contains(&authority)
+    {
+        return Err(denied().into());
+    }
+    endpoint
+        .install_sponsored_identity(result.certificate, result.credential, *authority, *proof)
+        .await
+        .map_err(super::domain)?;
+    let identity = endpoint.identity().await.map_err(super::domain)?;
+    runtime.save_bootstrap(identity).map_err(Into::into)
+}
+
+/// The token that the bearer secret of an org's ticket stands for.
+pub(crate) fn bearer_token(bearer: &[u8]) -> DaemonResult<rtk_identity::EnrollmentToken> {
+    super::EnrollmentBearer::from_bytes(bearer)
+        .and_then(|bearer| bearer.token())
+        .map_err(super::domain)
 }
 
 pub(crate) fn reported(failure: AuthorityFailure) -> DaemonResult<serde_json::Value> {

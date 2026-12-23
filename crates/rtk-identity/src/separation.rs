@@ -198,7 +198,8 @@ impl DeviceStanding {
         } == *other
     }
 
-    fn holds(&self, key: &KeyMaterial) -> bool {
+    /// Whether it lists `key` among the controller keys it holds.
+    pub fn holds(&self, key: &KeyMaterial) -> bool {
         matches!(key, KeyMaterial::Ed25519(key)
             if self.controllers.iter().any(|holding| holding.statement.key == *key))
     }

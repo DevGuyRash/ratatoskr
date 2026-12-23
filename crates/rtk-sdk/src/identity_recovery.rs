@@ -298,12 +298,14 @@ impl Endpoint {
             // window: the device then stays unpublished.
             let state = self
                 .run(move |ctx| {
+                    // The authority may recover its own principal.
+                    let own = principal == ctx.principal()?;
                     crate::identity_journal::recovery_state(
                         ctx.tx,
                         &ctx.inner.trust,
                         ctx.now,
                         principal,
-                        false,
+                        own,
                         &announcement,
                     )
                 })

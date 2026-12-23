@@ -8,7 +8,7 @@
 //! such a secret from this sender. The answer names no rule. It stands for `consent-freshness`, and without a current one nothing is sealed.
 //! The recipient's endpoint applies its manifest again when the secret arrives.
 use crate::endpoint::Ctx;
-use crate::space::{SpaceRecord, SpaceState};
+use crate::space::SpaceRecord;
 use crate::store::seq_key;
 use crate::{BrokerClient, Compose, Endpoint, KtSource, Result, SdkError};
 use rtk_crypto::{VerifyingKey, X25519Public};
@@ -32,10 +32,16 @@ const CONSENT: &str = "secret-consent";
 const ANSWERED: &str = "secret-consent-answered";
 /// Secrets sealed to this device's custodian that its driver has not handed over yet.
 const RECEIVED: &str = "received-secret";
-/// The secrets of others this device's custodian holds, by handle: their generation.
+/// The secrets of others this device's custodian holds, by handle ([`Held`]).
 const HELD: &str = "held-secret";
 /// The offer this principal last said yes to for a handle, until it is held or the yes lapses.
 const PROMISED: &str = "promised-secret";
+/// Who first offered a handle as its creator in a space, where every member reads each offer. A
+/// handle is a random name its creator makes, so whoever comes later under it took it from there.
+const OFFERED_BY: &str = "secret-handle-creator";
+/// How much longer than `consent-freshness` a yes holds its giver: the asker counts it from its
+/// delivery, which is later than the answer.
+const PROMISE_SLACK: DurationMs = DurationMs::from_mins(10);
 /// An offer read later than this is history: whoever sent it no longer waits.
 const OFFER_AGE: DurationMs = DurationMs::from_mins(5);
 /// One sender's repeated offer of the same uses is answered at most this often.
@@ -75,7 +81,14 @@ struct Offer {
 struct Promise {
     offer: [u8; 32],
     generation: Generation,
+    /// Whether it came from the creator itself rather than by a relay.
+    direct: bool,
     at: Timestamp,
+}
+#[derive(Serialize, Deserialize)]
+struct Held {
+    generation: Generation,
+    creator: PrincipalId,
 }
 #[derive(Serialize, Deserialize)]
 struct Answer {
@@ -122,6 +135,17 @@ pub(crate) fn uses(payload: &SecretPayload) -> Uses {
         .iter()
         .map(|used| (used.name.clone(), used.class))
         .collect()
+}
+fn handle_key(space: SpaceId, handle: SecretHandleId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), handle.as_bytes()].concat()
+}
+/// The creator who first offered `handle` in `space`, where this device read that offer.
+pub(crate) fn offered_by(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    handle: SecretHandleId,
+) -> Result<Option<PrincipalId>> {
+    ctx.tx.get(OFFERED_BY, &handle_key(space, handle))
 }
 fn consent_key(space: SpaceId, device: DeviceId, secret: &[u8; 32]) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes(), secret].concat()
@@ -185,17 +209,22 @@ pub(crate) fn receive(
     consents(ctx, record, sender, Some(thread), sealed_to_me, &uses)
 }
 
-/// Keep a secret sealed to this device's custodian for its driver to hand over.
-pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) -> Result<()> {
-    if payload
-        .envelopes
-        .iter()
-        .any(|envelope| envelope.device == ctx.inner.device)
-    {
-        ctx.tx
-            .put(RECEIVED, &seq_key(message.space, message.seq), &message)?;
-    }
-    Ok(())
+/// Keep every secret somebody else's device sent for its driver to look at: one sealed to this
+/// device's custodian is handed over, and any one of them tells which generation of a handle is
+/// its creator's newest, whether or not the older one is here yet.
+pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    ctx.tx
+        .put(RECEIVED, &seq_key(message.space, message.seq), &message)
+}
+
+/// A `secret` message as its driver reads it: who sent it, and the policy its creator signed.
+#[derive(Clone, Debug)]
+pub struct SecretNotice {
+    pub sender: PrincipalId,
+    /// It has an envelope for this device.
+    pub sealed_here: bool,
+    /// The encoded policy bundle.
+    pub policy: Vec<u8>,
 }
 
 /// Answer `sender`'s offer, where it names this principal and still waits.
@@ -211,10 +240,21 @@ pub(crate) fn answer(
         return Ok(());
     };
     let at = annotation.statement.delivered_at;
-    if !offer.to.contains(&ctx.principal()?)
-        || !offer.secret.bounded()
-        || ctx.now.saturating_since(at) > OFFER_AGE
-    {
+    if !offer.secret.bounded() {
+        return Ok(());
+    }
+    let (handle, generation, creator) = (
+        offer.secret.handle,
+        offer.secret.generation,
+        offer.secret.creator,
+    );
+    // Every member notes whose handle it is, asked or not: each may be asked about it later.
+    let named = handle_key(record.space, handle);
+    let known = offered_by(ctx, record.space, handle)?;
+    if known.is_none() && creator == sender {
+        ctx.tx.put(OFFERED_BY, &named, &creator)?;
+    }
+    if !offer.to.contains(&ctx.principal()?) || ctx.now.saturating_since(at) > OFFER_AGE {
         return Ok(());
     }
     let secret = offer.secret.digest()?;
@@ -231,31 +271,37 @@ pub(crate) fn answer(
     {
         return Ok(());
     }
+    let direct = offer.secret.relay.is_none();
+    // Only its creator offers a secret as its own, and nobody else's comes under its handle.
+    let foreign = direct && sender != creator || known.is_some_and(|known| known != creator);
     // One custodian holds one share of a secret: a second would be lost there, whether the first
-    // is held already or on its way after another yes.
-    let (handle, generation) = (offer.secret.handle, offer.secret.generation);
-    let held: Option<Generation> = ctx.tx.get(HELD, handle.as_bytes())?;
+    // is held already or on its way after another yes. A relay's yes never stands in the way of
+    // the creator's own offer: whoever asks for a relay may hold nothing at all.
+    let held: Option<Held> = ctx.tx.get(HELD, handle.as_bytes())?;
     let promised: Option<Promise> = ctx.tx.get(PROMISED, handle.as_bytes())?;
-    let taken = held.is_some_and(|held| held >= generation)
+    let taken = held.is_some_and(|held| held.creator != creator || held.generation >= generation)
         || promised.is_some_and(|promise| {
             promise.offer != secret
                 && promise.generation >= generation
-                && ctx.now.saturating_since(promise.at) <= defaults::CONSENT_FRESHNESS
+                && (promise.direct || !direct)
+                && ctx.now.saturating_since(promise.at)
+                    <= defaults::CONSENT_FRESHNESS.saturating_add(PROMISE_SLACK)
         });
-    let refusal = if taken {
+    let refusal = if foreign || taken {
         Some(Outcome::PolicyDenied)
     } else {
         let uses = &offer.secret.uses;
         crate::receive::verdict(
             crate::handoff::check_secret_constraints(ctx, record, uses)
                 .and_then(|()| consents(ctx, record, sender, None, true, uses))
-                .and_then(|()| consents(ctx, record, offer.secret.creator, None, true, uses)),
+                .and_then(|()| consents(ctx, record, creator, None, true, uses)),
         )?
         .err()
     };
     let promise = refusal.is_none().then_some(Promise {
         offer: secret,
         generation,
+        direct,
         at: ctx.now,
     });
     let answer = Answer {
@@ -496,24 +542,49 @@ impl Endpoint {
         .await
     }
 
-    /// Whether this device is in `space`, where a secret created there has its revocation
-    /// published (§3.9, §7.11 "Revoke").
-    pub async fn follows_space(&self, space: SpaceId) -> Result<bool> {
+    /// What `message`, a held `secret` message, says and to whom. Reading it changes nothing.
+    pub async fn secret_notice(&self, message: MessageRef) -> Result<SecretNotice> {
         self.run(move |ctx| {
-            Ok(crate::space::find(ctx.tx, space)?.is_some_and(|record| {
-                !matches!(record.state, SpaceState::Removed | SpaceState::Leaving)
-            }))
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let Payload::Secret(payload) = crate::receive::held_body(ctx.tx, &held)?.payload else {
+                return Err(Outcome::NotVisible.into());
+            };
+            Ok(SecretNotice {
+                sender: held.sender,
+                sealed_here: payload
+                    .envelopes
+                    .iter()
+                    .any(|envelope| envelope.device == ctx.inner.device),
+                policy: payload.policy,
+            })
+        })
+        .await
+    }
+    /// The whole sealed payload of `message`, which every member holds: what a member that keeps
+    /// to no rule could post again.
+    #[cfg(feature = "test-support")]
+    pub async fn sealed_secret(&self, message: MessageRef) -> Result<SecretPayload> {
+        self.run(move |ctx| {
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            match crate::receive::held_body(ctx.tx, &held)?.payload {
+                Payload::Secret(payload) => Ok(payload),
+                _ => Err(Outcome::NotVisible.into()),
+            }
         })
         .await
     }
 
-    /// Who sent `message`, once this principal takes from them a secret `creator` made in `space`
-    /// and that allows `uses` (§12.9): the policy the custodian takes in decides, not what the
+    /// Who sent `message`, once this principal takes from them the secret `handle` that `creator`
+    /// made in `space` and that allows `uses` (§12.9): the policy the custodian takes in decides, not what the
     /// sender's handle says of it, and its creator is judged as well as whoever passed it on.
     pub async fn secret_accepted_from(
         &self,
         message: MessageRef,
         space: SpaceId,
+        handle: SecretHandleId,
         creator: PrincipalId,
         uses: Vec<(String, UseClass)>,
     ) -> Result<PrincipalId> {
@@ -523,6 +594,10 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let sender = crate::facts::principal_of(ctx.tx, held.header.statement.sender_device)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let known = offered_by(ctx, space, handle)?;
+            if known.is_some_and(|known| known != creator) {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let record = crate::space::load(ctx.tx, message.space)?;
             crate::handoff::check_secret_constraints(ctx, &record, &uses)?;
             consents(ctx, &record, sender, None, true, &uses)?;
@@ -535,15 +610,19 @@ impl Endpoint {
         .await
     }
 
-    /// Record that the custodian took `message`'s secret, `held` now, or definitely refused it.
+    /// Record that the custodian took `message`'s secret, `held` now with its creator, or definitely refused it.
     pub async fn secret_handed_over(
         &self,
         message: MessageRef,
-        held: Option<(SecretHandleId, Generation)>,
+        held: Option<(SecretHandleId, Generation, PrincipalId)>,
     ) -> Result<()> {
         self.run(move |ctx| {
-            if let Some((handle, generation)) = held {
-                ctx.tx.put(HELD, handle.as_bytes(), &generation)?;
+            if let Some((handle, generation, creator)) = held {
+                let held = Held {
+                    generation,
+                    creator,
+                };
+                ctx.tx.put(HELD, handle.as_bytes(), &held)?;
                 ctx.tx.delete(PROMISED, handle.as_bytes())?;
             }
             ctx.tx
