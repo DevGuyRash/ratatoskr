@@ -9,6 +9,13 @@ use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_can_be_approved_with_admit_without_invite() {
+    exercise_request(SpaceTemplate::Announce).await;
+}
+
+/// The approver has to compare a short code with the requester first (§13.9), which this build
+/// cannot do for a join request: no approval, and so no Welcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comparison() {
     exercise_request(SpaceTemplate::Team).await;
 }
 
@@ -110,6 +117,24 @@ async fn exercise_request(template: SpaceTemplate) {
         .await
         .unwrap();
     alice.endpoint.receive_join_request(bytes).await.unwrap();
+    if template == SpaceTemplate::Team {
+        publish(owner_rights).await;
+        for refused in [
+            alice
+                .endpoint
+                .queue_join_decision(request, true)
+                .await
+                .err(),
+            alice.endpoint.approve_join_request(request).await.err(),
+        ] {
+            assert_eq!(
+                refused.unwrap().outcome(),
+                rtk_types::Outcome::CapabilityAbsent
+            );
+        }
+        assert_eq!(alice.endpoint.join_progress(request).await.unwrap(), None);
+        return;
+    }
     if template == SpaceTemplate::Community {
         assert_eq!(
             alice
@@ -132,7 +157,7 @@ async fn exercise_request(template: SpaceTemplate) {
         );
         publish(owner_rights).await;
     }
-    let rtk_sdk::JoinHandoff::Invitation(invitation) =
+    let rtk_sdk::JoinHandoff::Invitation(invitation, _) =
         alice.endpoint.approve_join_request(request).await.unwrap()
     else {
         panic!("approved invitation")
