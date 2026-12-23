@@ -46,6 +46,8 @@ const TICK: Duration = Duration::from_secs(3);
 const SCAN: usize = 64;
 /// Deliveries waiting for one sink. Reading of new messages stops at it.
 const WAITING: usize = 256;
+/// How long a message waits before its author's decision, or a feed, is looked at again.
+const DEFERRAL: DurationMs = DurationMs::from_secs(30);
 /// Finished deliveries kept for the registrant to read.
 const REPORTED: usize = 256;
 /// How long one request's capability and lease are relied on before the next attempt gets its own.
@@ -724,14 +726,17 @@ impl Round<'_> {
                     request: None,
                     calling: false,
                 };
+                // Judged as one more message of the approval's reach.
+                hook.spent += 1;
                 match self.allowed(&hook, row.message).await? {
-                    AuthorizationDecision::Authorized => hook.spent += 1,
-                    // Consent or a feed is stale: this and everything after it waits its turn.
+                    AuthorizationDecision::Authorized => {}
+                    // It waits for its author's decision by itself; others' messages go on.
                     AuthorizationDecision::Deferred(outcome) => {
-                        tracing::debug!(registration = %id, %outcome, "webhook message deferred");
-                        break;
+                        job.reason = Some(outcome);
+                        job.at = now.saturating_add(DEFERRAL);
                     }
                     AuthorizationDecision::Rejected(outcome) => {
+                        hook.spent -= 1;
                         job.state = JobState::Skipped;
                         job.reason = Some(outcome);
                     }
@@ -814,6 +819,10 @@ impl Round<'_> {
             .bridge_message(message)
             .await
             .map_err(|error| error.outcome())?;
+        // The stricter of the two decides, so what the message itself withholds needs no other.
+        if view.derivative_policy.webhook != rtk_proto::DerivativeValue::Allow {
+            return Err(Outcome::PolicyDenied);
+        }
         let author = view.facts.author;
         let projections = endpoint
             .consent_projections(space, [author].into())
@@ -864,8 +873,13 @@ impl Round<'_> {
             match self.allowed(hook, job.message).await? {
                 AuthorizationDecision::Authorized => {}
                 AuthorizationDecision::Deferred(outcome) => {
+                    if now >= horizon {
+                        return self
+                            .finish(hook, index, job, JobState::Dead, Some(outcome))
+                            .await;
+                    }
                     job.reason = Some(outcome);
-                    job.at = now.saturating_add(DurationMs::from_secs(30));
+                    job.at = now.saturating_add(DEFERRAL);
                     hook.jobs[index] = job;
                     return store(state, hook);
                 }

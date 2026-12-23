@@ -699,6 +699,27 @@ async fn egress() {
     let view = r.prove(&view).await;
     assert_eq!(view.state, WebhookState::Verified);
 
+    // Carol has published no decision, so what she says waits, and holds up nobody else.
+    let undecided = {
+        let carol = &r.base.carol.endpoint;
+        world::acknowledge_pending(&r.base.carol, r.base.space).await;
+        let mut compose = rtk_sdk::Compose::new(
+            r.base.space,
+            carol.space_info(r.base.space).await.unwrap().main_thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "nobody asked me".into(),
+                supersedes: None,
+            }),
+        );
+        compose.derivative_policy.webhook = DerivativeValue::Allow;
+        let sent = carol.send(compose).await.unwrap();
+        r.base
+            .c
+            .wait_accepted(sent, Duration::from_secs(30))
+            .await
+            .unwrap();
+        carol.sent_ref(sent).await.unwrap()
+    };
     // A consented message arrives, as signed plaintext with its provenance.
     let sent = r.says("the build is green", |_| {}).await;
     let seen = r.sink.wait_for(1, PATIENCE).await;
@@ -725,6 +746,10 @@ async fn egress() {
             .unwrap()
             .is_empty()
     );
+
+    let waiting = r.undelivered(id, undecided).await.unwrap();
+    assert_eq!(waiting.state, WebhookUndeliveredState::Retrying);
+    assert_eq!(waiting.reason, Some(Outcome::PolicyStaleSyncRequired));
 
     // Withheld by its author, and view-once: neither is sent, and each is reported.
     let withheld = r
