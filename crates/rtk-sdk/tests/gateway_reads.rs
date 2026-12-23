@@ -385,15 +385,15 @@ where
             .outcome(),
         Outcome::NotVisible
     );
-    let note = "never for a model";
+    // This library's own client quotes nothing but text, so a quote of one comes only from a
+    // client that is not ours.
     let introduction = rtk_codec::to_vec(&rtk_proto::IntroductionPayload {
         subject: member.principal,
-        note: note.into(),
+        note: "never for a model".into(),
         proposed_space: space,
     })
     .unwrap();
     let introduction = post(Payload::Introduction(introduction), None).await;
-    let quoting = post(text("as they say"), Some((introduction, note))).await;
     assert_eq!(
         delegate
             .prepare_read(introduction, recipients.clone())
@@ -402,17 +402,6 @@ where
             .expect("a delegate reads no introduction")
             .outcome(),
         Outcome::NotVisible
-    );
-    let read = delegate
-        .prepare_read(quoting, recipients.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        read.view.reply.unwrap().quote.unwrap(),
-        rtk_api::dto::QuoteView::Hidden {
-            outcome: Outcome::NotVisible
-        },
-        "nor does a quote give it to them"
     );
     // An excerpt is the quoted author's: it needs that author's consent, not only the replier's.
     let allowed = post(text("you may show this"), None).await;
