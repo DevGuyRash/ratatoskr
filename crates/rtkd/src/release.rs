@@ -79,13 +79,24 @@ pub enum Step {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Make the release log's key on first use, and print its public key.
+    /// Print the release log's public key for one line. The first use makes the key of all lines,
+    /// writes its only copy and shows once, on standard error, the passphrase that opens it.
     LogKey {
         #[arg(long)]
         state_dir: PathBuf,
         /// The log's name, different for every package line.
         #[arg(long)]
         origin: String,
+        /// Where to write the copy of a new key: a medium that leaves this machine.
+        #[arg(long)]
+        copy: Option<PathBuf>,
+    },
+    /// Put the log key from its copy on this machine, with the passphrase on standard input.
+    RestoreLogKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        copy: PathBuf,
     },
     /// Write the channel file an installation pins.
     Channel {
@@ -223,7 +234,26 @@ pub fn run(step: Step) -> Result<()> {
             std::fs::write(output, desk::conformance(read_all(&signatures)?)?)?;
             Ok(())
         }
-        Step::LogKey { state_dir, origin } => print(&desk::log_key(&state_dir, &origin)?),
+        Step::LogKey {
+            state_dir,
+            origin,
+            copy,
+        } => {
+            let (key, passphrase) = desk::log_key(&state_dir, &origin, copy.as_deref())?;
+            if let Some(passphrase) = passphrase {
+                eprintln!(
+                    "Passphrase of the copy, shown only now. Keep it apart from the copy:\n{}",
+                    passphrase.expose_secret()
+                );
+            }
+            print(&key)
+        }
+        Step::RestoreLogKey { state_dir, copy } => {
+            let mut line = zeroize::Zeroizing::new(String::new());
+            std::io::stdin().read_line(&mut line)?;
+            let passphrase = rtk_crypto::Passphrase::new(line.trim().to_owned());
+            desk::restore_log_key(&state_dir, &copy, &passphrase)
+        }
         Step::Channel {
             signers,
             origin,

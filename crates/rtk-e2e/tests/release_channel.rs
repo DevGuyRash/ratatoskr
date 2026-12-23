@@ -245,17 +245,25 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &["release", "signer-key", "--state-dir", &path(party)],
         );
     }
-    let log_key = save(
-        "log.key",
-        &[
-            "release",
-            "log-key",
-            "--state-dir",
-            &path("log"),
-            "--origin",
-            origin,
-        ],
-    );
+    // The log key exists only together with its copy, whose passphrase is shown once.
+    let log_state = path("log");
+    let key_of_log = [
+        "release",
+        "log-key",
+        "--state-dir",
+        &log_state,
+        "--origin",
+    ];
+    assert!(run(&[&key_of_log[..], &[origin]].concat()).is_err());
+    let made = std::process::Command::new(&binary)
+        .args([&key_of_log[..], &[origin, "--copy", &path("log.copy")]].concat())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let passphrase = String::from_utf8(made.stderr).unwrap();
+    let passphrase = passphrase.lines().last().unwrap().to_owned();
+    let log_key = save("log.key", &[&key_of_log[..], &[origin]].concat());
+    assert_eq!(std::fs::read(&log_key).unwrap(), made.stdout);
     let ca = rtk_testkit::TestCa::new();
     let certificate = ca.issue_localhost();
     std::fs::write(path("ca.der"), ca.cert_der().as_ref()).unwrap();
@@ -773,6 +781,34 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         4,
         "repeating the interrupted command adds nothing"
     );
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 4");
+
+    // The log's machine dies. What is left is the copy of the key and one of the public log.
+    std::fs::rename(path("log"), path("dead")).unwrap();
+    let restore = |passphrase: &str| {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&binary)
+            .args(["release", "restore-log-key", "--state-dir", &path("log")])
+            .args(["--copy", &path("log.copy")])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{passphrase}").unwrap();
+        child.wait().unwrap().success()
+    };
+    assert!(!restore("not the passphrase"));
+    assert!(restore(&passphrase));
+    assert!(!restore(&passphrase), "it replaces no key");
+    for line in std::fs::read_dir(path("dead/release-lines")).unwrap() {
+        let line = line.unwrap();
+        let copy = std::path::PathBuf::from(path("log/release-lines")).join(line.file_name());
+        std::fs::create_dir_all(&copy).unwrap();
+        for file in std::fs::read_dir(line.path()).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+        }
+    }
+    assert_eq!(log_size(publish(&[]).unwrap()), 4);
     assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 4");
     signers_in_force.replace(signers.clone());
     assert!(

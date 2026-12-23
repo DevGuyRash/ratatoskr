@@ -11,7 +11,9 @@ use crate::{
     release::{MAX_PACKAGE, ReleaseConfiguration, ReleasePackage, ReleaseRecord},
 };
 pub use rtk_broker::witnessing::WitnessNetwork;
-use rtk_crypto::{KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
+use rtk_crypto::{
+    KeyClass, KeyStore, OsRng, Passphrase, SeededRng, SigningKey, VerifyingKey, X25519Secret,
+};
 use rtk_env::Clock;
 use rtk_kt::{
     DowngradeStatement, LogHead, MemoryStore, NoteRole, RecordLog, ReleaseArtifact, ReleaseChannel,
@@ -22,9 +24,10 @@ use rtk_sdk::installation::{BuildConformance, ConformanceRecord};
 use rtk_types::{HasOutcome, Outcome, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use zeroize::Zeroizing;
 
 const SIGNER_KEY: &str = "rtkd.release.signer";
 const LOG_KEY: &str = "rtkd.release.log-seed";
@@ -211,10 +214,81 @@ pub fn conformance(parts: Vec<SignedConformance>) -> Result<Vec<u8>> {
     .map_err(domain)
 }
 
-/// The log's public key under `origin`, made on first use.
-pub fn log_key(state: &Path, origin: &str) -> Result<TransparencyPublicKey> {
+/// Binds an offline copy to its purpose.
+const COPY_CONTEXT: &[u8] = b"ratatoskr.release-log-key-copy/1";
+
+/// The log operator's public key for the log `origin`. One secret serves every log of a state
+/// directory. It is made on first use, together with its only copy, at `copy`: an installation
+/// pins this key for good, and the key store cannot leave its machine (docs/RELEASING.md). The
+/// passphrase that opens the copy is returned that one time.
+pub fn log_key(
+    state: &Path,
+    origin: &str,
+    copy: Option<&Path>,
+) -> Result<(TransparencyPublicKey, Option<Passphrase>)> {
     LogHead::empty(origin).map_err(domain)?;
-    log_signer(state, origin).map(|key| key.public_key())
+    let keys = crate::custody::key_store(&state.join("release-log"))?;
+    let exists = keys.agreement_key(LOG_KEY).map_err(domain)?.is_some();
+    let passphrase = match (exists, copy) {
+        (true, None) => None,
+        (true, Some(_)) => {
+            return Err(Error::denied("the log key exists, and has its copy"));
+        }
+        (false, None) => return Err(Error::malformed("a new log key needs a place for its copy")),
+        (false, Some(copy)) => {
+            use rand_core::RngCore;
+            let mut seed = Zeroizing::new([0; 32]);
+            OsRng.fill_bytes(&mut *seed);
+            let passphrase = Passphrase::generate(&mut OsRng, 128).map_err(domain)?;
+            let wrapped = rtk_crypto::wrap_with_passphrase(
+                &mut OsRng,
+                &passphrase,
+                Default::default(),
+                COPY_CONTEXT,
+                &*seed,
+            )
+            .map_err(domain)?;
+            // The copy is on disk before the key can be used.
+            let mut file = rtk_crypto::private_fs::create(copy)?;
+            std::io::Write::write_all(&mut file, &rtk_codec::to_vec(&wrapped).map_err(domain)?)?;
+            file.sync_all()?;
+            store_log_secret(&*keys, &seed)?;
+            Some(passphrase)
+        }
+    };
+    drop(keys);
+    Ok((log_signer(state, origin)?.public_key(), passphrase))
+}
+
+/// Put the log key from its offline copy on a new machine, after the old one was lost.
+pub fn restore_log_key(state: &Path, copy: &Path, passphrase: &Passphrase) -> Result<()> {
+    let wrapped: rtk_crypto::PassphraseWrapped = read(copy)?;
+    let seed = rtk_crypto::unwrap_with_passphrase(&wrapped, passphrase, COPY_CONTEXT)
+        .map_err(|_| Error::denied("the passphrase does not open this copy"))?;
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+        seed.as_slice()
+            .try_into()
+            .map_err(|_| Error::malformed("log key copy"))?,
+    );
+    let keys = crate::custody::key_store(&state.join("release-log"))?;
+    if keys.agreement_key(LOG_KEY).map_err(domain)?.is_some() {
+        return Err(Error::denied("this machine has a log key already"));
+    }
+    store_log_secret(&*keys, &seed)
+}
+
+fn store_log_secret(keys: &impl KeyStore, seed: &[u8; 32]) -> Result<()> {
+    let secret = X25519Secret::generate(&mut SeededRng::from_seed(*seed));
+    keys.put_agreement_key(LOG_KEY, &secret).map_err(domain)
+}
+
+/// Where a log and the release it serves are kept. Everything there is public, and apart from the
+/// key, so that the operator can copy it.
+fn line(state: &Path, origin: &str) -> Result<PathBuf> {
+    let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())[..16]);
+    let directory = state.join("release-lines").join(name);
+    std::fs::create_dir_all(&directory)?;
+    Ok(directory)
 }
 
 fn log_signer(state: &Path, origin: &str) -> Result<TransparencySigningKey> {
@@ -325,17 +399,18 @@ pub async fn publish(
     let pool = crate::custody::pool()?;
     let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
     let configuration: ReleaseConfiguration = read(configuration)?;
-    let directory = state.join("release-log");
     let trust = configuration.trust.clone();
+    let directory = line(state, &trust.origin)?;
     let now = clock.now();
     let (log, heads, checkpoint, index, current, rotations) = pool
         .submit({
             let (trust, state) = (trust.clone(), state.to_owned());
             move || -> Result<_> {
-                let key = log_signer(&state, &trust.origin)?;
-                if key.public_key() != trust.log_key {
+                let (public, _) = log_key(&state, &trust.origin, None)?;
+                if public != trust.log_key {
                     return Err(Error::denied("this log's key is not the channel's"));
                 }
+                let key = log_signer(&state, &trust.origin)?;
                 let (current, rotations) = accept(&directory, &trust, release, rotation)?;
                 let (log, heads, index) = append(&directory, &trust.origin, &current, now)?;
                 let checkpoint = log.checkpoint(&key).map_err(domain)?;

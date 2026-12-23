@@ -13,7 +13,7 @@ A release is a set of packages that a threshold of signers signed and a witnesse
 
 No signer may also operate a broker for others or a witness. No witness may share its owner, administrators, hosting account, state storage or infrastructure with another witness or with the log operator. What passes between the parties is public: keys, records and signatures, as the JSON that the commands print.
 
-Each `--state-dir` is private to its party. The keys in it are encrypted for that machine and cannot be moved. A signer who loses theirs is replaced by a [rotation](#replace-a-signer).
+Each `--state-dir` is private to its party. The keys in it are encrypted for that machine and cannot be moved. A signer who loses theirs is replaced by a [rotation](#replace-a-signer). The log key has one copy, described next.
 
 ## Packages and their channels
 
@@ -32,10 +32,37 @@ Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICE
 
 Build the Linux packages on the oldest distribution they should run on. A package requires the C library version its programs were linked with, and refuses to install on an older one.
 
+## Before you start: what cannot be replaced
+
+An installation pins the log key and the list of witnesses for good. Neither can be changed by an update yet. Signers can be changed, but only while enough of them are left to reach the threshold.
+
+So the log key has exactly one copy. The command that makes the key writes the copy, encrypted, and shows its passphrase once. Store the copy offline, in another place than the machine, and the passphrase apart from both. Use it only if the machine is lost. After every publication, also copy the `release-lines` directory of the log operator's state somewhere else. It holds the logs and is public, but nobody can continue a log without it.
+
+**The log's machine is lost.** Nothing is compromised, and installations notice only that updates fail once the last witnessed head is older than the channel allows.
+
+1. On a new machine, run `rtkd release restore-log-key --state-dir LOG --copy FILE` and enter the passphrase.
+2. Put the copy of `release-lines` into `LOG`.
+3. Run `rtkd release publish` for each line without a package. If the witnesses refuse, the copy of the logs is older than what they have seen. Find a newer one. Never start the log again from an old state.
+4. Keep the copy where it was. This command makes no new one.
+
+**Somebody else has the log key.** They cannot make a release, because that takes the signers. They can add entries, and every installation of all lines then refuses updates, because the newest entry is not a release. Treat the logs as finished.
+
+1. Take the machine offline and tell the witnesses to stop co-signing these logs.
+2. Make a new log key in a new state directory, with new origins, and register them with the witnesses.
+3. Follow the last four steps of the next case.
+
+**Too few signers are left, or as many keys as the threshold are in other hands.** In the second case, whoever has them can release anything that the log's operator and the witnesses let through. Stop publishing at once, and take `package.rce` off the server.
+
+1. Choose new signers. Make new keys, and a new signer set without `--replaces`.
+2. Use new origins, so that nothing signed for the old logs counts.
+3. Write new channel files. Give `--package-version` with the version you release next, and make that higher than every version ever released. New update state starts empty, and this line is all that then refuses the old releases.
+4. Release packages with these channel files.
+5. Tell every user, through a way that does not depend on the old channel, to install the new package by hand and to start with an empty update state directory. No update can do this for them: an installation refuses any other trust than the one it pinned.
+
 ## Set up the channel once
 
 1. Each signer runs `rtkd release signer-key --state-dir DIR` and sends the printed key to the log operator.
-2. The log operator runs `rtkd release log-key --state-dir LOG --origin ORIGIN` for each line, with a state directory per line.
+2. The log operator runs `rtkd release log-key --state-dir LOG --origin ORIGIN --copy FILE` for the first line, and the same without `--copy` for every other. One key serves all lines.
 3. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
 
    ```json
