@@ -799,7 +799,11 @@ pub(crate) async fn redeem_org_ticket(
     if result.certificate.statement.principal != principal
         || result.credential.statement.org != provision.anchor.org
         || result.credential.statement.kind != rtk_proto::PrincipalKind::Agent
-        || !provision.anchor.authorities.contains(&authority)
+        || !runtime.enrolls_as().accepts(
+            result.credential.statement.kind,
+            &result.certificate.statement.key_custody,
+        )
+        || !provision.anchor.names(&authority)
     {
         return Err(denied().into());
     }

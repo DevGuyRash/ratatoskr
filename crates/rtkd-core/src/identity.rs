@@ -1064,7 +1064,7 @@ pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result
     for enrollment in approved {
         let settled = async {
             let approval = endpoint
-                .redeem_enrollment_ticket(enrollment.claim, authority.clone())
+                .enroll_redeemer(&enrollment, authority.clone())
                 .await
                 .map_err(domain)?;
             let principal = approval.credential.statement.principal_id;
@@ -1149,10 +1149,24 @@ async fn redeem_link(
         .map_err(domain)?;
     let redemption = match redeemed {
         Some(redemption) => redemption,
-        None if ticket.mode == rtk_identity::EnrollmentMode::OrgManaged => endpoint
-            .redeem_org_enrollment_link(link)
-            .await
-            .map_err(domain)?,
+        None if ticket.mode == rtk_identity::EnrollmentMode::OrgManaged => {
+            // What would fail at the org's service fails before the link is used up.
+            runtime.enrollment()?;
+            let (agent, custody) = (
+                rtk_proto::PrincipalKind::Agent,
+                rtk_types::KeyCustody::PrincipalHeld,
+            );
+            if !runtime.enrolls_as().accepts(agent, &custody) {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "this device enrolls as somebody else than an agent",
+                ));
+            }
+            endpoint
+                .redeem_org_enrollment_link(link)
+                .await
+                .map_err(domain)?
+        }
         None => match present(runtime, ticket, first).await? {
             TicketPresented::Ceremony(proposal) => return first_device_ceremony(proposal),
             TicketPresented::Presentation(presentation) => endpoint

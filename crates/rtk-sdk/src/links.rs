@@ -269,16 +269,59 @@ fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy)
         }
         ctx.tx.delete(SECRET, link.as_bytes())?;
         ctx.tx.delete(PASSPHRASE, link.as_bytes())?;
+        ctx.tx.delete(FALLEN, link.as_bytes())?;
     }
     crate::link_enroll::ended(ctx, link)?;
     note_ended(ctx, space, link)?;
     crate::egress::end_link_path(ctx, space, link)
 }
 
+/// A link of this device's whose creator lost its right, by link. That it was given back since
+/// does not matter (§13.6).
+const FALLEN: &str = "link-fallen";
+
+/// Mark this device's own links into `space` that stand no longer at `at`: the join links among
+/// `closed`, and the enrollment links, which the shared state does not hold. The next sweep ends
+/// them at the broker ([`BrokerClient::enforce_links`]).
+pub(crate) fn mark_fallen(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &crate::SpacePolicy,
+    closed: &[LinkId],
+    at: Timestamp,
+) -> Result<()> {
+    fall(ctx, space, |link| {
+        link.verb == LinkVerb::Enroll && !policy.stands(link, at) || closed.contains(&link.link)
+    })
+}
+
+/// This device is out of `space`: its enrollment links there end for good. Its join links ended in
+/// the shared state.
+pub(crate) fn left(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    fall(ctx, space, |link| link.verb == LinkVerb::Enroll)
+}
+
+fn fall(ctx: &Ctx<'_>, space: SpaceId, falls: impl Fn(&Declaration) -> bool) -> Result<()> {
+    for (_, saved) in ctx.tx.scan::<Saved>(RECORD, &[])? {
+        let live = saved.committed && saved.ended.is_none();
+        if !live || saved.draft.space != space || !falls(&saved.draft) {
+            continue;
+        }
+        ctx.tx.put(FALLEN, saved.link.as_bytes(), &())?;
+        if saved.draft.verb == LinkVerb::Enroll {
+            crate::link_enroll::ended(ctx, saved.link)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this device knows that its link `link` was revoked or had to end.
 pub(crate) fn has_ended(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
     let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
-    Ok(saved.is_none_or(|saved| saved.ended.is_some()))
+    Ok(
+        saved.is_none_or(|saved| saved.ended.is_some())
+            || ctx.tx.exists(FALLEN, link.as_bytes())?,
+    )
 }
 
 /// The space's state says a join link was revoked.
@@ -889,7 +932,7 @@ fn plan(
             .unwrap_or_default(),
         enrollment_org: match input.enroll {
             Some(enroll) => {
-                crate::link_enroll::check_spec(ctx, enroll, input.expiry)?;
+                crate::link_enroll::check_spec(ctx, link, enroll, input.expiry)?;
                 Some(ctx.identity()?.credential.statement.org)
             }
             None => None,
@@ -981,6 +1024,9 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
                 Err(error) => return Err(error),
             }
         }
+    }
+    if ctx.tx.exists(FALLEN, d.link.as_bytes())? {
+        return Ok(Some(Cause::CreatorAuthorityLost));
     }
     // The creator's own authority: role rights, grants, restrictions and revocation, now.
     let record = crate::space::load(ctx.tx, d.space)?;

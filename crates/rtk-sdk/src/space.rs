@@ -4867,6 +4867,7 @@ pub(crate) fn commit_accepted(
             };
             if *device == me.device || leaving_direct {
                 record.state = SpaceState::Removed;
+                crate::links::left(ctx, space)?;
             }
         }
         CommitPurpose::Update => {}
@@ -5116,6 +5117,7 @@ pub(crate) fn record_commit(
     }
     if summary.self_removed || summary.removes.iter().any(|r| r.device == me) || leaving_direct {
         record.state = SpaceState::Removed;
+        crate::links::left(ctx, space)?;
     }
     record.cursor = record.cursor.max(seq);
     crate::space_management::commit_applied(

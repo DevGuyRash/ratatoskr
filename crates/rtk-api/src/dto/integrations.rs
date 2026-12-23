@@ -222,6 +222,11 @@ pub struct LinkView {
     /// For an enrollment link of this endpoint's: the device that waits for its decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrolling: Option<LinkRedeemerView>,
+    /// For an enrollment link of this endpoint's: why the device its creator let through last is
+    /// not enrolled, if something is in the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
+    pub enroll_problem: Option<rtk_types::Outcome>,
 }
 fn is_zero(value: &u32) -> bool {
     *value == 0
