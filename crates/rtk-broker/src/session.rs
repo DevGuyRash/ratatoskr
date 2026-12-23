@@ -1990,6 +1990,10 @@ where
                     None => local.push(cursor),
                 }
             }
+            // A space that can't be resumed does not keep the session from the others: one whose
+            // sequencer is away, and one this broker does not know the caller in, as after a restore
+            // from before it joined. A read of that space is what tells the caller.
+            let (mut refused, mut resumed) = (None, false);
             for (peer, cursor) in remote {
                 // A remote resume opens a live stream. During recovery use explicit cursor
                 // reads; only local resumes can limit catch-up to stored data.
@@ -2001,29 +2005,31 @@ where
                         cursors: vec![cursor],
                     },
                 )?;
-                for answer in
-                    forward(shared, peer, space, session, frame, caller.probationary).await?
-                {
-                    if answer.open::<wire::Accepted>().is_err() {
-                        return Ok(vec![answer]);
+                match forward(shared, peer, space, session, frame, caller.probationary).await {
+                    Ok(answers) => {
+                        let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
+                        match answers.into_iter().find(unlike) {
+                            Some(answer) => refused = Some(Ok(vec![answer])),
+                            None => resumed = true,
+                        }
                     }
+                    Err(error) => refused = Some(Err(error)),
                 }
             }
             let mut outbox = session.outbox.lock().await;
-            // A space this broker does not know the caller in, as after a restore from before it
-            // joined, does not keep it from the others. A read of that space is what tells it.
-            let (mut unknown, mut resumed) = (None, false);
             for cursor in local {
                 match outbox.subscribe(shared, session, cursor).await {
                     Ok(()) => resumed = true,
-                    Err(error) if error.outcome() == Outcome::NotFound => unknown = Some(error),
+                    Err(error) if error.outcome() == Outcome::NotFound => {
+                        refused = Some(Err(error));
+                    }
                     Err(error) => return Err(error),
                 }
             }
-            if let Some(error) = unknown
+            if let Some(refused) = refused
                 && !resumed
             {
-                return Err(error);
+                return refused;
             }
             Ok(vec![Frame::wrap(
                 0,

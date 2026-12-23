@@ -115,6 +115,8 @@ struct Inner<P, J> {
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
+    /// How many more cursor reads of a space are refused.
+    unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
@@ -199,6 +201,7 @@ where
                 overload_sends: AtomicU64::new(0),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
+                unreadable: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
                 keys: StdMutex::new(BTreeMap::new()),
@@ -382,6 +385,11 @@ where
             .read_from(Scope::Space(space), 1, 128)
             .await
             .unwrap()
+    }
+
+    /// Refuse the next `count` cursor reads of `space`, as while its sequencer is away.
+    pub fn refuse_reads(&self, space: SpaceId, count: u64) {
+        self.inner.unreadable.lock().unwrap().insert(space, count);
     }
 
     /// Close every live session (the clients reconnect and resume).
@@ -782,6 +790,20 @@ where
             }?;
             let after = Seq(read.after.0 + 1);
             let max = usize::try_from(read.max).ok()?;
+            let refused = {
+                let mut unreadable = self.inner.unreadable.lock().unwrap();
+                match unreadable.get_mut(&read.space) {
+                    Some(left) if *left > 0 => {
+                        *left -= 1;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if refused {
+                let outcome = Outcome::TargetUnavailable;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+            }
             let primary = &self.inner.primary;
             let items = primary.read_space_from(read.space, after, max).await.ok()?;
             let mut through = read.after;
@@ -791,9 +813,12 @@ where
                 through = item.seq;
                 out.push(Frame::wrap(0, &routed(&deliver, principal)).ok()?);
             }
+            // As the product's broker: at the end of the log, where the space stands.
+            let head = primary.read_space_from(read.space, Seq(1), 100_000);
+            let head = head.await.ok()?.last().map_or(Seq(0), |item| item.seq);
             let end = CursorEnd {
                 space: read.space,
-                through,
+                through: if out.len() < max { head } else { through },
             };
             out.push(Frame::wrap(frame.corr, &end).ok()?);
             return Some(out);
@@ -807,6 +832,13 @@ where
                     if let Some(handle) = state.sessions.get_mut(&session) {
                         handle.spaces.insert(cursor.space);
                     }
+                }
+                let unreadable = {
+                    let unreadable = self.inner.unreadable.lock().unwrap();
+                    unreadable.get(&cursor.space).is_some_and(|left| *left > 0)
+                };
+                if unreadable {
+                    continue;
                 }
                 let items = self
                     .inner
