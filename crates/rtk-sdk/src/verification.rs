@@ -500,6 +500,28 @@ fn proves_itself(result: &VerificationState) -> bool {
     )
 }
 
+/// Keep `claim` after the `earlier` ones under `prefix`, in the order they came. The oldest go.
+fn keep_claim(
+    tx: &Tx<'_>,
+    prefix: &[u8],
+    earlier: &[(Vec<u8>, ComparisonArtifacts)],
+    claim: &ComparisonArtifacts,
+) -> Result<()> {
+    let last = earlier.last().and_then(|(at, _)| at.get(prefix.len()..));
+    let next = match last {
+        Some(number) if !number.is_empty() => {
+            let number: [u8; 8] = crate::store::exact(number, "peer checkpoint key")?;
+            u64::from_be_bytes(number).saturating_add(1)
+        }
+        _ => 0,
+    };
+    tx.put(PEER, &[prefix, &next.to_be_bytes()].concat(), claim)?;
+    for (at, _) in earlier.iter().rev().skip(CLAIMS - 1) {
+        tx.delete(PEER, at)?;
+    }
+    Ok(())
+}
+
 /// Judge a peer's view that was made at `at`. Without an authenticated time, as from a backup, it
 /// can only contradict: that it agrees says nothing of now. A guest's own word settles nothing and
 /// halts nothing: a link without approval lets anybody in who found its URL (§13.5). What it brings
@@ -553,21 +575,9 @@ pub(crate) fn observe(
             break;
         }
     }
-    // In the order they came; the oldest go first.
-    let last = earlier
-        .last()
-        .and_then(|(at, _)| at.get(own_claims.len()..));
-    let next = match last {
-        Some(number) if !number.is_empty() => {
-            let number: [u8; 8] = crate::store::exact(number, "peer checkpoint key")?;
-            u64::from_be_bytes(number).saturating_add(1)
-        }
-        _ => 0,
-    };
-    let claim = [own_claims.as_slice(), &next.to_be_bytes()].concat();
-    ctx.tx.put(PEER, &claim, &remote)?;
-    for (at, _) in earlier.iter().rev().skip(CLAIMS - 1) {
-        ctx.tx.delete(PEER, at)?;
+    // One that waited to be judged comes again.
+    if !earlier.iter().any(|(_, claim)| *claim == remote) {
+        keep_claim(ctx.tx, &own_claims, &earlier, &remote)?;
     }
     if let Some((pair, result)) = repeated {
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
