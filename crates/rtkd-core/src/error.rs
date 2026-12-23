@@ -36,7 +36,12 @@ impl Error {
     pub fn context(&self) -> Option<&'static str> {
         match self {
             Self::Refused { context, .. } => Some(context),
-            Self::Ceremony(_) | Self::Io(_) | Self::Ipc(_) => None,
+            Self::Ceremony(_) => None,
+            Self::Io(_) => Some("this daemon's input or output"),
+            Self::Ipc(rtk_ipc::IpcError::UnexpectedEof) => {
+                Some("another process of this daemon closed its connection")
+            }
+            Self::Ipc(_) => Some("a connection to another process of this daemon"),
         }
     }
 }

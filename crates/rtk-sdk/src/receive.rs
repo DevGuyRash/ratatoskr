@@ -588,20 +588,19 @@ pub(crate) fn dispatch_consent(
         ..Default::default()
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating, shortening and unshortening a link, creating or using a secret and backing up
-    // custody are the principal's own acts on its own endpoint, which is also the executor: the
-    // operator's allow-list for dispatch (§12.9) includes them, while a published rule of the
-    // principal's own that denies one still does.
-    let own_act = crate::links::is_creation(op)
-        || [
-            crate::links::SHORTEN,
-            crate::links::UNSHORTEN,
-            "secret.create",
-            "secret.use",
-            crate::BACKUP_OPERATION,
-        ]
-        .contains(&op);
-    if sender == ctx.principal()? && own_act {
+    // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
+    // what its endpoint executes for them. A request of its own, such as the use of a secret, a
+    // notice or a link it creates, is its own act: authority, approvals and its executor's checks
+    // decide it, and a rule it published that denies the operation still does. What its gateway
+    // sends for a delegate is the delegate's request, whoever signs the message.
+    let delegated = crate::delegate::recorded_attribution(
+        ctx,
+        record.space,
+        header.sender_device,
+        header.idempotency_key,
+    )?
+    .is_some();
+    if sender == ctx.principal()? && !delegated {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;

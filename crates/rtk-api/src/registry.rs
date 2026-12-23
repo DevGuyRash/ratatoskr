@@ -242,7 +242,10 @@ impl OperationSpec {
             }
             SpaceInventory | DisclosureDetail | Evidence | Explain | SpaceSearch
             | SecurityAnswer => result.extend([F::SignatureInvalid, F::DecryptFailed]),
-            SecretUse | SecretRelay => result.push(F::DecryptFailed),
+            SecretUse => result.extend([F::DecryptFailed, F::DeclinedByExecutor]),
+            SecretRelay => result.push(F::DecryptFailed),
+            // The tool's use of a secret is a request that this endpoint's own rules can decline.
+            Run => result.push(F::DeclinedByExecutor),
             SecretForward => result.push(F::TargetBurned),
             HandleResolve => result.push(F::HandleRetired),
             // The request to decide on is itself a message that can burn before it is read.

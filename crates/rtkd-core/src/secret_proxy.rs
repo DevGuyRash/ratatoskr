@@ -134,7 +134,16 @@ impl ProxyConnection {
         })
     }
     pub async fn next_event(&self) -> Result<ProxyEvent> {
-        read(&mut *self.stream.lock().await).await
+        // No use is in progress here, so an ended session leaves none in doubt.
+        read(&mut *self.stream.lock().await)
+            .await
+            .map_err(|error| match error {
+                Error::Ipc(rtk_ipc::IpcError::UnexpectedEof) => Error::refused(
+                    Outcome::TargetUnavailable,
+                    "the custodian ended the tool's session",
+                ),
+                error => error,
+            })
     }
     pub async fn authorize(&self, call: UseCall) -> Result<UseAnswer> {
         let mut stream = self.stream.lock().await;
@@ -329,7 +338,12 @@ impl ProxyServer {
             Ok::<_, Error>(())
         };
         // A session disconnect or timeout closes only that session, never the custodian role.
-        tokio::select! { () = &mut shutdown => {}, _ = work => {} }
+        tokio::select! {
+            () = &mut shutdown => {},
+            ended = work => if let Err(error) = ended {
+                tracing::warn!(target: "rtk_service", %error, "a tool's session ended early");
+            },
+        }
         Ok(())
     }
 }
