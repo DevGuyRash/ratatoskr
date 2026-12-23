@@ -245,7 +245,7 @@ async fn subject(
     require_controller(context).await?;
     context
         .agents
-        .named(principal)
+        .runtime_of(principal)
         .await
         .ok_or_else(|| Error::refused(Outcome::NotFound, "listing principal"))
 }

@@ -21,21 +21,27 @@ pub(super) async fn dispatch(
         }
         Request::WebhookList(input) => {
             let runtime = context.endpoint()?;
-            crate::api::completed(operation, super::webhook::list(&runtime, &input).await?)
+            crate::api::completed(
+                operation,
+                super::webhook::list(&context, &runtime, &input).await?,
+            )
         }
         Request::WebhookRemove(input) => crate::api::completed(
             operation,
             super::webhook::remove(&context, input.registration).await?,
         ),
         Request::WebhookRegister(input) => {
-            crate::api::completed(operation, super::webhook::register(&context, input).await?)
+            super::webhook::register(operation, &context, input).await
         }
         Request::WebhookVerify(input) => crate::api::completed(
             operation,
             super::webhook::verify(&context, input.registration).await?,
         ),
-        Request::WebhookRotate(_) | Request::WebhookRedrive(_) => {
-            unavailable(operation, "webhook registration service assembly")
+        Request::WebhookRotate(input) => {
+            crate::api::completed(operation, super::webhook::rotate(&context, input).await?)
+        }
+        Request::WebhookRedrive(input) => {
+            crate::api::completed(operation, super::webhook::redrive(&context, input).await?)
         }
         request @ (Request::BridgeAttach(_)
         | Request::BridgeDetach(_)

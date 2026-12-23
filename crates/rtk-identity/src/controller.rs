@@ -313,7 +313,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
         }
         #[cfg(not(feature = "openpgp"))]
         (KeyMaterial::OpenPgp { .. }, ControllerSignature::OpenPgp(_)) => {
-            Err(IdentityError::OpenPgpUnavailable)
+            Err(IdentityError::ExternalKeyUnavailable)
         }
         #[cfg(feature = "openpgp")]
         (

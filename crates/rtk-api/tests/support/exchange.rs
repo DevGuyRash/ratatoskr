@@ -62,6 +62,7 @@ pub fn exchange(
         Request::CallSetSpeakingMode(args) => {
             Box::pin(unary::<ops::CallSetSpeakingMode>(client, args))
         }
+        Request::ApprovalPropose(args) => Box::pin(unary::<ops::ApprovalPropose>(client, args)),
         Request::ApprovalRevoke(args) => Box::pin(unary::<ops::ApprovalRevoke>(client, args)),
         Request::SubscriptionRequest(args) => {
             Box::pin(unary::<ops::SubscriptionRequest>(client, args))
@@ -250,6 +251,13 @@ pub fn exchange(
         Request::DirectoryList(args) => Box::pin(unary::<ops::DirectoryList>(client, args)),
         Request::DirectoryEdit(args) => Box::pin(unary::<ops::DirectoryEdit>(client, args)),
         Request::DirectoryUnlist(args) => Box::pin(unary::<ops::DirectoryUnlist>(client, args)),
+        Request::AirlockList(args) => Box::pin(unary::<ops::AirlockList>(client, args)),
+        Request::AirlockDecline(args) => Box::pin(unary::<ops::AirlockDecline>(client, args)),
+        Request::ArchiveRead(args) => Box::pin(unary::<ops::ArchiveRead>(client, args)),
+        Request::ArchiveRotate(args) => Box::pin(unary::<ops::ArchiveRotate>(client, args)),
+        Request::BackupCreate(args) => Box::pin(unary::<ops::BackupCreate>(client, args)),
+        Request::BackupRestore(args) => Box::pin(unary::<ops::BackupRestore>(client, args)),
+        Request::BackupRead(args) => Box::pin(unary::<ops::BackupRead>(client, args)),
         Request::DirectorySearch(args) => Box::pin(unary::<ops::DirectorySearch>(client, args)),
         Request::HandleResolve(args) => Box::pin(unary::<ops::HandleResolve>(client, args)),
     }

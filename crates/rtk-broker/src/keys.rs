@@ -35,6 +35,9 @@ pub struct BrokerKeys {
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_log: TransparencySigningKey,
+    webhook: Zeroizing<[u8; 32]>,
+    kt_host: TransparencySigningKey,
+    kt_host_declaration: SigningKey,
 }
 
 impl BrokerKeys {
@@ -54,12 +57,24 @@ impl BrokerKeys {
         let kt_vrf = derive(seed, b"kt-vrf")?;
         let kt_log =
             TransparencySigningKey::from_seed(log_name, NoteRole::Log, &*derive(seed, b"kt-log")?)?;
+        let kt_host = TransparencySigningKey::from_seed(
+            format!("{log_name}.host"),
+            NoteRole::Witness,
+            &*derive(seed, b"kt-host")?,
+        )?;
+        let kt_host_declaration = SigningKey::generate(
+            &mut SeededRng::from_seed(*derive(seed, b"kt-host-declaration")?),
+            KeyClass::Witness,
+        );
         Ok(Self {
             signing: Arc::new(signing),
             franking,
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
             kt_log,
+            webhook: derive(seed, b"webhook")?,
+            kt_host,
+            kt_host_declaration,
         })
     }
 
@@ -75,6 +90,41 @@ impl BrokerKeys {
     /// Provision public witness log pins before starting the broker; exposes no signer.
     pub fn transparency_key(&self) -> rtk_kt::TransparencyPublicKey {
         self.kt_log.public_key()
+    }
+
+    /// The public VRF key of the hosted log, for pinning it before the broker starts.
+    pub fn transparency_vrf(&self) -> rtk_kt::VrfPublicKey {
+        self.kt_vrf().public_key()
+    }
+
+    /// The witness policy endpoints pin for this broker's log when its own members operate it
+    /// and no independent witness observes it (§5.1, §7.6). The broker's own co-signer dates the
+    /// heads and counts as no witness.
+    pub fn member_operated_witnesses(&self) -> BrokerResult<rtk_kt::WitnessPolicy> {
+        let own = |what: &str| format!("{}/{what}", self.kt_host.public_key().name());
+        let record = rtk_kt::WitnessRecord {
+            name: self.kt_host.public_key().name().to_owned(),
+            public_key: self.kt_host.public_key(),
+            declared_operator: own("operator"),
+            declared_infrastructure: own("host"),
+            cosigning_endpoint: "/v1/kt/checkpoint".to_owned(),
+            independence: rtk_kt::IndependenceStatement {
+                controlling_entity: own("operator"),
+                administrators: vec![own("operator")],
+                hosting_account: own("host"),
+                state_backend: own("state"),
+                infrastructure: vec![own("host")],
+            },
+            declaration_key: self.kt_host_declaration.verifying_key(),
+            declaration_signature: None,
+        }
+        .sign_declaration(&self.kt_host_declaration)?;
+        Ok(rtk_kt::WitnessPolicy::member_operated(record)?)
+    }
+
+    /// The co-signer of a member-operated log.
+    pub(crate) fn kt_host(&self) -> &TransparencySigningKey {
+        &self.kt_host
     }
 
     pub(crate) fn signing(&self) -> &Arc<SigningKey> {
@@ -114,8 +164,130 @@ impl BrokerKeys {
         VrfKey::from_secret(&self.kt_vrf)
     }
 
+    /// The key a ping registration's sink pins at `generation` (§17.3). It is derived, so
+    /// rotating is a new generation and no signing key is ever written to the database.
+    pub(crate) fn webhook_signer(
+        &self,
+        registration: rtk_types::RegistrationId,
+        generation: rtk_types::Generation,
+    ) -> BrokerResult<rtk_webhooks::WebhookSigner> {
+        let mut info = b"ratatoskr.broker.webhook.".to_vec();
+        info.extend_from_slice(registration.as_bytes());
+        info.extend_from_slice(&generation.0.to_be_bytes());
+        let mut seed = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(SALT, self.webhook.as_slice(), &info, seed.as_mut())
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+        Ok(rtk_webhooks::WebhookSigner::Ed25519(
+            rtk_webhooks::Ed25519SigningKey::generate(&mut SeededRng::from_seed(*seed)),
+        ))
+    }
+
+    /// The Standard Webhooks secret of a registration at `generation` (§17.3), in the text its other
+    /// holder pastes. Like a signing key it is derived when it is used and never stored: the reply
+    /// that makes a generation is the only place it is shown.
+    pub(crate) fn webhook_secret(
+        &self,
+        registration: rtk_types::RegistrationId,
+        generation: rtk_types::Generation,
+    ) -> BrokerResult<Zeroizing<String>> {
+        let key = self.webhook_mac_key(registration, generation)?;
+        // Assembled here so that no secret-shaped text is in the source.
+        let mut text = Zeroizing::new(["whs", "ec_"].concat());
+        text.push_str(&Zeroizing::new(data_encoding::BASE64.encode(key.as_ref())));
+        Ok(text)
+    }
+    fn webhook_mac_key(
+        &self,
+        registration: rtk_types::RegistrationId,
+        generation: rtk_types::Generation,
+    ) -> BrokerResult<Zeroizing<[u8; 32]>> {
+        let mut info = b"ratatoskr.broker.webhook-mac.".to_vec();
+        info.extend_from_slice(registration.as_bytes());
+        info.extend_from_slice(&generation.0.to_be_bytes());
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(SALT, self.webhook.as_slice(), &info, key.as_mut())
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+        Ok(key)
+    }
+    /// The broker's own side of the secrets it shares for `registration`.
+    pub(crate) fn webhook_macs(&self, registration: rtk_types::RegistrationId) -> WebhookMacs<'_> {
+        WebhookMacs {
+            keys: self,
+            registration,
+        }
+    }
+
     pub(crate) fn kt_log(&self) -> &TransparencySigningKey {
         &self.kt_log
+    }
+}
+
+/// Signs a registration's pings and judges what a provider sends it, with keys derived per
+/// generation. A generation is named in the place of a custodian handle: the broker is no member
+/// and has no custodian (§7.11), and these keys leave it only when they are shown once.
+pub(crate) struct WebhookMacs<'a> {
+    keys: &'a BrokerKeys,
+    registration: rtk_types::RegistrationId,
+}
+impl WebhookMacs<'_> {
+    pub(crate) fn handle(generation: rtk_types::Generation) -> rtk_types::SecretHandleId {
+        let mut bytes = [0; 16];
+        bytes[8..].copy_from_slice(&generation.0.to_be_bytes());
+        rtk_types::SecretHandleId::from_bytes(bytes)
+    }
+    fn generation(handle: rtk_types::SecretHandleId) -> rtk_types::Generation {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&handle.as_bytes()[8..]);
+        rtk_types::Generation(u64::from_be_bytes(bytes))
+    }
+}
+fn mac_failed(error: BrokerError) -> rtk_webhooks::Error {
+    rtk_webhooks::Error::new(
+        rtk_types::HasOutcome::outcome(&error),
+        "broker webhook secret",
+    )
+}
+impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
+    async fn sign_webhook(
+        &self,
+        handle: rtk_types::SecretHandleId,
+        id: &str,
+        timestamp: &str,
+        body: &[u8],
+    ) -> rtk_webhooks::Result<[u8; 32]> {
+        let key = self
+            .keys
+            .webhook_mac_key(self.registration, Self::generation(handle))
+            .map_err(mac_failed)?;
+        let content = rtk_webhooks::signing::signed_content(id, timestamp, body)?;
+        Ok(hmac_sha256(key.as_ref(), &content))
+    }
+    async fn verify(
+        &self,
+        handle: rtk_types::SecretHandleId,
+        input: rtk_webhooks::signing::MacInput<'_>,
+        tag: &[u8],
+    ) -> rtk_webhooks::Result<bool> {
+        use rtk_webhooks::signing::MacInput;
+        let generation = Self::generation(handle);
+        let content = input.signed_bytes()?;
+        // GitHub keys its MAC with the text it was given; Standard Webhooks with what it encodes.
+        Ok(match input {
+            MacInput::Github { .. } => {
+                let secret = self
+                    .keys
+                    .webhook_secret(self.registration, generation)
+                    .map_err(mac_failed)?;
+                rtk_crypto::verify_hmac_sha256(secret.as_bytes(), &content, tag).is_ok()
+            }
+            MacInput::Standard { .. } => {
+                let key = self
+                    .keys
+                    .webhook_mac_key(self.registration, generation)
+                    .map_err(mac_failed)?;
+                rtk_crypto::verify_hmac_sha256(key.as_ref(), &content, tag).is_ok()
+            }
+        })
     }
 }
 

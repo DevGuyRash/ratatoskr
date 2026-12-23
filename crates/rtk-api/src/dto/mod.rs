@@ -6,6 +6,7 @@ mod diagnostics;
 mod directory;
 mod extensions;
 mod governance;
+mod history;
 mod integrations;
 mod messaging;
 pub use admission::*;
@@ -14,6 +15,7 @@ pub use diagnostics::*;
 pub use directory::*;
 pub use extensions::*;
 pub use governance::*;
+pub use history::*;
 pub use integrations::*;
 pub use messaging::*;
 

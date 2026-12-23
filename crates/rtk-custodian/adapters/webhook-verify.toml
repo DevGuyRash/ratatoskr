@@ -19,7 +19,7 @@ safe_idempotent = true
 output = "mac"
 content = { max = 900000 }
 params = [
-    { name = "msg_id", type = "text", max = 128, charset = "printable" },
+    { name = "msg_id", type = "text", max = 512, charset = "printable" },
     { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
     { name = "signature", type = "text", max = 2048, charset = "printable" },
 ]

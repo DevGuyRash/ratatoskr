@@ -161,7 +161,8 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum JoinHandoff {
-    Invitation(Signed<Invitation>),
+    /// The invitation, and who the requester has to know to judge it.
+    Invitation(Signed<Invitation>, Vec<crate::IdentityCard>),
     Offer(JoinOffer),
     Welcome(Welcome),
     Declined,
@@ -338,7 +339,12 @@ impl Endpoint {
                 pending.requester,
                 pending.intent,
             )?;
-            Ok(JoinHandoff::Invitation(invitation))
+            let cards = crate::identity_card::for_invitation(
+                ctx,
+                &invitation.statement,
+                crate::identity_card::HANDOFF,
+            )?;
+            Ok(JoinHandoff::Invitation(invitation, cards))
         })
         .await
     }
@@ -425,6 +431,10 @@ pub(crate) fn receive_join_notice(
     request: RequestId,
     sealed: &[u8],
 ) -> Result<()> {
+    // A member device restored from a snapshot asks its readmitter for a fresh leaf (§4.6).
+    if crate::rejoin::receive_rejoin_notice(ctx, space, requester, request, sealed)? {
+        return Ok(());
+    }
     let record = crate::space::load(ctx.tx, space)?;
     let holder = record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
         || record.policy.holds_at(ctx.principal()?, "admit", ctx.now);

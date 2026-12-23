@@ -56,6 +56,8 @@ pub struct JoinRequestData {
     /// Where the requester's device would send what it reads there, as it declares (§7.5): its
     /// approver sees a gateway or another plaintext service before letting it in.
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
+    /// Who the requester is, for an approver that never met it.
+    pub card: Option<crate::IdentityCard>,
 }
 impl Statement for JoinRequestData {
     fn statement_class(&self) -> StatementClass {
@@ -546,13 +548,12 @@ pub(crate) fn open_join_request_ctx(
         &rtk_codec::to_vec(&(request.key.clone(), request.requester, request.device))?,
         &request.envelope,
     )?;
-    // The approver need not have met the requester, whose facts replay to a pinned org root.
-    let (value, facts): (Signed<JoinRequestData>, crate::PrincipalFacts) =
-        rtk_codec::from_slice(&bytes)?;
-    if facts.principal() != request.requester {
-        return Err(Outcome::NotAdmitted.into());
+    let value: Signed<JoinRequestData> = rtk_codec::from_slice(&bytes)?;
+    if let Some(card) = value.statement.card.clone()
+        && card.principal() == request.requester
+    {
+        card.take(ctx)?;
     }
-    crate::facts::learn(ctx, facts)?;
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
@@ -607,6 +608,7 @@ pub(crate) fn seal_join_request_ctx(
             note,
             expires: ctx.now.saturating_add(DurationMs::from_days(14)),
             egress: ctx.tx.get("prepared-join-egress", key.space.as_bytes())?,
+            card: crate::IdentityCard::of(ctx, requester)?,
         },
         ctx.inner.keys().signing(),
     )?;
@@ -615,7 +617,7 @@ pub(crate) fn seal_join_request_ctx(
         &key.public,
         b"ratatoskr.join-request",
         &aad,
-        &rtk_codec::to_vec(&(request, crate::facts::presented(ctx.tx, requester)?))?,
+        &rtk_codec::to_vec(&request)?,
     )?;
     Ok(EncryptedJoinRequest {
         key,

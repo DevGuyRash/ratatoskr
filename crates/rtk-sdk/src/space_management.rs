@@ -1098,7 +1098,7 @@ impl Endpoint {
                 let entry = crate::outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("pending commit entry"))?;
                 if matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Remove { device: target } if target == device)) { return Ok(id); }
             }
-            let id = space::remove_device(ctx, space, device, false)?;
+            let id = space::remove_device(ctx, space, device)?;
             ctx.tx.put(NATIVE_COMMIT, &id.0, &NativeCommit { carrier: None })?;
             Ok(id)
         }).await
@@ -1156,6 +1156,7 @@ impl Endpoint {
                         ref consent,
                         ref welcome,
                         candidate,
+                        replaces,
                         ..
                     } => {
                         let facts = crate::facts::load(ctx.tx, candidate)?
@@ -1180,7 +1181,11 @@ impl Endpoint {
                             permissions.push(permission);
                         }
                         consents.push((**consent).clone());
-                        (vec![certificate], vec![], welcome.clone())
+                        (
+                            vec![certificate],
+                            replaces.into_iter().collect(),
+                            welcome.clone(),
+                        )
                     }
                 };
                 Ok(Ok(rtk_broker::wire::MembershipCommit {
@@ -1298,6 +1303,10 @@ pub(crate) fn admission_trust(
     record: &SpaceRecord,
 ) -> Result<crate::KtTrust> {
     let mut selected = trust.clone();
+    // A log without independent witnesses has no quorum for the space to choose (§7.6).
+    if selected.witnesses.is_member_operated() {
+        return Ok(selected);
+    }
     selected.witnesses.k = u8::try_from(record.policy.witness_k)
         .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
     if !record.group.witness_keys.is_empty() {
@@ -1312,16 +1321,27 @@ pub(crate) fn admission_trust(
     Ok(selected)
 }
 
+pub(crate) fn bind_admission(ctx: &Ctx<'_>, pending: crate::PendingAdmission) -> Result<()> {
+    let entry =
+        crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if !matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Add { .. }))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let carrier = crate::outbox::entries(ctx.tx, entry.space)?
+        .into_iter()
+        .filter(|prior| prior.order < entry.order)
+        .max_by_key(|prior| prior.order)
+        .map(|prior| prior.id);
+    ctx.tx
+        .put(NATIVE_COMMIT, &pending.commit.0, &NativeCommit { carrier })
+}
+
 impl Endpoint {
     /// Bind an already validated pending admission to the native membership operation before
     /// connecting a transport driver. Consent and admission were checked by `admit` already.
     pub async fn bind_native_admission(&self, pending: crate::PendingAdmission) -> Result<()> {
-        self.run(move |ctx| {
-            let entry = crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Add { .. })) { return Err(Outcome::PolicyDenied.into()); }
-            let carrier = crate::outbox::entries(ctx.tx, entry.space)?.into_iter().filter(|prior| prior.order < entry.order).max_by_key(|prior| prior.order).map(|prior| prior.id);
-            ctx.tx.put(NATIVE_COMMIT, &pending.commit.0, &NativeCommit { carrier })
-        }).await
+        self.run(move |ctx| bind_admission(ctx, pending)).await
     }
 }
 
@@ -1501,7 +1521,7 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
             .filter(|member| request.devices.contains(&member.device))
             .collect::<Vec<_>>();
         if let Some(member) = remaining.first() {
-            let id = space::remove_device(ctx, space, member.device, false)?;
+            let id = space::remove_device(ctx, space, member.device)?;
             ctx.tx.put("automatic-self-remove", &id.0, &member.device)?;
             return Ok(());
         }

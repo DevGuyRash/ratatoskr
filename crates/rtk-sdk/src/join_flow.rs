@@ -2,11 +2,12 @@
 //! The database owns progress;
 //! a service owns polling and supplies its current broker session.
 use crate::endpoint::Ctx;
+use crate::identity_card::HANDOFF;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 const FLOW: &str = "join-flow";
@@ -59,57 +60,25 @@ enum Phase {
 struct Flow {
     progress: JoinProgress,
     phase: Phase,
+    /// Whom this side introduced to the newcomer already.
+    introduced: BTreeSet<PrincipalId>,
 }
-/// One handoff of an exchange between two parties that need not have met: with it come the facts
-/// that authenticate its sender and what it signed. They prove themselves against a pinned org
-/// root, whoever carries them.
-#[derive(Serialize, Deserialize)]
-pub struct JoinStep {
-    pub facts: Vec<crate::PrincipalFacts>,
-    pub handoff: JoinHandoff,
-}
-/// The most principals a step vouches for.
-const STEP_FACTS: usize = 16;
-
-fn write_step(ctx: &Ctx<'_>, handoff: JoinHandoff) -> Result<Vec<u8>> {
-    let mut principals = vec![ctx.principal()?];
-    if let JoinHandoff::Invitation(invitation) = &handoff {
-        // Who states the policy the requester reads, and who gave the approver its rights.
-        let policy = &invitation.statement.policy;
-        let statement = &invitation.statement.policy_statement.statement;
-        principals.push(policy.creator);
-        principals.extend(crate::facts::principal_of(
-            ctx.tx,
-            statement.creator_device,
-        )?);
-        principals.extend(policy.roles.values().map(|role| role.statement.editor));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    principals.retain(|principal| seen.insert(*principal));
-    let mut facts = Vec::new();
-    for principal in principals.into_iter().take(STEP_FACTS) {
-        facts.push(crate::facts::presented(ctx.tx, principal)?);
-    }
-    Ok(rtk_codec::to_vec(&JoinStep { facts, handoff })?)
-}
-
-fn read_step(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<JoinHandoff> {
-    let step: JoinStep = rtk_codec::from_slice(bytes)?;
-    if step.facts.len() > STEP_FACTS {
-        return Err(Outcome::Malformed.into());
-    }
-    for facts in step.facts {
-        crate::facts::learn(ctx, facts)?;
-    }
-    Ok(step.handoff)
-}
-
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
 /// Whether this endpoint already decided `request`.
 pub(crate) fn decided(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
     ctx.tx.exists(FLOW, request.as_bytes())
+}
+/// The handoff of an invitation, and whom it introduces to the newcomer.
+fn invitation_payload(
+    ctx: &mut Ctx<'_>,
+    invitation: rtk_proto::Signed<crate::Invitation>,
+) -> Result<(Vec<u8>, BTreeSet<PrincipalId>)> {
+    let cards = crate::identity_card::for_invitation(ctx, &invitation.statement, HANDOFF)?;
+    let introduced = cards.iter().map(crate::IdentityCard::principal).collect();
+    let payload = rtk_codec::to_vec(&JoinHandoff::Invitation(invitation, cards))?;
+    Ok((payload, introduced))
 }
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
@@ -201,6 +170,7 @@ impl Endpoint {
                     status: JoinStatus::Pending,
                 },
                 phase: Phase::Submit(bytes),
+                introduced: BTreeSet::new(),
             };
             store(ctx, &flow)?;
             Ok(flow.progress)
@@ -218,13 +188,13 @@ impl Endpoint {
                     _ => Err(Outcome::NotAdmitted.into()),
                 };
             }
+            let mut introduced = BTreeSet::new();
             let (payload, next) = if approve {
                 let invitation =
                     space::invite_requested(ctx, pending.space, pending.requester, pending.intent)?;
-                (
-                    write_step(ctx, JoinHandoff::Invitation(invitation))?,
-                    AfterSend::Offer,
-                )
+                let (payload, cards) = invitation_payload(ctx, invitation)?;
+                introduced = cards;
+                (payload, AfterSend::Offer)
             } else {
                 (DECLINED.to_vec(), AfterSend::Declined)
             };
@@ -247,6 +217,7 @@ impl Endpoint {
                         payload,
                         next,
                     },
+                    introduced,
                 },
             )
         })
@@ -443,17 +414,22 @@ impl Endpoint {
                         if bytes == DECLINED {
                             return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
                         }
-                        let handoff = read_step(ctx, &bytes)?;
+                        let handoff: JoinHandoff = rtk_codec::from_slice(&bytes)?;
                         match (&flow.phase, handoff) {
-                            (Phase::Invitation, JoinHandoff::Invitation(invitation))
+                            (Phase::Invitation, JoinHandoff::Invitation(invitation, cards))
                                 if invitation.statement.space == space
                                     && invitation.statement.invitee == ctx.principal()? =>
                             {
+                                for card in cards {
+                                    card.take(ctx)?;
+                                }
                                 match space::consider(ctx, invitation.clone())? {
                                     crate::JoinDecision::Offer(offer) => {
                                         flow.phase = Phase::Send {
                                             recipient: offer.invitation.statement.inviter,
-                                            payload: write_step(ctx, JoinHandoff::Offer(*offer))?,
+                                            payload: rtk_codec::to_vec(&JoinHandoff::Offer(
+                                                *offer,
+                                            ))?,
                                             next: AfterSend::Welcome,
                                         };
                                     }
@@ -505,12 +481,19 @@ impl Endpoint {
                 {
                     return Err(outcome.into());
                 }
-                let welcome = self.welcome(pending).await?;
+                let mut welcome = self.welcome(pending).await?;
+                if !flow.introduced.is_empty() {
+                    let introduced = flow.introduced.clone();
+                    welcome = self
+                        .run(move |ctx| {
+                            space::introduce(ctx, &mut welcome, &introduced, HANDOFF)?;
+                            Ok(welcome)
+                        })
+                        .await?;
+                }
                 flow.phase = Phase::Send {
                     recipient: requester,
-                    payload: self
-                        .run(move |ctx| write_step(ctx, JoinHandoff::Welcome(welcome)))
-                        .await?,
+                    payload: rtk_codec::to_vec(&JoinHandoff::Welcome(welcome))?,
                     next: AfterSend::Complete,
                 };
                 // The approver is done once its Welcome is durably handed off; only the requester
@@ -544,7 +527,7 @@ impl Endpoint {
                             };
                             flow.phase = Phase::Send {
                                 recipient: invitation.statement.inviter,
-                                payload: write_step(ctx, JoinHandoff::Offer(offer))?,
+                                payload: rtk_codec::to_vec(&JoinHandoff::Offer(offer))?,
                                 next: AfterSend::Welcome,
                             };
                             store(ctx, &flow)?;

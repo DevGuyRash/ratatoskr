@@ -1,6 +1,7 @@
 //! Authenticated deployment declarations and F1 template floors (§6.15, §12.1).
 //! The org's deployment/classifier service signs these facts. They are declarations, not a
 //! substitute for that service proving the platform construction it names.
+use crate::endpoint::Ctx;
 use crate::endpoint::Endpoint;
 use crate::store::Tx;
 use crate::{Result, SdkError};
@@ -149,86 +150,96 @@ pub(crate) fn floor(
     }
     Ok(())
 }
+/// Check a posture and keep it: classifier and deployment facts authenticated by the principal's
+/// pinned org root.
+pub(crate) fn keep(ctx: &Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
+    let value = &signed.statement;
+    let facts = crate::facts::load(ctx.tx, value.principal)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    signed.verify(&crate::trust::root(ctx, facts.credential.statement.org)?.key())?;
+    crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        value.principal,
+        value.device,
+    )?;
+    if value.at > ctx.now
+        || value.expires <= ctx.now
+        || value.expires <= value.at
+        || value.controllers.len() > 64
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let declared: BTreeSet<_> = value
+        .controllers
+        .iter()
+        .map(|c| c.key.id())
+        .collect::<std::result::Result<_, _>>()?;
+    let actual: BTreeSet<_> = facts
+        .credential
+        .statement
+        .controller_set
+        .as_ref()
+        .map(|s| s.keys())
+        .unwrap_or(&[])
+        .iter()
+        .map(KeyMaterial::id)
+        .collect::<std::result::Result<_, _>>()?;
+    if declared != actual || declared.len() != value.controllers.len() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let keys: Vec<_> = value
+        .controllers
+        .iter()
+        .map(|c| rtk_identity::ControllerKeyInfo {
+            key: c.key.clone(),
+            separation: c.separation,
+            on_agent_host: c.on_agent_host,
+        })
+        .collect();
+    let threshold = facts
+        .credential
+        .statement
+        .controller_set
+        .as_ref()
+        .map_or(0, |s| s.use_threshold());
+    let class =
+        rtk_identity::controller_set_class(&keys, threshold).unwrap_or(ControllerSeparation::Cc3);
+    if class != value.declaration.controller_separation
+        || value
+            .controllers
+            .iter()
+            .any(|c| c.on_agent_host && c.separation != ControllerSeparation::Cc3)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    current(ctx.tx, &ctx.inner.trust, value.device, ctx.now)?;
+    if let Some(old) = ctx
+        .tx
+        .get::<Signed<MemberPosture>>(POSTURE, value.device.as_bytes())?
+        && old != signed
+        && old.statement.generation >= value.generation
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)
+}
+/// [`keep`] a posture declaration, and take up what waited for it.
+pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
+    keep(ctx, signed)?;
+    ctx.next_generation()?;
+    crate::receive::retry_waiting(ctx)
+}
+/// The declaration held for `device`, whatever its age: its reader judges that.
+pub(crate) fn held(ctx: &Ctx<'_>, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
+    signed(ctx.tx, device)
+}
 impl Endpoint {
     /// Record classifier/deployment facts authenticated by the principal's pinned org root.
     /// An absent or expired declaration never grants a stronger enforcement class.
     pub async fn record_posture(&self, signed: Signed<MemberPosture>) -> Result<()> {
-        self.run_changed(move |ctx| {
-            let value = &signed.statement;
-            let facts = crate::facts::load(ctx.tx, value.principal)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            signed.verify(&crate::trust::root(ctx, facts.credential.statement.org)?.key())?;
-            crate::facts::device_key(
-                ctx.tx,
-                ctx.now,
-                &ctx.inner.trust,
-                value.principal,
-                value.device,
-            )?;
-            if value.at > ctx.now
-                || value.expires <= ctx.now
-                || value.expires <= value.at
-                || value.controllers.len() > 64
-            {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            let declared: BTreeSet<_> = value
-                .controllers
-                .iter()
-                .map(|c| c.key.id())
-                .collect::<std::result::Result<_, _>>()?;
-            let actual: BTreeSet<_> = facts
-                .credential
-                .statement
-                .controller_set
-                .as_ref()
-                .map(|s| s.keys())
-                .unwrap_or(&[])
-                .iter()
-                .map(KeyMaterial::id)
-                .collect::<std::result::Result<_, _>>()?;
-            if declared != actual || declared.len() != value.controllers.len() {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let keys: Vec<_> = value
-                .controllers
-                .iter()
-                .map(|c| rtk_identity::ControllerKeyInfo {
-                    key: c.key.clone(),
-                    separation: c.separation,
-                    on_agent_host: c.on_agent_host,
-                })
-                .collect();
-            let threshold = facts
-                .credential
-                .statement
-                .controller_set
-                .as_ref()
-                .map_or(0, |s| s.use_threshold());
-            let class = rtk_identity::controller_set_class(&keys, threshold)
-                .unwrap_or(ControllerSeparation::Cc3);
-            if class != value.declaration.controller_separation
-                || value
-                    .controllers
-                    .iter()
-                    .any(|c| c.on_agent_host && c.separation != ControllerSeparation::Cc3)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            current(ctx.tx, &ctx.inner.trust, value.device, ctx.now)?;
-            if let Some(old) = ctx
-                .tx
-                .get::<Signed<MemberPosture>>(POSTURE, value.device.as_bytes())?
-                && old != signed
-                && old.statement.generation >= value.generation
-            {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)?;
-            ctx.next_generation()?;
-            crate::receive::retry_waiting(ctx)
-        })
-        .await
+        self.run_changed(move |ctx| record(ctx, signed)).await
     }
     /// Current signed declaration for an exact known device.
     pub async fn posture(&self, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
