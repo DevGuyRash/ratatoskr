@@ -275,6 +275,16 @@ const CASES: &[(&str, &str, &str, &str)] = &[
 /// implementation results, never rehearsal, runtime-fault, review or interoperability evidence.
 /// An uncompleted mapped case is skipped, including after an earlier process aborts the suite.
 pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), String> {
+    run_tests_observed(args, results, envelope, &mut |_| {})
+}
+
+/// [`run_tests`], showing `observe` every JSON message of Cargo's as it arrives.
+pub fn run_tests_observed(
+    args: &[&str],
+    results: &Path,
+    envelope: &str,
+    observe: &mut dyn FnMut(&serde_json::Value),
+) -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
@@ -301,6 +311,7 @@ pub fn run_tests(args: &[&str], results: &Path, envelope: &str) -> Result<(), St
             }
         };
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+            observe(&value);
             if value["reason"] == "compiler-artifact" && value["profile"]["test"] == true {
                 if let (Some(package), Some(target), Some(executable)) = (
                     value["package_id"].as_str(),

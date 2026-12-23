@@ -1,76 +1,158 @@
-# Private repository: manual dispatch only; automatic CI is disabled until explicitly re-enabled.
-# Use an ephemeral, unprivileged runner prepared with PostgreSQL 18, QEMU and open /dev/kvm (rtk-e2e system_install), the pinned Rust toolchain,
-# network access to locked Cargo dependencies, cargo-deny, cargo-auditable, cargo-audit (binary-scanning), cargo-vet, and a current advisory DB.
-# No system tools are installed by this workflow. Missing prerequisites fail closed.
+# The check of the repository, `cargo xtask ci`, in parts that GitHub's own machines run side by side (xtask/README.md).
+# It starts by hand, or by a push to a branch named here; never for a pull request, and never on a machine of ours: the repository is public.
+# It holds no secret and may only read. Each part comes from xtask/src/ci.rs; the verdict fails when a part or a test program did not run.
 # JSON flow syntax is valid YAML and lets xtask test the workflow without adding a YAML parser.
-# Same-repository contributions only; the runner must remain ephemeral and unprivileged.
-# Action pins: actions/checkout v4.2.2; actions/upload-artifact v4.6.2.
+# Action pins: actions/checkout v7.0.1; taiki-e/install-action v2.91.7; actions/upload-artifact v7.0.2; actions/download-artifact v8.0.2.
 {
   "name": "Ratatoskr CI",
   "on": {
-    "workflow_dispatch": {}
+    "workflow_dispatch": {},
+    "push": {
+      "branches": [
+        "ci/github"
+      ]
+    }
   },
   "permissions": {
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ github.event.pull_request.number || github.ref }}",
-    "cancel-in-progress": true
+    "group": "ci-${{ github.ref }}",
+    "cancel-in-progress": false
+  },
+  "defaults": {
+    "run": {
+      "shell": "bash"
+    }
+  },
+  "env": {
+    "RTK_ALLOW_SKIP_PG": "0",
+    "RTK_CI_PROGRAM_MINUTES": "45",
+    "CARGO_TARGET_DIR": "target",
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_BUILD_JOBS": "4",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_TERM_COLOR": "never"
   },
   "jobs": {
-    "ci": {
-      "runs-on": [
-        "self-hosted",
-        "linux",
-        "x64",
-        "ratatoskr-ci-postgres18"
-      ],
-      "timeout-minutes": 90,
-      "defaults": {
-        "run": {
-          "shell": "bash"
+    "part": {
+      "name": "${{ matrix.part }}",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 150,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "part": [
+            "gates",
+            "lint-1-of-2",
+            "lint-2-of-2",
+            "programs-1-of-2",
+            "programs-2-of-2",
+            "tests-1-of-9",
+            "tests-2-of-9",
+            "tests-3-of-9",
+            "tests-4-of-9",
+            "tests-5-of-9",
+            "tests-6-of-9",
+            "tests-7-of-9",
+            "tests-8-of-9",
+            "tests-9-of-9",
+            "all-features-1-of-5",
+            "all-features-2-of-5",
+            "all-features-3-of-5",
+            "all-features-4-of-5",
+            "all-features-5-of-5"
+          ]
         }
-      },
-      "env": {
-        "RTK_ALLOW_SKIP_PG": "0",
-        "CARGO_TARGET_DIR": "target",
-        "RUSTUP_AUTO_INSTALL": "0"
       },
       "steps": [
         {
-          "name": "Check out contribution with complete history",
-          "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+          "name": "Check out with complete history",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
             "fetch-depth": 0,
-            "persist-credentials": false,
-            "ref": "${{ github.event.pull_request.head.sha || github.sha }}"
+            "persist-credentials": false
           }
         },
         {
-          "name": "Verify prepared tools and PostgreSQL 18",
-          "run": "set -euo pipefail\n[[ \"$(id -u)\" != 0 ]] || { echo 'PostgreSQL tests require an unprivileged runner' >&2; exit 1; }\npg_dir=\"$(pg_config --bindir)\"\nexport PATH=\"${pg_dir}:$PATH\"\nfor tool in postgres initdb pg_ctl pg_basebackup psql; do\n  version=\"$(\"${pg_dir}/${tool}\" --version)\"\n  [[ \"$version\" == *\"(PostgreSQL) 18.\"* ]] || { echo \"PostgreSQL 18 required: $tool\" >&2; exit 1; }\ndone\nprintf '%s\n' \"$pg_dir\" >> \"$GITHUB_PATH\"\nprintf 'RTK_PG_BIN=%s\n' \"$pg_dir\" >> \"$GITHUB_ENV\"\nrustc --version\ncargo deny --version\ncargo auditable --version\ncargo audit bin --help\ncargo vet --version\n"
+          "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "run": "set -euo pipefail\n[[ \"$(id -u)\" != 0 ]] || { echo 'PostgreSQL tests require an unprivileged runner' >&2; exit 1; }\n# Nothing here needs these, and test programs take the space.\nsudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift\nsudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y\necho 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf\nsudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod \"linux-modules-extra-$(uname -r)\"\n# Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.\nsudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n# The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.\nsudo chmod a+rw /dev/kvm\nsudo chmod a+r /boot/vmlinuz-*\nsudo cp \"/boot/vmlinuz-$(uname -r)\" \"/usr/lib/modules/$(uname -r)/vmlinuz\"\nfor program in /usr/sbin/*; do\n  [[ -e \"/usr/bin/${program##*/}\" ]] || sudo ln -s \"$program\" /usr/bin/\ndone\n[[ -e /usr/lib/ld-linux-x86-64.so.2 ]] || sudo ln -s x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib/\npg_dir=/usr/lib/postgresql/18/bin\nfor tool in postgres initdb pg_ctl pg_basebackup psql; do\n  version=\"$(\"${pg_dir}/${tool}\" --version)\"\n  [[ \"$version\" == *\"(PostgreSQL) 18.\"* ]] || { echo \"PostgreSQL 18 required: $tool\" >&2; exit 1; }\ndone\nprintf '%s\\n' \"$pg_dir\" >> \"$GITHUB_PATH\"\nprintf 'RTK_PG_BIN=%s\\n' \"$pg_dir\" >> \"$GITHUB_ENV\"\ndf -h /\n"
         },
         {
-          "name": "Fetch locked dependencies and refresh advisory databases",
-          "run": "set -euo pipefail\ncargo fetch --locked\ncargo deny fetch db\nadvisory_dir=\"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\nif [[ -d \"$advisory_dir/.git\" ]]; then\n  git -C \"$advisory_dir\" pull --ff-only\nelse\n  git clone --depth=1 https://github.com/RustSec/advisory-db.git \"$advisory_dir\"\nfi\n"
-        },
-        {
-          "name": "Run all workspace gates",
-          "run": "cargo xtask ci"
-        },
-        {
-          "name": "Retain inventory and evidence, including failed runs",
-          "if": "always()",
-          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "name": "Install the supply-chain tools",
+          "uses": "taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b",
           "with": {
-            "name": "ci-evidence",
-            "path": "${{ env.CARGO_TARGET_DIR }}/xtask-results/**\n${{ env.CARGO_TARGET_DIR }}/xtask-supply/**",
-            "if-no-files-found": "warn",
+            "tool": "cargo-deny@0.22.3,cargo-auditable,cargo-audit@0.23.0,cargo-vet@0.10.5"
+          }
+        },
+        {
+          "name": "Fetch the toolchain, locked dependencies and advisory databases",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\ncargo deny fetch db\ngit clone --depth=1 https://github.com/RustSec/advisory-db.git \"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\n"
+        },
+        {
+          "name": "Run this part of the check",
+          "run": "cargo xtask ci ${{ matrix.part }}"
+        },
+        {
+          "name": "Keep its results",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "results-${{ matrix.part }}",
+            "path": "target/xtask-results/**\ntarget/xtask-supply/**",
+            "if-no-files-found": "error",
             "retention-days": 7
           }
         }
-      ],
-      "if": "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+      ]
+    },
+    "verdict": {
+      "needs": "part",
+      "if": "always()",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 30,
+      "steps": [
+        {
+          "name": "Check out with complete history",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends lld\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Collect the results of every part",
+          "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+          "with": {
+            "pattern": "results-*",
+            "path": "target/parts"
+          }
+        },
+        {
+          "name": "Judge the whole check",
+          "run": "cargo xtask ci verdict target/parts"
+        },
+        {
+          "name": "Show the table",
+          "if": "always()",
+          "run": "cat target/xtask-results/results.md >> \"$GITHUB_STEP_SUMMARY\""
+        },
+        {
+          "name": "Keep the table and every output",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "verdict",
+            "path": "target/xtask-results/**\n!target/xtask-results/binaries/**",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        }
+      ]
     }
   }
 }
