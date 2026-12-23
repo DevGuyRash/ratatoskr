@@ -8,7 +8,7 @@ mod common;
 mod provisioned;
 mod support;
 
-use common::peers::{PeerCa, Site};
+use common::peers::PeerCa;
 use common::{Backend, Env};
 use rtk_api::{dto::*, ops};
 use rtk_types::{Confidentiality, Discoverability, Outcome, SpaceId};
@@ -19,43 +19,112 @@ use support::{Daemon, Process, completed};
 struct Org {
     daemon: Daemon,
     up: UpResult,
+    _env: Env,
     _broker: Process,
 }
 
-async fn orgs(env: &Env) -> (Org, Org) {
-    let ca = PeerCa::new();
-    let a = provisioned::Members::new(&[""]).await;
-    let b = provisioned::Members::new(&[""]).await;
-    let a_site = Site::main(env, &ca, "a.peers.test", a.anchor.org, "a.example");
-    let b_site = Site::other(env, &ca, "b.peers.test", b.anchor.org, "b.example").await;
-    let anchors = [a.anchor.clone(), b.anchor.clone()];
-    let mut started = Vec::new();
-    for (members, site, peer) in [(a, &a_site, &b_site), (b, &b_site, &a_site)] {
-        members.list_in(&env.path(&format!("{}-process", site.name)));
-        let trusted: Vec<_> = anchors.iter().collect();
-        let config = site.config(env, &ca, &[peer.as_peer(&ca)], &trusted, "");
-        let captures = env.path(&format!("{}-captures", site.name));
-        let (broker, address, mode) = Process::broker(&config, &captures, None, false).await;
-        assert_eq!(mode, "Serving");
-        started.push((members, site.key, broker, address));
+/// What an operator writes down to peer a broker with another.
+struct Site {
+    name: &'static str,
+    state: std::path::PathBuf,
+    config: std::path::PathBuf,
+    key: rtk_crypto::VerifyingKey,
+    anchor: rtk_broker::TrustAnchor,
+    address: std::net::SocketAddr,
+    peer_port: u16,
+}
+
+impl Site {
+    /// The broker of an ordinary deployment, once it has stopped.
+    fn of(env: &Env, name: &'static str, remote: &str) -> Self {
+        let state = env.path("provisioned-broker");
+        let anchor = std::fs::read(state.join("org.rce")).unwrap();
+        let keys = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt").unwrap();
+        let address = remote.trim_start_matches("wss://");
+        Site {
+            name,
+            config: state.join("broker.toml"),
+            key: keys.verifying_key(),
+            anchor: rtk_codec::from_slice(&anchor).unwrap(),
+            address: address.trim_end_matches("/v1/ws").parse().unwrap(),
+            peer_port: rtk_testkit::free_port(),
+            state,
+        }
     }
-    let mut ready = Vec::new();
-    for (members, key, broker, address) in started {
-        let (mut daemons, remote) = members.attach(env, key, address).await;
-        let daemon = daemons.remove(0);
+
+    /// Have it serve at its old address, trust the other's org, and peer with its broker.
+    fn peer_with(&self, other: &Site, ca: &PeerCa) {
+        let cert = ca.issue(self.name);
+        common::private_file(&self.state.join("peer-key.pem"), cert.key_pem().as_bytes());
+        let write =
+            |name: &str, bytes: &[u8]| std::fs::write(self.state.join(name), bytes).unwrap();
+        write("peer-cert.pem", cert.cert_pem.as_bytes());
+        write("peer-ca.pem", ca.root_pem().as_bytes());
+        write("peer-org.rce", &rtk_codec::to_vec(&other.anchor).unwrap());
+        let logs = common::peer_kt([other.anchor.org]);
+        write("peer-kt.rce", &rtk_codec::to_vec(&logs).unwrap());
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        let replaced = config
+            .replacen(
+                "listen = \"127.0.0.1:0\"",
+                &format!("listen = \"{}\"", self.address),
+                1,
+            )
+            .replacen(
+                "anchors = [\"org.rce\"]",
+                "anchors = [\"org.rce\", \"peer-org.rce\"]",
+                1,
+            );
+        assert_ne!(config, replaced);
+        let peering = format!(
+            "\n[federation]\nlisten = \"127.0.0.1:{}\"\n\
+             tls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n\
+             [[federation.peers]]\nkey = \"{}\"\nname = \"{}\"\n\
+             address = \"127.0.0.1:{}\"\nca = \"peer-ca.pem\"\n\
+             orgs = [\"{}\"]\nhandle_domains = []\nkt = \"peer-kt.rce\"\n",
+            self.peer_port,
+            data_encoding::HEXLOWER.encode(&other.key.to_bytes()),
+            other.name,
+            other.peer_port,
+            other.anchor.org,
+        );
+        std::fs::write(&self.config, replaced + &peering).unwrap();
+    }
+}
+
+/// Two ordinary deployments, whose operators then peer their brokers.
+async fn orgs() -> (Org, Org) {
+    let mut sites = Vec::new();
+    let mut started = Vec::new();
+    for name in ["a.peers.test", "b.peers.test"] {
+        let env = Env::new(Backend::Sqlite).await.unwrap();
+        let (daemon, broker, remote) = provisioned::provisioned(&env, "").await;
+        drop(broker);
+        sites.push(Site::of(&env, name, &remote));
+        started.push((env, daemon, remote));
+    }
+    let ca = PeerCa::new();
+    sites[0].peer_with(&sites[1], &ca);
+    sites[1].peer_with(&sites[0], &ca);
+    let mut orgs = Vec::new();
+    for ((env, daemon, remote), site) in started.into_iter().zip(&sites) {
+        let captures = env.path("peered-captures");
+        let (broker, address, mode) = Process::broker(&site.config, &captures, None, false).await;
+        assert_eq!((address, mode.as_str()), (site.address, "Serving"));
         let request = UpRequest {
             broker: Some(remote),
             display_name: None,
         };
         let up = completed(daemon.call::<ops::Up>(&request).await);
-        ready.push(Org {
+        orgs.push(Org {
             daemon,
             up,
+            _env: env,
             _broker: broker,
         });
     }
-    let b = ready.pop().unwrap();
-    (ready.pop().unwrap(), b)
+    let b = orgs.pop().unwrap();
+    (orgs.pop().unwrap(), b)
 }
 
 /// A space of `org` that anybody who knows its ID may ask to join.
@@ -82,11 +151,12 @@ async fn open_space(org: &Org) -> SpaceId {
 }
 
 async fn asks_to_join(org: &Org, space: SpaceId) -> (Outcome, String) {
-    let ask = JoinRequest {
-        space,
-        note: "from the other organization".into(),
-        introduction: None,
-    };
+    let ask = serde_json::json!({
+        "space": space,
+        "note": "from the other organization",
+        "introduction": null,
+    });
+    let ask: JoinRequest = serde_json::from_value(ask).unwrap();
     refusal(org.daemon.call::<ops::Join>(&ask).await.reply)
 }
 
@@ -101,8 +171,7 @@ fn refusal<T: std::fmt::Debug>(reply: Reply<T>) -> (Outcome, String) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn people_of_two_brokers_are_told_that_they_cannot_share_a_space() {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (alice, bob) = orgs(&env).await;
+    let (alice, bob) = orgs().await;
     let space = open_space(&alice).await;
 
     // Until Alice's daemon has published the space's card it is as unknown to Bob as any other.
