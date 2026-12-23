@@ -169,7 +169,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum JoinHandoff {
-    /// The invitation, and who the requester has to know to judge it.
+    /// The invitation, and who signed it.
     Invitation(Signed<Invitation>, Vec<crate::IdentityCard>),
     Offer(JoinOffer),
     Welcome(Welcome),
@@ -347,11 +347,7 @@ impl Endpoint {
                 pending.requester,
                 pending.intent,
             )?;
-            let cards = crate::identity_card::for_invitation(
-                ctx,
-                &invitation.statement,
-                crate::identity_card::HANDOFF,
-            )?;
+            let cards = crate::identity_card::for_invitation(ctx, &invitation.statement)?;
             Ok(JoinHandoff::Invitation(invitation, cards))
         })
         .await

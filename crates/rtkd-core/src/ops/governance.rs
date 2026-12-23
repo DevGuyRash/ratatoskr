@@ -970,14 +970,19 @@ async fn join(
     rand_core::OsRng.fill_bytes(&mut bytes);
     let request = rtk_types::RequestId::from_bytes(bytes);
     let client = endpoint.sequencer().await?;
+    let kt = endpoint.kt_reader().await.ok();
     let key = client
-        .space_join_key(
-            endpoint.endpoint(),
-            space,
-            endpoint.kt_reader().await.ok().as_ref(),
-        )
+        .space_join_key(endpoint.endpoint(), space, kt.as_ref())
         .await
         .map_err(domain)?;
+    // The request introduces this principal to an approver that may never have met it.
+    if let Some(kt) = &kt {
+        endpoint
+            .endpoint()
+            .refresh_own_lookup(kt)
+            .await
+            .map_err(domain)?;
+    }
     let sealed = endpoint
         .endpoint()
         .prepare_join_request_with_key(space, request, key, input.note)

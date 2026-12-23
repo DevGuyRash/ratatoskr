@@ -1350,6 +1350,9 @@ pub struct Welcome {
     /// Who the members are, for a newcomer that never met them: it checks every member's
     /// certificate before it joins, so it could not open `state` first.
     pub introductions: Vec<IdentityCard>,
+    /// Where the cards of the others are, in a space whose members do not fit here
+    /// ([`Endpoint::meet_members`]).
+    pub stored: Option<crate::StoredIntroductions>,
 }
 
 /// Local routing and replay coordinates. Neither field grants authority.
@@ -3476,14 +3479,23 @@ pub(crate) fn check_admission(
     let entry = candidate_facts
         .entry(candidate.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let kt = candidate_facts.kt_evidence(
-        tx,
-        candidate.device,
-        &crate::space_management::admission_trust(&trust.kt, record)?,
-        trust,
-        now,
-        record.policy.kt_max_staleness,
-    )?;
+    // Fresh when the commit was sequenced, as the members that were there judged it; or fresh now,
+    // for a member that had to read the log again.
+    let kt_trust = crate::space_management::admission_trust(&trust.kt, record)?;
+    let evidence = |judged_at| {
+        candidate_facts.kt_evidence(
+            tx,
+            candidate.device,
+            &kt_trust,
+            trust,
+            (now, judged_at),
+            record.policy.kt_max_staleness,
+        )
+    };
+    let (kt, judged_at) = match evidence(at) {
+        Ok(kt) => (kt, at),
+        Err(_) => (evidence(now)?, now),
+    };
     let committer_facts = facts::load(tx, committer.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let committer_entry = committer_facts
@@ -3621,7 +3633,7 @@ pub(crate) fn check_admission(
         )
         .map(Some);
     }
-    rtk_identity::validate_add_commit(&request, &policy, now)?;
+    rtk_identity::validate_add_commit(&request, &policy, judged_at)?;
     Ok(None)
 }
 
@@ -3667,6 +3679,8 @@ struct Staged {
     record: SpaceRecord,
     committer: DeviceCertificate,
     admission: AdmissionData,
+    /// Who its Welcome introduces.
+    introduced: crate::identity_card::Introductions,
     /// When the link or the approval behind it runs out.
     until: Option<Timestamp>,
 }
@@ -3819,10 +3833,22 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         Some(link) => (Some(link.redemption), link.approval, Some(link.until)),
         None => (None, None, None),
     };
+    // Everybody has to be able to authenticate everybody once the Add is sequenced, so whatever
+    // that takes is in hand before it. A readmitted device and the members met before.
+    let newcomer = candidate.principal;
+    let introduced = crate::identity_card::introductions(ctx, space, newcomer);
+    let card = IdentityCard::candidate(ctx, newcomer);
+    let (introduced, card) = if readmission {
+        let introduced = crate::receive::verdict(introduced)?;
+        let card = crate::receive::verdict(card)?;
+        (introduced.unwrap_or_default(), card.ok())
+    } else {
+        (introduced?, Some(card?))
+    };
     let admission = AdmissionData {
         redemption,
         approval,
-        candidate: IdentityCard::candidate(ctx, offer.certificate.statement.principal)?,
+        candidate: card,
         egress: offer.egress.clone(),
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),
@@ -3853,6 +3879,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         record,
         committer: me,
         admission,
+        introduced,
         until,
     })
 }
@@ -3862,19 +3889,19 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
 pub(crate) fn link_grant(
     ctx: &mut Ctx<'_>,
     offer: &JoinOffer,
-    introduced: &BTreeSet<PrincipalId>,
 ) -> Result<rtk_links::ticket::TicketGrant> {
     let staged = stage(ctx, offer, false)?;
     let members = roster(ctx, staged.record.space)?;
-    // The guest may know nobody here, so its Welcome has to introduce everybody it has not met in
-    // this exchange, and the state must still have room for it.
-    let space = staged.record.space;
-    let room = crate::identity_card::HANDOFF
-        .saturating_sub(crate::identity_card::welcome_size(ctx, space)?);
-    let guest = offer.certificate.statement.principal;
-    if !crate::identity_card::for_welcome(ctx, space, guest, introduced, room)?.complete {
-        return Err(Outcome::Overloaded.into());
-    }
+    // The guest may know nobody here: its Welcome has to introduce everybody, and the state must
+    // still have room for it.
+    let mls = members.len().saturating_mul(crate::identity_card::TREE);
+    crate::identity_card::require_carried(
+        ctx,
+        staged.record.space,
+        &offer.invitation,
+        mls,
+        &staged.introduced,
+    )?;
     crate::state_control::require_room(ctx, staged.record.space)?;
     let policy = admission_policy(&staged.record, &members, ctx.now);
     check_admission(
@@ -3906,6 +3933,7 @@ fn admit_device(
         mut record,
         committer: me,
         admission,
+        introduced,
         until,
     } = stage(ctx, &offer, readmission)?;
     let replaces = readmission.then_some(offer.certificate.statement.device);
@@ -3972,6 +4000,7 @@ fn admit_device(
             None => group.add_member(p, signer, &header, &consent, v, check)?,
         })
     })?;
+    let mls = messages.welcome.len();
     let commit = outbox::queue_commit(
         ctx,
         space,
@@ -3985,6 +4014,7 @@ fn admit_device(
             replaces,
         },
     )?;
+    crate::identity_card::hold(ctx, space, commit, &offer.invitation, mls, &introduced)?;
     let right = right_name(admission.committer.statement.right);
     outbox::commit_rests_on(ctx, &record, commit, right, until)?;
     record.pending_commit = Some(commit);
@@ -4046,26 +4076,6 @@ pub(crate) fn remove_device(
     record.pending_commit = Some(id);
     store(ctx.tx, &record)?;
     Ok(id)
-}
-
-/// Introduce the members to whoever `welcome` is for, but for those it `met` in the exchange, in
-/// the `room` the transport has for the whole Welcome.
-pub(crate) fn introduce(
-    ctx: &mut Ctx<'_>,
-    welcome: &mut Welcome,
-    met: &BTreeSet<PrincipalId>,
-    room: usize,
-) -> Result<()> {
-    welcome.introductions.clear();
-    let room = room.saturating_sub(rtk_codec::to_vec(&*welcome)?.len());
-    let invitation = &welcome.invitation.statement;
-    let members =
-        crate::identity_card::for_welcome(ctx, invitation.space, invitation.invitee, met, room)?;
-    if !members.complete {
-        tracing::info!(target: "rtk_sdk", space = %invitation.space, "a Welcome has no room to introduce every member");
-    }
-    welcome.introductions = members.cards;
-    Ok(())
 }
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<SpaceId> {
@@ -4403,6 +4413,7 @@ pub(crate) fn commit_accepted(
                 link: record.chain_link,
             };
             let checkpoint = crate::chain::checkpoint(ctx, space, seq, own)?;
+            let introduced = crate::identity_card::take_held(ctx, entry.id)?;
             release = Some(Welcome {
                 invitation: (**invitation).clone(),
                 commit: annotation.clone(),
@@ -4410,7 +4421,8 @@ pub(crate) fn commit_accepted(
                 checkpoint,
                 state: Vec::new(),
                 welcome: welcome.clone(),
-                introductions: Vec::new(),
+                introductions: introduced.cards,
+                stored: introduced.stored,
             });
         }
         CommitPurpose::Remove { device } => {
@@ -4461,12 +4473,6 @@ pub(crate) fn commit_accepted(
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             let by_link = welcome.invitation.statement.link.is_some();
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
-            introduce(
-                ctx,
-                &mut welcome,
-                &BTreeSet::new(),
-                crate::identity_card::HANDOFF,
-            )?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }
@@ -4487,6 +4493,7 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let mut record = load(ctx.tx, entry.space)?;
     let space = entry.space;
     with_mls(ctx, |p, _| Ok(Group::from_space(space).discard_pending(p)?))?;
+    crate::identity_card::take_held(ctx, entry.id)?;
     record.pending_commit = None;
     if matches!(&entry.kind, outbox::EntryKind::Commit(purpose) if matches!(&**purpose, CommitPurpose::Update))
     {

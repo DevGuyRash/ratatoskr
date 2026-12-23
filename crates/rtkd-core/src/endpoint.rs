@@ -58,6 +58,8 @@ pub struct EndpointRuntime {
     replaced: Option<Arc<crate::org_root::Reissue>>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
+    /// The source of [`kt_reader`](Self::kt_reader), and the route it was made for.
+    kt_reader: Arc<Mutex<Option<(RemoteRoute, rtk_sdk::KtSource)>>>,
     keystore: Option<Arc<FileKeyStore>>,
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
@@ -117,6 +119,15 @@ struct RemoteRoute {
     identity: Option<Arc<rtk_net::tls::TlsIdentity>>,
 }
 impl RemoteRoute {
+    /// Whether a network made for this route serves `other`.
+    fn same(&self, other: &Self) -> bool {
+        let identity = |route: &Self| route.identity.as_ref().map(Arc::as_ptr);
+        self.endpoint == other.endpoint
+            && self.ca == other.ca
+            && self.addresses == other.addresses
+            && identity(self) == identity(other)
+    }
+
     /// The broker's HTTPS origin.
     fn origin(&self) -> Result<String> {
         Ok(rtk_net::Destination::parse(&self.endpoint)
@@ -518,6 +529,7 @@ impl EndpointRuntime {
             #[cfg(target_os = "linux")]
             custodian: Default::default(),
             monitor: Default::default(),
+            kt_reader: Default::default(),
             identity_authority: Default::default(),
         })
     }
@@ -659,11 +671,20 @@ impl EndpointRuntime {
         if let Some(source) = self.kt_source().await {
             return Ok(source);
         }
-        let broker = self.broker_origin().await?;
-        Ok(rtk_sdk::KtSource {
+        let (broker, route) = self.broker_route().await?;
+        // It is asked for every few seconds, and a network brings a resolver and a TLS client.
+        let mut held = self.kt_reader.lock().await;
+        if let Some((made_for, source)) = &*held
+            && made_for.same(&route)
+        {
+            return Ok(source.clone());
+        }
+        let source = rtk_sdk::KtSource {
             network: self.link_network(&broker).await?,
             broker,
-        })
+        };
+        *held = Some((route, source.clone()));
+        Ok(source)
     }
 
     /// The revoked identifiers among those a received secret descends from (§4.7).

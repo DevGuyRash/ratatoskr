@@ -423,6 +423,84 @@ impl Endpoint {
         facts.kt.push(proof);
         self.record_principal(facts).await
     }
+    /// Read this principal's own lookup again when it ages or lacks a device of its own. Whoever
+    /// never met this principal believes its card by that lookup, and admits it only while the
+    /// lookup is fresh (§4.3).
+    pub async fn refresh_own_lookup(&self, source: &KtSource) -> Result<()> {
+        let principal = self.run(|ctx| ctx.principal()).await?;
+        self.refresh_aged_lookup(source, principal).await
+    }
+
+    /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of.
+    pub(crate) async fn refresh_aged_lookup(
+        &self,
+        source: &KtSource,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let current = self
+            .run(move |ctx| {
+                crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?
+                    .log_current(ctx.tx, ctx.now, &ctx.inner.trust)
+            })
+            .await?;
+        if current {
+            return Ok(());
+        }
+        self.refresh_principal_kt(source, principal).await
+    }
+
+    /// Read again what the log has to show before `newcomer` is admitted to `space`: a fresh
+    /// lookup of it and of this principal, and one of every member whose devices the held lookup
+    /// lacks, because they joined it since. One that cannot be read now is left as it is.
+    pub(crate) async fn refresh_members(
+        &self,
+        source: &KtSource,
+        space: rtk_types::SpaceId,
+        newcomer: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        use futures::{StreamExt, stream};
+        let due = self
+            .run(move |ctx| {
+                let parties = [newcomer, ctx.principal()?];
+                // A direct space that waits for its answer has no roster yet.
+                let roster = match crate::space::find(ctx.tx, space)? {
+                    Some(_) => crate::space::roster(ctx, space)?,
+                    None => Vec::new(),
+                };
+                let members: std::collections::BTreeSet<_> = roster
+                    .into_iter()
+                    .map(|member| member.principal)
+                    .chain(parties)
+                    .collect();
+                let mut due = Vec::new();
+                for member in members {
+                    let Some(facts) = crate::facts::load(ctx.tx, member)? else {
+                        continue;
+                    };
+                    let (now, trust) = (ctx.now, &ctx.inner.trust);
+                    let shown = if parties.contains(&member) {
+                        facts.log_current(ctx.tx, now, trust)?
+                    } else {
+                        facts.in_log(ctx.tx, None, now, trust)?
+                    };
+                    if !shown {
+                        due.push(member);
+                    }
+                }
+                Ok(due)
+            })
+            .await?;
+        stream::iter(due)
+            .for_each_concurrent(8, |member| async move {
+                if let Err(error) = self.refresh_principal_kt(source, member).await {
+                    tracing::debug!(principal = %member, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
+                }
+            })
+            .await;
+        Ok(())
+    }
+
     /// The owner explicitly approves an expected self entry; remote observations never replace
     /// this baseline. A newly observed device or controller therefore remains an alert.
     pub async fn expect_kt_entry(&self, expected: KtEntry) -> Result<()> {
