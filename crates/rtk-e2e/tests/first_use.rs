@@ -1497,6 +1497,19 @@ fn one_message_never_stops_the_file_drop() {
     let view = &view["agents"][0]["file_drop"];
     assert_eq!(view["outcome"], Value::Null, "{view}");
     assert!(view["withheld"].as_u64().unwrap() >= 1, "{view}");
+    // What stays unwritten is not tried without a pause. Every pass lists the directory.
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+        let watch = Inotify::init(InitFlags::IN_NONBLOCK).unwrap();
+        watch.add_watch(&drop, AddWatchFlags::IN_OPEN).unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        let mut listed = 0;
+        while let Ok(events) = watch.read_events() {
+            listed += events.iter().filter(|event| event.name.is_none()).count();
+        }
+        assert!((1..=12).contains(&listed), "{listed} times in 12 seconds");
+    }
     machine.stop_daemon();
 }
 

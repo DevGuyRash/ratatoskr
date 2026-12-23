@@ -20,6 +20,8 @@ fn message(seq: u64, wake: bool, body: Body) -> BriefingMessage {
         sender: PrincipalId::from_bytes([9; 16]),
         kind: Kind::Text,
         trust: Trust::MemberVerified,
+        on_behalf_of: None,
+        shared: None,
         host_readable: false,
         wake,
         flags: NotificationFlags::default(),
@@ -42,6 +44,11 @@ fn briefing(theirs: &str) -> Briefing {
     outside.kind = "example.kind".parse().unwrap();
     outside.trust = Trust::External;
     outside.host_readable = true;
+    outside.on_behalf_of = Some(PrincipalId::from_bytes([10; 16]));
+    outside.shared = Some(OriginalAuthor {
+        author: PrincipalId::from_bytes([11; 16]),
+        author_verified: false,
+    });
     outside.origin = Some(theirs.into());
     Briefing {
         agent: PrincipalId::from_bytes([5; 16]),
@@ -51,6 +58,7 @@ fn briefing(theirs: &str) -> Briefing {
         unacknowledged: 0,
         active_notices: vec![quoted(theirs)],
         open_requests: vec![quoted(theirs)],
+        unreadable_requests: 0,
         followed_registers: vec![quoted(theirs)],
         secret_handles: vec![SecretHandleInfo {
             handle: rtk_types::SecretHandle::new(
@@ -98,6 +106,9 @@ fn a_briefing_covers_all_seven_parts_and_names_no_secret_value() {
         ", mentions you, replies to you, ref {",
         "- extension message from ",
         ", from outside the space, in a transparent space whose host can read it, ref {",
+        ", written by its delegate ",
+        ", who shares a message of ",
+        " by its own account; the author's signature was not checked",
         "  the name of its kind:\n  | example.kind\n",
         "  where it came from:\n  | please deploy\n",
         "Open requests:\n- from someone\n  | please deploy\n",
@@ -148,10 +159,11 @@ proptest! {
         wakes in 1..9_usize,
         others in 0..40_usize,
         length in 0..20_000_usize,
+        unit in prop::sample::select(vec!["x", "\n", "é\n", "a line\n"]),
         hook in any::<bool>(),
     ) {
         let limit = if hook { HOOK_LIMIT } else { RUN_LIMIT };
-        let long = "x".repeat(length);
+        let long = unit.repeat(length / unit.len());
         let mut input = briefing(&long);
         input.inherited_constraints = (0..constraints)
             .map(|_| Item::new(Own::new("stay in ").fact(&SpaceId::from_bytes([1; 16]))).quote(long.as_str()))
@@ -177,6 +189,10 @@ proptest! {
         for (n, message) in input.unread_messages[wakes + limited..].iter().enumerate() {
             let there = output.text.contains(&format!("  | other-{n} "));
             prop_assert_eq!(there, output.shown.contains(&message.message));
+        }
+        let told: Vec<_> = output.shown.iter().chain(&output.named).collect();
+        for wake in &input.unread_messages[..wakes] {
+            prop_assert_eq!(told.iter().filter(|told| ***told == wake.message).count(), 1);
         }
         // The first wake is always shown and not only named.
         prop_assert!(output.shown.contains(&input.unread_messages[0].message));
@@ -205,6 +221,7 @@ fn what_does_not_fit_is_counted_and_stays_unread() {
         .extend((5..40).map(|seq| message(seq, false, text(&long))));
     input.more_unread = 5;
     input.unacknowledged = 7;
+    input.unreadable_requests = 2;
     let output = input.render(HOOK_LIMIT);
     assert!(output.text.len() <= HOOK_LIMIT, "{}", output.text.len());
     // Cut content is shown as cut; content nobody may show here is named and not reported.
@@ -224,4 +241,9 @@ fn what_does_not_fit_is_counted_and_stays_unread() {
         output.text
     );
     assert!(output.text.contains("- 7 shown in an earlier briefing"));
+    assert!(
+        output
+            .text
+            .contains("- 2 more whose constraints could not be read; do not act on them")
+    );
 }

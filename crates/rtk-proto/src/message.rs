@@ -24,7 +24,7 @@
 //!   before the record.
 
 use rtk_crypto::VerifyingKey;
-use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, SecretHandle, WakeLevel};
+use rtk_types::{EffectClass, HeaderDigest, Kind, OpClass, PrincipalId, SecretHandle, WakeLevel};
 
 use crate::ProtoError;
 use crate::annotation::SignedAnnotation;
@@ -346,6 +346,39 @@ impl GatesPassed {
     }
 }
 
+/// A wake that passed the gates, without what its message says: the evidence that starts an agent
+/// (§11.4, §11.7). A message with limited views is never opened for it, because the agent takes
+/// the view itself (§8.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeCleared {
+    level: WakeLevel,
+    targets: std::collections::BTreeSet<PrincipalId>,
+}
+
+impl WakeCleared {
+    /// The wake of `message`, which passed `gates`; refused with
+    /// [`ProtoError::EvidenceMismatch`] when they are another message's.
+    pub fn new(message: &ValidatedMessage, gates: &GatesPassed) -> Result<Self, ProtoError> {
+        if gates.digest != message.digest {
+            return Err(ProtoError::EvidenceMismatch);
+        }
+        Ok(WakeCleared {
+            level: gates.level,
+            targets: message.header.statement.wake_targets.clone(),
+        })
+    }
+
+    /// The level it wakes at.
+    pub fn level(&self) -> WakeLevel {
+        self.level
+    }
+
+    /// Whether it starts `agent`: it names the agent, at a level that starts model work.
+    pub fn starts(&self, agent: PrincipalId) -> bool {
+        matches!(self.level, WakeLevel::Normal | WakeLevel::Urgent) && self.targets.contains(&agent)
+    }
+}
+
 /// Step 7 passed: `dispatch-attempted` is durably recorded (§8.4, §6.4 step 7), so the one
 /// permitted dispatch attempt of a `view-once` or `after-n-reads` message is on record before the
 /// message reaches a model or a view.
@@ -421,6 +454,14 @@ impl DispatchableMessage {
     /// The level it is dispatched at.
     pub fn level(&self) -> WakeLevel {
         self.level
+    }
+
+    /// Its wake.
+    pub fn wake(&self) -> WakeCleared {
+        WakeCleared {
+            level: self.level,
+            targets: self.message.header.statement.wake_targets.clone(),
+        }
     }
 
     /// Whether the message carries a per-principal burn trigger, so its `dispatch-attempted`
