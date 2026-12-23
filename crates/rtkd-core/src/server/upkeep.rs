@@ -569,6 +569,11 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
     let text = text.replace(&format!("dir = {old}"), &format!("dir = {new}"));
     rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
     crate::connection::replace(&partial.join("broker"), "broker.toml", text.as_bytes())?;
+    if last {
+        // Before the backup is used up: what fails here leaves it whole.
+        let machine = rtk_crypto::MachineId::detect().map_err(domain)?;
+        bind_keys(&partial.join("operator"), &machine)?;
+    }
     let restored = match last {
         false => Restored::Copy,
         true => match std::fs::remove_file(source.root.join(FINAL))
@@ -583,6 +588,30 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
     };
     std::fs::rename(&partial, &layout.root)?;
     Ok(restored)
+}
+
+/// Bind every key file below `directory` to `machine`. The backup holds what unlocks each of them, so
+/// this gives nobody a key they did not have; the binding tells a move from a stray copy.
+fn bind_keys(directory: &Path, machine: &rtk_crypto::MachineId) -> Result<()> {
+    let unlock = directory.join("machine.key");
+    if unlock.try_exists()? {
+        let unlock = rtk_crypto::MachineKey::load_or_create(&unlock).map_err(domain)?;
+        // A daemon and its custodian name theirs `keys.rce`, a gateway's custodian `keys`.
+        for name in ["keys.rce", "keys"] {
+            let file = directory.join(name);
+            if file.try_exists()? {
+                let unlock = rtk_crypto::Unlock::MachineKey(&unlock);
+                rtk_crypto::FileKeyStore::rebind(&file, unlock, machine).map_err(domain)?;
+            }
+        }
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            bind_keys(&entry.path(), machine)?;
+        }
+    }
+    Ok(())
 }
 
 /// Read a witness's record as `rtkd witness-configure` prints it.
