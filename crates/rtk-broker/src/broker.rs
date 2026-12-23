@@ -404,8 +404,9 @@ where
         #[cfg(feature = "gateway-links")]
         let (routes, gateway, link_service) = {
             let mut routes = routes;
-            let gateway = crate::gateway::register::<P, J>(&mut routes)?;
-            let link_service = crate::links::register::<P, J>(&mut routes)?;
+            let posters = Arc::<crate::links::deposits::Posters>::default();
+            let gateway = crate::gateway::register::<P, J>(&mut routes, posters.clone())?;
+            let link_service = crate::links::register::<P, J>(&mut routes, posters)?;
             (routes, gateway, link_service)
         };
         let router = Arc::new(routes);
@@ -461,6 +462,7 @@ where
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
+            quiet_hours: Default::default(),
             scope_locks: Default::default(),
             spaces: Default::default(),
             retention_deadlines: Default::default(),

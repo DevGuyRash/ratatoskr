@@ -298,6 +298,7 @@ async fn an_unsolicited_share_is_a_peer_verdict_but_a_lost_published_receiver_is
                             on_agent_host: false,
                         })
                         .collect(),
+                    issued: None,
                 },
                 &pki.root,
             )

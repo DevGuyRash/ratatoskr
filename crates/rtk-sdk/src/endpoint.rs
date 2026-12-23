@@ -58,15 +58,6 @@ pub struct TrustAnchors {
     pub release_signers: Vec<VerifyingKey>,
 }
 
-impl TrustAnchors {
-    pub(crate) fn root(&self, org: rtk_types::OrgId) -> Result<&OrgRoot> {
-        self.org_roots
-            .iter()
-            .find(|root| root.org() == org)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
-    }
-}
-
 /// This device's installed identity: its certificate, who signed it, and its principal's
 /// credential with the identity-authority key that issued it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +118,8 @@ pub(crate) struct Inner {
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// When the pending quorum wakes are read next (§6.6).
+    pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
     pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
     /// Timers due before this instant were missed during downtime (§6.10).
@@ -488,6 +481,10 @@ impl Endpoint {
             })?
             .await??;
         let endpoint = Endpoint::assemble(db, keys, device, config, startup);
+        let regressed = endpoint
+            .run(|ctx| crate::contradiction::held(ctx.tx))
+            .await?;
+        endpoint.set_regressed(regressed);
         endpoint.recover_monetary_budgets().await?;
         endpoint.run_changed(crate::handling::recover).await?;
         Ok(endpoint)
@@ -526,6 +523,7 @@ impl Endpoint {
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
                 opened_at,
             }),

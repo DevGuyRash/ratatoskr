@@ -30,7 +30,6 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
         .await
         .unwrap();
     let store = LinkStore {
-        pending_deposits: &Default::default(),
         primary: primary.as_ref(),
         authority: journal.as_ref(),
         space: space(),
@@ -220,7 +219,6 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
             compute: pool(),
         };
         let store = LinkStore {
-            pending_deposits: &Default::default(),
             primary: server_primary.as_ref(),
             authority: server_journal.as_ref(),
             space: space(),

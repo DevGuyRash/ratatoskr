@@ -1,0 +1,221 @@
+//! The principal-wide view claim over real TLS on both stores (PRD §8.4): one counter for all of a
+//! recipient's devices, recorded before it is granted.
+#![cfg(feature = "postgres")]
+mod common;
+
+use common::*;
+use rtk_broker::read_claim::{READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
+use rtk_proto::{Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, SendAccepted, Signed};
+use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, PrincipalId};
+
+on_both! {
+    devices_of_one_principal_share_the_views => shared;
+    a_claim_is_refused_to_everyone_but_a_recipient => refusals;
+}
+
+fn receipt(id: &Identity, message: MessageRef) -> Signed<Receipt> {
+    let receipt = Receipt::new(
+        ReceiptKind::DispatchAttempted,
+        ReceiptSubject::Message(message),
+        Issuer::Device(id.device),
+        now(),
+    )
+    .unwrap();
+    Signed::sign(receipt, &id.key).unwrap()
+}
+
+async fn claim(
+    client: &mut Client,
+    principal: PrincipalId,
+    receipt: Signed<Receipt>,
+) -> Result<Signed<ReadClaimGrant>, Outcome> {
+    let request = Signed::sign(ReadClaimRequest { principal, receipt }, &client.id.key).unwrap();
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: READ_CLAIM.into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&request).unwrap(),
+    });
+    let reply = client.call_frame(frame).await;
+    if reply.is::<rtk_proto::Refused>() {
+        return Err(refused(&reply));
+    }
+    Ok(rtk_codec::from_slice(&reply.body).unwrap())
+}
+
+/// A message with `triggers` from the owner, once `readers` were handed it.
+async fn sent(
+    owner: &mut Client,
+    space: rtk_types::SpaceId,
+    triggers: Vec<BurnTrigger>,
+    readers: &mut [&mut Client],
+) -> MessageRef {
+    let id = owner.id.clone();
+    let header = altered_header(&id, space, &Spec::text(), b"seen once", |header| {
+        header.burn_class = rtk_proto::HeaderBurnClass {
+            triggers: BurnClass::new(triggers),
+            hide_until_floor: false,
+        };
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &owner
+            .call(&message_with(header, space, 1, b"seen once"))
+            .await,
+    )
+    .unwrap();
+    let message = accepted.annotation.statement.message_ref();
+    for reader in readers {
+        let items = items_through(reader, message.seq.0, WAIT).await;
+        assert_eq!(items.last().unwrap().seq(), message.seq.0);
+    }
+    message
+}
+
+async fn shared(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let me = laptop_id.principal;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
+    let space = create_space(&mut owner).await;
+    add_members(&mut owner, space, 0, &[&laptop_id, &phone_id]).await;
+
+    // Of two devices that ask at once, exactly one may show it.
+    let once = sent(
+        &mut owner,
+        space,
+        vec![BurnTrigger::ViewOnce],
+        &mut [&mut laptop, &mut phone],
+    )
+    .await;
+    let (left, right) = (receipt(&laptop_id, once), receipt(&phone_id, once));
+    let (first, second) = tokio::join!(
+        claim(&mut laptop, me, left.clone()),
+        claim(&mut phone, me, right.clone())
+    );
+    let (winner, asked, grant, refusal) = match (first, second) {
+        (Ok(grant), Err(refusal)) => (&mut laptop, left, grant, refusal),
+        (Err(refusal), Ok(grant)) => (&mut phone, right, grant, refusal),
+        other => panic!("exactly one grant: {other:?}"),
+    };
+    assert_eq!(refusal, Outcome::TargetBurned);
+    let granted = grant.verify(&broker.key).unwrap();
+    assert_eq!(granted.receipt, asked);
+    assert_eq!(granted.prior.attempts(), 0);
+    assert_eq!(granted.prior.target(), once);
+    // Its own request again is the same grant, so a lost answer loses no view; another attempt
+    // of the same device is another view, and there is none.
+    assert_eq!(claim(winner, me, asked).await.unwrap(), grant);
+    let id = winner.id.clone();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_eq!(
+        claim(winner, me, receipt(&id, once)).await.unwrap_err(),
+        Outcome::TargetBurned
+    );
+
+    // `after-n-reads` counts attempts across the devices, and the count outlives the broker.
+    let twice = sent(
+        &mut owner,
+        space,
+        vec![BurnTrigger::AfterNReads { n: 2 }],
+        &mut [&mut laptop, &mut phone],
+    )
+    .await;
+    claim(&mut laptop, me, receipt(&laptop_id, twice))
+        .await
+        .unwrap();
+    for client in [owner, laptop, phone] {
+        client.close().await;
+    }
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
+    let second = claim(&mut phone, me, receipt(&phone_id, twice))
+        .await
+        .unwrap();
+    assert_eq!(second.verify(&broker.key).unwrap().prior.attempts(), 1);
+    assert_eq!(
+        claim(&mut laptop, me, receipt(&laptop_id, twice))
+            .await
+            .unwrap_err(),
+        Outcome::TargetBurned
+    );
+    laptop.close().await;
+    phone.close().await;
+    broker.stop().await;
+}
+
+async fn refusals(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let reader_id = env.org.identity();
+    let outsider_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
+    let mut outsider = Client::connect(broker.addr, &env.ca, &outsider_id).await;
+    let space = create_space(&mut owner).await;
+    add_members(&mut owner, space, 0, &[&reader_id]).await;
+    let message = sent(
+        &mut owner,
+        space,
+        vec![BurnTrigger::ViewOnce],
+        &mut [&mut reader],
+    )
+    .await;
+    let me = reader_id.principal;
+    // For another principal, with another device's receipt, by someone outside the space, and for
+    // a message this space does not hold.
+    assert_eq!(
+        claim(
+            &mut reader,
+            owner_id.principal,
+            receipt(&reader_id, message)
+        )
+        .await
+        .unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    assert!(
+        claim(&mut reader, me, receipt(&owner_id, message))
+            .await
+            .is_err()
+    );
+    assert!(
+        claim(
+            &mut outsider,
+            outsider_id.principal,
+            receipt(&outsider_id, message)
+        )
+        .await
+        .is_err()
+    );
+    let elsewhere = MessageRef {
+        header_digest: rtk_types::HeaderDigest::from_bytes([9; 32]),
+        ..message
+    };
+    assert!(
+        claim(&mut reader, me, receipt(&reader_id, elsewhere))
+            .await
+            .is_err()
+    );
+    // A message whose views are not counted has no claim to take.
+    let plain = sent(&mut owner, space, vec![], &mut [&mut reader]).await;
+    assert_eq!(
+        claim(&mut reader, me, receipt(&reader_id, plain))
+            .await
+            .unwrap_err(),
+        Outcome::PolicyDenied
+    );
+    // None of the refusals took the view.
+    claim(&mut reader, me, receipt(&reader_id, message))
+        .await
+        .unwrap();
+    for client in [owner, reader, outsider] {
+        client.close().await;
+    }
+    broker.stop().await;
+}

@@ -52,6 +52,7 @@ use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::Liveness;
 use crate::limits::Subject;
+use crate::router::LinkAnswer;
 use crate::router::Router;
 use crate::session::{
     ChannelBinding, Session, Sessions, close_frame, decode_body, decode_frame, dispatch,
@@ -1301,15 +1302,18 @@ where
     };
     if let Some((authority, device, entry)) = reply.admission {
         let org = authority.org;
-        if !shared.anchor(org).is_some_and(|anchor| {
-            anchor.authorities.contains(&authority)
-                && authority
-                    .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
-                    .is_ok()
-        }) || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
+        let trust = crate::org_root::trust(&shared, org).await;
+        if !trust
+            .as_ref()
+            .ok()
+            .and_then(|trust| trust.current().ok())
+            .is_some_and(|(root, authorities)| {
+                authorities.contains(&authority) && authority.verify(root, shared.now()).is_ok()
+            })
+            || shared
+                .is_revoked(entry.principal, device)
+                .await
+                .unwrap_or(true)
             || shared.journals.mode() != crate::ServingMode::Serving
         {
             return not_found();
@@ -1317,10 +1321,19 @@ where
         let kt = shared.kt.clone();
         let now = shared.now();
         let publication = crate::space::run_compute(shared, move || {
-            // None requires absence under the KT lock. A racing retry may have
-            // published the very same admission before this attempt.
+            // An entry the authority changed since follows the one held, compared under the KT
+            // lock; none held requires absence. A racing retry may have published the very same
+            // entry before this attempt.
             let principal = entry.principal;
-            match kt.publish(org, None, entry.clone(), now) {
+            let held = kt.entry(principal);
+            if held.as_ref() == Some(&entry) {
+                return Ok(());
+            }
+            let previous = held
+                .as_ref()
+                .map(crate::wire::kt_entry_digest)
+                .transpose()?;
+            match kt.publish(org, previous, entry.clone(), now) {
                 Ok(_) => Ok(()),
                 Err(BrokerError::Refused(Outcome::CasConflict))
                     if kt.entry(principal).as_ref() == Some(&entry) =>
@@ -1521,11 +1534,6 @@ where
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let idempotency_key = request
-        .headers()
-        .get("x-rtk-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
     let client = if relayed {
         crate::router::AddressClass::Oblivious
     } else if is_private_address(ip) {
@@ -1547,21 +1555,27 @@ where
         accept,
         body,
         authorization,
-        idempotency_key,
         client,
         authority: crate::context::authority(&shared),
     };
-    let served = shared
-        .pools
-        .get(crate::pool::PoolClass::Links)
-        .run(id.as_bytes(), service.serve(fetch));
+    let served = async {
+        let mut answer = shared
+            .pools
+            .get(crate::pool::PoolClass::Links)
+            .run(id.as_bytes(), service.serve(fetch))
+            .await?;
+        while let LinkAnswer::Later(later) = answer {
+            answer = later.await;
+        }
+        Ok::<_, BrokerError>(answer)
+    };
     // A stalled link service never holds the request past shutdown.
     let answer = tokio::select! {
         answer = served => answer,
         () = shared.cancel.cancelled() => return closing(not_found()),
     };
     match answer {
-        Ok(Some(answer)) => {
+        Ok(LinkAnswer::Served(answer)) => {
             let Ok(content_type) = HeaderValue::from_str(&answer.content_type) else {
                 return not_found();
             };
@@ -1581,11 +1595,14 @@ where
             );
             response
         }
-        Ok(None) => not_found(),
+        Ok(LinkAnswer::Busy) => overloaded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+        ),
         Err(BrokerError::Overloaded { retry_after }) => {
             overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
         }
-        Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later(_)) | Err(_) => not_found(),
     }
 }
 
