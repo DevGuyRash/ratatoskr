@@ -1,4 +1,4 @@
-//! Reinitializing a contradicted space without the member who caused it (§7.7, §20.1, §24 T19).
+//! Going on from a contradicted space in a new one (§7.7, §20.1, §24 T19).
 //!
 //! Nothing is sent in a contradicted space again, so the members who go on meet in a new one, and
 //! what they need for that travels outside the old one, as text each of them carries:
@@ -7,10 +7,15 @@
 //!    carry over, and the new space, planned but not created. Everybody else gets an invitation
 //!    to it that names the plan.
 //! 2. Each of them **agrees**, in a ceremony over the whole plan, after their own device found the
-//!    same member at fault in its own evidence and the same state at that position. The answer
-//!    carries the agreement and that device's join consent.
+//!    same state at that position. The decision says what that device's own evidence shows, never
+//!    what the proposer's does. The answer carries the agreement and that device's join consent.
 //! 3. The proposer **completes**: with every agreement in hand the space is created and each
 //!    answer admitted as any join is. Each member gets a Welcome back, and **joins**.
+//!
+//! A member the proposer's evidence names stays out, and cannot be invited later, unless the
+//! proposer takes it along by name. Where the evidence names nobody the proposer says who goes on.
+//! A device whose own copy of the space was not stopped can answer, too: one that was misled stops
+//! alone.
 //!
 //! Only messages from before the fork carry over, as history. No claim, approval, grant, role,
 //! effect key or ratchet does. When the broker equivocated no plan can be made here: the space
@@ -19,7 +24,7 @@ use crate::endpoint::Ctx;
 use crate::space::{self, JoinOffer, PendingAdmission, ProposedSpace};
 use crate::{BrokerClient, Endpoint, Invitation, JoinDecision, Result, SdkError, Welcome};
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_kt::ForkResponse;
+use rtk_kt::{ComparisonArtifacts, ForkResponse};
 use rtk_proto::{Checkpoint, Payload, Signed, Statement};
 use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -46,6 +51,11 @@ pub struct ReinitializationPlan {
     pub source: SpaceId,
     /// The planned space.
     pub destination: SpaceId,
+    /// Who can never be admitted to the new space: the member the proposer's evidence names.
+    pub excluded: Option<PrincipalId>,
+    /// Their two statements that cannot both be true, for members who did not get both: one that
+    /// joined between them, or that the broker kept one from.
+    pub proof: Option<(ComparisonArtifacts, ComparisonArtifacts)>,
     /// The state every member who goes on held, from before the fork.
     pub checkpoint: Signed<Checkpoint>,
     pub survivors: BTreeSet<PrincipalId>,
@@ -57,7 +67,7 @@ pub struct ReinitializationPlan {
 pub struct RecoveryMembership {
     pub source: SpaceId,
     pub checkpoint: rtk_types::Seq,
-    pub excluded: PrincipalId,
+    pub excluded: Option<PrincipalId>,
     pub participants: BTreeSet<PrincipalId>,
     pub evidence: [u8; 32],
 }
@@ -76,7 +86,16 @@ impl Statement for RecoveryAgreement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReinitializationDecision {
     pub plan: ReinitializationPlan,
-    pub excluded: PrincipalId,
+    /// Who creates the new space, and administers it from then on.
+    pub owner: PrincipalId,
+    /// The member this device's own evidence names.
+    pub named: Option<PrincipalId>,
+    /// Whether the proposer's evidence shows it as well, checked here.
+    pub proven: bool,
+    /// The other members who are not to go on. They can be invited later.
+    pub left_out: BTreeSet<PrincipalId>,
+    /// The kind of this device's own evidence; empty when its copy of the space was not stopped.
+    pub kind: String,
     pub evidence: [u8; 32],
 }
 /// What the proposer hands one member.
@@ -111,37 +130,63 @@ fn digest(plan: &ReinitializationPlan) -> Result<[u8; 32]> {
         plan,
     )?)
 }
-/// The member the evidence held here names, and the last position before the fork.
-fn at_fault(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<(PrincipalId, rtk_types::Seq, [u8; 32])> {
-    let fork = crate::contradiction::fork(ctx, source)?.ok_or(Outcome::PolicyDenied)?;
-    match fork.response {
-        Some(ForkResponse::MemberReinitialize { member, checkpoint }) => {
-            Ok((member, checkpoint, fork.evidence))
-        }
+/// What this device's own evidence about `source` shows.
+struct Found {
+    named: Option<PrincipalId>,
+    /// The last position before the space stopped here.
+    before: rtk_types::Seq,
+    kind: String,
+    evidence: [u8; 32],
+}
+fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
+    let cursor = space::load(ctx.tx, source)?.cursor;
+    let Some(fork) = crate::contradiction::fork(ctx, source)? else {
+        return Ok(Found {
+            named: None,
+            before: cursor,
+            kind: String::new(),
+            evidence: [0; 32],
+        });
+    };
+    let (named, before) = match fork.response {
+        Some(ForkResponse::MemberReinitialize { member, checkpoint }) => (Some(member), checkpoint),
         // No local acknowledgment replaces a valid succession (§18.4).
-        Some(ForkResponse::BrokerSuccession { .. }) => Err(Outcome::Fenced.into()),
-        // The evidence names nobody: excluding a member would be a guess.
-        None => Err(Outcome::PolicyDenied.into()),
-    }
+        Some(ForkResponse::BrokerSuccession { .. }) => return Err(Outcome::Fenced.into()),
+        None => {
+            let before = crate::contradiction::before(ctx.tx, source)?;
+            (None, before.unwrap_or(cursor))
+        }
+    };
+    Ok(Found {
+        named,
+        before,
+        kind: fork.kind,
+        evidence: fork.evidence,
+    })
 }
 /// Judge a plan by what this device itself holds.
 fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<ReinitializationDecision> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     crate::recovery_evidence::require_ready(ctx)?;
-    let (excluded, limit, evidence) = at_fault(ctx, plan.source)?;
+    let found = found(ctx, plan.source)?;
+    space::verify_template(ctx, &plan.template)?;
     let source = space::load(ctx.tx, plan.source)?;
     let checkpoint = &plan.checkpoint.statement;
     if plan.survivors.len() > MAX_SURVIVORS
         || plan.carry.len() > MAX_CARRIED
         || !plan.survivors.contains(&ctx.principal()?)
-        || plan.survivors.contains(&excluded)
+        || plan
+            .excluded
+            .is_some_and(|excluded| plan.survivors.contains(&excluded))
         || plan
             .survivors
             .iter()
             .any(|p| !source.policy.rights.contains_key(p))
         || plan.destination == plan.source
         || checkpoint.space != plan.source
-        || checkpoint.position > limit
+        // Members can have stopped at different positions. What they held alike is before the
+        // fork; only evidence that names a member says where that began.
+        || (found.named.is_some() && checkpoint.position > found.before)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -172,10 +217,26 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         }
         crate::dispatch::retention_gate(ctx, *message)?.map_err(SdkError::Outcome)?;
     }
+    let proven = match &plan.proof {
+        Some(claims) => {
+            let convicted = crate::verification::convicts(ctx, plan.source, claims)?;
+            if convicted.is_none() || convicted != plan.excluded {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            true
+        }
+        None => false,
+    };
+    let mut left_out: BTreeSet<_> = source.policy.rights.keys().copied().collect();
+    left_out.retain(|member| Some(*member) != plan.excluded && !plan.survivors.contains(member));
     Ok(ReinitializationDecision {
         plan: plan.clone(),
-        excluded,
-        evidence,
+        owner: signer,
+        named: found.named,
+        proven,
+        left_out,
+        kind: found.kind,
+        evidence: found.evidence,
     })
 }
 fn agreement(
@@ -255,8 +316,9 @@ fn member_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
 }
 
 impl Endpoint {
-    /// Propose to go on without the member the evidence names. `survivors` are the members to go
-    /// on with, every other one when it is not given. Nothing is created: the caller's own
+    /// Propose to go on from a contradicted space. `survivors` are the members to go on with. When
+    /// they are not given it is everybody but the member the evidence names, so where it names
+    /// nobody they have to be. Nothing is created: the caller's own
     /// decision waits for its ceremony, and each other member gets an invitation to answer.
     pub async fn propose_reinitialization(
         &self,
@@ -268,19 +330,23 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             crate::recovery_evidence::require_ready(ctx)?;
-            let (excluded, limit, evidence) = at_fault(ctx, source)?;
             let me = ctx.principal()?;
             let record = space::load(ctx.tx, source)?;
-            let survivors = survivors.unwrap_or_else(|| {
-                record
-                    .policy
-                    .rights
-                    .keys()
-                    .copied()
-                    .filter(|member| *member != excluded)
-                    .collect()
-            });
-            let position = limit.min(record.cursor);
+            if record.state != crate::SpaceState::Contradicted {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let found = found(ctx, source)?;
+            let survivors = match (survivors, found.named) {
+                (Some(survivors), _) => survivors,
+                (None, Some(named)) => {
+                    let mut others: BTreeSet<_> = record.policy.rights.keys().copied().collect();
+                    others.remove(&named);
+                    others
+                }
+                (None, None) => return Err(Outcome::PolicyDenied.into()),
+            };
+            let excluded = found.named.filter(|named| !survivors.contains(named));
+            let position = found.before.min(record.cursor);
             let checkpoint = crate::verification::held_at(ctx, source, position)?
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
             let membership = RecoveryMembership {
@@ -288,12 +354,17 @@ impl Endpoint {
                 checkpoint: position,
                 excluded,
                 participants: survivors.clone(),
-                evidence,
+                evidence: found.evidence,
             };
             let planned = space::plan_reinitialized(ctx, template.clone(), membership)?;
             let plan = ReinitializationPlan {
                 source,
                 destination: planned.space,
+                excluded,
+                proof: match excluded {
+                    Some(_) => crate::verification::conflicting(ctx.tx, source)?,
+                    None => None,
+                },
                 checkpoint,
                 survivors,
                 carry,
@@ -336,19 +407,29 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let plan = &invited.plan;
             let invitation = &invited.invitation.statement;
+            let Some(offered) = &invitation.policy.recovery else {
+                return Err(Outcome::PolicyDenied.into());
+            };
             if invitation.space != plan.destination
                 || invitation.invitee != ctx.principal()?
-                || !plan.survivors.contains(&invitation.inviter)
                 || invitation.inviter_device != plan.checkpoint.statement.signer
-                || invitation.policy.recovery.as_ref().is_none_or(|recovery| {
-                    recovery.source != plan.source || recovery.participants != plan.survivors
-                })
             {
                 return Err(Outcome::PolicyDenied.into());
             }
             space::verify_invitation(ctx, &invited.invitation)?;
             let decision = check(ctx, plan)?;
-            if invitation.policy.recovery.as_ref().map(|r| r.excluded) != Some(decision.excluded) {
+            // What this member's human is shown is the plan. The space it joins is that one.
+            let recovery = RecoveryMembership {
+                source: plan.source,
+                checkpoint: plan.checkpoint.statement.position,
+                excluded: plan.excluded,
+                participants: plan.survivors.clone(),
+                // The proposer's own evidence, which this device cannot judge and does not show.
+                evidence: offered.evidence,
+            };
+            if invitation.inviter != decision.owner
+                || !space::offers_recovery(ctx, invitation, &plan.template, recovery)?
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             let Some(agreement) = agreement(ctx, plan)? else {

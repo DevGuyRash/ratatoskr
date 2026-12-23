@@ -293,6 +293,19 @@ pub struct Committed {
     pub seq: Seq,
 }
 
+/// A principal is out of a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Departure {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// Secrets that principal shared in the space, as far as this device holds their messages.
+    /// They ended for everybody: nobody else can revoke them (PRD §7.11).
+    pub ended_secrets: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PrincipalTarget {

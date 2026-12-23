@@ -12,25 +12,25 @@ const OPERATORS: &str = "monitored-operator";
 /// The entry this endpoint's owner approved, or its own enrollment, with the custodian this
 /// device itself certified: §7.6 alerts on a custodian key the principal's endpoints did not add.
 fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
-    let identity = ctx.identity()?;
-    let mut expected = match ctx.tx.get::<KtEntry>(kind::SINGLETON, EXPECTED)? {
-        Some(mut expected) => {
-            // This device knows its own certificate, whichever key rotation it is on.
-            let own = &identity.certificate.statement;
-            if !expected.devices.contains(own) {
-                expected.devices.push(own.clone());
+    let mut expected = match ctx.tx.get(kind::SINGLETON, EXPECTED)? {
+        Some(expected) => expected,
+        None => {
+            let identity = ctx.identity()?;
+            KtEntry {
+                principal: ctx.principal()?,
+                devices: vec![identity.certificate.statement],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set,
+                attributes: Vec::new(),
             }
-            expected
         }
-        None => KtEntry {
-            principal: ctx.principal()?,
-            devices: vec![identity.certificate.statement],
-            custodian_keys: Vec::new(),
-            credentials: vec![identity.credential.statement.clone()],
-            controller_set: identity.credential.statement.controller_set,
-            attributes: Vec::new(),
-        },
     };
+    // This device knows its own certificate, whichever key rotation it is on.
+    let own = ctx.identity()?.certificate.statement;
+    if !expected.devices.contains(&own) {
+        expected.devices.push(own);
+    }
     if let Some(own) = crate::custodian_kt::own(ctx)? {
         crate::custodian_kt::publish(&mut expected, ctx.inner.device, Some(&own));
     }
@@ -237,6 +237,24 @@ pub struct KtSource {
 }
 
 impl Endpoint {
+    /// Read the operator statement of this endpoint's broker over its public surface and record
+    /// it (§3.8): whose the host is decides which services count as host-operated. Without the
+    /// release log's inclusion proof it stays marked as unlogged.
+    pub async fn refresh_operator_statement(
+        &self,
+        network: &rtk_net::Network,
+        broker: &str,
+    ) -> Result<()> {
+        let bytes = fetch(
+            network,
+            &format!("{broker}/v1/operator-statement"),
+            Vec::new(),
+        )
+        .await?;
+        self.record_broker_operator_statement(rtk_codec::from_slice(&bytes)?, None, None)
+            .await
+    }
+
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection
     /// goes directly through rtk-net, independently of the authenticated broker session.
     pub async fn refresh_transparency(
@@ -753,12 +771,21 @@ pub(crate) async fn fetch_proof(
     broker: &str,
     principal: rtk_types::PrincipalId,
 ) -> Result<crate::KtProof> {
+    fetch_proof_of(network, broker, kt_lookup_request(principal)?).await
+}
+
+/// The answer to the lookup `request` with the checkpoint it was answered at, neither verified yet.
+pub(crate) async fn fetch_proof_of(
+    network: &rtk_net::Network,
+    broker: &str,
+    request: Vec<u8>,
+) -> Result<crate::KtProof> {
     // The log can grow between the two reads; the pair is retried once before giving up.
     for _ in 0..2 {
         let lookup = fetch(
             network,
             &format!("{broker}{KT_LOOKUP_PATH}"),
-            kt_lookup_request(principal)?,
+            request.clone(),
         )
         .await?;
         let checkpoint = fetch(

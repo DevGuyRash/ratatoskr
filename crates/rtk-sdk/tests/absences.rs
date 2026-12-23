@@ -136,7 +136,10 @@ async fn away_with(seed: u64, away: DurationMs, what: Learned, ahead: Ahead) {
         .send(Compose::new(
             space,
             thread,
-            Payload::Text("while Bob was away".into()),
+            Payload::Text(rtk_proto::TextPayload {
+                text: "while Bob was away".into(),
+                supersedes: None,
+            }),
         ))
         .await
         .unwrap();

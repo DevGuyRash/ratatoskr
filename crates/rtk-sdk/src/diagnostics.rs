@@ -8,6 +8,8 @@ pub struct MessageTrace {
     pub policy_generation: Generation,
     pub requested: WakeLevel,
     pub granted: WakeLevel,
+    /// For this principal's own message, why the broker granted less than was asked (§11.2).
+    pub wake_outcome: Option<Outcome>,
     pub received_at: rtk_types::Timestamp,
     pub burn: rtk_proto::HeaderBurnClass,
 }
@@ -358,7 +360,16 @@ impl Endpoint {
             let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
                 .filter(|held| held.reference() == reference)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let own = held.header.statement.sender_device == ctx.inner.device;
             let trace = MessageTrace {
+                wake_outcome: if own {
+                    crate::outbox::wake_outcome(
+                        ctx.tx,
+                        crate::OutboxId(held.header.statement.idempotency_key.0),
+                    )?
+                } else {
+                    None
+                },
                 burn: held.header.statement.burn_class.clone(),
                 received_at: held.received_at,
                 generation: held.annotation.statement.generation,
@@ -407,6 +418,28 @@ impl Endpoint {
                     rtk_explain::explain::Stage::Validated
                 },
                 at: observed.received_at,
+                outcome: None,
+            });
+        }
+        for receipt in self.receipts(reference).await? {
+            trace.lifecycle.push(rtk_explain::explain::LifecycleEvent {
+                stage: match receipt.kind() {
+                    rtk_proto::ReceiptKind::DeliveredToEndpoint => {
+                        rtk_explain::explain::Stage::Delivered
+                    }
+                    rtk_proto::ReceiptKind::Validated => rtk_explain::explain::Stage::Validated,
+                    rtk_proto::ReceiptKind::DispatchAttempted => {
+                        rtk_explain::explain::Stage::Dispatched
+                    }
+                    rtk_proto::ReceiptKind::InjectedIntoContext => {
+                        rtk_explain::explain::Stage::Injected
+                    }
+                    rtk_proto::ReceiptKind::AcknowledgedByAgent => {
+                        rtk_explain::explain::Stage::Acknowledged
+                    }
+                    _ => continue,
+                },
+                at: receipt.observed_at(),
                 outcome: None,
             });
         }

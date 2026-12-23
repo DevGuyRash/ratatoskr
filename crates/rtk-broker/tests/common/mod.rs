@@ -92,6 +92,7 @@ macro_rules! on_both {
 /// A pinned org with its identity authority.
 pub struct Org {
     pub id: OrgId,
+    pub root: SigningKey,
     authority: SigningKey,
     pub anchor: TrustAnchor,
 }
@@ -177,28 +178,30 @@ impl Org {
             &root,
         )
         .unwrap();
+        let anchor = TrustAnchor {
+            org: id,
+            root: root.verifying_key(),
+            authorities: vec![certificate],
+            namespace: Some(
+                Signed::sign(
+                    rtk_identity::OrgNamespace {
+                        org: id,
+                        domain: "example.test".into(),
+                        root_generation: 0,
+                    },
+                    &root,
+                )
+                .unwrap(),
+            ),
+            probationary,
+            generation: 0,
+            signers: None,
+        };
         Self {
             id,
+            root,
             authority,
-            anchor: TrustAnchor {
-                org: id,
-                root: root.verifying_key(),
-                authorities: vec![certificate],
-                namespace: Some(
-                    Signed::sign(
-                        rtk_identity::OrgNamespace {
-                            org: id,
-                            domain: "example.test".into(),
-                            root_generation: 0,
-                        },
-                        &root,
-                    )
-                    .unwrap(),
-                ),
-                probationary,
-                generation: 0,
-                signers: None,
-            },
+            anchor,
         }
     }
 
@@ -490,6 +493,8 @@ pub struct Start {
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
+    /// A server of its own, not one embedded in a member's daemon.
+    pub standalone: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -524,6 +529,7 @@ impl Default for Start {
             },
             rates: RateLimits::default(),
             restored: false,
+            standalone: false,
             push: None,
             trust: None,
             clock: None,
@@ -586,7 +592,11 @@ pub trait Running: Send + Sync {
         org: OrgId,
         checkpoint: rtk_kt::CheckpointNote,
     ) -> Pin<Box<dyn Future<Output = Result<(), rtk_broker::BrokerError>> + Send + '_>>;
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry);
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn attach_sink(
         &self,
         class: rtk_broker::PoolClass,
@@ -657,8 +667,16 @@ where
         ))
     }
 
-    fn kt_append(&self, identifier: rtk_kt::LookupIdentifier, entry: rtk_kt::KtEntry) {
-        Broker::kt_append(self, identifier, entry, now()).unwrap();
+    fn kt_append(
+        &self,
+        identifier: rtk_kt::LookupIdentifier,
+        entry: rtk_kt::KtEntry,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            Broker::kt_append(self, identifier, entry, now())
+                .await
+                .unwrap();
+        })
     }
 
     fn attach_sink(
@@ -895,6 +913,7 @@ impl Env {
         )
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
+        .embedded(!options.standalone)
         .postgres(postgres);
         let broker = match options.member_network {
             Some(network) => broker.member_network(network),
@@ -2265,6 +2284,32 @@ pub fn commit(
     }
 }
 
+/// Add the permission of each of `invitees`, whom `commit` adds in this order.
+pub fn permit(
+    commit: &mut MembershipCommit,
+    invitees: &[&Identity],
+    space: SpaceId,
+    sequencer: rtk_proto::BrokerId,
+) {
+    for (invitee, consent) in invitees.iter().zip(commit.consents.clone()) {
+        commit.permissions.push(
+            Signed::sign(
+                rtk_broker::identity_admission::JournalPermission {
+                    principal: invitee.principal,
+                    org: invitee.credential.statement.org,
+                    device: invitee.device,
+                    space,
+                    sequencer,
+                    expires: consent.statement.expiry,
+                    consent: Some(consent),
+                },
+                &invitee.key,
+            )
+            .unwrap(),
+        );
+    }
+}
+
 /// The commit that adds `invitee`, with its device's permission for the sequencer to validate.
 pub fn permitted_commit(
     owner: &Identity,
@@ -2274,22 +2319,7 @@ pub fn permitted_commit(
     sequencer: rtk_proto::BrokerId,
 ) -> rtk_broker::wire::MembershipCommit {
     let mut commit = commit(owner, space, epoch, Generation(1), &[invitee], &[]);
-    let consent = commit.consents[0].clone();
-    commit.permissions.push(
-        Signed::sign(
-            rtk_broker::identity_admission::JournalPermission {
-                principal: invitee.principal,
-                org: invitee.credential.statement.org,
-                device: invitee.device,
-                space,
-                sequencer,
-                expires: consent.statement.expiry,
-                consent: Some(consent),
-            },
-            &invitee.key,
-        )
-        .unwrap(),
-    );
+    permit(&mut commit, &[invitee], space, sequencer);
     commit
 }
 

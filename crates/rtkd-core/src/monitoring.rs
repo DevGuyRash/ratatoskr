@@ -93,6 +93,15 @@ impl Monitor {
         config: MonitoringConfiguration,
     ) -> Result<Self> {
         let network = config.network()?;
+        Ok(Self::start_with(endpoint, config, network))
+    }
+
+    /// [`Self::start`] over a network that is already made.
+    pub(crate) fn start_with(
+        endpoint: rtk_sdk::Endpoint,
+        config: MonitoringConfiguration,
+        network: rtk_net::Network,
+    ) -> Self {
         let kt = rtk_sdk::KtSource {
             network: network.clone(),
             broker: config.broker.trim_end_matches('/').to_owned(),
@@ -124,12 +133,12 @@ impl Monitor {
                 observed.send_replace(true);
             }
         });
-        Ok(Self {
+        Self {
             stop,
             first,
             tasks,
             kt,
-        })
+        }
     }
     /// Wait until the first look at the log is over, whatever it showed.
     pub(crate) async fn observed(&self) {

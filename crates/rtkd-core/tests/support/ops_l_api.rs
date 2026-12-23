@@ -75,6 +75,7 @@ impl Api {
             state_dir: path.to_owned(),
             embedded_broker: false,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),

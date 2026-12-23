@@ -1,6 +1,7 @@
 //! Offline supply-chain execution. Missing tools, stale/missing advisory data, and failed
 //! subprocesses are errors, including on developer machines; nothing installs tools.
 
+use crate::package::{Program, fixtures};
 use crate::workspace;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -78,28 +79,120 @@ pub fn tools(cargo: &Path, root: &Path) -> Result<(), String> {
     }
 }
 
-/// Build all workspace binaries with embedded dependency lists, then audit *each executable*
-/// reported by Cargo, offline. The separate target directory prevents reusing unauditable
-/// binaries. Returns the exact audited paths for release packaging and evidence binding.
-pub fn auditable(cargo: &Path, root: &Path, target: &Path) -> Result<Vec<PathBuf>, String> {
-    tools(cargo, root)?;
-    let advisory_ignores = advisory_ignores(root)?;
-    let output = run(Command::new(cargo)
-        .current_dir(root)
-        .args([
-            "auditable",
-            "build",
+/// Build every shipped program of the checkout at `source` with an embedded dependency list, each
+/// by itself: Cargo unifies the features of packages it builds together, which would put the
+/// harness's fixtures into the daemon. The
+/// result depends on the sources, the lockfile and the pinned toolchain, not on where the checkout,
+/// the target directory or Cargo's home are (§22.8), so that separate release signers can each
+/// rebuild what they sign.
+pub fn release_build(
+    cargo: &Path,
+    source: &Path,
+    target: &Path,
+    programs: &[&Program],
+) -> Result<Vec<PathBuf>, String> {
+    let source = source.canonicalize().map_err(|e| e.to_string())?;
+    let home = match std::env::var_os("CARGO_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => std::env::home_dir()
+            .ok_or("neither CARGO_HOME nor a home directory is set")?
+            .join(".cargo"),
+    };
+    let mut maps = vec![(source.clone(), "/ratatoskr"), (home.clone(), "/cargo")];
+    if let Ok(resolved) = home.canonicalize()
+        && resolved != home
+    {
+        maps.push((resolved, "/cargo"));
+    }
+    let map = |flag: &str| {
+        maps.iter()
+            .map(|(from, to)| format!("{flag}={}={to}", from.display()))
+            .collect::<Vec<_>>()
+    };
+    // Joined with the repository's own flags; RUSTFLAGS would replace them.
+    let flags = format!(
+        "target.'cfg(all())'.rustflags={}",
+        serde_json::to_string(&map("--remap-path-prefix")).map_err(|e| e.to_string())?
+    );
+    let mut paths = Vec::new();
+    for program in programs {
+        let features = program.features.join(",");
+        let tree = run(Command::new(cargo).current_dir(&source).args([
+            "tree",
             "--offline",
             "--locked",
-            "--workspace",
-            "--bins",
-            "--all-features",
-            "--release",
-            "--message-format=json",
-            "--target-dir",
-        ])
-        .arg(target))?;
-    let executables = executables(&output.stdout)?;
+            "--package",
+            program.package,
+            "--features",
+            &features,
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}|{f}",
+        ]))?;
+        let found = fixtures(program, &String::from_utf8_lossy(&tree.stdout));
+        if !found.is_empty() {
+            return Err(format!(
+                "a release program contains test fixtures:\n  {}",
+                found.join("\n  ")
+            ));
+        }
+        let mut command = Command::new(cargo);
+        command
+            .current_dir(&source)
+            .env("CARGO_INCREMENTAL", "0")
+            .env("SOURCE_DATE_EPOCH", "0")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .args([
+                "auditable",
+                "build",
+                "--offline",
+                "--locked",
+                "--package",
+                program.package,
+                "--bin",
+                program.name,
+                "--features",
+                &features,
+                "--release",
+                "--message-format=json",
+                "--config",
+                &flags,
+                "--target-dir",
+            ])
+            .arg(target);
+        // The C and C++ of aws-lc, ring and SQLite name their files too. MSVC has no such flag.
+        #[cfg(not(windows))]
+        for variable in ["CFLAGS", "CXXFLAGS"] {
+            let flags = map("-ffile-prefix-map").join(" ");
+            command.env(
+                variable,
+                match std::env::var(variable) {
+                    Ok(own) => format!("{own} {flags}"),
+                    Err(_) => flags,
+                },
+            );
+        }
+        paths.extend(executables(&run(&mut command)?.stdout)?);
+    }
+    Ok(paths)
+}
+
+/// Build every shipped program, then audit *each executable*
+/// reported by Cargo, offline. The separate target directory prevents reusing unauditable
+/// binaries. Returns the exact audited paths for release packaging and evidence binding.
+pub fn auditable(
+    cargo: &Path,
+    root: &Path,
+    target: &Path,
+    programs: &[&Program],
+) -> Result<Vec<PathBuf>, String> {
+    tools(cargo, root)?;
+    let advisory_ignores = advisory_ignores(root)?;
+    let executables = release_build(cargo, root, target, programs)?;
     for binary in &executables {
         let binary_size = std::fs::metadata(binary)
             .map_err(|e| format!("cannot measure {} for audit: {e}", binary.display()))?

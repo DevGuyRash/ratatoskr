@@ -295,12 +295,29 @@ pub struct JoinView {
     /// control, before they admit this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// For a redeemed link: where it leads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_of: Option<GuestOfView>,
+}
+
+/// The space a join link leads to. Whoever joins by it is a guest there: it reads every thread
+/// from then on, sends text in the ones the link names, and holds no other right (§13.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GuestOfView {
+    /// What the link's creator calls the space.
+    pub space_name: String,
+    /// Who made the link and decides.
+    pub creator: Option<crate::dto::LinkPartyView>,
 }
 
 /// Approve or decline a pending join request with any required ceremony.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JoinDecisionRequest {
+    /// Needed only where the ID names requests into several spaces: whoever asks chooses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SpaceId>>")]
+    pub space: Option<SpaceId>,
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
     pub approve: bool,
@@ -316,6 +333,19 @@ pub struct MemberRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+}
+
+/// Invite a principal to a group space (§4.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InviteRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub target: PrincipalTarget,
+    /// A short note for the invitee, shown to its controller as untrusted text (§12.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 4096))]
+    pub note: Option<String>,
 }
 
 /// Address a device by its existing tier-0 ID.
@@ -382,6 +412,28 @@ pub enum EnrollLink {
             description = "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
+    },
+    /// At the org's identity authority: expel a principal it certified (§4.1, §4.7). Its sessions
+    /// end, nothing it sends is taken any more, and its credential is not renewed. What it already
+    /// received stays with it.
+    Expel {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+    },
+    /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
+    CancelTicket {
+        #[schemars(description = "Canonical RCE artifact: EnrollmentTicket.")]
+        ticket: Rce<rtk_identity::EnrollmentTicket>,
+    },
+    /// On the enrolling device: send the ticket's claim to the org's identity authority through
+    /// the broker this device is provisioned for, and take on the identity it approves. When the
+    /// authority cannot be reached this reports `target-unavailable`, nothing is spent, and the
+    /// claim can be carried by hand instead.
+    SubmitClaim {
+        #[schemars(
+            description = "Canonical RCE artifact: TicketClaim. Its bearer token is sealed to the issuing device's claim key."
+        )]
+        claim: Rce<rtk_identity::TicketClaim>,
     },
     /// On the new device: take on the identity the approval admits this device to, from a
     /// linking device or from a redeemed enrollment ticket.
@@ -538,13 +590,16 @@ pub enum EnrollLink {
 }
 
 /// The kind of principal an enrollment ticket creates (§4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum TicketPrincipal {
     /// An agent: its device generates its key and two controller keys.
     Agent,
     /// A human's first device, which also sets up the recovery signer.
     Human,
+    /// A service whose device keys `operator` holds, such as a gateway (§4.1, §17.4). Every
+    /// member of its spaces sees the operator.
+    Service { operator: String },
 }
 
 /// Public reference to a pending headless enrollment. Polling requires the device key.

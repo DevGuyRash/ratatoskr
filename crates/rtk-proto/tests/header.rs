@@ -282,7 +282,10 @@ fn padded_sizes_fall_only_on_the_configured_buckets() {
     assert_eq!(SizeBucket::choose(10, &[]), Some(SizeBucket(10)));
     assert_eq!(SizeBucket::choose(10, &buckets), Some(SizeBucket(256)));
     assert_eq!(SizeBucket::choose(257, &buckets), Some(SizeBucket(1024)));
-    assert_eq!(SizeBucket::choose(5000, &buckets), None);
+    // Past the largest bucket, sizes fall on its multiples.
+    assert_eq!(SizeBucket::choose(4097, &buckets), Some(SizeBucket(8192)));
+    assert_eq!(SizeBucket::choose(8192, &buckets), Some(SizeBucket(8192)));
+    assert_eq!(SizeBucket::choose(usize::MAX, &buckets), None);
     for len in [0usize, 1, 100, 300, 2000] {
         let body = text_body(&"x".repeat(len));
         let (bucket, plaintext) = body.to_plaintext(&buckets).unwrap();
@@ -295,7 +298,24 @@ fn padded_sizes_fall_only_on_the_configured_buckets() {
         );
     }
     let huge = text_body(&"x".repeat(5000));
-    assert!(huge.to_plaintext(&buckets).is_err());
+    assert_eq!(huge.to_plaintext(&buckets).unwrap().0, SizeBucket(8192));
+}
+
+#[test]
+fn a_space_chooses_ascending_powers_of_two() {
+    assert!(SizeBucket::valid(&rtk_proto::DEFAULT_SIZE_BUCKETS));
+    assert!(SizeBucket::valid(&[65_536]));
+    for buckets in [
+        &[][..],
+        &[1],
+        &[128],
+        &[300],
+        &[1024, 256],
+        &[256, 256],
+        &[131_072],
+    ] {
+        assert!(!SizeBucket::valid(buckets), "{buckets:?}");
+    }
 }
 
 #[test]

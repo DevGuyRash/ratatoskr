@@ -420,6 +420,53 @@ fn policy_cannot_bypass_the_witness_floor_at_use_time() {
     );
 }
 
+/// §7.6: a log its own members operate has no independent witness. Its operator's cosignature dates
+/// a head, so an old one shown again goes stale, and counts for nothing else.
+#[test]
+fn a_member_operated_log_is_dated_by_its_operator_and_never_counts_as_witnessed() {
+    let policy = WitnessPolicy::member_operated(record(90)).unwrap();
+    let hour = DurationMs::from_hours(1);
+    let eval = |signers: &[u8], at| {
+        let (note, _) = logged(vec![1], "release.test/log", now(), signers);
+        let count = policy.count_independent(&note, at, hour);
+        assert_eq!(count, 0, "an operator is no independent witness");
+        evaluate_freshness(
+            &note,
+            None,
+            &[],
+            &policy,
+            at,
+            hour,
+            "release.test/log",
+            &log_key().public_key(),
+        )
+    };
+    let fresh = |result: Result<KtFreshness, KtError>| matches!(result, Ok(KtFreshness::Fresh(_)));
+    assert!(fresh(eval(&[90], now())));
+    let replayed = now().saturating_add(DurationMs::from_mins(61));
+    assert!(!fresh(eval(&[90], replayed)));
+    // Without the operator's signature nothing dates it, whoever else signed.
+    assert!(!fresh(eval(&[], now())));
+    assert!(!fresh(eval(&[1, 2, 3], now())));
+
+    // What needs a quorum never takes such a policy.
+    assert!(policy.validate_log().is_ok());
+    let quorum = Err(KtError::Bound(rtk_types::Param::KtWitnessK));
+    assert_eq!(policy.validate(), quorum);
+    let release = verify_release_update(
+        &update(2, "release.test/log"),
+        1,
+        &release_set(),
+        &policy,
+        None,
+        now(),
+        hour,
+        "release.test/log",
+        &log_key().public_key(),
+    );
+    assert_eq!(release, quorum);
+}
+
 #[test]
 fn witness_policy_rejects_incomplete_host_facts_at_use_time() {
     let (note, _) = logged(vec![1], "release.test/log", now(), &[1, 2, 3]);
@@ -1560,14 +1607,11 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
         })
     );
     other.generation = Generation(4);
-    let different_generation = Signed::sign(other, &broker).unwrap();
+    let reassigned = Signed::sign(other, &broker).unwrap();
     assert!(
-        ContradictionEvidence::broker_sequences(
-            &left,
-            &different_generation,
-            &broker.verifying_key()
-        )
-        .is_err()
+        ContradictionEvidence::broker_sequences(&left, &reassigned, &broker.verifying_key())
+            .is_ok(),
+        "a restored broker that gives a position out again conflicts as well"
     );
     let mut forged = right.clone();
     forged.statement.seq = Seq(4);

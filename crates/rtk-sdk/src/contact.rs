@@ -1,20 +1,24 @@
-//! Introductions to a principal this one shares no space with (PRD §12.9, §6.11; spec 10 §2.16):
-//! the invitation to a direct space travels through the broker, sealed to the recipient's current
-//! devices, lands in its airlock, and is answered only by its controller: there in a ceremony, or
-//! beforehand by a contact rule it signed.
+//! Introductions to a principal this one shares no space with, and invitations to a group space
+//! (PRD §4.3, §12.9, §6.11; spec 10 §2.16): the invitation travels through the broker, sealed to
+//! the recipient's current devices, and is answered there by the consent its controller gave:
+//! beforehand by a rule, or in a ceremony over what waits in its airlock. The join-consent goes
+//! back the same way, and the Welcome after it.
 //!
 //! Each device publishes an [`IntroductionCard`]: an encryption key its certified device key
 //! signs, with the principal's authenticated facts. The sender encrypts only to the devices whose
 //! certificates a fresh, witnessed KT lookup of the recipient holds. Every step carries its
 //! author's card, so each side can authenticate and answer the other without having met it.
 //!
+//! An exchange has a random name, and everything both sides decide is bound to its exact
+//! invitation: a space can invite many principals, and two members the same one at once.
+//!
 //! The database owns the progress of both sides: [`Endpoint::drive_introductions`] takes each
-//! exchange's next step and may be called again after any interruption.
+//! exchange's next steps and may be called again after any interruption.
 use crate::endpoint::Ctx;
-use crate::facts::{self, PrincipalFacts};
-use crate::posture::MemberPosture;
+use crate::facts;
+use crate::identity_card::{self, IdentityCard};
 use crate::receive::verdict;
-use crate::space::{self, PendingAdmission};
+use crate::space::{self, InvitationDigest, PendingAdmission};
 use crate::{BrokerClient, Endpoint, Invitation, JoinDecision, JoinHandoff, Result, SdkError};
 use rtk_broker::wire::{
     Accepted, IntroductionCardPublish, IntroductionCardRead, IntroductionCards,
@@ -25,10 +29,12 @@ use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, KeyClass, StatementClass, X25519Public, X25519Secret,
 };
 use rtk_proto::{Signed, Statement};
-use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, HasOutcome, IntroductionId, Outcome, PrincipalId, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -61,13 +67,11 @@ impl Statement for IntroductionKey {
 }
 
 /// What a stranger needs to authenticate a device and encrypt to it. Nothing in it is trusted as
-/// given: the facts replay to a pinned org root, and the key verifies under the device they
-/// certify.
+/// given: the principal's card proves itself, and the key verifies under a device it certifies.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IntroductionCard {
     key: Signed<IntroductionKey>,
-    facts: PrincipalFacts,
-    posture: Option<Signed<MemberPosture>>,
+    principal: IdentityCard,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,17 +88,17 @@ struct SealedStep {
     body: Vec<u8>,
 }
 
-/// Where an introduction this principal sent stands.
+/// Where an introduction or invitation this principal sent stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IntroductionStatus {
     /// It waits: for the recipient, or for its controller. Nothing tells the two apart.
     Pending,
-    /// The direct space is live.
+    /// The recipient is in the space.
     Accepted,
     /// It ended with this outcome.
     Ended(Outcome),
 }
-/// An introduction this principal sent.
+/// An introduction or invitation this principal sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentIntroduction {
     pub space: SpaceId,
@@ -103,10 +107,19 @@ pub struct SentIntroduction {
     pub status: IntroductionStatus,
 }
 
+/// What this device sent one principal about one space.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Sent {
+    /// The exchange under way. One that is asked again gets another.
+    id: IntroductionId,
+    space: SpaceId,
     recipient: PrincipalId,
     until: Timestamp,
+    /// The invitation the recipient's answer has to be to.
+    invitation: InvitationDigest,
+    note: Option<String>,
+    /// The recipient is in the space; what goes on is for its other devices.
+    joined: bool,
     phase: Phase,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -122,22 +135,113 @@ enum Phase {
         pending: PendingAdmission,
         device: DeviceId,
         key: X25519Public,
+        /// The digest of the answer that was admitted.
+        answer: [u8; 32],
     },
     /// Hand over the Welcome.
-    Welcome(ByteBuf),
+    Welcome {
+        device: DeviceId,
+        answer: [u8; 32],
+        sealed: ByteBuf,
+    },
+    /// The device is a member. It says when it took the Welcome, or that it refused it.
+    Joining {
+        device: DeviceId,
+        answer: [u8; 32],
+    },
+    /// The window closed without a word from the device that was admitted. It may never have got its
+    /// Welcome, which nobody can hand it any more: inviting it again starts with its removal.
+    Unheard(DeviceId),
+    /// Remove a device that was admitted and did not join, because it refused its Welcome or never
+    /// got it, and go on with what follows.
+    Remove(DeviceId, Next),
+    /// End the exchange at the broker.
+    Close(Next),
     Done(IntroductionStatus),
 }
-/// Where an introduction this principal received stands here; the key is the inviting device's,
-/// which alone can admit the answer.
+/// What follows once an exchange is over.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Next {
+    Report(IntroductionStatus),
+    /// It was withdrawn.
+    Forget,
+    /// Invite again, to what the space is now.
+    Again,
+}
+impl Sent {
+    fn new(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>, joined: bool) -> Result<Self> {
+        let statement = &invitation.statement;
+        Ok(Self {
+            id: IntroductionId::from_bytes(ctx.random()),
+            space: statement.space,
+            recipient: statement.invitee,
+            until: statement.expires,
+            invitation: space::invitation_digest(&invitation)?,
+            note: statement.note.clone(),
+            joined,
+            phase: Phase::Seal(Box::new(invitation)),
+        })
+    }
+    fn at(self, phase: Phase) -> Self {
+        Self { phase, ..self }
+    }
+    /// The end this exchange comes to with `outcome`.
+    fn ended(&self, outcome: Outcome) -> IntroductionStatus {
+        if self.joined {
+            IntroductionStatus::Accepted
+        } else {
+            IntroductionStatus::Ended(outcome)
+        }
+    }
+    /// What its sender is told; `None` once it withdrew it.
+    fn status(&self) -> Option<IntroductionStatus> {
+        Some(match &self.phase {
+            Phase::Close(Next::Forget) => return None,
+            Phase::Done(status) | Phase::Close(Next::Report(status)) => status.clone(),
+            Phase::Joining { .. } | Phase::Unheard(_) => IntroductionStatus::Accepted,
+            _ if self.joined => IntroductionStatus::Accepted,
+            _ => IntroductionStatus::Pending,
+        })
+    }
+    fn open(&self) -> bool {
+        !matches!(self.phase, Phase::Done(_) | Phase::Unheard(_))
+    }
+    /// Whether the step may outlive the invitation: the recipient's device is being admitted, or
+    /// another invitation follows.
+    fn admitting(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Commit { .. }
+                | Phase::Welcome { .. }
+                | Phase::Unheard(_)
+                | Phase::Remove(..)
+                | Phase::Close(Next::Again)
+        )
+    }
+}
+
+/// What this device answers, and whom: the key is the inviting device's, which alone can admit
+/// the answer.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Asked {
+    space: SpaceId,
+    invitation: InvitationDigest,
+    device: DeviceId,
+    key: X25519Public,
+}
+/// Where an introduction this principal received stands here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Received {
     /// In the airlock, or decided there since.
-    Held(X25519Public),
+    Held(Asked),
     /// This device's exact answer, on its way. It is kept before it is sent: an answer the broker
     /// holds is then never taken for another device's, however its reply was lost.
-    Answering(X25519Public, ByteBuf),
+    Answering(Asked, ByteBuf),
     /// This device sent its join offer.
-    Answered(X25519Public),
+    Answered(Asked),
+    /// This device's exact refusal of the Welcome, on its way: until it arrives, nothing else is
+    /// said that could be taken for a join.
+    Refusing(ByteBuf),
     Done,
 }
 
@@ -174,11 +278,9 @@ fn own_card(ctx: &mut Ctx<'_>) -> Result<IntroductionCard> {
             signed
         }
     };
-    let facts = facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     Ok(IntroductionCard {
         key,
-        facts: facts.for_stranger(),
-        posture: crate::posture::held(ctx, ctx.inner.device)?,
+        principal: IdentityCard::own(ctx)?,
     })
 }
 
@@ -189,16 +291,10 @@ fn accept_card(
     principal: PrincipalId,
 ) -> Result<(DeviceId, X25519Public)> {
     let key = &card.key.statement;
-    if card.facts.credential.statement.principal_id != principal || key.principal != principal {
+    if card.principal.principal() != principal || key.principal != principal {
         return Err(Outcome::NotAdmitted.into());
     }
-    let recorded = verdict(facts::record(ctx.tx, &ctx.inner.trust, ctx.now, card.facts))?;
-    // An older card than what is already known of the principal proves nothing new.
-    if let Err(outcome) = recorded
-        && (outcome != Outcome::PolicyInputStale || facts::load(ctx.tx, principal)?.is_none())
-    {
-        return Err(outcome.into());
-    }
+    card.principal.learn(ctx)?;
     card.key.verify(&facts::device_key(
         ctx.tx,
         ctx.now,
@@ -206,13 +302,6 @@ fn accept_card(
         principal,
         key.device,
     )?)?;
-    // An absent or refused declaration never grants a stronger class (§4.8).
-    if let Some(posture) = card.posture
-        && posture.statement.principal == principal
-        && let Err(outcome) = verdict(crate::posture::record(ctx, posture))?
-    {
-        tracing::debug!(%principal, %outcome, "introduced posture not recorded");
-    }
     crate::receive::retry_waiting(ctx)?;
     Ok((key.device, key.key))
 }
@@ -234,13 +323,13 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
     .is_ok())
 }
 
-fn aad(space: SpaceId, from: PrincipalId, to: PrincipalId) -> Result<Vec<u8>> {
-    Ok(rtk_codec::to_vec(&(space, from, to))?)
+fn aad(id: IntroductionId, from: PrincipalId, to: PrincipalId) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&(id, from, to))?)
 }
 
 fn seal(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    id: IntroductionId,
     to: PrincipalId,
     devices: &BTreeMap<DeviceId, X25519Public>,
     handoff: JoinHandoff,
@@ -249,7 +338,7 @@ fn seal(
         card: own_card(ctx)?,
         handoff,
     };
-    let aad = aad(space, ctx.principal()?, to)?;
+    let aad = aad(id, ctx.principal()?, to)?;
     let key = AeadKey::generate(ctx.rng);
     let nonce = AeadNonce::random(ctx.rng);
     let mut shares = BTreeMap::new();
@@ -270,7 +359,7 @@ fn seal(
 /// Open a step `from` sealed to this device, and authenticate who sealed it.
 fn open(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    id: IntroductionId,
     from: PrincipalId,
     bytes: &[u8],
 ) -> Result<(DeviceId, X25519Public, JoinHandoff)> {
@@ -293,7 +382,7 @@ fn open(
         .keystore
         .agreement_key(KEY)?
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let aad = aad(space, from, ctx.principal()?)?;
+    let aad = aad(id, from, ctx.principal()?)?;
     let key = rtk_crypto::hpke_open(&secret, INFO, &aad, share)?;
     let key = AeadKey::from_bytes(Zeroizing::new(
         key.as_slice()
@@ -306,29 +395,69 @@ fn open(
     Ok((device, key, step.handoff))
 }
 
-fn put_sent(ctx: &Ctx<'_>, space: SpaceId, sent: &Sent) -> Result<()> {
-    ctx.tx.put(SENT, space.as_bytes(), sent)
+fn sent_key(space: SpaceId, recipient: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), recipient.as_bytes()].concat()
 }
-fn put_received(ctx: &Ctx<'_>, space: SpaceId, state: Received) -> Result<()> {
-    ctx.tx.put(RECEIVED, space.as_bytes(), &state)
+/// Keep where an exchange stands. One that is over, or being ended, lets nobody in any more.
+fn put_sent(ctx: &Ctx<'_>, sent: &Sent) -> Result<()> {
+    if matches!(sent.phase, Phase::Close(_) | Phase::Done(_)) {
+        space::end_invitation(ctx, sent.space, sent.recipient, &sent.invitation)?;
+    }
+    ctx.tx
+        .put(SENT, &sent_key(sent.space, sent.recipient), sent)
 }
-fn answering(ctx: &Ctx<'_>, space: SpaceId, key: X25519Public, answer: &ByteBuf) -> Result<()> {
-    put_received(ctx, space, Received::Answering(key, answer.clone()))
+/// Whether an introduction or invitation that this device received is still being carried for
+/// `invitation`.
+pub(crate) fn carries(ctx: &Ctx<'_>, invitation: &InvitationDigest) -> Result<bool> {
+    let received = ctx.tx.scan::<Received>(RECEIVED, &[])?;
+    Ok(received.iter().any(|(_, state)| match state {
+        Received::Held(asked) | Received::Answering(asked, _) | Received::Answered(asked) => {
+            asked.invitation == *invitation
+        }
+        Received::Refusing(_) | Received::Done => false,
+    }))
 }
-/// Seal this device's standing join offer for `space` to the inviting device, or `None` when its
-/// controller accepted nothing.
-fn seal_offer(
+fn put_received(ctx: &Ctx<'_>, id: IntroductionId, state: &Received) -> Result<()> {
+    ctx.tx.put(RECEIVED, id.as_bytes(), state)
+}
+/// Seal this device's answer and keep it before it is sent.
+fn answer(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    id: IntroductionId,
     to: PrincipalId,
-    key: X25519Public,
-) -> Result<Option<ByteBuf>> {
-    let Some(offer) = space::standing_offer(ctx, space)? else {
-        return Ok(None);
-    };
-    let device = offer.invitation.statement.inviter_device;
-    let handoff = JoinHandoff::Offer(offer);
-    seal(ctx, space, to, &[(device, key)].into(), handoff).map(Some)
+    asked: Asked,
+    offer: crate::JoinOffer,
+) -> Result<ByteBuf> {
+    let devices = [(asked.device, asked.key)].into();
+    let sealed = seal(ctx, id, to, &devices, JoinHandoff::Offer(offer))?;
+    put_received(ctx, id, &Received::Answering(asked, sealed.clone()))?;
+    Ok(sealed)
+}
+/// Whether this device is a member of `space`.
+fn is_member(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(space::find(ctx.tx, space)?.is_some_and(|record| {
+        !matches!(
+            record.state,
+            crate::SpaceState::Rejoining | crate::SpaceState::Removed
+        )
+    }))
+}
+/// The devices of `principal` in `space`, where this device is a member.
+fn members_of(ctx: &mut Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<Vec<DeviceId>> {
+    if space::find(ctx.tx, space)?.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(space::roster(ctx, space)?
+        .into_iter()
+        .filter(|member| member.principal == principal)
+        .map(|member| member.device)
+        .collect())
+}
+
+/// Whether `device` has sent anything in `space`, which only a device that joined can.
+fn has_spoken(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
+    let heads = crate::chain::heads(ctx.tx, space)?;
+    Ok(heads.iter().any(|head| head.sender == device))
 }
 
 /// Whether a step that failed may succeed later: the broker is away or busy, a fact this endpoint
@@ -362,40 +491,179 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let pending = ctx
-                .tx
-                .scan::<Sent>(SENT, &[])?
-                .into_iter()
-                .filter(|(_, sent)| !matches!(sent.phase, Phase::Done(_)))
-                .count();
-            if pending >= 128 {
-                return Err(Outcome::Overloaded.into());
+            let key = sent_key(statement.space, statement.invitee);
+            if ctx.tx.exists(SENT, &key)? {
+                return Err(Outcome::CasConflict.into());
             }
-            let space = statement.space;
-            let sent = Sent {
-                recipient: statement.invitee,
-                until: statement.expires,
-                phase: Phase::Seal(Box::new(invitation)),
-            };
-            put_sent(ctx, space, &sent)
+            room_to_send(ctx)?;
+            let sent = Sent::new(ctx, invitation, false)?;
+            put_sent(ctx, &sent)
         })
         .await
     }
 
-    /// The introductions this principal sent, until their window lapses.
+    /// The introduction to `peer` that still waits, with the proposal its invitation was shown
+    /// as, if there is one: asking for the same conversation again starts no second one.
+    pub async fn waiting_introduction(
+        &self,
+        peer: PrincipalId,
+    ) -> Result<Option<(SpaceId, rtk_types::ProposalId)>> {
+        let sent = self.sent_introductions().await?;
+        let waiting = sent
+            .into_iter()
+            .filter(|sent| sent.recipient == peer && sent.status == IntroductionStatus::Pending)
+            .map(|sent| sent.space)
+            .collect::<Vec<_>>();
+        self.run(move |ctx| {
+            let kept = ctx
+                .tx
+                .scan::<rtk_proto::Proposal>(crate::store::kind::PROPOSAL, &[])?;
+            for (_, kept) in kept {
+                let Some(proposal) = crate::ceremony::pending(ctx.tx, kept.id)? else {
+                    continue;
+                };
+                if let crate::TypedDecision::OutgoingInvitation { invitation } =
+                    crate::ceremony::decision(&proposal)?
+                    && matches!(
+                        invitation.statement.group.membership,
+                        rtk_mls::MembershipLock::Pair(..)
+                    )
+                    && waiting.contains(&invitation.statement.space)
+                {
+                    return Ok(Some((invitation.statement.space, proposal.id)));
+                }
+            }
+            Ok(None)
+        })
+        .await
+    }
+
+    /// Invite `invitee` to the group `space` (§4.3). From here
+    /// [`drive_introductions`](Self::drive_introductions) carries the invitation to its devices,
+    /// waits for its consent, and admits what it answers. An invitation that is still open is not
+    /// sent twice, and inviting a member brings in its devices that are not in the space yet: this
+    /// principal's own as well.
+    pub async fn invite_member(
+        &self,
+        space: SpaceId,
+        invitee: PrincipalId,
+        note: Option<String>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            if let Some(mut sent) = ctx.tx.get::<Sent>(SENT, &sent_key(space, invitee))?
+                && sent.open()
+            {
+                // One that is being ended is asked again once it has.
+                if let Phase::Close(next) = &mut sent.phase {
+                    *next = Next::Again;
+                    sent.note = note;
+                    put_sent(ctx, &sent)?;
+                }
+                return Ok(());
+            }
+            if let Some(sent) = ctx.tx.get::<Sent>(SENT, &sent_key(space, invitee))?
+                && let Phase::Unheard(device) = sent.phase
+                && !has_spoken(ctx, space, device)?
+            {
+                let until = ctx.now.saturating_add(ctx.operational()?.airlock_window);
+                let sent = Sent {
+                    note,
+                    until,
+                    ..sent
+                };
+                return put_sent(ctx, &sent.at(Phase::Remove(device, Next::Again)));
+            }
+            let invitation = space::invite(ctx, space, invitee, note)?;
+            room_to_send(ctx)?;
+            let joined = !members_of(ctx, space, invitee)?.is_empty();
+            let sent = Sent::new(ctx, invitation, joined)?;
+            put_sent(ctx, &sent)
+        })
+        .await
+    }
+
+    /// The principal behind a handle (§13.9), also of somebody this endpoint never met: the log
+    /// says whose the handle is, and the principal's own card brings the credential under which its
+    /// org vouches for the name. `target-unavailable` for a handle that leads nowhere.
+    pub async fn resolve_handle(
+        &self,
+        client: &BrokerClient,
+        kt: &crate::KtSource,
+        handle: String,
+    ) -> Result<PrincipalId> {
+        match self.resolve_known_handle(handle.clone()).await {
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::TargetUnavailable | Outcome::PolicyInputStale
+                ) => {}
+            known => return known,
+        }
+        let name = rtk_identity::normalize_handle(&handle)?.as_str();
+        let nowhere = |error: SdkError| match error.outcome() {
+            Outcome::NotFound => SdkError::Outcome(Outcome::TargetUnavailable),
+            _ => error,
+        };
+        let request = rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(name))?;
+        let proof = crate::transparency::fetch_proof_of(&kt.network, &kt.broker, request)
+            .await
+            .map_err(nowhere)?;
+        let principal = proof.lookup.entry.principal;
+        let cards: IntroductionCards = client
+            .request(&IntroductionCardRead { principal }, WAIT)
+            .await
+            .map_err(nowhere)?;
+        let mut facts = self
+            .run_changed(move |ctx| {
+                for (_, card) in cards.cards {
+                    let card = rtk_codec::from_slice::<IntroductionCard>(&card)?;
+                    if verdict(accept_card(ctx, card, principal))?.is_ok() {
+                        break;
+                    }
+                }
+                facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::TargetUnavailable))
+            })
+            .await?;
+        facts.kt.push(proof);
+        self.record_principal(facts).await?;
+        self.resolve_known_handle(handle).await
+    }
+
+    /// Withdraw what this device sent `recipient` about `space`: nothing it answers from now on is
+    /// admitted. `cas-conflict` once its admission is under way.
+    pub async fn withdraw_invitation(&self, space: SpaceId, recipient: PrincipalId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let sent = ctx
+                .tx
+                .get::<Sent>(SENT, &sent_key(space, recipient))?
+                .filter(|sent| sent.status().is_some() && sent.open())
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if !matches!(
+                sent.phase,
+                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer | Phase::Close(_)
+            ) {
+                return Err(Outcome::CasConflict.into());
+            }
+            ctx.tx
+                .delete(crate::store::kind::DIRECT_PROPOSAL, space.as_bytes())?;
+            put_sent(ctx, &sent.at(Phase::Close(Next::Forget)))
+        })
+        .await
+    }
+
+    /// The introductions and invitations this device sent, until their window lapses.
     pub async fn sent_introductions(&self) -> Result<Vec<SentIntroduction>> {
         self.run(|ctx| {
             let mut items = Vec::new();
-            for (key, sent) in ctx.tx.scan::<Sent>(SENT, &[])? {
-                if sent.until > ctx.now {
+            for (_, sent) in ctx.tx.scan::<Sent>(SENT, &[])? {
+                if sent.until > ctx.now
+                    && let Some(status) = sent.status()
+                {
                     items.push(SentIntroduction {
-                        space: SpaceId::from_bytes(crate::store::exact(&key, "introduction key")?),
+                        space: sent.space,
                         recipient: sent.recipient,
                         until: sent.until,
-                        status: match sent.phase {
-                            Phase::Done(status) => status,
-                            _ => IntroductionStatus::Pending,
-                        },
+                        status,
                     });
                 }
             }
@@ -405,7 +673,7 @@ impl Endpoint {
         .await
     }
 
-    /// Take every introduction's next step once: publish this device's card, read what other
+    /// Take every introduction as far as it goes now: publish this device's card, read what other
     /// principals sent this one, and advance what this one sent. `kt` refreshes a recipient's
     /// lookup when its own card holds no fresh one. One exchange's fault never stops the others;
     /// the first fault is returned after the pass.
@@ -414,16 +682,21 @@ impl Endpoint {
         client: &BrokerClient,
         kt: Option<&crate::KtSource>,
     ) -> Result<()> {
-        self.publish_introduction_card(client).await?;
         let mut failure = None;
+        // A stranger believes a card only for the log's proof of the devices in it.
+        if let Some(kt) = kt
+            && let Err(error) = self.refresh_own_lookup(kt).await
+        {
+            failure = Some(error);
+        }
+        self.publish_introduction_card(client).await?;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
         // What the broker lists no more has lapsed there.
-        let kept: std::collections::BTreeSet<SpaceId> =
-            listed.introductions.iter().map(|s| s.space).collect();
+        let kept: BTreeSet<IntroductionId> = listed.introductions.iter().map(|s| s.id).collect();
         self.run(move |ctx| {
             for (key, _) in ctx.tx.scan::<Received>(RECEIVED, &[])? {
-                let space = SpaceId::from_bytes(crate::store::exact(&key, "introduction key")?);
-                if !kept.contains(&space) {
+                let id = IntroductionId::from_bytes(crate::store::exact(&key, "introduction key")?);
+                if !kept.contains(&id) {
                     ctx.tx.delete(RECEIVED, &key)?;
                 }
             }
@@ -431,11 +704,10 @@ impl Endpoint {
         })
         .await?;
         for summary in listed.introductions {
-            if let Err(error) = self.receive_introduction(client, summary).await {
-                let outcome = error.outcome();
+            if let Err(error) = self.receive_introduction(client, kt, summary).await {
                 if !waits(&error)
                     && let Err(error) = self
-                        .drop_introduction(client, summary, outcome != Outcome::NotVisible)
+                        .drop_introduction(client, summary, error.outcome() == Outcome::Malformed)
                         .await
                 {
                     failure.get_or_insert(error);
@@ -447,27 +719,37 @@ impl Endpoint {
             .run(|ctx| {
                 let mut open = Vec::new();
                 for (key, sent) in ctx.tx.scan::<Sent>(SENT, &[])? {
-                    if sent.until <= ctx.now {
+                    if sent.until <= ctx.now
+                        && let Phase::Joining { device, .. } = sent.phase
+                    {
+                        put_sent(ctx, &sent.at(Phase::Unheard(device)))?;
+                    } else if sent.until <= ctx.now && !sent.admitting() {
                         ctx.tx.delete(SENT, &key)?;
-                        ctx.tx.delete(crate::store::kind::DIRECT_PROPOSAL, &key)?;
-                    } else if !matches!(sent.phase, Phase::Done(_)) {
-                        let space =
-                            SpaceId::from_bytes(crate::store::exact(&key, "introduction key")?);
-                        open.push((space, sent));
+                        ctx.tx
+                            .delete(crate::store::kind::DIRECT_PROPOSAL, sent.space.as_bytes())?;
+                    } else if sent.open() {
+                        open.push(sent);
                     }
                 }
                 Ok(open)
             })
             .await?;
-        for (space, sent) in sent {
-            let mut ended = sent.clone();
-            if let Err(error) = self.advance_introduction(client, kt, space, sent).await {
-                if !waits(&error) {
-                    ended.phase = Phase::Done(IntroductionStatus::Ended(error.outcome()));
-                    self.run_changed(move |ctx| put_sent(ctx, space, &ended))
-                        .await?;
+        for sent in sent {
+            let mut current = Some(sent);
+            while let Some(sent) = current.take() {
+                match self.advance_introduction(client, kt, sent.clone()).await {
+                    Ok(next) => current = next.filter(Sent::open),
+                    Err(error) => {
+                        if !waits(&error) && !matches!(sent.phase, Phase::Close(_)) {
+                            let over = sent.ended(error.outcome());
+                            current = self
+                                .settle_introduction(sent.at(Phase::Close(Next::Report(over))))
+                                .await?
+                                .filter(Sent::open);
+                        }
+                        failure.get_or_insert(error);
+                    }
                 }
-                failure.get_or_insert(error);
             }
         }
         failure.map_or(Ok(()), Err)
@@ -500,391 +782,604 @@ impl Endpoint {
         .await
     }
 
-    /// Be done with an introduction this device cannot take. Where no other device of this
-    /// principal could either, it ends at the broker too, and gives up its place there.
+    /// Be done with an introduction this device cannot take. It ends at the broker too, and gives up
+    /// its place there, where nobody could take it (`hopeless`), or no other device of this principal
+    /// may: this one answered it, or was the only one asked. Otherwise another device may hold it
+    /// for its controller, who has not decided.
     async fn drop_introduction(
         &self,
         client: &BrokerClient,
         summary: IntroductionSummary,
-        end: bool,
+        hopeless: bool,
     ) -> Result<()> {
-        let space = summary.space;
-        tracing::info!(%space, "introduction dropped");
-        if end {
-            let recipient = self.run(|ctx| ctx.principal()).await?;
-            let step = IntroductionStep::End;
-            let _: Accepted = client
-                .request(
-                    &IntroductionSubmit {
-                        recipient,
-                        space,
-                        step,
-                    },
-                    WAIT,
-                )
-                .await?;
+        let id = summary.id;
+        tracing::info!(introduction = %id, "introduction dropped");
+        let (me, answered) = self
+            .run(move |ctx| {
+                let state: Option<Received> = ctx.tx.get(RECEIVED, id.as_bytes())?;
+                let answered = !matches!(state, None | Some(Received::Held(_) | Received::Done));
+                Ok((ctx.principal()?, answered))
+            })
+            .await?;
+        let alone = match read(client, me, id).await?.introduction {
+            Some(bytes) => rtk_codec::from_slice::<SealedStep>(&bytes)
+                .is_ok_and(|sealed| sealed.shares.keys().eq([&self.device()])),
+            None => false,
+        };
+        if hopeless || answered || alone {
+            submit(client, me, id, IntroductionStep::End).await?;
         }
-        self.run_changed(move |ctx| put_received(ctx, space, Received::Done))
-            .await
+        self.run_changed(move |ctx| {
+            if let Some(Received::Held(asked)) = ctx.tx.get(RECEIVED, id.as_bytes())? {
+                space::burn_invitation(ctx, asked.space, &asked.invitation)?;
+            }
+            put_received(ctx, id, &Received::Done)
+        })
+        .await
     }
 
     async fn receive_introduction(
         &self,
         client: &BrokerClient,
+        kt: Option<&crate::KtSource>,
         summary: IntroductionSummary,
     ) -> Result<()> {
-        let IntroductionSummary { space, sender, .. } = summary;
+        let IntroductionSummary { id, sender, .. } = summary;
         let (me, state) = self
             .run(move |ctx| {
                 Ok((
                     ctx.principal()?,
-                    ctx.tx.get::<Received>(RECEIVED, space.as_bytes())?,
+                    ctx.tx.get::<Received>(RECEIVED, id.as_bytes())?,
                 ))
             })
             .await?;
-        let settle = async |state| {
-            self.run_changed(move |ctx| put_received(ctx, space, state))
+        let settle = async |state: Received| {
+            self.run_changed(move |ctx| put_received(ctx, id, &state))
                 .await
         };
-        let submit = async |step| {
-            let _: Accepted = client
-                .request(
-                    &IntroductionSubmit {
-                        recipient: me,
-                        space,
-                        step,
-                    },
-                    WAIT,
-                )
-                .await?;
-            rtk_env::failpoint!("introduction.after_step")?;
-            Ok::<_, SdkError>(())
-        };
-        let read = async || -> Result<IntroductionContent> {
-            client
-                .request(
-                    &IntroductionRead {
-                        recipient: me,
-                        space,
-                    },
-                    WAIT,
-                )
-                .await
-        };
+        let submit = async |step| submit(client, me, id, step).await;
+        let read = async || read(client, me, id).await;
         match state {
             Some(Received::Done) => Ok(()),
-            // Another device of this principal answered, or the exchange is over: this device's
-            // copy leaves the airlock.
-            None | Some(Received::Held(_)) if summary.ended || summary.answered => {
-                if state.is_some() {
-                    self.decline_from_airlock(space).await?;
-                }
-                settle(Received::Done).await
+            // It was withdrawn or is over, or another device of this principal answered: this
+            // device's copy leaves the airlock.
+            None if summary.ended || summary.answered => settle(Received::Done).await,
+            Some(Received::Held(asked)) if summary.ended || summary.answered => {
+                self.run_changed(move |ctx| {
+                    space::burn_invitation(ctx, asked.space, &asked.invitation)?;
+                    put_received(ctx, id, &Received::Done)
+                })
+                .await
             }
             None => {
                 let Some(bytes) = read().await?.introduction else {
                     return settle(Received::Done).await;
                 };
+                let (device, key, handoff) = self
+                    .run_changed(move |ctx| open(ctx, id, sender, &bytes))
+                    .await?;
+                let JoinHandoff::Invitation(invitation, cards) = handoff else {
+                    return Err(Outcome::Malformed.into());
+                };
+                self.meet_inviter(kt, &invitation.statement, cards).await?;
                 let decided = self
-                    .run_changed(move |ctx| {
-                        let (device, key, handoff) = open(ctx, space, sender, &bytes)?;
-                        // The two people of a direct space showed their cards in the step itself.
-                        let JoinHandoff::Invitation(invitation, _) = handoff else {
-                            return Err(Outcome::Malformed.into());
-                        };
-                        let statement = &invitation.statement;
-                        if statement.space != space
-                            || statement.inviter != sender
-                            || statement.inviter_device != device
-                            || !matches!(
-                                statement.group.membership,
-                                rtk_mls::MembershipLock::Pair(..)
-                            )
-                        {
-                            return Err(Outcome::PolicyDenied.into());
-                        }
-                        let offer = match space::consider(ctx, invitation)? {
-                            JoinDecision::Held { .. } => {
-                                put_received(ctx, space, Received::Held(key))?;
-                                return Ok(Some(None));
-                            }
-                            JoinDecision::Offer(offer) => JoinHandoff::Offer(*offer),
-                            JoinDecision::Declined => return Ok(None),
-                        };
-                        let answer = seal(ctx, space, sender, &[(device, key)].into(), offer)?;
-                        answering(ctx, space, key, &answer)?;
-                        Ok(Some(Some((answer, key))))
-                    })
+                    .run_changed(move |ctx| decide(ctx, id, sender, (device, key), invitation))
                     .await?;
                 match decided {
-                    Some(Some((answer, key))) => {
+                    Decided::Waits => Ok(()),
+                    Decided::Offer(asked, answer) => {
                         submit(IntroductionStep::Answer(answer)).await?;
-                        settle(Received::Answered(key)).await
+                        settle(Received::Answered(asked)).await
                     }
-                    Some(None) => Ok(()),
-                    // Declined by the manifest: its sender learns that it ended, and no more.
-                    None => {
+                    // Its sender learns that it ended, and no more.
+                    Decided::Declined => {
                         submit(IntroductionStep::End).await?;
                         settle(Received::Done).await
                     }
                 }
             }
             Some(Received::Answering(..)) if summary.ended => settle(Received::Done).await,
-            Some(Received::Answering(key, answer)) => {
+            Some(Received::Answering(asked, answer)) => {
                 submit(IntroductionStep::Answer(answer)).await?;
-                settle(Received::Answered(key)).await
+                settle(Received::Answered(asked)).await
             }
-            Some(Received::Held(key)) => {
-                let answer = self
-                    .run(move |ctx| {
-                        if space::in_airlock(ctx, space)? {
-                            return Ok(None);
-                        }
-                        let answer = seal_offer(ctx, space, sender, key)?;
-                        if let Some(answer) = &answer {
-                            answering(ctx, space, key, answer)?;
-                        }
-                        Ok(Some(answer))
-                    })
-                    .await?;
-                match answer {
-                    // Its controller has not decided.
-                    None => Ok(()),
-                    Some(Some(answer)) => {
-                        submit(IntroductionStep::Answer(answer)).await?;
-                        settle(Received::Answered(key)).await
+            Some(Received::Answered(_) | Received::Refusing(_)) if summary.ended => {
+                settle(Received::Done).await
+            }
+            Some(Received::Refusing(refusal)) => {
+                submit(IntroductionStep::Refuse(refusal)).await?;
+                settle(Received::Done).await
+            }
+            Some(Received::Answered(asked)) if summary.welcomed => {
+                let Some(bytes) = read().await?.welcome else {
+                    return settle(Received::Done).await;
+                };
+                let joined = async {
+                    let (_, _, handoff) = self
+                        .run_changed(move |ctx| open(ctx, id, sender, &bytes))
+                        .await?;
+                    let JoinHandoff::Welcome(welcome) = handoff else {
+                        return Err(Outcome::Malformed.into());
+                    };
+                    if space::invitation_digest(&welcome.invitation)? != asked.invitation {
+                        return Err(Outcome::PolicyDenied.into());
                     }
-                    // Declined, or lapsed: it burned here, and its sender learns nothing more.
-                    Some(None) => {
+                    self.meet_members(&welcome, client).await?;
+                    self.run_changed(move |ctx| {
+                        // A Welcome accepted before this step was recorded is not accepted again.
+                        if !is_member(ctx, asked.space)? {
+                            space::accept_welcome(ctx, welcome)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                }
+                .await;
+                match joined {
+                    Ok(()) => submit(IntroductionStep::Joined).await?,
+                    Err(error) if waits(&error) => return Err(error),
+                    // The manifest no longer allows it, or it does not hold: it was discarded
+                    // unprocessed, and the inviter is asked to remove this device (§4.3).
+                    Err(error) => {
+                        tracing::info!(introduction = %id, outcome = %error.outcome(), "Welcome refused");
+                        let refusal = self
+                            .run(move |ctx| {
+                                let to = [(asked.device, asked.key)].into();
+                                let refusal = seal(ctx, id, sender, &to, JoinHandoff::Declined)?;
+                                put_received(ctx, id, &Received::Refusing(refusal.clone()))?;
+                                Ok(refusal)
+                            })
+                            .await?;
+                        submit(IntroductionStep::Refuse(refusal)).await?;
+                    }
+                }
+                settle(Received::Done).await
+            }
+            Some(Received::Held(asked) | Received::Answered(asked)) => {
+                let standing = self
+                    .run_changed(move |ctx| stands(ctx, id, sender, asked))
+                    .await?;
+                match standing {
+                    Decided::Waits => Ok(()),
+                    Decided::Offer(asked, answer) => {
+                        submit(IntroductionStep::Answer(answer)).await?;
+                        settle(Received::Answered(asked)).await
+                    }
+                    // Declined, lapsed, or no longer allowed: its sender learns nothing more.
+                    Decided::Declined => {
                         submit(IntroductionStep::End).await?;
                         settle(Received::Done).await
                     }
                 }
             }
-            Some(Received::Answered(_)) if summary.ended => settle(Received::Done).await,
-            Some(Received::Answered(_)) if summary.welcomed => {
-                let Some(bytes) = read().await?.welcome else {
-                    return settle(Received::Done).await;
-                };
-                self.run_changed(move |ctx| {
-                    let (_, _, handoff) = open(ctx, space, sender, &bytes)?;
-                    let JoinHandoff::Welcome(welcome) = handoff else {
-                        return Err(Outcome::Malformed.into());
-                    };
-                    if welcome.invitation.statement.space != space {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    // A Welcome accepted before this step was recorded is not accepted again.
-                    if space::find(ctx.tx, space)?.is_none() {
-                        space::accept_welcome(ctx, welcome)?;
-                    }
-                    Ok(())
-                })
-                .await?;
-                submit(IntroductionStep::End).await?;
-                settle(Received::Done).await
-            }
-            // The sender was away while the join-consent lapsed: the consent the controller gave
-            // still stands, so it is signed again over a fresh KeyPackage.
-            Some(Received::Answered(key)) => {
-                let answer = self
-                    .run(move |ctx| {
-                        if space::offer_stands(ctx, space)? {
-                            return Ok(None);
-                        }
-                        let answer = seal_offer(ctx, space, sender, key)?;
-                        if let Some(answer) = &answer {
-                            answering(ctx, space, key, answer)?;
-                        }
-                        Ok(answer)
-                    })
-                    .await?;
-                match answer {
-                    Some(answer) => {
-                        submit(IntroductionStep::Answer(answer)).await?;
-                        settle(Received::Answered(key)).await
-                    }
-                    None => Ok(()),
-                }
-            }
         }
     }
 
+    /// Take the next step of what this device sent. Returns what it is now when that lets another
+    /// step follow at once, and `None` while it waits for the other side.
     async fn advance_introduction(
         &self,
         client: &BrokerClient,
         kt: Option<&crate::KtSource>,
-        space: SpaceId,
         sent: Sent,
-    ) -> Result<()> {
-        let Sent {
-            recipient,
-            until,
-            phase,
-        } = sent;
-        let at = move |phase| Sent {
-            recipient,
-            until,
-            phase,
-        };
-        let submit = async |step| {
-            let _: Accepted = client
-                .request(
-                    &IntroductionSubmit {
-                        recipient,
-                        space,
-                        step,
-                    },
-                    WAIT,
-                )
-                .await?;
-            rtk_env::failpoint!("introduction.after_step")?;
-            Ok::<_, SdkError>(())
-        };
-        let next = match phase {
-            Phase::Done(_) => return Ok(()),
+    ) -> Result<Option<Sent>> {
+        let (id, space, recipient) = (sent.id, sent.space, sent.recipient);
+        let submit = async |step| submit(client, recipient, id, step).await;
+        // Another member brought the recipient in meanwhile.
+        if !sent.joined
+            && matches!(
+                sent.phase,
+                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer
+            )
+            && self
+                .run(move |ctx| Ok(!members_of(ctx, space, recipient)?.is_empty()))
+                .await?
+        {
+            let joined = Sent {
+                joined: true,
+                ..sent
+            };
+            return self
+                .settle_introduction(joined.at(Phase::Close(Next::Again)))
+                .await;
+        }
+        let next = match &sent.phase {
+            Phase::Done(_) | Phase::Unheard(_) => return Ok(None),
             Phase::Seal(invitation) => {
-                let cards: IntroductionCards = client
-                    .request(
-                        &IntroductionCardRead {
-                            principal: recipient,
-                        },
-                        WAIT,
-                    )
-                    .await?;
-                let keys = self
-                    .run_changed(move |ctx| {
-                        let mut keys = BTreeMap::new();
-                        for (device, card) in cards.cards {
-                            let accepted = verdict(
-                                rtk_codec::from_slice::<IntroductionCard>(&card)
-                                    .map_err(SdkError::from)
-                                    .and_then(|card| accept_card(ctx, card, recipient)),
-                            )?;
-                            match accepted {
-                                Ok((signed, key)) if signed == device => {
-                                    keys.insert(device, key);
-                                }
-                                _ => tracing::debug!(%device, "introduction card refused"),
-                            }
-                        }
-                        Ok(keys)
-                    })
-                    .await?;
-                if let Some(kt) = kt
-                    && !self.any_current(recipient, &keys).await?
-                {
-                    self.refresh_principal_kt(kt, recipient).await?;
+                let keys = self.introduction_keys(client, kt, space, recipient).await?;
+                match keys {
+                    Some(keys) => {
+                        let invitation = (**invitation).clone();
+                        let sealed = self
+                            .run(move |ctx| {
+                                let statement = &invitation.statement;
+                                // The two people of a direct space introduce themselves.
+                                let cards = match statement.group.membership {
+                                    rtk_mls::MembershipLock::Pair(..) => Vec::new(),
+                                    _ => identity_card::for_invitation(ctx, statement)?,
+                                };
+                                let handoff = JoinHandoff::Invitation(invitation, cards);
+                                seal(ctx, id, recipient, &keys, handoff)
+                            })
+                            .await?;
+                        Phase::Submit(sealed)
+                    }
+                    // Every device it has here is in.
+                    None if sent.joined => Phase::Done(IntroductionStatus::Accepted),
+                    None => return Err(Outcome::PolicyInputStale.into()),
                 }
-                self.run_changed(move |ctx| {
-                    let mut current = BTreeMap::new();
-                    for (device, key) in keys {
-                        if current_device(ctx, recipient, device)? {
-                            current.insert(device, key);
-                        }
-                    }
-                    if current.is_empty() {
-                        return Err(Outcome::PolicyInputStale.into());
-                    }
-                    let handoff = JoinHandoff::Invitation(*invitation, Vec::new());
-                    let sealed = seal(ctx, space, recipient, &current, handoff)?;
-                    put_sent(ctx, space, &at(Phase::Submit(sealed)))
-                })
-                .await?;
-                return Ok(());
             }
             Phase::Submit(bytes) => {
-                submit(IntroductionStep::Introduce(bytes)).await?;
-                Phase::Answer
+                match submit(IntroductionStep::Introduce(bytes.clone())).await {
+                    // The recipient ended it before this device heard that it had arrived.
+                    Err(error) if error.outcome() == Outcome::CasConflict => Phase::Answer,
+                    submitted => {
+                        submitted?;
+                        Phase::Answer
+                    }
+                }
             }
             Phase::Answer => {
-                let content: IntroductionContent = client
-                    .request(&IntroductionRead { recipient, space }, WAIT)
-                    .await?;
-                if content.ended {
-                    Phase::Done(IntroductionStatus::Ended(
-                        Outcome::DeclinedByRecipientPolicy,
-                    ))
-                } else {
-                    let Some(answer) = content.answer else {
-                        return Ok(());
-                    };
-                    self.run_changed(move |ctx| {
-                        let (device, key, handoff) = open(ctx, space, recipient, &answer)?;
-                        match handoff {
-                            JoinHandoff::Offer(offer)
-                                if offer.invitation.statement.space == space
-                                    && offer.certificate.statement.device == device =>
-                            {
-                                // The recipient signs a consent again before it lapses: the
-                                // Welcome must still find it standing.
-                                if offer.consent.statement.expiry
-                                    <= ctx.now.saturating_add(CONSENT_LEFT)
-                                {
-                                    return Ok(());
-                                }
-                                let pending = space::admit(ctx, offer)?;
-                                crate::space_management::bind_admission(ctx, pending)?;
-                                let next = Phase::Commit {
-                                    pending,
-                                    device,
-                                    key,
-                                };
-                                put_sent(ctx, space, &at(next))
-                            }
-                            _ => Err(Outcome::Malformed.into()),
-                        }
-                    })
-                    .await?;
-                    client.flush();
-                    return Ok(());
+                let content = read(client, recipient, id).await?;
+                match content.answer {
+                    _ if content.ended => {
+                        Phase::Done(sent.ended(Outcome::DeclinedByRecipientPolicy))
+                    }
+                    Some(answer) => return self.admit_answer(client, kt, sent, answer).await,
+                    None => return Ok(None),
                 }
             }
             Phase::Commit {
                 pending,
                 device,
                 key,
+                answer,
             } => {
-                match self.outbox_status(pending.commit).await? {
-                    crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
-                    crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_) => {
+                let (pending, device, key, answer) = (*pending, *device, *key, *answer);
+                if self.commit_waits(pending).await? {
+                    if self.is_direct(space).await? {
                         // The space went live here with the offer: its sequencer learns of it now.
                         self.publish_space(client, space).await?;
-                        client.flush();
-                        self.commit_native_change(client, pending.commit).await?;
                     }
-                    crate::OutboxStatus::Accepted { .. } => {}
+                    client.flush();
+                    if let Err(error) = self.commit_native_change(client, pending.commit).await
+                        && self.commit_waits(pending).await?
+                    {
+                        return Err(error);
+                    }
                 }
-                let welcome = self.welcome(pending).await?;
-                self.run_changed(move |ctx| {
-                    let to = [(device, key)].into();
-                    let sealed = seal(ctx, space, recipient, &to, JoinHandoff::Welcome(welcome))?;
-                    put_sent(ctx, space, &at(Phase::Welcome(sealed)))
-                })
-                .await?;
-                return Ok(());
+                match self.outbox_status(pending.commit).await? {
+                    // Another commit was sequenced first. The answer still stands, for the epoch
+                    // that commit made, once this device has it.
+                    crate::OutboxStatus::Failed(Outcome::EpochStale | Outcome::CasConflict) => {
+                        self.settle_introduction(sent.at(Phase::Answer)).await?;
+                        return Ok(None);
+                    }
+                    crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
+                    _ => {
+                        let welcome = self.welcome(pending).await?;
+                        let sealed = self
+                            .run(move |ctx| {
+                                let to = [(device, key)].into();
+                                seal(ctx, id, recipient, &to, JoinHandoff::Welcome(welcome))
+                            })
+                            .await?;
+                        Phase::Welcome {
+                            device,
+                            answer,
+                            sealed,
+                        }
+                    }
+                }
             }
-            Phase::Welcome(bytes) => match submit(IntroductionStep::Welcome(bytes)).await {
+            Phase::Welcome {
+                device,
+                answer,
+                sealed,
+            } => match submit(IntroductionStep::Welcome(sealed.clone())).await {
                 // The recipient ended it without ever having had this Welcome.
-                Err(error) if error.outcome() == Outcome::PolicyDenied => Phase::Done(
-                    IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy),
-                ),
-                sent => {
-                    sent?;
+                Err(error) if error.outcome() == Outcome::PolicyDenied => {
+                    let declined = sent.ended(Outcome::DeclinedByRecipientPolicy);
+                    Phase::Remove(*device, Next::Report(declined))
+                }
+                // It lapsed. Whether the recipient had the Welcome before is not known any more,
+                // and a member is not removed on a guess.
+                Err(error) if error.outcome() == Outcome::NotFound => {
                     Phase::Done(IntroductionStatus::Accepted)
                 }
+                submitted => {
+                    submitted?;
+                    Phase::Joining {
+                        device: *device,
+                        answer: *answer,
+                    }
+                }
             },
+            Phase::Joining { device, answer } => {
+                let (device, admitted) = (*device, *answer);
+                let content = read(client, recipient, id).await?;
+                if content.joined {
+                    // It is in. Its other devices are asked next, where the space takes more.
+                    return self
+                        .ask_again(Sent {
+                            joined: true,
+                            ..sent
+                        })
+                        .await;
+                }
+                let Some(refusal) = content
+                    .answer
+                    .filter(|answer| rtk_crypto::sha256(answer) != admitted)
+                else {
+                    return Ok(None);
+                };
+                let refused = self
+                    .run_changed(move |ctx| {
+                        let (from, _, handoff) = open(ctx, id, recipient, &refusal)?;
+                        Ok(from == device && matches!(handoff, JoinHandoff::Declined))
+                    })
+                    .await?;
+                if !refused {
+                    return Err(Outcome::Malformed.into());
+                }
+                let declined = sent.ended(Outcome::DeclinedByRecipientPolicy);
+                Phase::Remove(device, Next::Report(declined))
+            }
+            Phase::Remove(device, next) => {
+                let device = *device;
+                match self.remove_unjoined(client, space, recipient, device).await {
+                    // This device may invite but not remove. Who may sees the member that never
+                    // joined, and has to remove it before it can be invited again.
+                    Err(error) if error.outcome() == Outcome::PolicyDenied => {
+                        tracing::warn!(%space, %device, "a device that did not join stays in the space until an administrator removes it");
+                        Phase::Close(Next::Report(match next {
+                            Next::Report(status) => status.clone(),
+                            _ => sent.ended(Outcome::PolicyDenied),
+                        }))
+                    }
+                    removed => {
+                        removed?;
+                        Phase::Close(next.clone())
+                    }
+                }
+            }
+            Phase::Close(next) => {
+                match submit(IntroductionStep::End).await {
+                    // What the broker refuses to end has nothing left to end there: it never
+                    // arrived, or lapsed.
+                    Err(error) if waits(&error) => return Err(error),
+                    _ => {}
+                }
+                match next {
+                    Next::Report(status) => Phase::Done(status.clone()),
+                    Next::Again => return self.ask_again(sent).await,
+                    Next::Forget => {
+                        self.run_changed(move |ctx| {
+                            let key = sent_key(space, recipient);
+                            // It may have been sent again since.
+                            if let Some(held) = ctx.tx.get::<Sent>(SENT, &key)?
+                                && matches!(held.phase, Phase::Close(Next::Forget))
+                            {
+                                ctx.tx.delete(SENT, &key)?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                        return Ok(None);
+                    }
+                }
+            }
         };
-        self.settle_introduction(space, next).await
+        self.settle_introduction(sent.at(next)).await
     }
 
-    async fn settle_introduction(&self, space: SpaceId, phase: Phase) -> Result<()> {
+    /// Invite the recipient again, to what the space is now, in an exchange of its own.
+    async fn ask_again(&self, sent: Sent) -> Result<Option<Sent>> {
         self.run_changed(move |ctx| {
-            if let Some(mut sent) = ctx.tx.get::<Sent>(SENT, space.as_bytes())? {
-                sent.phase = phase;
-                put_sent(ctx, space, &sent)?;
+            let (space, recipient) = (sent.space, sent.recipient);
+            let Some(held) = ctx.tx.get::<Sent>(SENT, &sent_key(space, recipient))? else {
+                return Ok(None);
+            };
+            if held.id != sent.id || matches!(held.phase, Phase::Close(Next::Forget)) {
+                return Ok(Some(held));
             }
-            Ok(())
+            space::end_invitation(ctx, space, recipient, &sent.invitation)?;
+            let note = held.note;
+            let next = match verdict(space::invite(ctx, space, recipient, note))? {
+                Ok(invitation) => Sent::new(ctx, invitation, sent.joined)?,
+                Err(outcome) => {
+                    let over = sent.ended(outcome);
+                    sent.at(Phase::Done(over))
+                }
+            };
+            put_sent(ctx, &next)?;
+            Ok(Some(next))
+        })
+        .await
+    }
+
+    /// Admit the device behind `answer`, if it answers exactly what was asked and the space is
+    /// still what it was asked to join.
+    async fn admit_answer(
+        &self,
+        client: &BrokerClient,
+        kt: Option<&crate::KtSource>,
+        sent: Sent,
+        answer: ByteBuf,
+    ) -> Result<Option<Sent>> {
+        let (id, recipient) = (sent.id, sent.recipient);
+        let digest = rtk_crypto::sha256(&answer);
+        let (device, key, handoff) = self
+            .run_changed(move |ctx| open(ctx, id, recipient, &answer))
+            .await?;
+        let JoinHandoff::Offer(offer) = handoff else {
+            return Err(Outcome::Malformed.into());
+        };
+        if space::invitation_digest(&offer.invitation)? != sent.invitation
+            || offer.certificate.statement.device != device
+            || offer.certificate.statement.principal != recipient
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        // Whoever answered has to be introduced to the members, and they to it, or nobody is added.
+        self.prepare_introductions(client, kt, sent.space, recipient)
+            .await?;
+        let next = self
+            .run_changed(move |ctx| {
+                let key_of = sent_key(sent.space, recipient);
+                // It was withdrawn since this step began.
+                if ctx
+                    .tx
+                    .get::<Sent>(SENT, &key_of)?
+                    .is_none_or(|held| held.id != id || !matches!(held.phase, Phase::Answer))
+                {
+                    return ctx.tx.get(SENT, &key_of);
+                }
+                // The recipient signs a consent again before it lapses: the commit must still
+                // find it standing.
+                if offer.consent.statement.expiry <= ctx.now.saturating_add(CONSENT_LEFT) {
+                    return Ok(None);
+                }
+                let statement = &offer.invitation.statement;
+                if matches!(
+                    statement.group.membership,
+                    rtk_mls::MembershipLock::Unlocked
+                ) && !space::invitation_stands(ctx, statement)?
+                {
+                    let next = sent.at(Phase::Close(Next::Again));
+                    put_sent(ctx, &next)?;
+                    return Ok(Some(next));
+                }
+                let pending = space::admit(ctx, offer)?;
+                crate::space_management::bind_admission(ctx, pending)?;
+                let next = sent.at(Phase::Commit {
+                    pending,
+                    device,
+                    key,
+                    answer: digest,
+                });
+                put_sent(ctx, &next)?;
+                Ok(Some(next))
+            })
+            .await?;
+        client.flush();
+        Ok(next)
+    }
+
+    /// Remove a device that was admitted and did not join.
+    async fn remove_unjoined(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Result<()> {
+        let present = self
+            .run(move |ctx| Ok(members_of(ctx, space, principal)?.contains(&device)))
+            .await?;
+        if present {
+            let commit = self.queue_native_removal(space, device).await?;
+            client.flush();
+            self.commit_native_change(client, commit).await?;
+        }
+        Ok(())
+    }
+
+    async fn commit_waits(&self, pending: PendingAdmission) -> Result<bool> {
+        Ok(matches!(
+            self.outbox_status(pending.commit).await?,
+            crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_)
+        ))
+    }
+
+    async fn is_direct(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(matches!(
+                space::load(ctx.tx, space)?.group.membership,
+                rtk_mls::MembershipLock::Pair(..)
+            ))
+        })
+        .await
+    }
+
+    /// Keep what `sent` came to, unless it was withdrawn or asked again since the step began: then
+    /// that goes on.
+    async fn settle_introduction(&self, sent: Sent) -> Result<Option<Sent>> {
+        self.run_changed(move |ctx| {
+            let key = sent_key(sent.space, sent.recipient);
+            let Some(held) = ctx.tx.get::<Sent>(SENT, &key)? else {
+                return Ok(None);
+            };
+            let overtaken = matches!(held.phase, Phase::Close(Next::Forget | Next::Again));
+            if held.id != sent.id || overtaken {
+                return Ok(Some(held));
+            }
+            put_sent(ctx, &sent)?;
+            Ok(Some(sent))
+        })
+        .await
+    }
+
+    /// The introduction keys of the recipient's current devices that are not in `space`, or `None`
+    /// when there is none.
+    async fn introduction_keys(
+        &self,
+        client: &BrokerClient,
+        kt: Option<&crate::KtSource>,
+        space: SpaceId,
+        recipient: PrincipalId,
+    ) -> Result<Option<BTreeMap<DeviceId, X25519Public>>> {
+        let cards: IntroductionCards = client
+            .request(
+                &IntroductionCardRead {
+                    principal: recipient,
+                },
+                WAIT,
+            )
+            .await?;
+        let keys = self
+            .run_changed(move |ctx| {
+                let members = members_of(ctx, space, recipient)?;
+                let mut keys = BTreeMap::new();
+                for (device, card) in cards.cards {
+                    if members.contains(&device) {
+                        continue;
+                    }
+                    let accepted = verdict(
+                        rtk_codec::from_slice::<IntroductionCard>(&card)
+                            .map_err(SdkError::from)
+                            .and_then(|card| accept_card(ctx, card, recipient)),
+                    )?;
+                    match accepted {
+                        Ok((signed, key)) if signed == device => {
+                            keys.insert(device, key);
+                        }
+                        _ => tracing::debug!(%device, "introduction card refused"),
+                    }
+                }
+                // Nobody is asked about a space that would not take them.
+                if !keys.is_empty() && !space::takes(ctx, space, recipient)? {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(keys)
+            })
+            .await?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        if let Some(kt) = kt
+            && !self.any_current(recipient, &keys).await?
+        {
+            self.refresh_principal_kt(kt, recipient).await?;
+        }
+        self.run(move |ctx| {
+            let mut current = BTreeMap::new();
+            for (device, key) in keys {
+                if current_device(ctx, recipient, device)? {
+                    current.insert(device, key);
+                }
+            }
+            Ok((!current.is_empty()).then_some(current))
         })
         .await
     }
@@ -905,4 +1400,132 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// What this principal's consent makes of an invitation now.
+enum Decided {
+    /// Nothing is to be sent: its controller decides, the answer stands, or it is moot.
+    Waits,
+    Offer(Asked, ByteBuf),
+    Declined,
+}
+
+/// Ask this principal's manifest about an invitation that `sender` sent it from the device `from`,
+/// whose introduction key comes with it (§12.9).
+fn decide(
+    ctx: &mut Ctx<'_>,
+    id: IntroductionId,
+    sender: PrincipalId,
+    from: (DeviceId, X25519Public),
+    invitation: Signed<Invitation>,
+) -> Result<Decided> {
+    let (device, key) = from;
+    let statement = &invitation.statement;
+    if statement.inviter != sender
+        || statement.inviter_device != device
+        || !matches!(
+            statement.group.membership,
+            rtk_mls::MembershipLock::Pair(..) | rtk_mls::MembershipLock::Unlocked
+        )
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let asked = Asked {
+        space: statement.space,
+        invitation: space::invitation_digest(&invitation)?,
+        device,
+        key,
+    };
+    // Either another member brought this device in meanwhile, and the sender ends this once it sees
+    // that in the space, or this device has yet to learn that it was removed. Both settle later.
+    if is_member(ctx, asked.space)? {
+        return Ok(Decided::Waits);
+    }
+    Ok(match space::consider(ctx, invitation)? {
+        JoinDecision::Held { .. } => {
+            put_received(ctx, id, &Received::Held(asked))?;
+            Decided::Waits
+        }
+        JoinDecision::Offer(offer) => {
+            Decided::Offer(asked, answer(ctx, id, sender, asked, *offer)?)
+        }
+        JoinDecision::Declined => Decided::Declined,
+    })
+}
+
+/// What became of an invitation that is held or answered here. While its sender is away a
+/// join-consent lapses: the consent given still stands, so it is signed again over a fresh
+/// KeyPackage. One the manifest gives no more is taken back.
+fn stands(
+    ctx: &mut Ctx<'_>,
+    id: IntroductionId,
+    sender: PrincipalId,
+    asked: Asked,
+) -> Result<Decided> {
+    if is_member(ctx, asked.space)? {
+        space::burn_invitation(ctx, asked.space, &asked.invitation)?;
+        put_received(ctx, id, &Received::Done)?;
+        return Ok(Decided::Waits);
+    }
+    if space::in_airlock(ctx, asked.space, &asked.invitation)? {
+        return Ok(Decided::Waits);
+    }
+    if !space::still_consents(ctx, &asked.invitation)? {
+        return Ok(Decided::Declined);
+    }
+    let sent = matches!(
+        ctx.tx.get(RECEIVED, id.as_bytes())?,
+        Some(Received::Answered(_))
+    );
+    if sent && space::offer_stands(ctx, &asked.invitation)? {
+        return Ok(Decided::Waits);
+    }
+    Ok(match space::standing_offer(ctx, &asked.invitation)? {
+        Some(offer) => Decided::Offer(asked, answer(ctx, id, sender, asked, offer)?),
+        None => Decided::Declined,
+    })
+}
+
+/// Refuse another exchange once this device has too many open.
+fn room_to_send(ctx: &Ctx<'_>) -> Result<()> {
+    let open = ctx
+        .tx
+        .scan::<Sent>(SENT, &[])?
+        .into_iter()
+        .filter(|(_, sent)| sent.open())
+        .count();
+    if open >= 128 {
+        return Err(Outcome::Overloaded.into());
+    }
+    Ok(())
+}
+
+async fn submit(
+    client: &BrokerClient,
+    recipient: PrincipalId,
+    id: IntroductionId,
+    step: IntroductionStep,
+) -> Result<()> {
+    let _: Accepted = client
+        .request(
+            &IntroductionSubmit {
+                recipient,
+                id,
+                step,
+            },
+            WAIT,
+        )
+        .await?;
+    rtk_env::failpoint!("introduction.after_step")?;
+    Ok(())
+}
+
+async fn read(
+    client: &BrokerClient,
+    recipient: PrincipalId,
+    id: IntroductionId,
+) -> Result<IntroductionContent> {
+    client
+        .request(&IntroductionRead { recipient, id }, WAIT)
+        .await
 }

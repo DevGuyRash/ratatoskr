@@ -102,7 +102,7 @@ impl Installation {
         .unwrap();
         founder.start_remote_broker(&address).await.unwrap();
         let agent = Arc::new(
-            EndpointRuntime::open_agent(&Self::agent_dir(state.path()), &founder)
+            EndpointRuntime::open_agent(&Self::agent_dir(state.path()), &founder, None)
                 .await
                 .unwrap(),
         );
@@ -149,7 +149,7 @@ impl Installation {
         let founder = open(state.path(), &clock).await;
         founder.start_remote_broker(&address).await.unwrap();
         let agent = Arc::new(
-            EndpointRuntime::open_agent(&Self::agent_dir(state.path()), &founder)
+            EndpointRuntime::open_agent(&Self::agent_dir(state.path()), &founder, None)
                 .await
                 .unwrap(),
         );

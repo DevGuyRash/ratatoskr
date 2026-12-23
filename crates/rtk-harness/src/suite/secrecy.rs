@@ -16,7 +16,9 @@ pub(super) fn projections(
     secret: SecretPayload,
     canary: Canary,
 ) -> Result<(), Error> {
-    use rtk_adapters::activation::{Briefing, BriefingMessage, RegisterValue, SecretHandleInfo};
+    use rtk_adapters::briefing::{
+        Body, Briefing, BriefingMessage, Item, Occasion, Own, SecretHandleInfo, Trust,
+    };
     use rtk_api::dto::{
         SecretBudgetInput, SecretMetadataInput, SecretPolicyInput, SecretPutRequest,
         SecretUseRequest,
@@ -59,25 +61,33 @@ pub(super) fn projections(
         canary.scan(&args).is_ok()
             && serde_json::from_slice::<SecretUseRequest>(&args).is_ok_and(|r| r.handle == id),
     ));
+    let quoted = |text: String| Item::new(Own::new("fixture")).quote(text);
     let briefing = Briefing {
+        agent: p(2),
+        occasion: Occasion::Activated,
         unread_messages: vec![BriefingMessage {
             message: message(),
-            summary: format!("summary {text}"),
+            sender: p(1),
+            kind: rtk_types::Kind::Text,
+            trust: Trust::MemberVerified,
+            host_readable: false,
+            wake: true,
+            flags: Default::default(),
+            origin: None,
+            body: Body::Text(format!("summary {text}").into()),
         }],
-        active_notices: vec![format!("quote {text}")],
+        more_unread: 0,
+        unacknowledged: 0,
+        active_notices: vec![quoted(format!("quote {text}"))],
         open_requests: vec![],
-        followed_registers: vec![RegisterValue {
-            name: "reference".into(),
-            value: text.clone(),
-        }],
+        followed_registers: vec![quoted(text.clone())],
         secret_handles: vec![SecretHandleInfo {
             handle: handle.clone(),
-            use_class: handle.uses()[0].class,
+            uses: vec![(handle.uses()[0].name.clone(), handle.uses()[0].class)],
         }],
         inherited_constraints: vec![],
-        flags: Default::default(),
     };
-    let output = briefing.render()?;
+    let output = briefing.render(rtk_adapters::briefing::RUN_LIMIT).text;
     checks.push(check(
         "register, quote, summary and handle list remain handle-only",
         output.matches(&text).count() == 4 && canary.scan(output.as_bytes()).is_ok(),

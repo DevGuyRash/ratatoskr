@@ -494,32 +494,41 @@ pub(crate) async fn revoke(
         .sign_device_removal(device)
         .await
         .map_err(domain)?;
-    let (authority, _) = open(runtime, state_dir).await?;
-    let event = if authority
-        .principal(runtime.principal())
-        .await
-        .map_err(domain)?
-        .revoked_devices
-        .contains(&device)
-    {
-        let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)
-            .map_err(domain)?;
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        rtk_proto::AuthorityEvent::Revocation {
-            id: rtk_proto::RevocationId::from_bytes(id),
-            target: rtk_proto::RevocationTarget::Device {
-                principal: runtime.principal(),
-                device,
-            },
-            at: removal.statement.removed_at.min(runtime.endpoint().now()),
-            compromised_since: None,
-        }
-    } else {
-        authority
-            .remove_device(runtime.device(), removal.clone())
+    // Where somebody else's broker holds the journal, that is the one place it is recorded.
+    let authority = match state_dir.join("remote-broker.rce").try_exists()? {
+        true => None,
+        false => Some(open(runtime, state_dir).await?.0),
+    };
+    let known = match &authority {
+        None => true,
+        Some(authority) => authority
+            .principal(runtime.principal())
             .await
             .map_err(domain)?
+            .revoked_devices
+            .contains(&device),
+    };
+    let event = match &authority {
+        Some(authority) if !known => authority
+            .remove_device(runtime.device(), removal.clone())
+            .await
+            .map_err(domain)?,
+        _ => {
+            let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)
+                .map_err(domain)?;
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest[..16]);
+            rtk_proto::AuthorityEvent::Revocation {
+                id: rtk_proto::RevocationId::from_bytes(id),
+                target: rtk_proto::RevocationTarget::Device {
+                    principal: runtime.principal(),
+                    device,
+                },
+                // The broker takes a request of now, and the removal may be dated later.
+                at: removal.statement.removed_at.min(runtime.endpoint().now()),
+                compromised_since: None,
+            }
+        }
     };
     let rtk_proto::AuthorityEvent::Revocation {
         id,
@@ -530,20 +539,24 @@ pub(crate) async fn revoke(
     else {
         return Err(Error::malformed("device authority event"));
     };
-    let position = authority.journal_head().await.map_err(domain)?.position;
     let client = runtime.sequencer().await?;
-    let record = rtk_identity::RevocationRecord {
+    let mut record = rtk_identity::RevocationRecord {
         id,
         target,
         sequenced_at: at,
         compromised_since,
-        journal_position: Some(rtk_types::Seq(position)),
+        journal_position: None,
     };
-    runtime
+    let acknowledged = runtime
         .endpoint()
         .publish_device_revocation(&client, &record)
         .await
         .map_err(domain)?;
+    let position = match &authority {
+        Some(authority) => authority.journal_head().await.map_err(domain)?.position,
+        None => acknowledged.position,
+    };
+    record.journal_position = Some(rtk_types::Seq(position));
     let spaces = runtime
         .endpoint()
         .apply_device_removal(removal, record)

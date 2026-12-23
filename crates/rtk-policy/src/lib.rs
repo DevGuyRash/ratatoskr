@@ -42,10 +42,10 @@ pub use biscuit_auth::{PrivateKey, builder::Algorithm};
 pub use consent::{
     AgentConsentPolicy, BrokerConsentFilter, ConsentProjection, ConsentResult, ConsentWorld,
     DerivativeExportDecision, DerivativeKind, ProjectionStore, PublishedConsent, RuleRef,
-    combine_executor_results, default_consent, evaluate_consent, evaluate_derivative_export,
-    evaluate_derivative_export_kind, evaluate_private_consent, evaluate_published_consent,
-    evaluate_within_space_derivative, loosenings, merge_narrowings, org_role,
-    reference_agent_manifest, renew_allow_rule, restrictions_of, revert_consent_to_floor,
+    agent_opt_in_bounded, combine_executor_results, default_consent, evaluate_consent,
+    evaluate_derivative_export, evaluate_derivative_export_kind, evaluate_private_consent,
+    evaluate_published_consent, evaluate_within_space_derivative, loosenings, merge_narrowings,
+    org_role, reference_agent_manifest, renew_allow_rule, restrictions_of, revert_consent_to_floor,
     validate_agent_bridge_opt_in, validate_narrowing, withdraws,
 };
 pub use enforcement::{
@@ -56,15 +56,15 @@ pub use enforcement::{
 pub use error::{LinkForbiddenReason, PolicyError};
 pub use links::{
     GatewayDeclaration, JoinDecision, JoinLabel, JoinPolicy, LinkDecision, LinkRequest, LinkVerb,
-    LinkVerdict, RetrievalMode, evaluate_join_policy, evaluate_link, guest_may_send, guest_rights,
-    link_grants_allowed, link_rights_ceiling, listed_space_join_mode,
+    LinkVerdict, RetrievalMode, evaluate_join_policy, evaluate_link, gateway_bearer_allowed,
+    guest_may_send, guest_rights, link_grants_allowed, link_rights_ceiling, listed_space_join_mode,
 };
 pub use operation::{OperationDescriptor, OperationRegistry};
 pub use roles::{
     InFlightAuthority, MAX_ROLE_REASON, ReplacementAuthority, RoleChangeEffect, RoleEditKind,
     RoleEditRecord, RoleState, apply_role_edit_verified, replace_authority, role_edit_record,
 };
-pub use statement::render_statement;
+pub use statement::{files_after_burn, render_statement};
 pub use templates::{
     ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,
     TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,

@@ -38,6 +38,15 @@ Discovery is the `lan` feature, which is on by default. An announcement carries 
 rtk install --system --operator alice --release-trust release-trust.rce --executable ./rtkd --release release.rce --conformance conformance.rce [--cell-init rtk-cell-init] [--bridge slack=bridge.toml] [--network SERVICE=FILE] [--broker SERVICE=FILE] [--kt-trust SERVICE=FILE]
 ```
 
+This first command runs as root whatever `rtk` and `rtkd` are, before anything has checked them. Take both from the signed distribution into a directory only root can write to, check them there, and run them by that path. A copy on your own `PATH` is one your agents can replace.
+
+From then on root has its own executable. Upgrade and remove with that one; it takes the same options, and only reads the files they name:
+
+```sh
+sudo /opt/ratatoskr/rtkd install --system --executable ./rtkd --release release.rce --conformance conformance.rce
+sudo /opt/ratatoskr/rtkd install --system --uninstall
+```
+
 What may be installed is decided by `release`, the rule every signed update follows (PRD §7.8): the threshold of the pinned signers, a fresh witnessed head of the release log that contains the release, and no older version without a downgrade statement under the same threshold. Only a rotation the signers sign changes them. `release-records` in `rtk-e2e/examples` makes such records for a lab or an operator's own machines.
 
 Each service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and every custodian runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
@@ -49,7 +58,7 @@ The custodian states SC-2, and it is in force only while all of the following ho
 - A `ConformanceRecord` under the threshold of the release signers says the harness proved `linux-system-service-identity` with exactly this build (§25 F2).
 - The digest of the custodian's conformance statement is in the custodian key's KT entry. The endpoint certifies the key, its identity authority publishes it, and the endpoint reads it back.
 
-Running the installer again upgrades or repairs. Options left out keep what is installed: the build with its release and conformance records, the operator and each service's files. An installed file that is missing is put back; one that was edited is refused. A run that was cut off, however often, is finished by the next one, or removed by `--uninstall`, which deletes services, accounts, state and keys. When an upgrade fails before any service serves, the previous version comes back with its services' stores as they were when they stopped, because the new version may already have migrated them. What that needs is on disk before the upgrade changes anything, so when going back is cut off too, the next run finishes it first and only then does what it was asked. When the stores cannot be saved, for example on a full disk, nothing is upgraded and the previous version starts again. Once a service served, its stores have moved on and may hold what the previous version cannot read, so the new version stays and the installer names the failure. `--stage DIR` writes the units and account files for review, and `--root DIR` prepares an offline image without starting anything.
+Running the installer again upgrades or repairs. Options left out keep what is installed: the build with its release and conformance records, the operator and each service's files. An installed file that is missing is put back; one that was edited is refused. A run that was cut off, however often, is finished by the next one, or removed by `--uninstall`, which deletes services, accounts, state and keys. When an upgrade fails before any service serves, the previous version comes back with its services' stores as they were when they stopped, because the new version may already have migrated them. What that needs is on disk before the upgrade changes anything and stays there until a service of the new version has served. So wherever a run is cut off, the next one first settles it, back to the previous version or on with the new one if that served, and only then does what it was asked; until then no service starts, also after a restart of the machine, and each says what to run. That is `sudo /opt/ratatoskr/rtkd.previous install --system` while that file exists, because the new version may be the one that does not run, and `/opt/ratatoskr/rtkd` otherwise. When the stores cannot be saved, for example on a full disk, nothing is upgraded and the previous version starts again. Once a service served, its stores have moved on and may hold what the previous version cannot read, so the new version stays and the installer names the failure. `--stage DIR` writes the units and account files for review, and `--root DIR` prepares an offline image without starting anything.
 
 The operator's token is also what their agents hold, so no local operation may weaken the custodian. An installed custodian refuses `secret.backup` and `secret.restore` with `capability-absent`: either would hand the custody to whoever holds the token, and the backup key that could tell a person from an agent is deferred (`docs/FOLLOWUPS.md`, "Backup key"). A daemon you run yourself keeps both. `config.set` refuses the settings that belong to the administrator (custodian, trust, socket, broker and loopback), changes to where webhooks reach and to the passkey relying party, and it never changes the consent lists; the administrator writes those three in the service's own `daemon.toml`. Activating a secret, widening its uses and revealing its value need a confirmation on a device that is separate from the agents' machine, the first such device is admitted by root alone, and once it exists it confirms every other. Nothing is decided in this machine's shell. What the token can still do is stop a service or revoke a secret.
 
@@ -64,7 +73,9 @@ A principal whose controller keys are where its agents run (CC-3) is refused the
 3. `rtk enroll --admit-device ANSWER --code CODE` links the device, changes the controller set to its keys and destroys the ones on this machine.
 4. `rtkd device finish --state-dir DIR` on the other machine takes the result in.
 
-For a service of a system install, root does step 3, because the operator's credential is their agents' too and whoever links the first device decides from then on: `sudo /opt/ratatoskr/rtkd device admit --service endpoint --code CODE`, with the answer on its input. That file is root's; do not run an `rtk` as root that your own account can write to. A daemon you run yourself shares its account with your agents, so one of them could link a device of its own before you do. The class still says where the keys are, and its basis says that this is the installation's own word.
+The texts of these steps pass through a clipboard, a file or a terminal that an agent may control. The code covers every byte of the answer, which carries the invitation as the daemon signed it, and the daemon signs what goes back. If a step refuses, start again from step 1.
+
+For a service of a system install, root does step 3, because the operator's credential is their agents' too and whoever links a device decides from then on: `sudo /opt/ratatoskr/rtkd device admit --service endpoint --code CODE`, with the answer on its input. That file is root's; do not run an `rtk` as root that your own account can write to. A daemon you run yourself shares its account with your agents, so one of them could link a device of its own before you do. The class still says where the keys are, and its basis says that this is the installation's own word.
 
 `rtkd device confirm` then shows any proposal `rtk proposal get` printed and signs the person's decision for `rtk confirm`. Each is shown in the words of the library that checks the confirmation, and a decision nobody could be shown is refused when it is proposed. The person answers with a code the device makes after it shows the decision; whatever was pasted with the proposal is dropped. A reveal is made for a key the device generates, so it has its own step: `rtkd device reveal` prints the key for `rtk secret reveal`, confirms the proposal that prints, and shows the value there alone. `rtkd device sign` shows a controller statement given as JSON in words and signs it. It refuses the three that name their subject by an ID alone and says where each is decided: an answer to a request on its proposal (`rtkd device confirm`), a veto with `rtk controller object`, and a reveal with `rtkd device reveal`. An agent that enrolls by device code is approved with `rtk enroll --approve-device-code` instead. That state directory serves no agent: `rtkd run` refuses it.
 
@@ -111,7 +122,10 @@ The authority's certificate lasts a year. **On the date `rotate_before`, nobody 
 1. Run `rtkd org-root rotate --key-dir ROOT --new-key-dir NEXT` with the newest `trust` line. It prints a `rotation`.
 2. Give that line to one signer after another, each of whom runs `rtkd org-root sign --key-dir SIGNER`. The last one needed also prints a `statement` line and a new `trust` line.
 3. Any member runs `rtk org-root apply --args '<statement line>'`. The broker hands it on, and members who are connected follow within a minute. Others follow when they connect.
-4. Stop the authority and the broker, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the new `trust` line, and start them.
+4. **Do this at once:** until it is done, the authority still shows its certificate under the old root, and the broker lists nobody new. Stop the authority and the broker, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the new `trust` line, and start them.
+5. Give every machine you set up from now on a `remote-broker.rce` with the new anchor. The old one names a root the org has left.
+
+Each signer sees the new root, the next signers, and every online authority key with its last day. Compare the authority keys with what `rtkd authority-key` printed: whoever has the root could slip in a key of their own.
 
 ### When the root was stolen
 
@@ -168,7 +182,7 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Secrets through the local API
 
-`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs SC-1 or SC-2 custody and an activated secret. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome and never causes a second effect. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
+`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs SC-1 or SC-2 custody and an activated secret. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
 
 ## Local API and supervised roles
 
@@ -234,7 +248,7 @@ certificate = "/etc/rtkd/events.pem"
 key = "/etc/rtkd/events.key"
 ```
 
-The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.standard-webhooks-v1/1` or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. A Standard Webhooks secret needs the bound use `verify` of the adapter `webhook-verify`. The provider must support TLS 1.3. Give it the `callback_url` that registration returns.
+The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.standard-webhooks-v1/1` or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. A Standard Webhooks secret needs the bound use `verify` of the adapter `webhook-verify`. The provider must support TLS 1.3. Give it the `callback_url` that registration returns. It ends in a random part that no other member is shown, so keep it between you and the provider.
 
 A member without a listener can use placement `i2` with the broker's own name as `domain`. The broker then ends TLS, sees every payload and judges the signature. This is a labeled downgrade, and a host-confidential space refuses it. The broker makes the secret for a provider that shares one and returns it once as `secret`. `message.read` says "verified by the host, not by a member" of every event taken in this way. It believes this, and what a bridge says of a platform user, only from the member that declared the webhook and from a bridge the space approved for that platform. The same content from anyone else is shown as that member's own claim.
 
@@ -246,9 +260,13 @@ Each verdict on a shared secret is recorded in the secret's space. Anyone who kn
 
 The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint.
 
-A bridge attachment waits for another member the same way, in `approval.list`.
+A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed or a mail they signed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. A mail that no member signed is asked of them too, and is shown as a claim. Three operations of one account and 16 of all such senders of an attachment may wait at once; what goes past that lapses, and the bridge's log counts it. `bridge.confirm` runs an operation as whoever confirms it first.
 
-A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. `bridge.confirm` runs it as whoever confirms it first.
+A person decides what a bridge asks on their [second device](#second-device), and is told to link one if they have none. In each case the second device shows what `rtk --json` printed, and its answer goes into `FILE`:
+
+- **Attach a bridge.** The one who attaches it runs `rtk bridge attach --args REQUEST`; their own approval does not count. Each approver finds it in `rtk approval list` and gives what `rtk --json approval propose --args '{"message":MESSAGE}'` prints to `rtkd device confirm`, then runs `rtk confirm --args @FILE`. The first repeats the request with `approval` set to the proposal it was told.
+- **Link an account.** Give what `rtk --json bridge link --args REQUEST` prints to `rtkd device confirm`. Then repeat the command with `--code CODE --confirmation @FILE`, where the code is the one the bridge said to that account in private.
+- **Run an operation.** Take its `id` from `rtk bridge proposals`, give what `rtk --json proposal get --args '{"proposal":ID}'` prints to `rtkd device confirm`, and run `rtk bridge confirm --args @FILE`.
 
 ## Authority service
 
@@ -259,6 +277,8 @@ For a verifier deployment, run `rtkd verifier-key --state-dir DIR` offline befor
 The verifier requests carry the signed epoch, lease, commitment, redemption and transition messages from §7.11 within the local API frame limit. The single-operator bootstrap configuration retains the explicit bootstrap label. An independent configuration still needs its actual member declarations, quorum and witnessed handover evidence.
 
 ### Headless enrollment
+
+For a server that several machines join, follow [Run a server for your team](../../docs/operations.md). The operator's daemon holds the identity authority there, and machines enroll with invitations. The rest of this section describes the separately supervised authority, which has no setup command yet.
 
 On a Unix organization host, provision the supervised authority and put a broker configuration at `authority/enrollment-broker.toml` under the daemon state directory. Use the broker feature, a dedicated broker state directory and direct TLS. Reserve this broker for devices managed by this authority. Pin its organization root and authority certificate in the broker trust configuration. The daemon supervises the broker as a separate process and reports its readiness in `rtk daemon status`. Standalone brokers and installations without this file do not expose enrollment.
 

@@ -303,6 +303,7 @@ pub(super) async fn relay(
     input: rtk_api::dto::RelayInput,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    crate::secret_sharing::with_others()?;
     let endpoint = context.endpoint()?;
     let (me, sdk) = (endpoint.principal(), endpoint.endpoint());
     // One relay of a secret at a time, across the calls that build and send it.
@@ -322,12 +323,13 @@ pub(super) async fn relay(
     state
         .require()
         .map_err(|error| Error::refused(error.outcome(), "secret:share"))?;
-    if sdk.now() >= held.policy.expires
-        || sdk.secret_is_revoked(input.handle).await.map_err(domain)?
-    {
+    sdk.require_secret_standing(held.space, input.handle, held.policy.creator)
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "the secret's standing"))?;
+    if sdk.now() >= held.policy.expires {
         return Err(Error::refused(
             Outcome::SecretUseDenied { reason: None },
-            "secret relay is expired or revoked",
+            "secret relay is expired",
         ));
     }
     let Some(payload) = held.payload.clone() else {
@@ -340,7 +342,7 @@ pub(super) async fn relay(
     };
     let (principal, permitted) = target(&endpoint, &held.policy, &input.to).await?;
     let peer = peer(&context)?;
-    peer.seals_to_others()?;
+    peer.releases_to_named_keys()?;
     // The recipient's custodian, class and consent, all before anything is sealed or moved.
     let [recipient] = &recipients::custodians(&endpoint, held.space, &[principal]).await?[..]
     else {

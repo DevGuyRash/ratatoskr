@@ -35,7 +35,12 @@ fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
         let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match value["code"].as_str() {
             Some(code) => {
-                assert!(value["rendered"].as_str().unwrap().contains("oot: "));
+                let rendered = value["rendered"].as_str().unwrap();
+                assert!(rendered.contains("oot: "));
+                // Who signs a rotation sees which online keys it certifies, and until when.
+                if ["rotate", "sign"].contains(&args[0]) {
+                    assert!(rendered.contains(" until 20"), "{rendered}");
+                }
                 writeln!(stdin, "CONFIRM {code}").unwrap();
             }
             None => printed.push(value),
@@ -167,8 +172,9 @@ impl Member {
     }
 }
 
-/// What `rtkd recovery use` gives a person who types `code` for the device `request` is of.
-fn recovered_with(code: &[u8; 16], request: &Value) -> String {
+/// What `rtkd recovery use` gives a person who types `code` for the device `request` is of, and the
+/// code that replaces it.
+fn recovered_with(code: &str, request: &Value) -> (String, String) {
     let mut child = Command::new(support::binary())
         .args(["recovery", "use"])
         .env_clear()
@@ -181,12 +187,12 @@ fn recovered_with(code: &[u8; 16], request: &Value) -> String {
     let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
     writeln!(input, "{}", request["handover"].as_str().unwrap()).unwrap();
     next();
-    writeln!(input, "{}", rtkd_core::recovery::written(code).as_str()).unwrap();
-    assert!(next()["code"].is_string(), "the next code comes first");
+    writeln!(input, "{code}").unwrap();
+    let following = next()["code"].as_str().unwrap().to_owned();
     writeln!(input, "CONFIRM {}", next()["code"].as_str().unwrap()).unwrap();
     let proof = next();
     assert!(child.wait().unwrap().success());
-    proof["handover"].as_str().unwrap().to_owned()
+    (proof["handover"].as_str().unwrap().to_owned(), following)
 }
 
 async fn host(org: &Org) -> Daemon {
@@ -550,24 +556,36 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
     let principal = human.principal.to_string();
     let new = Member::new(&provision, &kt);
     let request = new.done(&["enroll", "--recover", &principal]);
-    let forged = recovered_with(&[7; 16], &request);
+    let written = |code: &[u8; 16]| rtkd_core::recovery::written(code).to_string();
+    let (forged, _) = recovered_with(&written(&[7; 16]), &request);
     let refused = new.run(&["enroll", "--recovery-proof", &forged]);
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
 
-    let genuine = recovered_with(&human.recovery_code, &request);
+    let (genuine, following) = recovered_with(&written(&human.recovery_code), &request);
     let present = ["enroll", "--recovery-proof", genuine.as_str()];
     running.stop().await;
     assert_ne!(new.run(&present)["status"], "completed");
     let running = host(&org).await;
     let admitted = new.done(&present);
     assert!(admitted["credential"].is_string(), "{admitted}");
+    // It never connects. The next one does, and finds both recoveries in the journal, each open to
+    // its owner's objection: nobody comes back unheard (§4.6).
+    let first = new;
+    let new = Member::new(&provision, &kt);
+    let request = new.done(&["enroll", "--recover", &principal]);
+    let (genuine, _) = recovered_with(&following, &request);
+    new.done(&["enroll", "--recovery-proof", &genuine]);
     let up = new.up(&provision);
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(up["result"]["principal"], principal.as_str());
+    let of = serde_json::json!({ "principal": principal }).to_string();
+    let open = new.done(&["controller", "get", "--args", &of]);
+    assert_eq!(open["pending"].as_array().unwrap().len(), 2, "{open}");
+    assert_eq!(first.up(&provision)["status"], "completed");
 
     let thief = Member::new(&provision, &kt);
     let request = thief.done(&["enroll", "--recover", &principal]);
-    let spent = recovered_with(&human.recovery_code, &request);
+    let (spent, _) = recovered_with(&written(&human.recovery_code), &request);
     let refused = thief.run(&["enroll", "--recovery-proof", &spent]);
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
 

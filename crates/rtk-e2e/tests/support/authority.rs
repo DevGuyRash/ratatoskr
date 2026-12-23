@@ -479,7 +479,7 @@ impl Org {
             return None;
         };
         let vrf = self.configuration.organization.statement.kt_vrf;
-        Some(rtk_kt::verify_lookup(&found, vrf).unwrap())
+        Some(rtk_kt::verify_lookup(&found, vrf).unwrap().clone())
     }
 }
 

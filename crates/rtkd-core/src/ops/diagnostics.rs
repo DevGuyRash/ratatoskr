@@ -202,9 +202,9 @@ async fn preflight_endpoint(
             thread: send.thread,
             wake: send.wake,
             wake_targets: send.wake_targets.into_iter().collect(),
-            burn: send.burn.map(|triggers| rtk_proto::HeaderBurnClass {
-                triggers: rtk_types::BurnClass::new(triggers),
-                hide_until_floor: false,
+            burn: send.burn.map(|burn| rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(burn.triggers),
+                hide_until_floor: burn.hide_until_floor,
             }),
             quote,
         })
@@ -941,6 +941,21 @@ async fn explain_endpoint(
         | HistoryStatus::NotAddressed
         | HistoryStatus::Withheld => {}
     }
+    let receipts = endpoint.receipts(message).await.map_err(domain)?;
+    for receipt in &receipts {
+        let stage = match receipt.kind() {
+            rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
+            rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
+            rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
+            rtk_proto::ReceiptKind::AcknowledgedByAgent => rtk_api::dto::TraceStage::Acknowledged,
+            _ => continue,
+        };
+        lifecycle.push(rtk_api::dto::TraceStep {
+            stage,
+            at: receipt.observed_at(),
+            outcome: None,
+        });
+    }
     let assembled = endpoint
         .explain_message(
             message,
@@ -1017,8 +1032,13 @@ async fn explain_endpoint(
             wake: Some(rtk_api::dto::WakeTrace {
                 requested: trace.requested,
                 granted: trace.granted,
-                tier: None,
+                outcome: trace.wake_outcome.clone(),
+                tier: receipts.iter().rev().find_map(rtk_proto::Receipt::tier),
             }),
+            receipts: receipts
+                .iter()
+                .map(receipt_trace)
+                .collect::<Result<Vec<_>>>()?,
             denials,
             budgets: reserved
                 .map(|budget| rtk_api::dto::BudgetTrace {
@@ -1192,12 +1212,28 @@ async fn external_key_metadata(
     crate::api::completed(operation, result).map(Some)
 }
 
+fn receipt_trace(receipt: &rtk_proto::Receipt) -> Result<rtk_api::dto::ReceiptTrace> {
+    let malformed = || Error::malformed("receipt");
+    let rtk_proto::Issuer::Device(device) = receipt.issuer() else {
+        return Err(malformed());
+    };
+    let kind = serde_json::to_value(receipt.kind()).map_err(|_| malformed())?;
+    Ok(rtk_api::dto::ReceiptTrace {
+        kind: kind.as_str().ok_or_else(malformed)?.to_owned(),
+        device,
+        tier: receipt.tier(),
+        at: receipt.observed_at(),
+        meaning: rtk_retention::receipts::meaning(receipt.kind()).to_owned(),
+    })
+}
+
 fn metadata_result(target: rtk_api::dto::ExplainTarget) -> rtk_api::dto::ExplainResult {
     rtk_api::dto::ExplainResult {
         target,
         detail: None,
         lifecycle: vec![],
         wake: None,
+        receipts: Vec::new(),
         denials: vec![],
         budgets: vec![],
         attempts: vec![],

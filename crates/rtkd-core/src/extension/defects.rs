@@ -67,7 +67,6 @@ pub fn error_watcher() -> Result<Manifest> {
             e3_stance: E3Stance::AtMostOnce,
             duplicate_tolerant: false,
             external_retention: None,
-            lookup: None,
             approval_required: false,
             human_ceremony: false,
             completion: Default::default(),

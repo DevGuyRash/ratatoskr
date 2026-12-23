@@ -81,6 +81,7 @@ pub fn package(
             downgrade: None,
         },
         rotations: vec![],
+        consistency: Default::default(),
         artifact: bytes.to_vec(),
     }
 }

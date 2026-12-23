@@ -50,8 +50,14 @@ pub fn provision_broker_policy(
     };
     let bytes = rtk_codec::to_vec(&provision)
         .map_err(|_| Error::malformed("broker extension provision"))?;
-    crate::operator_files::OperatorFile::MetadataExtension
-        .replace(&state_dir.join(FILE), &bytes)?;
+    std::fs::create_dir_all(state_dir)?;
+    let writer = crate::operator_files::Writer::open(&state_dir.join(FILE))?;
+    let before = writer.read()?;
+    crate::operator_files::OperatorFile::MetadataExtension.replace(
+        &writer,
+        before.as_ref().map(|before| before.as_slice()),
+        &bytes,
+    )?;
     Ok(pin)
 }
 

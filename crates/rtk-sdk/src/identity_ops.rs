@@ -109,17 +109,16 @@ impl Endpoint {
         &self,
         client: &crate::BrokerClient,
         record: &rtk_identity::RevocationRecord,
-    ) -> Result<()> {
+    ) -> Result<rtk_broker::wire::AuthorityAck> {
         let request = rtk_broker::wire::RevokeSubmit {
             id: record.id,
             target: record.target.clone(),
             compromised_since: record.compromised_since,
             requested_at: record.sequenced_at,
         };
-        let _: rtk_broker::wire::AuthorityAck = client
+        client
             .request(&request, std::time::Duration::from_secs(20))
-            .await?;
-        Ok(())
+            .await
     }
     /// Private, keystore-sealed KT seeds for the embedded local identity authority.
     pub async fn local_authority_seeds(

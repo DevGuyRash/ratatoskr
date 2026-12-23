@@ -1,13 +1,18 @@
 //! Signed member declarations, sequenced growth holds, and standing paths (PRD §7.5, §3.5).
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, endpoint::Ctx};
 use rtk_labels::inventory::{
-    DestinationId, EgressDeclaration, OrgEgressAttestation, SequencedDeclaration,
+    DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation, Placement,
+    SequencedDeclaration,
 };
 use rtk_proto::{ControlPayload, Payload, Signed};
-use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, HasOutcome, OperatingParty, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 const HOLD: &str = "egress-growth-hold";
+/// The declaration this device will join a space with, by space.
+const PREPARED: &str = "prepared-join-egress";
+/// The room's notice of a link its creator made (§13.5).
+pub(crate) const LINK_CREATED: &str = "link-created";
 pub(crate) const REATTEST: &str = "rtk-sdk.admission-reattest";
 /// A member's human took note of new destinations before it sends on.
 pub(crate) const ACKNOWLEDGED_CONTROL: &str = "rtk-sdk.egress-growth-acknowledged";
@@ -485,15 +490,63 @@ impl Endpoint {
                 None,
             )
             .map_err(error)?;
-            ctx.tx.put(
-                "prepared-join-egress",
-                signed.statement.space.as_bytes(),
-                &signed,
-            )
+            ctx.tx
+                .put(PREPARED, signed.statement.space.as_bytes(), &signed)
+        })
+        .await
+    }
+
+    /// Whether this service has to leave `space`, now that it runs at `placement` (§3.4 path 4,
+    /// §3.5, §13.6). It has to when the placement is on the host's side, the space does not let it
+    /// tell the members so, and either the host must not read the space at all or the members were
+    /// told that it runs somewhere else: the space's label would rest on that.
+    pub async fn must_leave_for_placement(
+        &self,
+        space: SpaceId,
+        placement: Placement,
+        host_parties: BTreeSet<OperatingParty>,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let mut host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+            host.extend(host_parties);
+            if !placement.host_operated(&host)
+                || crate::space::host_export_for(&record, ctx.principal()?).is_ok()
+            {
+                return Ok(false);
+            }
+            let device = ctx.inner.device;
+            let published = crate::gateway_inventory::records(ctx, space)?
+                .into_iter()
+                .map(|inventory| inventory.statement.declaration.statement)
+                .find(|declaration| declaration.device == device);
+            let told = match published {
+                Some(declaration) => runs_at(&declaration, &placement),
+                None => prepared_at(ctx, space, &placement)?,
+            };
+            let kept_from_host =
+                record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential;
+            Ok(kept_from_host || !told)
         })
         .await
     }
 }
+
+/// Whether `declaration` says that its gateway runs at `placement`.
+fn runs_at(declaration: &EgressDeclaration, placement: &Placement) -> bool {
+    declaration.destinations.iter().any(|destination| {
+        destination.kind == DestinationKind::Gateway && destination.placement == *placement
+    })
+}
+
+/// Whether this gateway's request to join `space` said that it runs at `placement`.
+pub(crate) fn prepared_at(ctx: &Ctx<'_>, space: SpaceId, placement: &Placement) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<Signed<EgressDeclaration>>(PREPARED, space.as_bytes())?
+        .is_some_and(|prepared| runs_at(&prepared.statement, placement)))
+}
+
 pub(crate) fn check_join_declaration(
     declaration: Option<&Signed<EgressDeclaration>>,
     certificate: &rtk_proto::DeviceCertificate,
@@ -501,8 +554,18 @@ pub(crate) fn check_join_declaration(
     policy: &crate::SpacePolicy,
     now: rtk_types::Timestamp,
 ) -> Result<()> {
+    let host_confidential =
+        policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential;
     let Some(declaration) = declaration else {
-        return if policy.labels.approved_destinations.is_some() {
+        // A service that somebody operates and that declares no operator and infrastructure
+        // counts as host-operated (§3.4 path 4).
+        let undeclared_service = matches!(
+            certificate.key_custody,
+            rtk_types::KeyCustody::OperatedBy(_)
+        );
+        return if policy.labels.approved_destinations.is_some()
+            || (host_confidential && undeclared_service)
+        {
             Err(Outcome::NotAdmitted.into())
         } else {
             Ok(())
@@ -528,7 +591,7 @@ pub(crate) fn check_join_declaration(
     if let Some(approved) = &policy.labels.approved_destinations {
         verified.check_admission(approved).map_err(error)?;
     }
-    if policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
+    if host_confidential
         && d.destinations
             .iter()
             .any(|d| d.placement.host_operated(&policy.labels.host_parties))
@@ -536,6 +599,59 @@ pub(crate) fn check_join_declaration(
         return Err(Outcome::NotAdmitted.into());
     }
     Ok(())
+}
+
+/// What the endpoint that admits, and the one that joins, refuse beyond [`check_join_declaration`]:
+/// a destination of a host party that the space's sequenced policy does not name but this
+/// endpoint knows, from the broker's operator statement above all (§3.4 path 4, §3.8). The other
+/// members judge an Add by the sequenced policy alone, so that they all judge it alike.
+pub(crate) fn check_host_operated(
+    ctx: &Ctx<'_>,
+    declaration: Option<&Signed<EgressDeclaration>>,
+    space: SpaceId,
+    policy: &crate::SpacePolicy,
+) -> Result<()> {
+    if policy.policy.min_label != rtk_types::ConfidentialityLabel::HostConfidential {
+        return Ok(());
+    }
+    let host = crate::label_state::host_parties(ctx, space, policy)?;
+    if declaration.is_some_and(|declaration| {
+        declaration
+            .statement
+            .destinations
+            .iter()
+            .any(|destination| destination.placement.host_operated(&host))
+    }) {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+
+/// The declaration this device prepared for joining `invitation`'s space, signed for the policy
+/// generation the invitation names: whoever asks to join cannot know that generation.
+pub(crate) fn prepared_for(
+    ctx: &Ctx<'_>,
+    invitation: &crate::Invitation,
+) -> Result<Option<Signed<EgressDeclaration>>> {
+    let Some(prepared) = ctx
+        .tx
+        .get::<Signed<EgressDeclaration>>(PREPARED, invitation.space.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    if prepared.statement.policy_generation == invitation.policy.generation {
+        return Ok(Some(prepared));
+    }
+    let signed = Signed::sign(
+        EgressDeclaration {
+            policy_generation: invitation.policy.generation,
+            issued_at: ctx.now,
+            ..prepared.statement
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    ctx.tx.put(PREPARED, invitation.space.as_bytes(), &signed)?;
+    Ok(Some(signed))
 }
 
 /// Consume rtk-links' existing sealed `link-created` control, authenticated by its MLS header.

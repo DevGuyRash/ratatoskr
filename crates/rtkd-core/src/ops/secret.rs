@@ -161,6 +161,7 @@ async fn forward(
     input: rtk_api::dto::SecretForwardRequest,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    crate::secret_sharing::with_others()?;
     let endpoint = context.endpoint()?;
     endpoint
         .sequencer()
@@ -488,8 +489,11 @@ async fn prepare_put(
             ));
         }
     };
+    if others.iter().any(|recipient| *recipient != principal) {
+        crate::secret_sharing::with_others()?;
+    }
     if !others.is_empty() {
-        peer(&context)?.seals_to_others()?;
+        peer(&context)?.releases_to_named_keys()?;
     }
     let others = recipients::custodians(&endpoint, metadata.space, &others).await?;
     // The slot this put fills: a new handle, or the next generation of an active secret the
@@ -930,7 +934,8 @@ async fn plan_record(
             .collect(),
         recipients: custodians,
         authority: Some(authority),
-        message: None,
+        outbox: None,
+        revoking: false,
         ended: false,
     };
     Ok((record, request))
@@ -985,6 +990,39 @@ pub(crate) async fn plan_deposit(
         Err(error) => return Err(error),
     }
     Ok((record, request))
+}
+
+/// Keep the whole time to activate a deposited secret ahead of its creator, who is told of it only
+/// once its box was redeemed and its space takes the notice: a custodian that is away or a growth
+/// nobody confirmed can take longer than that time. The proposal keeps its ID, which names the
+/// policy it decides, and the time it was made: a confirmation signed since then stays good.
+pub(crate) async fn renew_deposit(
+    handle: SecretHandleId,
+    endpoint: &Arc<crate::endpoint::EndpointRuntime>,
+    context: &Arc<DispatchContext>,
+) -> Result<()> {
+    let _write = crate::secret_state::lock(handle).await;
+    let mut record = match crate::secret_state::load(&context.state_dir, handle) {
+        Ok(record) if record.activation.is_none() => record,
+        Ok(_) => return Ok(()),
+        Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let expiry = record
+        .policy
+        .expires
+        .min(endpoint.endpoint().now().saturating_add(DEPOSIT_PROPOSAL));
+    // Once a day is enough.
+    if record
+        .proposal
+        .expiry
+        .saturating_add(rtk_types::DurationMs::from_days(1))
+        > expiry
+    {
+        return Ok(());
+    }
+    record.proposal.expiry = expiry;
+    crate::secret_state::save(&context.state_dir, &record)
 }
 
 /// Refuse a box's intake metadata at creation as `secret.put` would refuse it.
@@ -1465,6 +1503,18 @@ async fn explain(
                     view(&context.state_dir, &payload.handle)?,
                 );
             }
+            // One another device of this person's sent here waits for its first use the same way.
+            if let Some(received) = crate::secret_state::load_received(&context.state_dir, handle)?
+                && received.accepted
+                && !received.ended
+                && let Some(payload) = &received.payload
+            {
+                return crate::api::completed(
+                    operation,
+                    view(&context.state_dir, &payload.handle)?,
+                );
+            }
+            crate::secret_state::require_not_declined(&context.state_dir, handle)?;
             return crate::api::reported(operation, Outcome::NotFound, None, None);
         }
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
@@ -1916,6 +1966,12 @@ async fn install(
     )>,
     grants: Vec<rtk_custodian::protocol::GrantFacts>,
 ) -> Result<(crate::secret_state::Record, rtk_types::MessageRef)> {
+    // A rotation that waited while its secret was revoked does not bring it back.
+    match crate::secret_state::load(&context.state_dir, record.policy.handle) {
+        Ok(held) if held.revoking || held.ended => return Err(crate::secret_state::over()),
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+        _ => {}
+    }
     let mut payload = match answer {
         rtk_custodian::protocol::IngestAnswer::Sealed {
             payload, public, ..
@@ -1967,6 +2023,9 @@ async fn install(
         ))
         .await
         .map_err(domain)?;
+    // Kept before the wait: the message can still go out after it, and its burn has to be seen.
+    record.outbox = Some(outbox);
+    crate::secret_state::save(&context.state_dir, &record)?;
     endpoint
         .sequencer()
         .await?
@@ -1974,8 +2033,6 @@ async fn install(
         .await
         .map_err(domain)?;
     let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
-    record.message = Some(message);
-    crate::secret_state::save(&context.state_dir, &record)?;
     Ok((record, message))
 }
 
@@ -2041,47 +2098,76 @@ fn grant_facts(
 /// position is the reply, and its refusal is reported as such, never as a local-only success.
 async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    let record = crate::secret_state::load(&context.state_dir, handle)?;
+    let _write = crate::secret_state::lock(handle).await;
+    let mut record = crate::secret_state::load(&context.state_dir, handle)?;
     if record.policy.creator != endpoint.principal() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "secret revoke creator",
         ));
     }
-    let client = endpoint.sequencer().await?;
-    client.refresh_authority().await.map_err(domain)?;
-    endpoint
-        .endpoint()
-        .secret_gate_state(record.space, "secret:create".into())
-        .await
-        .and_then(|state| state.require())
-        .map_err(domain)?;
-    match peer(&context)?
-        .gate(rtk_custodian::protocol::GateCall::Revoke { handle })
-        .await?
-    {
-        rtk_custodian::protocol::GateAnswer::Done => {}
-        rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
-            return crate::api::reported(OperationId::SecretRevoke, outcome, None, None);
+    // From here on it is over on this device, and the daemon goes on asking until the space's
+    // journal says so to everybody else (`crate::secret_reception`).
+    record.revoking = true;
+    crate::secret_state::save(&context.state_dir, &record)?;
+    crate::secret_state::remove_rotation(&context.state_dir, handle)?;
+    // The custodian may never have held it, where it went to another device alone.
+    let stopped = async {
+        match peer(&context)?
+            .gate(rtk_custodian::protocol::GateCall::Revoke { handle })
+            .await?
+        {
+            rtk_custodian::protocol::GateAnswer::Done
+            | rtk_custodian::protocol::GateAnswer::Refused(Outcome::NotFound) => Ok(()),
+            rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
+                Err(Error::refused(outcome, "custodian revocation"))
+            }
+            _ => Err(Error::malformed("custodian revocation reply")),
         }
-        _ => return Err(Error::malformed("custodian revocation reply")),
     }
-    let position = client
-        .revoke_secret(record.space, handle)
-        .await
-        .map_err(|error| {
-            Error::refused(
-                error.outcome(),
-                "broker secret-revocation authority service",
+    .await;
+    let published = async {
+        endpoint
+            .sequencer()
+            .await?
+            .revoke_secret(record.space, handle)
+            .await
+            .map_err(domain)
+    }
+    .await;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    if let Err(error) = &stopped {
+        tracing::warn!(target: "rtk_service", %error, "this device's custodian was not told of a revocation");
+    }
+    match published {
+        Ok(position) if stopped.is_ok() => crate::api::completed(
+            OperationId::SecretRevoke,
+            rtk_api::dto::Committed {
+                generation: record.policy.generation,
+                seq: rtk_types::Seq(position),
+            },
+        ),
+        published => {
+            let here = if stopped.is_ok() {
+                "It is stopped on this device."
+            } else {
+                "This daemon uses it no more, but its custodian could not be told yet."
+            };
+            let elsewhere = if published.is_ok() {
+                "The revocation is published to every other device."
+            } else {
+                "It is not published yet, so other devices can still use it; the daemon goes on publishing it. Ask again to see whether it is."
+            };
+            crate::api::reported(
+                OperationId::SecretRevoke,
+                Outcome::DurablyQueued,
+                None,
+                Some(&format!("{here} {elsewhere}")),
             )
-        })?;
-    crate::api::completed(
-        OperationId::SecretRevoke,
-        rtk_api::dto::Committed {
-            generation: record.policy.generation,
-            seq: rtk_types::Seq(position),
-        },
-    )
+        }
+    }
 }
 
 /// The typed decision of a reveal proposal, rendered by the confirming device: the creator's
@@ -2171,6 +2257,11 @@ async fn reveal(
             "secret reveal recipient",
         ));
     }
+    if peer(&context)?.releases_to_named_keys().is_err() {
+        return Err(Error::absent(
+            "this custodian stands apart from the daemon and cannot verify whose key a reveal goes to; read the value at its source, where it was issued",
+        ));
+    }
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     endpoint
@@ -2180,16 +2271,15 @@ async fn reveal(
         .and_then(|state| state.require())
         .map_err(domain)?;
     let now = endpoint.endpoint().now();
-    if now >= record.policy.expires
-        || endpoint
-            .endpoint()
-            .secret_is_revoked(input.handle)
-            .await
-            .map_err(domain)?
-    {
+    endpoint
+        .endpoint()
+        .require_secret_standing(record.space, input.handle, record.policy.creator)
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "the secret's standing"))?;
+    if now >= record.policy.expires {
         return Err(Error::refused(
             Outcome::SecretUseDenied { reason: None },
-            "secret reveal is expired or revoked",
+            "secret reveal is expired",
         ));
     }
     let reveal_key = rtk_crypto::X25519Public::from_bytes(input.reveal_key);
@@ -2547,15 +2637,15 @@ pub(crate) async fn queue_ledger(
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
     queue_record(endpoint, space, "rtk.secret.use-ledger/1", body).await
 }
-/// The same for several records, as one message.
+/// The same for a summary of uses that judged a signature and refused it.
 #[cfg(all(any(unix, windows), feature = "notify"))]
-pub(crate) async fn queue_ledgers(
+pub(crate) async fn queue_rejections(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
-    ledgers: &[rtk_proto::Signed<rtk_custodian::UseLedgerEntry>],
+    uses: &impl serde::Serialize,
 ) -> Result<rtk_sdk::OutboxId> {
-    let body = rtk_codec::to_vec(ledgers).map_err(domain)?;
-    queue_record(endpoint, space, "rtk.secret.use-ledger-batch/1", body).await
+    let body = rtk_codec::to_vec(uses).map_err(domain)?;
+    queue_record(endpoint, space, "rtk.secret.uses-rejected/1", body).await
 }
 async fn queue_record(
     endpoint: &rtk_sdk::Endpoint,

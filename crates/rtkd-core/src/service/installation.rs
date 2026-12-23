@@ -26,6 +26,17 @@ const RECEIPT_VERSION: u32 = 2;
 pub(super) fn executable() -> PathBuf {
     Path::new(PREFIX).join("rtkd")
 }
+/// The executable an upgrade replaced, beside the new one until that served.
+pub(super) fn previous() -> PathBuf {
+    Path::new(PREFIX).join("rtkd.previous")
+}
+/// Root's own installer, once something is installed. While an upgrade is not finished that is the
+/// previous executable: the new one may be the one that does not run.
+pub fn own_installer() -> Option<PathBuf> {
+    [previous(), executable()]
+        .into_iter()
+        .find(|path| path.exists())
+}
 
 /// T-CELL's init, beside the executable that starts it (§7.11).
 #[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
@@ -66,10 +77,9 @@ pub(super) struct Receipt {
     /// While installing: every digest an earlier version, or an attempt that was cut off, may have
     /// left at a path.
     pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
-    /// While a failed upgrade is undone: the installation that is put back. The next run finishes
-    /// that before anything else.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restoring: Option<Box<Receipt>>,
+    /// The run that made this installation. A service writes it into its own state before it acts
+    /// for anyone ([`Installation::mark_serving`]), which is how a later run knows that it did.
+    pub attempt: String,
 }
 impl Receipt {
     pub fn new(operator: String, release_signers: ReleaseSignerSet) -> Self {
@@ -81,7 +91,10 @@ impl Receipt {
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
-            restoring: None,
+            attempt: format!(
+                "{:016x}",
+                rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+            ),
         }
     }
     /// Whether this installation, or one it replaces, put `digest` at `path`.
@@ -207,6 +220,23 @@ fn stamp(m: &Metadata) -> Stamp {
     (m.dev(), m.ino(), m.size(), m.ctime(), m.ctime_nsec())
 }
 
+/// In a service's state: the attempt under which it last began to act for someone.
+const SERVED: &str = "served";
+
+/// Whether one of `services` began to act for someone under `attempt`.
+pub(super) fn served(root: &Path, services: &BTreeSet<Service>, attempt: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    services.iter().any(|service| {
+        let mut mark = String::new();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(within(root, &service.state()).join(SERVED))
+            .and_then(|file| file.take(64).read_to_string(&mut mark))
+            .is_ok_and(|_| mark == attempt)
+    })
+}
+
 /// The installation this process belongs to.
 pub struct Installation {
     receipt: Receipt,
@@ -234,6 +264,38 @@ impl Installation {
             receipt,
             checked: Mutex::default(),
         })
+    }
+    /// [`Self::load`] for a service that is about to start. While a run of the installer is not
+    /// finished, the files and stores it finds may belong to different versions, or a store may be
+    /// missing that the next run puts back: beside an empty custodian an endpoint would certify a
+    /// new one. So nothing starts until the receipt says that the installation is whole.
+    pub fn for_service() -> Result<Self> {
+        let installation = Self::load()?;
+        if installation.receipt.progress != Progress::Complete {
+            if let Some(installer) = own_installer() {
+                eprintln!(
+                    "rtkd: an installation or upgrade was cut off, and nothing starts until it is settled; run `sudo {} install --system`",
+                    installer.display()
+                );
+            }
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "a run of the installer was cut off; run it again as root",
+            ));
+        }
+        Ok(installation)
+    }
+    /// Record in `service`'s own state that this installation begins to act for someone. From here
+    /// on an upgrade cannot be taken back.
+    pub fn mark_serving(&self, service: Service) -> Result<()> {
+        let state = service.state();
+        let mut file = tempfile::NamedTempFile::new_in(&state)?;
+        std::io::Write::write_all(&mut file, self.receipt.attempt.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(state.join(SERVED))
+            .map_err(|error| error.error)?;
+        rtk_crypto::private_fs::sync_directory(&state)?;
+        Ok(())
     }
     /// The account whose processes may use the services' local APIs.
     pub fn operator_uid(&self) -> u32 {
@@ -327,7 +389,7 @@ impl Access {
     /// Read the operator's credential for `service`. Only the installed operator account, or
     /// root, can.
     pub fn load(service: Service) -> Result<Self> {
-        let installation = Installation::load()?;
+        let installation = Installation::for_service()?;
         let server_uid = installation.service_uid(service)?;
         let mut authorization = Zeroizing::new(String::new());
         File::open(operator_file(service))?

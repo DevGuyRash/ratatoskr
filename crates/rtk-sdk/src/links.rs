@@ -34,7 +34,8 @@ mod open;
 mod shortener;
 pub(crate) use open::certificate_of;
 
-pub use dropbox::{AbandonedDeposit, MAX_CIPHERTEXT, SecretDeposit};
+pub(crate) use dropbox::abandon as abandon_deposits;
+pub use dropbox::{DepositRef, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -634,12 +635,6 @@ fn authorize_creation(
     intersection.ok_or_else(|| Outcome::PolicyDenied.into())
 }
 
-/// Whether `op` is the typed request that creates a link (`link:create:L<level>`).
-pub(crate) fn is_creation(op: &str) -> bool {
-    op.strip_prefix("link:create:")
-        .is_some_and(|level| matches!(level, "L0" | "L1" | "L2" | "L3"))
-}
-
 /// Whether the author of `reference` still allows a snapshot of it (§12.9, §8.8). A paste's
 /// note is the creator's own explicit act in its own note-to-self space: it allows the
 /// snapshot it was written to make for as long as the paste lives, though a published
@@ -888,7 +883,10 @@ fn plan(
             .map(|join| join.threads.clone())
             .unwrap_or_default(),
         enrollment_org: match input.enroll {
-            Some(_) => Some(ctx.identity()?.credential.statement.org),
+            Some(enroll) => {
+                crate::link_enroll::check_spec(ctx, enroll, input.expiry)?;
+                Some(ctx.identity()?.credential.statement.org)
+            }
             None => None,
         },
         receiver: extras.receiver.clone(),
@@ -1977,6 +1975,14 @@ impl BrokerClient {
         link: LinkId,
         origin: String,
     ) -> Result<LinkSummary> {
+        summary(self.link_info(space, link).await?, &origin)
+    }
+
+    async fn link_info(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+    ) -> Result<rtk_links::endpoint::LinkInfo> {
         let level = self.link_level(space, link).await?;
         let frame = self
             .domain_request(
@@ -1989,7 +1995,7 @@ impl BrokerClient {
         if info.declaration.space != space || info.declaration.link != link {
             return Err(Outcome::TargetMismatch.into());
         }
-        summary(info, &origin)
+        Ok(info)
     }
 
     /// The space's links of every level, in ID order after `after`, at most `limit`.
