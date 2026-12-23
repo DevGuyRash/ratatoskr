@@ -22,11 +22,7 @@ use support::{Daemon, WAIT, completed};
 
 const NOTICE: &str = "The host and its moderators can read this space.";
 
-async fn until<F, Fut>(mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
+async fn until(mut check: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(WAIT, async {
         while !check().await {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
