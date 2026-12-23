@@ -573,6 +573,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let record = space::load(ctx.tx, target)?;
     if redemption.link != link
         || record.policy.rights.contains_key(&redemption.principal)
+        || record.policy.join_links.is_closed(link)
         || !record.policy.stands(&declaration, ctx.now)
     {
         return Ok(false);

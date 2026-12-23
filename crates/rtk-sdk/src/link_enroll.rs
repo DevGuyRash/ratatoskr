@@ -585,6 +585,9 @@ pub(crate) fn receive(
                 .decision
                 .is_none_or(|decision| decision == Decision::Admit));
     }
+    if crate::links::has_ended(ctx, link)? {
+        return Ok(false);
+    }
     let Ok(claim) = rtk_codec::from_slice::<Claim>(&task.claim) else {
         return Ok(false);
     };
