@@ -88,6 +88,9 @@ pub(crate) mod kind {
     pub const IMPORT_PROGRESS: &str = "import-progress";
     pub const DENIAL_OUT: &str = "denial-out";
     pub const NOTICE: &str = "notice";
+    /// Messages whose alarm or cancellation this endpoint applied when they were sequenced, by
+    /// `space ‖ seq`: rights that change later do not change what one did.
+    pub const TOOK_EFFECT: &str = "took-effect";
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
     pub const PROPOSAL: &str = "proposal";

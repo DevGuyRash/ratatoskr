@@ -128,6 +128,7 @@ pub(crate) fn derived(
         tx.delete(kind::REGISTER_INDEX, &key)?;
     }
     tx.delete(kind::NOTICE, &key)?;
+    tx.delete(kind::TOOK_EFFECT, &key)?;
     tx.delete_prefix(kind::MENTION_RESULT, &key)?;
     tx.delete_prefix(kind::REACTION, &key)?;
     tx.delete(kind::CO_DEVICES, &key)?;

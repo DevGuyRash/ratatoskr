@@ -895,6 +895,8 @@ pub(crate) fn apply_sequenced(
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                        ctx.tx
+                            .put(kind::TOOK_EFFECT, &seq_key(record.space, message.seq), &())?;
                         // Cancellation is encoded by an empty payload, independent of clock skew.
                         if !notice.text.is_empty()
                             && record.policy.holds_at(sender, "notice:post", at)
@@ -2656,6 +2658,11 @@ pub(crate) struct NoticeRecord {
     scope: String,
     expiry: Timestamp,
     cancelled: bool,
+}
+
+/// Whether the alarm or the cancellation in this message was applied when it was sequenced.
+pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    tx.exists(kind::TOOK_EFFECT, &seq_key(message.space, message.seq))
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).

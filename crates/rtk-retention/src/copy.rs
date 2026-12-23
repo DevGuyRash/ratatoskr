@@ -387,6 +387,16 @@ impl ReadClaims {
         self.owner = None;
         Ok(())
     }
+    /// Whether `receipt` was recorded already or is older than the last attempt, so that it can
+    /// never count as the next one: its device has to sign another.
+    pub fn overtook(&self, receipt: &rtk_proto::Signed<rtk_proto::Receipt>) -> Result<bool, Error> {
+        Ok(self
+            .last_attempt
+            .is_some_and(|at| receipt.statement.observed_at() < at)
+            || self
+                .receipts
+                .contains(&crate::integrity::receipt_digest(receipt)?))
+    }
     pub fn record_attempt(
         &mut self,
         signed: &rtk_proto::Signed<rtk_proto::Receipt>,
@@ -403,10 +413,7 @@ impl ReadClaims {
         if receipt.kind() != rtk_proto::ReceiptKind::DispatchAttempted
             || receipt.subject() != &rtk_proto::ReceiptSubject::Message(self.target)
             || authority.principal != self.principal
-            || self.receipts.contains(&digest)
-            || self
-                .last_attempt
-                .is_some_and(|at| receipt.observed_at() < at)
+            || self.overtook(signed)?
         {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }

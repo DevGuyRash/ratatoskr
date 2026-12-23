@@ -435,6 +435,135 @@ async fn an_approval_is_shown_only_when_its_author_signed_it_for_this_space() {
     w.close().await;
 }
 
+/// PRD §4.5: whoever signs a rotation names the key it is signed with, so only the device set
+/// says whether the device ever had that key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_key_rotation_is_shown_only_when_the_device_set_holds_it() {
+    let w = World::new(9491, PrincipalKind::Human).await;
+    let key = |seed| {
+        rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(seed),
+            rtk_crypto::KeyClass::Device,
+        )
+    };
+    let notice = |old: &rtk_crypto::SigningKey| {
+        let rotation = rtk_identity::DeviceKeyRotation::sign(
+            w.alice.device,
+            old,
+            key(47).verifying_key(),
+            w.alice.endpoint.now(),
+        )
+        .unwrap();
+        Payload::Control(ControlPayload::Domain {
+            name: rtk_sdk::DEVICE_ROTATION_CONTROL.into(),
+            body: rtk_codec::to_vec(&rtk_sdk::DeviceRotationNotice {
+                principal: w.alice.principal,
+                rotation,
+            })
+            .unwrap(),
+        })
+    };
+    let invented = w.shown(notice(&key(46))).await;
+    assert_eq!(invented.content, Some(MessageContent::Unverified));
+    assert_eq!(invented.text, None);
+    let own = rtk_crypto::KeyStore::signing_key(&*w.alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let genuine = w.shown(notice(&own)).await;
+    assert!(matches!(
+        genuine.content,
+        Some(MessageContent::Control {
+            control: ControlView::Internal { .. }
+        })
+    ));
+    assert!(genuine.text.is_some());
+    w.close().await;
+}
+
+/// PRD §14.5: an alarm is what it was when it was sequenced. A right its author gets or loses
+/// later neither makes nor unmakes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alarm_is_shown_by_what_it_did_and_not_by_rights_that_changed_since() {
+    let mut w = World::new(9501, PrincipalKind::Human).await;
+    w.space = w
+        .bob
+        .endpoint
+        .create_space(
+            w._pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    common::join(&w._pki, &w.bob, &w.b, &w.alice, w.space).await;
+    w.thread = w
+        .bob
+        .endpoint
+        .space_info(w.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let mut rights = w
+        .bob
+        .endpoint
+        .authority_view(w.space, w.alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    let andon = rtk_policy::Right::new("andon").unwrap();
+    let may_stop = async |rights: std::collections::BTreeSet<rtk_policy::Right>| {
+        let rules = rtk_sdk::AuthorityRules {
+            rights: Some(rights),
+            ..Default::default()
+        };
+        let id = w
+            .bob
+            .endpoint
+            .publish_authority(w.space, w.alice.principal, rules)
+            .await
+            .unwrap();
+        let seq = w.b.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&w.alice.endpoint, || async {
+            w.alice.endpoint.space_info(w.space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    let stop = || {
+        Payload::Control(ControlPayload::Domain {
+            name: "rtk-sdk.andon/2".into(),
+            body: rtk_codec::to_vec(&(
+                rtk_sdk::AndonScope::Space,
+                rtk_proto::AndonControl::StopExecution,
+                true,
+            ))
+            .unwrap(),
+        })
+    };
+    let raised = Some(MessageContent::Control {
+        control: ControlView::Andon {
+            scope: rtk_proto::AndonScope::Space,
+            control: rtk_proto::AndonControl::StopExecution,
+            raised: true,
+        },
+    });
+    rights.remove(&andon);
+    may_stop(rights.clone()).await;
+    let ignored = w.shown(stop()).await;
+    assert_eq!(ignored.content, Some(MessageContent::Unverified));
+    rights.insert(andon.clone());
+    may_stop(rights.clone()).await;
+    let view = async |message| w.bob.endpoint.message_view(message).await.unwrap().content;
+    assert_eq!(
+        view(ignored.message).await,
+        Some(MessageContent::Unverified)
+    );
+    let applied = w.shown(stop()).await;
+    assert_eq!(applied.content, raised);
+    rights.remove(&andon);
+    may_stop(rights).await;
+    assert_eq!(view(applied.message).await, raised);
+    w.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_approval_request_says_whether_it_asks_for_the_request_it_names() {
     let w = World::new(9461, PrincipalKind::Human).await;

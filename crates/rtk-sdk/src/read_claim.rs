@@ -1,5 +1,6 @@
-//! Broker-serialized, principal-wide read grants (§8.4). The broker records the attempted
-//! ordinal before returning its signed grant; losing that response consumes the ordinal.
+//! Broker-serialized, principal-wide read grants (§8.4). The broker records the attempted ordinal
+//! before returning its signed grant. A device that lost the answer asks with the same receipt and
+//! gets the same grant, until another device's view was recorded after it.
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::{kind, seq_key};
 use crate::{InboxState, Result, SdkError};
@@ -141,6 +142,14 @@ impl crate::BrokerClient {
         if !self.endpoint.view_shared(message).await? {
             return Ok(());
         }
+        match self.claim_once(message).await {
+            // The receipt this device kept was overtaken by a view on another one.
+            Err(error) if error.outcome() == Outcome::CasConflict => self.claim_once(message).await,
+            answer => answer,
+        }
+    }
+
+    async fn claim_once(&self, message: MessageRef) -> Result<()> {
         let request = self.endpoint.request_read_claim(message).await?;
         let answer = self
             .domain_request(
@@ -151,23 +160,28 @@ impl crate::BrokerClient {
                 request,
             )
             .await;
-        match answer {
+        let error = match answer {
             Ok(frame) => {
-                self.endpoint
+                return self
+                    .endpoint
                     .apply_read_claim(rtk_codec::from_slice(&frame.body)?)
-                    .await
+                    .await;
             }
-            Err(error) if error.outcome() == Outcome::TargetBurned => {
-                self.endpoint
-                    .run_changed(move |ctx| {
-                        ctx.tx
-                            .delete(INTENT, &seq_key(message.space, message.seq))?;
-                        crate::receive::burn_copy(ctx, message.space, message.seq)
-                    })
-                    .await?;
-                Err(error)
-            }
-            Err(error) => Err(error),
+            Err(error) => error,
+        };
+        let burned = error.outcome() == Outcome::TargetBurned;
+        if burned || error.outcome() == Outcome::CasConflict {
+            self.endpoint
+                .run_changed(move |ctx| {
+                    ctx.tx
+                        .delete(INTENT, &seq_key(message.space, message.seq))?;
+                    if burned {
+                        crate::receive::burn_copy(ctx, message.space, message.seq)?;
+                    }
+                    Ok(())
+                })
+                .await?;
         }
+        Err(error)
     }
 }

@@ -191,7 +191,8 @@ pub(crate) fn apply(
     let before = crate::newcomer::state_size(ctx, space)?;
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
-            crate::andon::apply(ctx, space, author.principal, name, bytes)?;
+            let message = annotation.statement.message_ref();
+            crate::andon::apply(ctx, message, author.principal, name, bytes)?;
             Effect::Bounded
         }
         crate::capability::CONTROL => {
