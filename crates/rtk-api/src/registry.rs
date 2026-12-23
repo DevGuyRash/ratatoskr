@@ -270,6 +270,7 @@ impl OperationSpec {
                 | ControllerRevert
                 | IdentityVeto
                 | Confirm
+                | ReportDeclare
         ) {
             result.push(F::DurablyQueued);
         }
@@ -301,8 +302,11 @@ impl OperationSpec {
             // The same source read/burn guards run before preparing any managed copy (§6.6, §8.8).
             result.extend([F::TargetBurned, F::NotVisible, F::TargetMismatch]);
         }
-        if self.id == BudgetApply {
+        if matches!(self.id, BudgetApply | SpaceRecover) {
             result.push(F::TargetBurned);
+        }
+        if matches!(self.id, ReportRead | ReportPreserve) {
+            result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);
         }
         if self.id == Run {
             // A provider adapter's call reserves its maximum against the run's ledger (§14.3).
@@ -802,7 +806,7 @@ catalogue! {
     NoticeList: "notice.list", 2, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
     Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";
     Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
-    Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
+    Burn: "burn", 3, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
     Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
     Enroll: "enroll", 4, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.";
     DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
@@ -813,7 +817,15 @@ catalogue! {
     KeyBind: "key.bind", 3, KeyBindRequest => Committed, Identity, false, "Bind an external key to a role with its two-way attestation through the required ceremony.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";
     Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";
-    Report: "report", 2, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
+    Report: "report", 3, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
+    ReportOffer: "report.offer", 1, ReportOfferRequest => Committed, Send, false, "Offer this device to a space's members as the recipient of their reports.";
+    ReportDeclare: "report.declare", 1, ReportDeclareRequest => Committed, Write, false, "Declare a member who offered it the recipient of a space's reports, or turn reporting off.";
+    ReportRecipients: "report.recipients", 1, SpaceRequest => ReportingView, Read, false, "Show who receives a space's reports and who offered to.";
+    ReportPreserve: "report.preserve", 1, MessageRequest => ReportPreserved, Send, false, "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns.";
+    ReportList: "report.list", 1, PageRequest => Page<ReportSummary>, Read, false, "List the reports this device received as a moderator.";
+    ReportRead: "report.read", 1, MessageRequest => ReportView, Read, false, "Open a received report and verify every message in it.";
+    SpaceRecovery: "space.recovery", 1, SpaceRequest => SpaceRecoveryView, Read, false, "Show what stops work in a space, whose evidence says so, and how its members can go on.";
+    SpaceRecover: "space.recover", 1, SpaceRecoverRequest => SpaceRecoverResult, Identity, false, "Take one step of a recovery: acknowledge what happened, or go on in a new space without the member the evidence names.";
     IntroductionSend: "introduction.send", 2, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 3, DirectorySearchRequest => Page<CardResult>, Read, false, "Search published space cards; no people search is exposed.";
     HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";

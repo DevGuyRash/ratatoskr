@@ -1,0 +1,652 @@
+//! Three journeys a person finishes with the shipped `rtk` and `rtkd` (PRD §4.3, §7.7, §9.4): a
+//! human confirms a growth of a `team` space and sends again; a member reports a message to the
+//! declared moderator, who reads it, also after it burned; and the members of a space go on in a
+//! new one without the member whose own signatures contradicted it.
+#![cfg(unix)]
+mod support;
+#[path = "../../rtkd-core/tests/support/governance.rs"]
+mod team;
+
+use rtk_crypto::SigningKey;
+use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Payload, Signed};
+use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId};
+use rtkd_core::endpoint::EndpointRuntime;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use support::Daemon;
+use team::{Fixture, WAIT};
+
+/// A member's daemon, and the device its human confirms on.
+struct Member {
+    daemon: Daemon,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+    key: SigningKey,
+}
+
+impl Member {
+    async fn start(state: tempfile::TempDir, key: SigningKey, broker: &str) -> Self {
+        // The runtime that prepared this state may take a moment to let go of its keys.
+        drop(team::keys(state.path()).await);
+        let daemon = Daemon::resume(state).await;
+        let up = daemon.rtk(&["up", "--broker", broker]).await;
+        Self {
+            principal: id(&up["principal"]),
+            device: id(&up["device"]),
+            daemon,
+            key,
+        }
+    }
+    /// The result of `rtk <words> --args <arguments>`, which has to complete.
+    async fn done(&self, words: &[&str], arguments: Value) -> Value {
+        self.daemon.done(words, arguments).await
+    }
+    /// The outcome `rtk` reports, and the proposal it names.
+    async fn told(&self, words: &[&str], arguments: Value) -> (Outcome, Value, String) {
+        let reply = self.daemon.reply(words, arguments).await;
+        assert_eq!(reply["status"], "reported", "{words:?}: {reply}");
+        (
+            id(&reply["outcome"]),
+            reply["proposal_id"].clone(),
+            reply["reason"].as_str().unwrap_or_default().to_owned(),
+        )
+    }
+    async fn queued(&self, words: &[&str], arguments: Value) {
+        assert_eq!(
+            self.told(words, arguments).await.0,
+            Outcome::DurablyQueued,
+            "{words:?}"
+        );
+    }
+    /// The human reads what `rtk proposal get` prints and confirms it on their other device.
+    /// Returns what was shown.
+    async fn confirm(&self, proposal: &Value) -> String {
+        let arguments = json!({ "proposal": proposal }).to_string();
+        let (status, shown) = self
+            .daemon
+            .cli_human(&["proposal", "get", "--args", &arguments])
+            .await;
+        assert!(status.success(), "{shown}");
+        let view = self
+            .done(&["proposal", "get"], json!({ "proposal": proposal }))
+            .await;
+        let held: rtk_api::dto::Rce<rtk_proto::Proposal> =
+            serde_json::from_value(view["proposal"].clone()).unwrap();
+        let rendered = rtk_sdk::render_proposal(&held.decode().unwrap()).unwrap();
+        assert!(
+            shown.starts_with(&rendered.text),
+            "`rtk` shows the decision in the words that are signed: {shown}"
+        );
+        let confirmation = Signed::sign(
+            CeremonyConfirmation {
+                proposal: rendered.proposal.id,
+                class: rendered.proposal.class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered.digest,
+                channel: CeremonyChannel::SeparateDevice,
+                device: self.device,
+                confirmed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+            },
+            &self.key,
+        )
+        .unwrap();
+        let reply = self
+            .daemon
+            .reply(
+                &["confirm"],
+                json!({
+                    "proposal": proposal,
+                    "confirmation": rtk_api::dto::Rce::new(&confirmation).unwrap(),
+                }),
+            )
+            .await;
+        assert_eq!(reply["status"], "completed", "{reply}");
+        rendered.text
+    }
+    async fn send(&self, space: SpaceId, text: &str) -> Value {
+        self.daemon
+            .reply(
+                &["send"],
+                json!({
+                    "space": space,
+                    "text": text,
+                    "idempotency_key": rtk_types::RequestId::from_bytes(
+                        rtk_crypto::sha256(text.as_bytes())[..16].try_into().unwrap(),
+                    ),
+                }),
+            )
+            .await
+    }
+    async fn say(&self, space: SpaceId, text: &str) {
+        let reply = self.send(space, text).await;
+        assert_eq!(reply["outcome"], "durably-queued", "{text}: {reply}");
+    }
+    /// Wait until this member finds `text` in `space`.
+    async fn hears(&self, space: SpaceId, text: &str) -> MessageRef {
+        let mut found = None;
+        team::until(async || {
+            let page = self
+                .done(
+                    &["message", "search"],
+                    json!({ "space": space, "query": text, "page": { "space": space, "limit": 4 } }),
+                )
+                .await;
+            found = page["items"]
+                .as_array()
+                .unwrap()
+                .first()
+                .map(|item| serde_json::from_value(item["message"].clone()).unwrap());
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    }
+}
+impl Daemon {
+    /// `rtk --json <words> --args <arguments>`: the reply in its envelope.
+    async fn reply(&self, words: &[&str], arguments: Value) -> Value {
+        let arguments = arguments.to_string();
+        let (_, value) = self
+            .cli(&[words, &["--args", &arguments]].concat(), None)
+            .await;
+        value["reply"].clone()
+    }
+    async fn done(&self, words: &[&str], arguments: Value) -> Value {
+        let reply = self.reply(words, arguments).await;
+        assert_eq!(reply["status"], "completed", "{words:?}: {reply}");
+        reply["result"].clone()
+    }
+    async fn rtk(&self, words: &[&str]) -> Value {
+        let (_, value) = self.cli(words, None).await;
+        assert_eq!(value["reply"]["status"], "completed", "{words:?}: {value}");
+        value["reply"]["result"].clone()
+    }
+}
+fn id<T: serde::de::DeserializeOwned>(value: &Value) -> T {
+    serde_json::from_value(value.clone()).unwrap_or_else(|error| panic!("{error}: {value}"))
+}
+
+/// Mallory's endpoint, driven by a client that does not keep to the protocol: it signs two
+/// checkpoints of one epoch that cannot both be true.
+async fn equivocate(state: PathBuf, key: &SigningKey, broker: &str, space: SpaceId) {
+    let runtime = team::open_runtime(&state).await;
+    runtime.start_remote_broker(broker).await.unwrap();
+    let endpoint = runtime.endpoint();
+    let truth = endpoint.chain_checkpoint(space).await.unwrap().statement;
+    let mut lie = truth.clone();
+    lie.epoch_authenticator[0] ^= 1;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let client = runtime.sequencer().await.unwrap();
+    for checkpoint in [truth, lie] {
+        let id = endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                thread,
+                Payload::Checkpoint(Signed::sign(checkpoint, key).unwrap()),
+            ))
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+    }
+    stop(runtime).await;
+}
+async fn stop(runtime: EndpointRuntime) {
+    if let Ok(client) = runtime.sequencer().await {
+        client.stop().await.unwrap();
+    }
+    runtime.stop_monitoring().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
+    // Alice, an agent, administers a team space with Bob, a human. Mallory is not in it yet.
+    let mut f = Fixture::with_humans(3, &[1]).await;
+    f.publish_card().await;
+    let space = f.space;
+    let broker = f.address.clone();
+    for member in f.members.drain(..) {
+        stop(std::sync::Arc::into_inner(member).expect("nothing else holds the runtime")).await;
+    }
+    let mut starting = Vec::new();
+    for (state, key) in f.dirs.drain(..).zip(f.devices.clone()) {
+        starting.push(Member::start(state, key, &broker).await);
+    }
+    let [alice, bob, mut mallory] = <[Member; 3]>::try_from(starting).ok().unwrap();
+
+    // ── A growth somebody else made ──
+    bob.say(space, "before anybody joined").await;
+    alice.hears(space, "before anybody joined").await;
+    let request = mallory
+        .done(&["join"], json!({ "space": space, "note": "let me in" }))
+        .await["request"]
+        .clone();
+    team::until(async || {
+        alice
+            .daemon
+            .reply(
+                &["join", "approve"],
+                json!({ "request": request, "approve": true }),
+            )
+            .await["outcome"]
+            == "durably-queued"
+    })
+    .await;
+    let mut held = Value::Null;
+    team::until(async || {
+        // Each text is its own message: one sent before Bob's device saw the growth went out.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        held = bob.send(space, &format!("is anybody new here? {n}")).await;
+        held["outcome"] == "ceremony-required"
+    })
+    .await;
+    let shown = bob.confirm(&held["proposal_id"]).await;
+    assert!(shown.contains(&mallory.principal.to_string()), "{shown}");
+    bob.say(space, "welcome, whoever you are").await;
+    mallory.hears(space, "welcome, whoever you are").await;
+
+    // ── A report ──
+    // Nobody receives reports, and the label says so.
+    let label = alice
+        .done(&["space", "get"], json!({ "space": space }))
+        .await["label_text"]
+        .clone();
+    assert!(
+        label
+            .as_str()
+            .unwrap()
+            .contains("reporting disabled; deniability kept"),
+        "{label}"
+    );
+    mallory.say(space, "an ordinary remark").await;
+    mallory.say(space, "something abusive").await;
+    mallory.say(space, "something worse").await;
+    mallory.say(space, "a threat").await;
+    let remark = alice.hears(space, "an ordinary remark").await;
+    let abuse = alice.hears(space, "something abusive").await;
+    let worse = alice.hears(space, "something worse").await;
+    let report = json!({
+        "messages": [abuse], "context": [remark],
+        "moderator": bob.principal, "reason": "they insult people",
+    });
+    assert_eq!(
+        alice.told(&["report"], report.clone()).await.0,
+        Outcome::PolicyDenied
+    );
+    let declare = json!({ "space": space, "moderator": bob.principal });
+    assert_eq!(
+        alice.told(&["report", "declare"], declare.clone()).await.0,
+        Outcome::NotFound,
+        "Bob made no offer yet"
+    );
+    let day = 24 * 60 * 60 * 1000u64;
+    let expires = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_days(30));
+    bob.queued(
+        &["report", "offer"],
+        json!({ "space": space, "retention": 7 * day, "expires": expires }),
+    )
+    .await;
+    team::until(async || {
+        alice
+            .daemon
+            .reply(&["report", "declare"], declare.clone())
+            .await["outcome"]
+            == "durably-queued"
+    })
+    .await;
+    for member in [&alice, &bob, &mallory] {
+        team::until(async || {
+            member
+                .done(&["report", "recipients"], json!({ "space": space }))
+                .await["moderator"]["principal"]
+                == json!(bob.principal)
+        })
+        .await;
+        let label = member
+            .done(&["space", "get"], json!({ "space": space }))
+            .await["label_text"]
+            .clone();
+        assert!(
+            label
+                .as_str()
+                .unwrap()
+                .contains(&format!("Members can report messages to {}", bob.principal)),
+            "{label}"
+        );
+    }
+    let sent = alice.done(&["report"], report).await;
+    let report: MessageRef = id(&sent["message"]);
+    let mut received = Value::Null;
+    team::until(async || {
+        received = bob
+            .done(&["report", "list"], json!({ "space": space, "limit": 8 }))
+            .await;
+        received["items"].as_array().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(received["items"][0]["report"], json!(report));
+    assert_eq!(received["items"][0]["reporter"], json!(alice.principal));
+    let read = bob
+        .done(&["report", "read"], json!({ "message": report }))
+        .await;
+    assert_eq!(read["reason"], "they insult people");
+    for (at, (message, text, context)) in [
+        (abuse, "something abusive", false),
+        (remark, "an ordinary remark", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = &read["messages"][at];
+        assert_eq!(item["message"], json!(message), "{read}");
+        assert_eq!(item["verified"], true);
+        assert_eq!(item["context"], context);
+        assert_eq!(item["sender_device"], json!(mallory.device));
+        assert_eq!(item["content"]["author"], json!(mallory.principal));
+        assert_eq!(item["content"]["text"], text);
+    }
+
+    // Alice keeps a report of what Mallory is about to take back.
+    let taken_back = json!({ "message": alice.hears(space, "a threat").await });
+    let kept = alice
+        .done(&["report", "preserve"], taken_back.clone())
+        .await;
+    assert_eq!(kept["message"], taken_back["message"]);
+    mallory.done(&["burn"], taken_back.clone()).await;
+    // Before Alice burns a message she could report, she is offered to keep that possible.
+    alice
+        .queued(
+            &["role", "create"],
+            json!({
+                "space": space, "role": "cleaner", "if_generation": 0, "rights": ["burn"],
+                "constraints": [], "holders": [alice.principal], "parents": [], "expires": null,
+                "reason": "cleaning up", "stop": [],
+            }),
+        )
+        .await;
+    let mut offered = (Outcome::PolicyDenied, Value::Null, String::new());
+    team::until(async || {
+        offered = alice.told(&["burn"], json!({ "message": worse })).await;
+        offered.0 == Outcome::Malformed
+    })
+    .await;
+    let (_, _, reason) = offered;
+    assert!(reason.contains("preserve_for_report"), "{reason}");
+    alice
+        .done(&["message", "read"], json!({ "message": worse }))
+        .await;
+    alice
+        .done(
+            &["burn"],
+            json!({ "message": worse, "preserve_for_report": true }),
+        )
+        .await;
+    for burned in [&taken_back, &json!({ "message": worse })] {
+        team::until(async || {
+            alice
+                .daemon
+                .reply(&["message", "read"], burned.clone())
+                .await["status"]
+                == "reported"
+        })
+        .await;
+    }
+    let late = alice
+        .done(
+            &["report"],
+            json!({
+                "messages": [worse, taken_back["message"]], "moderator": bob.principal,
+                "reason": "and then this",
+            }),
+        )
+        .await;
+    let late: MessageRef = id(&late["message"]);
+    let mut read = Value::Null;
+    team::until(async || {
+        let reply = bob
+            .daemon
+            .reply(&["report", "read"], json!({ "message": late }))
+            .await;
+        read = reply["result"].clone();
+        reply["status"] == "completed"
+    })
+    .await;
+    assert_eq!(read["messages"][0]["content"]["text"], "something worse");
+    assert_eq!(read["messages"][1]["content"]["text"], "a threat");
+
+    // ── A contradiction ──
+    bob.say(space, "the last thing everybody agreed on").await;
+    let agreed = alice
+        .hears(space, "the last thing everybody agreed on")
+        .await;
+    bob.hears(space, "the last thing everybody agreed on").await;
+    drop(mallory.daemon.process.take());
+    equivocate(
+        mallory.daemon.state.path().to_owned(),
+        &mallory.key,
+        &broker,
+        space,
+    )
+    .await;
+    for member in [&alice, &bob] {
+        let mut status = Value::Null;
+        team::until(async || {
+            status = member
+                .done(&["space", "recovery"], json!({ "space": space }))
+                .await;
+            !status["contradiction"].is_null()
+        })
+        .await;
+        let fault = &status["contradiction"]["fault"];
+        assert_eq!(fault["party"], "member", "{status}");
+        assert_eq!(fault["principal"], json!(mallory.principal));
+        let view = member
+            .done(&["space", "get"], json!({ "space": space }))
+            .await;
+        assert_eq!(view["verification"]["state"], "contradicted");
+        assert_eq!(
+            member.send(space, "is anybody there?").await["outcome"],
+            "policy-denied"
+        );
+    }
+    // Bob's human acknowledges it. The space stays stopped.
+    let recover = ["space", "recover"];
+    let acknowledge = json!({ "step": "acknowledge-contradiction", "space": space });
+    let (outcome, proposal, _) = bob.told(&recover, acknowledge).await;
+    assert_eq!(outcome, Outcome::CeremonyRequired);
+    bob.confirm(&proposal).await;
+    let status = bob
+        .done(&["space", "recovery"], json!({ "space": space }))
+        .await;
+    assert!(!status["contradiction"]["acknowledged_at"].is_null());
+    assert_eq!(
+        bob.send(space, "and now?").await["outcome"],
+        "policy-denied"
+    );
+
+    // Alice proposes to go on without Mallory, Bob agrees, and each takes the other's text over.
+    let proposed = alice
+        .done(
+            &recover,
+            json!({ "step": "propose", "space": space, "carry": [agreed] }),
+        )
+        .await;
+    let next: SpaceId = id(&proposed["space"]);
+    assert_eq!(proposed["handovers"].as_array().unwrap().len(), 1);
+    assert_eq!(proposed["handovers"][0]["to"], json!(bob.principal));
+    let answer = json!({
+        "step": "answer", "invitation": proposed["handovers"][0]["text"],
+    });
+    let (outcome, proposal, _) = bob.told(&recover, answer.clone()).await;
+    assert_eq!(outcome, Outcome::CeremonyRequired);
+    let shown = bob.confirm(&proposal).await;
+    for named in [
+        mallory.principal.to_string(),
+        alice.principal.to_string(),
+        next.to_string(),
+    ] {
+        assert!(shown.contains(&named), "{named} is missing: {shown}");
+    }
+    let answered = bob.done(&recover, answer).await;
+    let complete = json!({
+        "step": "complete", "space": next, "answers": [answered["handovers"][0]["text"]],
+    });
+    let (outcome, _, _) = alice.told(&recover, complete.clone()).await;
+    assert_eq!(
+        outcome,
+        Outcome::CeremonyRequired,
+        "Alice's own human decides, too"
+    );
+    alice.confirm(&proposed["proposal"]).await;
+    let completed = alice.done(&recover, complete).await;
+    let joined = bob
+        .done(
+            &recover,
+            json!({ "step": "join", "welcome": completed["handovers"][0]["text"] }),
+        )
+        .await;
+    assert_eq!(joined["space"], json!(next));
+
+    alice.say(next, "we go on here").await;
+    bob.hears(next, "we go on here").await;
+    bob.say(next, "without them").await;
+    alice.hears(next, "without them").await;
+    for member in [&alice, &bob] {
+        let status = member
+            .done(&["space", "recovery"], json!({ "space": next }))
+            .await;
+        assert_eq!(status["contradiction"], Value::Null);
+        assert_eq!(
+            status["recovered_from"]["excluded"],
+            json!(mallory.principal)
+        );
+        assert_eq!(status["recovered_from"]["carried"], json!([agreed]));
+        assert_eq!(
+            member.send(space, "nothing goes out here").await["outcome"],
+            "policy-denied"
+        );
+    }
+    assert_eq!(
+        alice
+            .told(
+                &["space", "invite"],
+                json!({ "space": next, "principal": mallory.principal }),
+            )
+            .await
+            .0,
+        Outcome::PolicyDenied,
+        "the member the evidence names stays out"
+    );
+}
+
+/// The broker behind the daemons, on an address that survives it.
+struct Broker {
+    directory: PathBuf,
+    address: std::net::SocketAddr,
+    running: Option<rtk_sdk::local_broker::LocalSequencer>,
+}
+impl Broker {
+    async fn stop(&mut self) {
+        self.running.take().unwrap().shutdown().await;
+    }
+    async fn start(&mut self) {
+        let read = |name: &str| std::fs::read(self.directory.join(name)).unwrap();
+        let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
+            vec![read("tls.der").into()],
+            zeroize::Zeroizing::new(read("tls-key.der")),
+        )
+        .unwrap();
+        let clock = std::sync::Arc::new(rtk_env::SystemClock);
+        self.running = Some(
+            rtk_sdk::local_broker::listen(&self.directory, &tls, None, clock, self.address)
+                .await
+                .unwrap(),
+        );
+    }
+}
+fn copy(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// PRD §4.6, §19: a broker comes back from an older backup. What this device holds is newer, so it
+/// sends nothing until its human takes the loss as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
+    let mut f = Fixture::with_humans(2, &[1]).await;
+    let space = f.space;
+    let address = f.address.clone();
+    for member in f.members.drain(..) {
+        stop(std::sync::Arc::into_inner(member).expect("nothing else holds the runtime")).await;
+    }
+    // The broker's own directory moves out of Alice's state, which her daemon takes over.
+    let home = tempfile::tempdir().unwrap();
+    let mut broker = Broker {
+        directory: home.path().join("broker"),
+        address: f.broker.local_addr(),
+        running: None,
+    };
+    f.broker.shutdown().await;
+    copy(&f.dirs[0].path().join("broker"), &broker.directory);
+    let backup = home.path().join("backup");
+    copy(&broker.directory, &backup);
+    broker.start().await;
+    let key = f.devices[1].clone();
+    let bob = Member::start(f.dirs.pop().unwrap(), key, &address).await;
+    bob.say(space, "what the broker is about to lose").await;
+    bob.hears(space, "what the broker is about to lose").await;
+
+    broker.stop().await;
+    std::fs::remove_dir_all(&broker.directory).unwrap();
+    copy(&backup, &broker.directory);
+    broker.start().await;
+    let mut status = Value::Null;
+    let open = |status: &Value, scope: &str| {
+        status["broker_regressions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|of| of["scope"] == scope && of["acknowledged_at"].is_null())
+    };
+    team::until(async || {
+        status = bob
+            .done(&["space", "recovery"], json!({ "space": space }))
+            .await;
+        open(&status, "space")
+    })
+    .await;
+    // Nothing goes out while the loss is open.
+    bob.say(space, "is this thing on?").await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let recover = ["space", "recover"];
+    let (outcome, proposal, _) = bob
+        .told(
+            &recover,
+            json!({ "step": "acknowledge-regression", "space": space }),
+        )
+        .await;
+    assert_eq!(outcome, Outcome::CeremonyRequired);
+    let shown = bob.confirm(&proposal).await;
+    assert!(shown.contains("The broker was restored"), "{shown}");
+    team::until(async || {
+        status = bob
+            .done(&["space", "recovery"], json!({ "space": space }))
+            .await;
+        !open(&status, "space")
+    })
+    .await;
+    // Another space is not touched by what this one lost.
+    let solo = bob.daemon.rtk(&["up", "--broker", &address]).await["solo"]["space"].clone();
+    bob.say(id(&solo), "a note to myself").await;
+    bob.hears(id(&solo), "a note to myself").await;
+    broker.stop().await;
+}

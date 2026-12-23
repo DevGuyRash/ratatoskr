@@ -52,6 +52,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     let (a, b) = team.sockets().await;
     let request = ReportRequest {
         messages: vec![source],
+        context: vec![],
         moderator: team.bob.principal,
         reason: "review this message".into(),
     };
@@ -93,8 +94,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .endpoint
         .declare_reporting(rtk_sdk::ReportingPolicy {
             space: team.space,
-            recipient,
-            enabled: true,
+            recipient: Some(recipient),
         })
         .await
         .unwrap();
@@ -128,8 +128,12 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             .windows(b"franked source text".len())
             .any(|window| window == b"franked source text")
     );
-    let (reason, packets): (String, Vec<rtk_sdk::EncryptedReport>) =
-        rtk_codec::from_slice(&bytes).unwrap();
+    let rtk_sdk::ReportBundle {
+        reason,
+        reported: packets,
+        context,
+    } = rtk_codec::from_slice(&bytes).unwrap();
+    assert!(context.is_empty());
     assert_eq!(reason, request.reason);
     assert_eq!(packets.len(), 1);
     use rtk_types::HasOutcome;
@@ -146,8 +150,11 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
                 .send_report_packets(
                     team.space,
                     team.bob.principal,
-                    vec![packet],
-                    "rejected packet".into(),
+                    rtk_sdk::ReportBundle {
+                        reason: "rejected packet".into(),
+                        reported: vec![packet],
+                        context: vec![],
+                    },
                     RequestId::from_bytes([ordinal as u8 + 19; 16]),
                     [ordinal as u8 + 19; 32]
                 )

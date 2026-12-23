@@ -1642,6 +1642,7 @@ pub(crate) fn follow_roster(
     policy
         .issuers
         .retain(|device, _| roster.iter().any(|member| member.device == *device));
+    crate::reporting::follow_roster(policy, roster);
     let mut left = BTreeSet::new();
     for principal in gone {
         if !policy.departed.returning.contains_key(principal) {

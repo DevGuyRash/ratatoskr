@@ -213,6 +213,15 @@ pub(super) async fn dispatch(
                     },
                 );
             }
+            if let Some(answer) =
+                super::recovery::confirm(operation, &endpoint, &held.proposal, &confirmation)
+                    .await?
+            {
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return Ok(answer);
+            }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
                 rtk_sdk::TypedDecision::EgressExpansion { space, .. } => Some(space),
@@ -590,7 +599,7 @@ async fn role_write(
 /// Bring the rights the sequencer enforces in line with a change of authority once it is
 /// sequenced (PRD §11.3). The change is durable already: offline, or where this member may not
 /// do it, the next maintenance round of a member that may does.
-async fn align_sequencer(
+pub(super) async fn align_sequencer(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
     queued: Option<rtk_sdk::OutboxId>,

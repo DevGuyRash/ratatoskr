@@ -133,7 +133,10 @@ async fn native_attachment_retention_and_burn_survive_restart() {
     assert!(accepted.accepted);
     completed(
         daemon
-            .call::<ops::Burn>(&BurnRequest { message: target })
+            .call::<ops::Burn>(&BurnRequest {
+                message: target,
+                preserve_for_report: None,
+            })
             .await,
     );
     outcome(
@@ -212,7 +215,14 @@ async fn native_burn_without_epoch_update_registers_state_before_restart() {
         &text_request(space, 130, "register the deletion generation"),
     )
     .await;
-    completed(daemon.call::<ops::Burn>(&BurnRequest { message }).await);
+    completed(
+        daemon
+            .call::<ops::Burn>(&BurnRequest {
+                message,
+                preserve_for_report: None,
+            })
+            .await,
+    );
     daemon.restart().await;
     daemon.up().await;
     outcome(

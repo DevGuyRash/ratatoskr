@@ -221,7 +221,10 @@ async fn global_burn_erases_both_daemons_and_later_delivery_survives_restart() {
     }
     let burned = api::completed(
         owner
-            .call::<ops::Burn>(&BurnRequest { message: target })
+            .call::<ops::Burn>(&BurnRequest {
+                message: target,
+                preserve_for_report: None,
+            })
             .await,
     );
     assert!(burned.seq > target.seq);

@@ -2588,17 +2588,19 @@ impl Endpoint {
     /// Every effect this endpoint executed whose outcome is unknown, for the reconciliation
     /// inbox (§20 UX-17): `(space, request, evidence gap)`.
     pub async fn unknown_effects(&self) -> Result<Vec<(SpaceId, RequestId, bool)>> {
-        self.run(|ctx| {
-            let mut unknown = Vec::new();
-            for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
-                if let Some(gap) = pending_reconciliation(ctx, &log)? {
-                    unknown.push((log.space, log.request, gap));
-                }
-            }
-            Ok(unknown)
-        })
-        .await
+        self.run(|ctx| unknown(ctx)).await
     }
+}
+
+/// [`Endpoint::unknown_effects`] in a transaction of the caller.
+pub(crate) fn unknown(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, RequestId, bool)>> {
+    let mut unknown = Vec::new();
+    for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
+        if let Some(gap) = pending_reconciliation(ctx, &log)? {
+            unknown.push((log.space, log.request, gap));
+        }
+    }
+    Ok(unknown)
 }
 
 pub(crate) fn local_disclosure(
