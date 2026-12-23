@@ -569,7 +569,8 @@ impl<G: Gate + 'static> Serving<G> {
                     about: nothing(registration.config().space),
                     leg: Some(leg),
                 };
-                if bridge.place(Some(left)).await.is_ok() {
+                // One leg is on record at a time, and an earlier one is ended first.
+                if settle(&self.assembled).await.is_ok() && bridge.place(Some(left)).await.is_ok() {
                     let _ = settle(&self.assembled).await;
                 }
             }
@@ -674,6 +675,13 @@ impl<G: Gate + 'static> Telephone<G> {
                 .any(|right| right.as_str() == "call:join")
         }) {
             tracing::warn!("this bridge does not hold call:join in its space");
+            return;
+        }
+        // The last leg may still be up: its record is not given to another.
+        if let Ok(Some(left)) = self.bridge.placed().await {
+            self.hang_up(&left).await;
+        }
+        if !matches!(self.bridge.placed().await, Ok(None)) {
             return;
         }
         let ended = self.carry(call.announcement).await;
