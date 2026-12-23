@@ -137,7 +137,7 @@ pub async fn serve_remote(
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
                         let call: GateCall = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
-                        let answer = crate::serve::gate_call_answer(&custodian, call).await;
+                        let answer = crate::serve::answer_gate(&custodian, call).await;
                         rtk_ipc::write_frame(&mut stream, &rtk_codec::to_vec(&answer)?, MAX_CALL_BYTES).await?;
                         Ok::<_, Error>(())
                     }).await;

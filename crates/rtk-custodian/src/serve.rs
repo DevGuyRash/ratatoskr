@@ -258,7 +258,7 @@ async fn serve_gate(
             break;
         }
         let answer = match decode::<GateCall>(&frame) {
-            Ok(call) => gate_call_answer(&custodian, call).await,
+            Ok(call) => answer_gate(&custodian, call).await,
             Err(e) => GateAnswer::Refused(e.outcome),
         };
         let Ok(bytes) = rtk_codec::to_vec(&answer) else {
@@ -270,7 +270,8 @@ async fn serve_gate(
     }
 }
 
-pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
+/// One gate call, for a driver that authenticated its caller itself.
+pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
         GateCall::PreflightReserve(call) => custodian

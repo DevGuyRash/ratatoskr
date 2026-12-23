@@ -73,6 +73,9 @@ pub(crate) struct Inner {
     pub network: Option<crate::net::NetworkConfig>,
     pub compute: Arc<ComputePool>,
     pub conformance: crate::conformance::ConformanceInput,
+    /// Whether the class the conformance facts earn is withheld for now
+    /// ([`Custodian::establish_conformance`]).
+    conformance_withheld: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
@@ -203,6 +206,7 @@ impl Custodian {
                     network,
                     compute,
                     conformance,
+                    conformance_withheld: Default::default(),
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
@@ -251,6 +255,7 @@ impl Custodian {
             network,
             compute,
             conformance,
+            conformance_withheld: Default::default(),
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
@@ -419,7 +424,27 @@ impl Custodian {
 
     /// The custody class and basis this custodian can honestly report now (§25 F2).
     pub fn custody(&self) -> Custody {
+        if self
+            .inner
+            .conformance_withheld
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Custody {
+                class: rtk_types::CustodianClass::Sc3,
+                basis: rtk_secrets::custody::ClassBasis::Declared,
+            };
+        }
         self.inner.conformance.facts.evaluate(self.now())
+    }
+
+    /// Hold back, or grant again, the class this custodian's conformance facts earn. A
+    /// system install's custodian states the class its verified construction earns, and reports
+    /// SC-3 until that statement's digest is in the custodian key's KT entry and whenever its
+    /// construction no longer verifies (§25 F2, §17.5). It can never raise the class.
+    pub fn establish_conformance(&self, established: bool) {
+        self.inner
+            .conformance_withheld
+            .store(!established, std::sync::atomic::Ordering::Release);
     }
 
     /// Capability observations come from the whole admitted operation set, so selecting

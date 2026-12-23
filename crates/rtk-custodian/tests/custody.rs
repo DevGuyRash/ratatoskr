@@ -841,6 +841,13 @@ async fn the_conformance_statement_is_truthful_about_class_and_basis() {
         rtk_secrets::custody::ClassBasis::Declared
     );
     assert_eq!(custodian.statement().unwrap(), statement);
+
+    // Until its statement is published, a custodian works at SC-3 whatever it states (§25 F2).
+    custodian.establish_conformance(false);
+    assert_eq!(custodian.custody().class, CustodianClass::Sc3);
+    assert_eq!(custodian.statement().unwrap(), statement);
+    custodian.establish_conformance(true);
+    assert_eq!(custodian.custody().class, CustodianClass::Sc1);
     drop(custodian);
     let custodian = env.open().await;
     assert_eq!(custodian.statement().unwrap(), statement);
