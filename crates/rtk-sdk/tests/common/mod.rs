@@ -10,6 +10,7 @@ pub mod pg;
 pub mod process;
 pub mod raw;
 pub mod release;
+pub mod world;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
