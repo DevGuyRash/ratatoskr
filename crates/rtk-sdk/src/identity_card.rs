@@ -295,6 +295,33 @@ pub(crate) fn for_invitation(
 }
 
 impl Endpoint {
+    /// Meet whoever signed `invitation`, and see with `kt` that the log still lists the device it
+    /// came from: one that was removed holds an old lookup that shows it.
+    pub(crate) async fn meet_inviter(
+        &self,
+        kt: Option<&KtSource>,
+        invitation: &crate::Invitation,
+        cards: Vec<IdentityCard>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| cards.into_iter().try_for_each(|card| card.take(ctx)))
+            .await?;
+        let Some(kt) = kt else {
+            return Ok(());
+        };
+        let (inviter, device) = (invitation.inviter, invitation.inviter_device);
+        self.refresh_aged_lookup(kt, inviter).await?;
+        self.run(move |ctx| {
+            let listed = facts::load(ctx.tx, inviter)?
+                .ok_or(Outcome::NotAdmitted)?
+                .lists(device, ctx.now, &ctx.inner.trust)?;
+            if !listed {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Get ready to admit `newcomer` to `space`: read from `kt` what the log has to show of it and
     /// of the members, and leave the members' cards at the broker if a Welcome does not hold them.
     /// Refuses, before anybody is added, when the newcomer could not be introduced to them.

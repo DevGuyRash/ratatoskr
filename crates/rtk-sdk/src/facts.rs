@@ -275,6 +275,21 @@ impl PrincipalFacts {
         }))
     }
 
+    /// Whether the newest lookup lists `device` as it is now.
+    pub(crate) fn lists(
+        &self,
+        device: DeviceId,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        let set = self.device_set_with_trust(now, trust)?;
+        Ok(set.device(device).is_some_and(|device| {
+            let current = device.current_certificate();
+            self.newest_lookup()
+                .is_some_and(|proof| proof.lookup.entry.devices.contains(&current))
+        }))
+    }
+
     /// Whether the newest lookup stays fresh for half of what admissions allow, and shows every
     /// active device: what a daemon keeps true of its own principal and of whoever it admits.
     pub(crate) fn log_current(&self, now: Timestamp, trust: &TrustAnchors) -> Result<bool> {
@@ -497,16 +512,7 @@ impl PrincipalFacts {
             .iter()
             .max_by_key(|proof| proof.lookup.head.size)
             .into_iter()
-            .flat_map(|proof| &proof.lookup.entry.attributes)
-            .filter_map(|attribute| match attribute {
-                rtk_kt::KtAttribute::Handle(binding)
-                    if binding.principal == self.principal()
-                        && binding.status == rtk_kt::HandleStatus::Active =>
-                {
-                    Some(binding.handle.as_str())
-                }
-                _ => None,
-            })
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
     }
 
     /// The chain entry that certifies `device`.
@@ -656,6 +662,22 @@ pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
 
 pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<PrincipalFacts>> {
     tx.get(kind::PEER, principal.as_bytes())
+}
+
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
 }
 
 /// How many principal lookups the facts of one principal keep (the newest by head).

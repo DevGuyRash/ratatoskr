@@ -88,9 +88,9 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
     }
 }
 
-/// Somebody who never met anybody asks to join a space whose members do not fit one Welcome. The
-/// approver learns who asks from the request, and the newcomer who everybody is from the
-/// invitation and the Welcome together.
+/// Somebody who never met anybody asks to join a space whose members' cards do not fit the Welcome.
+/// The approver learns who asks from the request. The newcomer learns who everybody is once it
+/// joined, from what the approver left at the broker, and without the approver.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
     let world = world().await;
@@ -118,7 +118,7 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
         .iter()
         .map(|member| rtk_codec::to_vec(&member.facts).unwrap().len())
         .sum();
-    assert!(size > 900 * 1024, "one frame carries {size}");
+    assert!(size > 900 * 1024, "one frame does not carry {size}");
     let alice = &world.alice;
     let mut clients = Vec::new();
     for (index, member) in members.iter().enumerate() {
@@ -150,6 +150,7 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
         .await
         .unwrap();
     let mut approved = false;
+    let mut alice_is_gone = false;
     let deadline = tokio::time::Instant::now() + WAIT * 3;
     loop {
         let progress = carol.endpoint.join_progress(request).await.unwrap();
@@ -160,11 +161,21 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
         assert_eq!(status, JoinStatus::Pending, "asked {approved}");
         assert!(tokio::time::Instant::now() < deadline, "not admitted");
         carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        if alice_is_gone {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
         alice
             .endpoint
             .drive_pending_joins(&world.client)
             .await
             .unwrap();
+        let progress = alice.endpoint.join_progress(request).await.unwrap();
+        if progress.is_some_and(|progress| progress.status == JoinStatus::Admitted) {
+            // She handed the Welcome over, and nothing asks her for more from here on.
+            alice_is_gone = true;
+            continue;
+        }
         if !approved
             && !alice
                 .endpoint
@@ -173,6 +184,12 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
                 .unwrap()
                 .is_empty()
         {
+            // Whoever has not joined learns who invites, and nobody else (§13.9).
+            let shown = alice.endpoint.approve_join_request(request).await.unwrap();
+            let rtk_sdk::JoinHandoff::Invitation(_, introduced) = shown else {
+                panic!("an invitation");
+            };
+            assert_eq!(introduced.len(), 1);
             alice
                 .endpoint
                 .queue_join_decision(request, true)
@@ -247,5 +264,124 @@ async fn a_strangers_card_counts_only_with_its_devices_in_the_log() {
         rtk_types::Outcome::PolicyInputStale
     );
     assert!(carol.endpoint.identity_facts(bob.principal).await.is_err());
-    carol.endpoint.accept_welcome(genuine).await.unwrap();
+
+    // Whoever holds one of Bob's devices can certify another. For somebody who never met Bob as for
+    // Carol, who then knows him, the log has the last word.
+    let certified = bob
+        .endpoint
+        .certify_device(rtk_proto::DeviceCertificate {
+            device: rtk_types::DeviceId::from_bytes([99; 16]),
+            admitted_by: rtk_proto::Admitter::Device(bob.device),
+            ..bob.facts.chain[0].certificate.statement.clone()
+        })
+        .await
+        .unwrap();
+    let mut forged: serde_json::Value = serde_json::to_value(&genuine).unwrap();
+    for card in forged["introductions"].as_array_mut().unwrap() {
+        let chain = card["facts"]["chain"].as_array_mut().unwrap();
+        if chain[0] == serde_json::to_value(&bob.facts.chain[0]).unwrap() {
+            chain.push(
+                serde_json::to_value(rtk_sdk::ChainEntry {
+                    certificate: certified.clone(),
+                    signer: bob.endpoint.device_key(),
+                })
+                .unwrap(),
+            );
+        }
+    }
+    let forged: rtk_sdk::Welcome = serde_json::from_value(forged).unwrap();
+    assert_ne!(forged, genuine);
+    assert!(carol.endpoint.accept_welcome(forged.clone()).await.is_err());
+    assert!(carol.endpoint.identity_facts(bob.principal).await.is_err());
+    introduce(&bob, &carol).await;
+    carol.endpoint.accept_welcome(forged).await.unwrap();
+    let known = carol.endpoint.identity_facts(bob.principal).await.unwrap();
+    assert_eq!(known.chain, bob.facts.chain);
+}
+
+/// An agent whose first device was admitted by its human's, and has gone since: its chain replays
+/// only with the older log entry that confirms that admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sponsored_agent_is_introduced_after_its_first_device_is_gone() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9751, PrincipalKind::Human).await;
+    let mut agent = Member::enroll(&pki, 9752, PrincipalKind::Agent).await;
+    let carol = Member::enroll(&pki, 9753, PrincipalKind::Human).await;
+    let sponsored = common::sponsor(&pki, &alice, &mut agent, 9754).await;
+    introduce(&alice, &sponsored).await;
+    introduce(&alice, &carol).await;
+    let mut clients = Vec::new();
+    for member in [&alice, &sponsored, &carol] {
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        clients.push(client);
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &sponsored, space).await;
+    join(&pki, &alice, &clients[0], &carol, space).await;
+    let learned = carol
+        .endpoint
+        .identity_facts(sponsored.principal)
+        .await
+        .unwrap();
+    assert_eq!(learned.chain, sponsored.facts.chain);
+    assert_eq!(learned.removals, sponsored.facts.removals);
+    says(&carol, &clients[2], space, &sponsored, "hello, agent").await;
+}
+
+/// Nobody wrote to the log since the newcomer enrolled, two hours ago: what its witnesses say of it
+/// now has the size it had then, and is what an admission rests on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_witnessed_again_replaces_the_older_one_of_a_quiet_log() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(
+        1_800_000_000_000,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let alice = Member::enroll(&pki, 9761, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9762, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    clock.advance(rtk_types::DurationMs::from_hours(2));
+    for member in [&alice, &bob] {
+        member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    }
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        _ => common::accept_from_airlock(&bob, space).await,
+    };
+    let stale = alice.endpoint.admit(offer.clone()).await.unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&stale),
+        rtk_types::Outcome::PolicyInputStale
+    );
+    let mut facts = alice.endpoint.identity_facts(bob.principal).await.unwrap();
+    let held = facts.kt.len();
+    let again = pki.kt_current(bob.principal);
+    assert_eq!(
+        again.lookup.head,
+        pki.kt_current(alice.principal).lookup.head
+    );
+    // The card that brings it may name the older one, too.
+    facts.kt = vec![again.clone()];
+    alice
+        .endpoint
+        .record_principal(facts.clone())
+        .await
+        .unwrap();
+    facts.kt = bob.facts.kt.clone();
+    alice.endpoint.record_principal(facts).await.unwrap();
+    let facts = alice.endpoint.identity_facts(bob.principal).await.unwrap();
+    assert_eq!(facts.kt.len(), held, "one lookup of one state of the log");
+    assert!(facts.kt.contains(&again));
+    alice.endpoint.admit(offer).await.unwrap();
 }

@@ -63,9 +63,14 @@ struct Flow {
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
+/// Whether this endpoint already decided `request`.
+pub(crate) fn decided(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+    ctx.tx.exists(FLOW, request.as_bytes())
+}
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
     flow.phase = Phase::Done;
+    crate::join::forget_own(ctx, flow.progress.request)?;
     ctx.tx.delete(
         crate::store::kind::JOIN_REQUEST,
         flow.progress.request.as_bytes(),
@@ -238,6 +243,7 @@ impl Endpoint {
         if let Err(error) = self.discard_introductions(client).await {
             tracing::debug!(outcome = %error.outcome(), "stored introductions not discarded");
         }
+        self.admit_by_rule().await?;
         let flows = self
             .run(|ctx| {
                 Ok(ctx
@@ -371,6 +377,10 @@ impl Endpoint {
                 }
                 let handoff: JoinHandoff = rtk_codec::from_slice(&bytes)?;
                 match (&flow.phase, &handoff) {
+                    (Phase::Invitation, JoinHandoff::Invitation(invitation, cards)) => {
+                        self.meet_inviter(kt, &invitation.statement, cards.clone())
+                            .await?;
+                    }
                     (Phase::Offer { requester }, JoinHandoff::Offer(_)) => {
                         self.prepare_introductions(client, kt, space, *requester)
                             .await?;
@@ -385,13 +395,10 @@ impl Endpoint {
                 return self
                     .run_changed(move |ctx| {
                         match (&flow.phase, handoff) {
-                            (Phase::Invitation, JoinHandoff::Invitation(invitation, cards))
+                            (Phase::Invitation, JoinHandoff::Invitation(invitation, _))
                                 if invitation.statement.space == space
                                     && invitation.statement.invitee == ctx.principal()? =>
                             {
-                                for card in cards {
-                                    card.take(ctx)?;
-                                }
                                 match space::consider(ctx, invitation.clone())? {
                                     crate::JoinDecision::Offer(offer) => {
                                         flow.phase = Phase::Send {
@@ -419,6 +426,11 @@ impl Endpoint {
                                     && offer.invitation.statement.invitee == *requester =>
                             {
                                 let requester = *requester;
+                                // What was approved is the KeyPackage the request named.
+                                let asked = crate::join::pending_request(ctx, request)?;
+                                if offer.consent.statement.key_package_ref != asked.key_package {
+                                    return Err(Outcome::NotAdmitted.into());
+                                }
                                 let pending = space::admit(ctx, offer)?;
                                 flow.phase = Phase::Commit { requester, pending };
                             }

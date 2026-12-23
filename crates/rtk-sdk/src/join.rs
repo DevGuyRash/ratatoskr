@@ -54,6 +54,27 @@ pub(crate) struct PendingJoinRequest {
     pub note: String,
     pub expires: Timestamp,
     pub intent: Signed<JoinIntent>,
+    /// The KeyPackage the requester asks to be added with, which the short code covers.
+    pub key_package: rtk_proto::KeyPackageRef,
+    pub client_class: rtk_types::ClientClass,
+    /// What the requester's device declares about where it sends what it reads.
+    pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
+}
+
+/// The KeyPackage a pending request of this device named: approval adds exactly that one.
+const REQUESTED_PACKAGE: &str = "join-request-package";
+/// A pending request of this device, as it was sent.
+const OWN_REQUEST: &str = "join-request-own";
+pub(crate) fn requested_package(
+    ctx: &Ctx<'_>,
+    request: RequestId,
+) -> Result<Option<(Vec<u8>, rtk_proto::KeyPackageRef)>> {
+    ctx.tx.get(REQUESTED_PACKAGE, request.as_bytes())
+}
+
+pub(crate) fn forget_own(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+    ctx.tx.delete(OWN_REQUEST, request.as_bytes())?;
+    ctx.tx.delete(REQUESTED_PACKAGE, request.as_bytes())
 }
 
 pub(crate) fn pending_request(ctx: &Ctx<'_>, request: RequestId) -> Result<PendingJoinRequest> {
@@ -80,14 +101,60 @@ pub(crate) struct SealedJoinRequest {
     pub intent: Signed<JoinIntent>,
 }
 
-/// Public metadata exposed to the admission controller.
+/// A pending request as those who decide it see it. Everything the requester wrote is untrusted
+/// text and never an instruction (§13.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinRequestInfo {
     pub request: RequestId,
     pub space: SpaceId,
     pub requester: PrincipalId,
+    /// The org that vouches for the requester.
+    pub org: rtk_types::OrgId,
+    pub device: DeviceId,
+    pub client_class: rtk_types::ClientClass,
+    /// What the requester is, and who holds the device's keys.
+    pub kind: rtk_proto::PrincipalKind,
+    pub key_custody: rtk_types::KeyCustody,
     pub note: String,
-    pub proposal: Option<rtk_types::ProposalId>,
+    pub expires: Timestamp,
+    /// Where the device declares it sends what it reads, and whether the host operates it as far
+    /// as this endpoint knows (§3.4 path 4).
+    pub destinations: Vec<(rtk_labels::inventory::Destination, bool)>,
+}
+fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
+    let facts = crate::facts::load(ctx.tx, pending.requester)?
+        .ok_or_else(|| crate::store::missing("join requester's facts"))?;
+    let device = facts
+        .entry(pending.device)
+        .ok_or_else(|| crate::store::missing("join requester's device"))?;
+    let credential = &facts.credential.statement;
+    // The requester does not know yet who the host of the space is.
+    let host = match crate::space::find(ctx.tx, pending.space)? {
+        Some(record) => crate::label_state::host_parties(ctx, pending.space, &record.policy)?,
+        None => Default::default(),
+    };
+    Ok(JoinRequestInfo {
+        org: credential.org,
+        kind: credential.kind,
+        key_custody: device.certificate.statement.key_custody.clone(),
+        destinations: pending
+            .egress
+            .map(|declared| declared.statement.destinations)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|destination| {
+                let host_operated = destination.placement.host_operated(&host);
+                (destination, host_operated)
+            })
+            .collect(),
+        request: pending.request,
+        space: pending.space,
+        requester: pending.requester,
+        device: pending.device,
+        client_class: pending.client_class,
+        note: pending.note,
+        expires: pending.expires,
+    })
 }
 
 /// A broker handoff response.
@@ -134,25 +201,48 @@ impl Endpoint {
             .run_changed(move |ctx| {
                 let identity = ctx.identity()?;
                 let certificate = identity.certificate.statement.clone();
-                let key_package = with_mls(ctx, |provider, validation| {
+                // It has to live as long as the request may wait for an approver.
+                let window = ctx.operational()?.airlock_window;
+                let (encoded, key_package) = with_mls(ctx, |provider, validation| {
                     let key_package = KeyPackage::generate(
                         provider,
                         ctx.inner.keys().mls(),
                         &certificate,
-                        rtk_types::DurationMs::from_days(1),
+                        window.saturating_add(rtk_types::DurationMs::from_days(1)),
                         validation,
                     )?;
-                    Ok(key_package.reference())
+                    Ok((key_package.encode()?, key_package.reference()))
                 })?;
+                ctx.tx.put(
+                    REQUESTED_PACKAGE,
+                    request.as_bytes(),
+                    &(encoded, key_package),
+                )?;
                 let intent = Signed::sign(
                     JoinIntent {
                         request,
                         space,
                         requester: ctx.principal()?,
                         device: ctx.inner.device,
-                        expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
+                        expires: ctx.now.saturating_add(window),
                     },
                     ctx.inner.keys().signing(),
+                )?;
+                ctx.tx.put(
+                    OWN_REQUEST,
+                    request.as_bytes(),
+                    &PendingJoinRequest {
+                        request,
+                        space,
+                        requester: intent.statement.requester,
+                        device: intent.statement.device,
+                        note: note.clone(),
+                        expires: intent.statement.expires,
+                        intent: intent.clone(),
+                        key_package,
+                        client_class: certificate.client_class,
+                        egress: ctx.tx.get("prepared-join-egress", space.as_bytes())?,
+                    },
                 )?;
                 let sealed =
                     crate::admission_key::seal_join_request_ctx(ctx, key, key_package, note)?;
@@ -173,35 +263,36 @@ impl Endpoint {
             if request.request == RequestId::from_bytes([0; 16]) {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
-            let data = crate::admission_key::open_join_request_ctx(ctx, request.sealed)?;
-            store_join_request(ctx, request.request, data.clone(), request.intent)?;
-            Ok(JoinRequestInfo {
-                request: request.request,
-                space: data.space,
-                requester: data.requester,
-                note: data.note,
-                proposal: None,
-            })
+            let id = request.request;
+            open_and_store_join_request(ctx, request)?;
+            let pending = pending_request(ctx, id)?;
+            info(ctx, pending)
         })
         .await
     }
 
-    /// Read pending requests for an admission controller.
-    pub async fn join_requests(&self, space: SpaceId) -> Result<Vec<JoinRequestInfo>> {
+    /// The requests that wait for this principal's decision in `space`, or in every space it can
+    /// admit to.
+    pub async fn join_requests(
+        &self,
+        space: impl Into<Option<SpaceId>>,
+    ) -> Result<Vec<JoinRequestInfo>> {
+        let space = space.into();
         self.run(move |ctx| {
             let mut requests = Vec::new();
             for (_key, pending) in ctx.tx.scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])? {
-                if pending.space == space && pending.expires > ctx.now {
-                    requests.push(JoinRequestInfo {
-                        request: pending.request,
-                        space: pending.space,
-                        requester: pending.requester,
-                        note: pending.note,
-                        proposal: None,
-                    });
+                if space.is_some_and(|space| space != pending.space)
+                    || crate::join_flow::decided(ctx, pending.request)?
+                {
+                    continue;
+                }
+                // One that lapsed, or that this principal may no longer decide, is not shown.
+                if let Ok(pending) = crate::receive::verdict(pending_request(ctx, pending.request))?
+                {
+                    requests.push(info(ctx, pending)?);
                 }
             }
-            requests.sort_by_key(|request| request.request);
+            requests.sort_by_key(|request| (request.expires, request.request));
             Ok(requests)
         })
         .await
@@ -211,13 +302,22 @@ impl Endpoint {
     pub async fn join_request_info(&self, request: RequestId) -> Result<JoinRequestInfo> {
         self.run(move |ctx| {
             let pending = pending_request(ctx, request)?;
-            Ok(JoinRequestInfo {
-                request: pending.request,
-                space: pending.space,
-                requester: pending.requester,
-                note: pending.note,
-                proposal: None,
-            })
+            info(ctx, pending)
+        })
+        .await
+    }
+
+    /// Read a pending request as its approver, or as the requester that sent it.
+    pub async fn join_request(&self, request: RequestId) -> Result<JoinRequestInfo> {
+        self.run(move |ctx| {
+            if let Some(own) = ctx
+                .tx
+                .get::<PendingJoinRequest>(OWN_REQUEST, request.as_bytes())?
+            {
+                return info(ctx, own);
+            }
+            let pending = pending_request(ctx, request)?;
+            info(ctx, pending)
         })
         .await
     }
@@ -305,6 +405,9 @@ pub(crate) fn store_join_request(
             note: data.note,
             expires: data.expires,
             intent,
+            key_package: data.key_package,
+            client_class: data.client_class,
+            egress: data.egress,
         },
     )
 }
@@ -348,11 +451,13 @@ pub(crate) fn receive_join_notice(
 }
 
 impl crate::BrokerClient {
-    /// Obtain and verify the public HPKE admission key from the target's signed space card.
+    /// Obtain and verify the public HPKE admission key from the target's signed space card. A
+    /// card of somebody this endpoint never met is verified through `kt`.
     pub async fn space_join_key(
         &self,
         endpoint: &Endpoint,
         space: SpaceId,
+        kt: Option<&crate::KtSource>,
     ) -> Result<crate::AdmissionPublicKey> {
         let accepted: rtk_broker::wire::Accepted = self
             .request(
@@ -362,44 +467,76 @@ impl crate::BrokerClient {
             .await?;
         let card: Signed<rtk_proto::Card> =
             rtk_codec::from_slice(&accepted.data.ok_or(SdkError::Outcome(Outcome::NotFound))?)?;
-        if card.statement.subject != rtk_proto::CardSubject::Space(space)
-            || card.statement.join_mode != Some(rtk_proto::JoinMode::RequestToJoin)
+        let value = &card.statement;
+        if value.subject != rtk_proto::CardSubject::Space(space)
+            || !matches!(
+                value.join_mode,
+                Some(rtk_proto::JoinMode::RequestToJoin | rtk_proto::JoinMode::AutoAdmit)
+            )
         {
             return Err(Outcome::NotAdmitted.into());
         }
-        let public = card
-            .statement
-            .admission_key
-            .ok_or(Outcome::PolicyInputStale)?;
-        endpoint
-            .run(move |ctx| match verify_card(ctx, &card, false) {
-                Ok(true) => Ok(crate::AdmissionPublicKey {
-                    space,
-                    generation: rtk_types::Generation(card.statement.version),
-                    public,
-                }),
-                Ok(false) => Err(Outcome::SignatureInvalid.into()),
-                Err(SdkError::Outcome(Outcome::TargetUnavailable)) => {
-                    Err(Outcome::PolicyInputStale.into())
-                }
-                Err(error) => Err(error),
-            })
-            .await
+        let key = crate::AdmissionPublicKey {
+            space,
+            generation: rtk_types::Generation(value.version),
+            public: value.admission_key.ok_or(Outcome::PolicyInputStale)?,
+        };
+        let owner = value.owner;
+        let met = {
+            let card = card.clone();
+            endpoint
+                .run(move |ctx| verify_card(ctx, &card, false))
+                .await
+        };
+        let genuine = match (met, kt) {
+            (Err(SdkError::Outcome(Outcome::TargetUnavailable)), Some(kt)) => {
+                let proof = crate::transparency::principal_lookup(kt, owner).await?;
+                endpoint
+                    .run(move |ctx| verify_card_by_kt(ctx, &card, false, &proof))
+                    .await?
+            }
+            (Err(SdkError::Outcome(Outcome::TargetUnavailable)), None) => {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            (met, _) => met?,
+        };
+        if !genuine {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        Ok(key)
     }
 }
 
-// Bind the publisher selected at key retrieval to the subsequent invitation.
-// Browsing a directory alone cannot establish who owns a space.
-pub(crate) fn owner_matches(ctx: &Ctx<'_>, space: SpaceId, owner: PrincipalId) -> Result<bool> {
-    Ok(ctx
-        .tx
-        .get::<PrincipalId>("selected-join-owner", space.as_bytes())?
-        .is_none_or(|p| p == owner))
+/// The publisher this endpoint took `space`'s admission key from, if it asked to join it.
+/// Browsing a directory alone cannot establish who owns a space.
+fn selected_publisher(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<PrincipalId>> {
+    ctx.tx.get("selected-join-owner", space.as_bytes())
 }
 
-fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> Result<bool> {
+/// Whether the policy of an invitation bears out the publisher the request was sealed to: the
+/// space's creator, or a member that holds `list`.
+pub(crate) fn publisher_may_list(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &crate::space::SpacePolicy,
+) -> Result<bool> {
+    let Some(publisher) = selected_publisher(ctx, space)? else {
+        return Ok(true);
+    };
+    Ok(publisher == policy.creator
+        || crate::governance::authentic(ctx, policy.clone())?.holds_at(publisher, "list", ctx.now))
+}
+
+/// Whether `card` is what its owner published: `signers` are the owner's devices, authenticated
+/// by whoever calls. A member of a listed space also holds the card to the space's own policy.
+fn card_is_genuine(
+    ctx: &Ctx<'_>,
+    card: &Signed<rtk_proto::Card>,
+    listed: bool,
+    signed: bool,
+) -> Result<bool> {
     let value = &card.statement;
-    if value.version == 0 || value.issued_at > ctx.now {
+    if value.version == 0 || value.issued_at > ctx.now || !signed {
         return Ok(false);
     }
     match value.subject {
@@ -408,32 +545,17 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
         }
         rtk_proto::CardSubject::Space(space) => {
             if let Some(record) = crate::space::find(ctx.tx, space)? {
-                if record.policy.creator != value.owner
+                if (record.policy.creator != value.owner
+                    && !record.policy.holds_at(value.owner, "list", ctx.now))
                     || (listed && record.policy.policy.discoverability != Discoverability::Listed)
                 {
                     return Ok(false);
                 }
-            } else if !owner_matches(ctx, space, value.owner)? {
+            } else if selected_publisher(ctx, space)?.is_some_and(|known| known != value.owner) {
                 return Ok(false);
             }
         }
         _ => {}
-    }
-    let owner = crate::facts::load(ctx.tx, value.owner)?
-        .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-    if owner.credential.statement.expiry <= ctx.now {
-        return Ok(false);
-    }
-    let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
-    if !owner.chain.iter().any(|entry| {
-        let certificate = &entry.certificate.statement;
-        certificate.issued_at <= value.issued_at
-            && devices
-                .device(certificate.device)
-                .is_some_and(|device| device.is_active())
-            && card.verify(&certificate.device_key).is_ok()
-    }) {
-        return Ok(false);
     }
     let key = match value.subject {
         rtk_proto::CardSubject::Space(_) => rtk_codec::to_vec(&(value.subject, value.owner))?,
@@ -457,6 +579,80 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     Ok(true)
 }
 
+/// Verify a card against the owner's facts held here; `target-unavailable` without any.
+fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> Result<bool> {
+    let value = &card.statement;
+    let owner = crate::facts::load(ctx.tx, value.owner)?
+        .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+    if owner.credential.statement.expiry <= ctx.now {
+        return Ok(false);
+    }
+    let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let signed = owner.chain.iter().any(|entry| {
+        let certificate = &entry.certificate.statement;
+        certificate.issued_at <= value.issued_at
+            && devices.device(certificate.device).is_some_and(|device| {
+                // A rotation leaves what the device signed before it in force (§4.5).
+                device.is_active()
+                    && [
+                        &certificate.device_key,
+                        &device.current_certificate().device_key,
+                    ]
+                    .into_iter()
+                    .any(|key| card.verify(key).is_ok())
+            })
+    });
+    card_is_genuine(ctx, card, listed, signed)
+}
+
+/// Verify a card of an owner this endpoint never met against the owner's entry in KT, at a head
+/// that is fresh and witnessed (§7.6). It establishes who published the card and nothing more:
+/// admission still replays the facts of everybody it concerns.
+fn verify_card_by_kt(
+    ctx: &Ctx<'_>,
+    card: &Signed<rtk_proto::Card>,
+    listed: bool,
+    proof: &crate::KtProof,
+) -> Result<bool> {
+    let trust = &ctx.inner.trust.kt;
+    let freshness = rtk_kt::evaluate_freshness(
+        &proof.checkpoint,
+        None,
+        &[],
+        &trust.witnesses,
+        ctx.now,
+        rtk_types::defaults::KT_MAX_STALENESS,
+        &trust.origin,
+        &trust.log_key,
+    )?;
+    if freshness.require_fresh(ctx.now)?.head() != &proof.lookup.head {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let entry = rtk_kt::verify_lookup(&proof.lookup, trust.vrf)?;
+    let owner = card.statement.owner;
+    // An entry may leave its credential to the authority's own feed; one it states has to live.
+    let mut stated = entry
+        .credentials
+        .iter()
+        .filter(|credential| credential.principal_id == owner)
+        .peekable();
+    let known = entry.principal == owner
+        && (stated.peek().is_none() || stated.any(|credential| credential.expiry > ctx.now));
+    let signed = known
+        && entry
+            .devices
+            .iter()
+            .any(|device| card.verify(&device.device_key).is_ok());
+    card_is_genuine(ctx, card, listed, signed)
+}
+
+/// A card without a handle its owner's KT entry does not give it: the directory never says who
+/// holds a name (§13.9).
+fn proven_handle(mut card: rtk_proto::Card, held: &[&str]) -> rtk_proto::Card {
+    card.handle = card.handle.filter(|handle| held.contains(&handle.as_str()));
+    card
+}
+
 impl Endpoint {
     /// Verify listings against authenticated owner/device state before exposing any card.
     /// Unresolved owners require an authenticated KT/device-set lookup by the transport.
@@ -469,7 +665,14 @@ impl Endpoint {
             let mut unresolved = false;
             for card in cards {
                 match verify_card(ctx, &card, true) {
-                    Ok(true) => verified.push(card.statement),
+                    Ok(true) => {
+                        let owner = crate::facts::load(ctx.tx, card.statement.owner)?;
+                        let held = owner
+                            .iter()
+                            .flat_map(|facts| facts.active_handles())
+                            .collect::<Vec<_>>();
+                        verified.push(proven_handle(card.statement, &held));
+                    }
                     Ok(false) => {}
                     Err(SdkError::Outcome(Outcome::TargetUnavailable)) => unresolved = true,
                     Err(error) => return Err(error),
@@ -483,69 +686,60 @@ impl Endpoint {
         .await
     }
 
-    /// Build a signed space card with its current public admission key. The directory publisher
-    /// submits this artifact through the ordinary sequenced listing path; no private key leaves.
-    /// The card version is the admission-key generation used by a requester's HPKE envelope.
-    pub async fn admission_card(
+    /// Verify the listing of an owner this endpoint never met, by the owner's current KT lookup
+    /// (§13.1, §7.6): how an outsider reads the directory.
+    pub async fn verify_strangers_card(
         &self,
-        space: SpaceId,
-        name: String,
-        description: String,
-    ) -> Result<Signed<rtk_proto::Card>> {
+        card: Signed<rtk_proto::Card>,
+        proof: crate::KtProof,
+    ) -> Result<Option<rtk_proto::Card>> {
         self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
-                && !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
-            {
-                return Err(Outcome::PolicyDenied.into());
+            if !verify_card_by_kt(ctx, &card, true, &proof)? {
+                return Ok(None);
             }
-            let key =
-                crate::admission_key::current_key(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
-            sign_card(
-                ctx,
-                key,
-                name,
-                description,
-                rtk_proto::JoinMode::RequestToJoin,
-                record.policy.label,
-            )
+            let held = crate::facts::handles_of(&proof.lookup.entry).collect::<Vec<_>>();
+            Ok(Some(proven_handle(card.statement, &held)))
         })
         .await
     }
 }
 
-fn sign_card(
-    ctx: &Ctx<'_>,
-    key: crate::AdmissionPublicKey,
-    name: String,
-    description: String,
-    join_mode: rtk_proto::JoinMode,
-    label: rtk_types::ConfidentialityLabel,
-) -> Result<Signed<rtk_proto::Card>> {
-    if name.trim().is_empty() || name.len() > 256 || description.len() > 4096 {
-        return Err(Outcome::Malformed.into());
-    }
-    Ok(Signed::sign(
-        rtk_proto::Card {
-            subject: rtk_proto::CardSubject::Space(key.space),
-            version: key.generation.0,
-            name,
-            description,
-            capabilities: Vec::new(),
-            accepted_operations: Vec::new(),
-            join_mode: Some(join_mode),
-            admission_key: Some(key.public),
-            label,
-            label_history: "admission key publication".into(),
-            owner: ctx.principal()?,
-            egress: Default::default(),
-            availability: None,
-            gateway: None,
-            handle: None,
-            issued_at: ctx.now,
-        },
-        ctx.inner.keys().signing(),
-    )?)
+/// How long a listed card may keep a stronger or older derived line than this endpoint derives.
+/// Two publishers can differ about it for a while, and must not replace each other's card in turn.
+const DERIVED_REFRESH: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(1);
+
+/// The card `record` earns now, unsigned and without its version (§13.1).
+fn space_card(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    key: &crate::AdmissionPublicKey,
+) -> Result<rtk_proto::Card> {
+    let (roster, epoch) = crate::endpoint::with_mls_read(ctx, |provider, validation| {
+        let info = rtk_mls::Group::from_space(record.space).info(provider, validation)?;
+        Ok((info.members, info.epoch))
+    })?;
+    let label =
+        crate::space::earned_label(ctx, record.space, &record.policy, &roster, epoch)?.label;
+    let inventories = crate::label_state::inventories(ctx, record.space)?;
+    let card = record.policy.card.clone();
+    Ok(rtk_proto::Card {
+        subject: rtk_proto::CardSubject::Space(record.space),
+        version: 0,
+        name: record.policy.name.clone(),
+        description: card.description,
+        capabilities: card.capabilities,
+        accepted_operations: card.accepted_operations,
+        join_mode: Some(record.policy.policy.join_mode),
+        admission_key: Some(key.public),
+        label,
+        label_history: inventories.history.render(),
+        owner: ctx.principal()?,
+        egress: crate::directory::egress_summary(&inventories),
+        availability: None,
+        gateway: card.gateway,
+        handle: None,
+        issued_at: ctx.now,
+    })
 }
 
 /// The broker space policy this endpoint last saw, from the broker's authenticated notices.
@@ -564,18 +758,29 @@ pub(crate) fn may_publish(
             || holds(&held, rights::LIST))
 }
 
+/// Whether the published `card` still says what this endpoint derives. The label's strength and
+/// history line may lag: a weaker label is corrected at once, anything else within the hour.
 pub(crate) fn card_current(
+    ctx: &mut Ctx<'_>,
     card: &Signed<rtk_proto::Card>,
     record: &crate::space::SpaceRecord,
     key: &crate::AdmissionPublicKey,
-) -> bool {
+) -> Result<bool> {
     let card = &card.statement;
-    card.subject == rtk_proto::CardSubject::Space(record.space)
-        && card.admission_key == Some(key.public)
-        && card.version == key.generation.0
-        && card.name == record.policy.name
-        && card.label == record.policy.label
-        && card.join_mode == Some(record.policy.policy.join_mode)
+    let earned = space_card(ctx, record, key)?;
+    let same = rtk_proto::Card {
+        version: card.version,
+        owner: card.owner,
+        issued_at: card.issued_at,
+        label: card.label,
+        label_history: card.label_history.clone(),
+        ..earned.clone()
+    } == *card;
+    let derived = card.label == earned.label && card.label_history == earned.label_history;
+    // Labels are declared strongest first.
+    let overstated = card.label < earned.label;
+    Ok(same
+        && (derived || (!overstated && ctx.now.saturating_since(card.issued_at) < DERIVED_REFRESH)))
 }
 
 /// Set the listing fields of the broker policy this endpoint publishes for `record` (§13.1,
@@ -598,66 +803,27 @@ pub(crate) fn apply_listing(
     let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
         return Ok(());
     };
-    if let Some(card) = stored
+    let published = stored
         .filter(|policy| policy.visibility == visibility)
-        .and_then(|policy| policy.card.as_ref())
-        .filter(|card| card_current(card, record, &key))
-    {
-        policy.card = Some(card.clone());
+        .and_then(|policy| policy.card.as_ref());
+    let current = match published {
+        Some(card) => card_current(ctx, card, record, &key)?,
+        None => false,
+    };
+    if current {
+        policy.card = published.cloned();
     } else if may_publish(stored.unwrap_or(policy), visibility, ctx.principal()?) {
-        let description = stored
-            .and_then(|policy| policy.card.as_ref())
-            .map(|card| card.statement.description.clone())
-            .unwrap_or_default();
-        policy.card = Some(sign_card(
-            ctx,
-            key,
-            record.policy.name.clone(),
-            description,
-            record.policy.policy.join_mode,
-            record.policy.label,
-        )?);
+        let mut card = space_card(ctx, record, &key)?;
+        // The broker sequences the card with its policy generation, which only grows.
+        card.version = stored
+            .map_or(policy.generation.0, |stored| {
+                stored.generation.0.saturating_add(1)
+            })
+            .max(published.map_or(0, |card| card.statement.version.saturating_add(1)));
+        policy.card = Some(Signed::sign(card, ctx.inner.keys().signing())?);
     }
     if policy.card.is_some() {
         policy.visibility = visibility;
     }
     Ok(())
-}
-
-impl Endpoint {
-    /// Publish a prepared admission card through the broker's sequenced listing operation.
-    pub async fn publish_admission_card(
-        &self,
-        client: &crate::BrokerClient,
-        space: SpaceId,
-        name: String,
-        description: String,
-    ) -> Result<()> {
-        let card = self.admission_card(space, name, description).await?;
-        let change = self
-            .run(move |ctx| {
-                let record = crate::space::load(ctx.tx, space)?;
-                let mut policy = ctx
-                    .tx
-                    .get::<rtk_broker::SpacePolicy>(BROKER_POLICY, space.as_bytes())?
-                    .unwrap_or(crate::local_broker::initial_policy(ctx, &record)?);
-                policy.generation = rtk_types::Generation(
-                    policy
-                        .generation
-                        .0
-                        .checked_add(1)
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                );
-                policy.visibility = rtk_types::Discoverability::Listed;
-                policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
-                policy.card = Some(card);
-                Ok(rtk_broker::wire::PolicyChange { space, policy })
-            })
-            .await?;
-        let _: rtk_broker::wire::AuthorityAck = client
-            .request(&change, std::time::Duration::from_secs(10))
-            .await?;
-        self.run_changed(move |ctx| ctx.tx.put(BROKER_POLICY, space.as_bytes(), &change.policy))
-            .await
-    }
 }
