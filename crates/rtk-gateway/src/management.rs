@@ -142,7 +142,7 @@ async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::
     let request = RequestId::from_bytes(id);
     let key = gateway
         .broker
-        .space_join_key(&gateway.endpoint, input.space)
+        .space_join_key(&gateway.endpoint, input.space, Some(&gateway.observer))
         .await
         .map_err(|e| Error::new(e.outcome(), "the space takes no join requests from here"))?;
     gateway

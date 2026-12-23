@@ -352,6 +352,7 @@ async fn serve(
             service.installation.clock.clone(),
             custodian.client(),
             service.installation.pool.clone(),
+            service.observer,
         )
         .await?,
     );
@@ -359,13 +360,13 @@ async fn serve(
     let shutdown = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let joining = service.client.clone();
+    let kt = gateway.observer.clone();
     let joins = JoinDriver::start(gateway.endpoint.clone(), move || {
-        let client = joining.clone();
-        async move { Some(client) }
+        let session = (joining.clone(), Some(kt.clone()));
+        async move { Some(session) }
     });
     tasks.spawn(upkeep(
         gateway.clone(),
-        service.observer,
         config.state.join("delegate-handoffs"),
         shutdown.clone(),
     ));
@@ -454,12 +455,7 @@ async fn stop_requested() {
 /// operates the host and who the members are; tell members what changed about the gateway; and
 /// end the delegates of a space the gateway left. A step that fails is reported and tried again
 /// at its next turn. It never makes old inputs look fresh: the SDK's gates close first.
-async fn upkeep(
-    gateway: Arc<Gateway>,
-    observer: rtk_sdk::KtSource,
-    handoffs: PathBuf,
-    stop: CancellationToken,
-) -> Result<()> {
+async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToken) -> Result<()> {
     let mut feeds = tokio::time::interval(FEEDS);
     let mut log = tokio::time::interval(LOG);
     for interval in [&mut feeds, &mut log] {
@@ -500,7 +496,7 @@ async fn upkeep(
             _ = log.tick() => {
                 note(
                     "key transparency was not refreshed",
-                    session::observe(&gateway.endpoint, &observer).await,
+                    session::observe(&gateway.endpoint, &gateway.observer).await,
                 );
                 note(
                     "member identities were not refreshed",

@@ -47,6 +47,8 @@ pub struct Gateway {
         std::collections::BTreeMap<rtk_sdk::services::types::LinkId, Arc<crate::l3::InstalledLink>>,
     >,
     pub(crate) pool: Arc<rtk_sdk::services::crypto::ComputePool>,
+    /// Where the transparency log and the host's operator statement are read.
+    pub(crate) observer: rtk_sdk::KtSource,
 }
 impl Gateway {
     #[allow(clippy::too_many_arguments)] // concrete runtime owners and verified deployment inputs
@@ -59,6 +61,7 @@ impl Gateway {
         clock: Arc<dyn Clock>,
         custodian: crate::CustodianClient,
         pool: Arc<rtk_sdk::services::crypto::ComputePool>,
+        observer: rtk_sdk::KtSource,
     ) -> Result<Self> {
         let principal = endpoint.identity().await?.certificate.statement.principal;
         let parsed: http::Uri = origin
@@ -83,6 +86,7 @@ impl Gateway {
             clock,
             custodian,
             pool,
+            observer,
             links: Default::default(),
         };
         Ok(gateway)
