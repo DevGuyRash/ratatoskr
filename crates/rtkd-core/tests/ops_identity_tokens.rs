@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 #[path = "../../rtk-sdk/tests/common/release.rs"]
 #[allow(dead_code)]
 mod release;
+#[path = "support/static_kt.rs"]
+mod static_kt;
 
 struct Executor(Arc<DispatchContext>);
 impl ApiExecutor for Executor {
@@ -101,9 +103,14 @@ impl Api {
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::open(token.id(), &tokens, directory.path())
-                .await
-                .unwrap(),
+            agents: rtkd_core::api::AgentDirectory::open(
+                token.id(),
+                &tokens,
+                directory.path(),
+                runtime.clone(),
+            )
+            .await
+            .unwrap(),
             caller: None,
             lifecycle: Default::default(),
         });
@@ -1246,7 +1253,11 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         Signed,
     };
     use rtk_types::{DurationMs, Generation};
-    let alice = Api::start().await;
+    let alice = {
+        let directory = rtk_testkit::private_tempdir().unwrap();
+        let runtime = Arc::new(static_kt::open(directory.path()).await);
+        Api::with_runtime(directory, runtime).await
+    };
     let directory = rtk_testkit::private_tempdir().unwrap();
     rtk_ipc::ensure_secure_socket_dir(directory.path().join("endpoint")).unwrap();
     rtk_ipc::ensure_secure_socket_dir(directory.path().join("broker")).unwrap();
@@ -1256,6 +1267,8 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         "endpoint/keys.rce",
         "endpoint/keys.rce.params",
         "broker/broker.seed",
+        "remote-broker.rce",
+        "kt-trust.rce",
     ] {
         let mut source = std::fs::File::open(alice.directory.path().join(file)).unwrap();
         let mut dest = rtk_crypto::private_fs::create(directory.path().join(file)).unwrap();

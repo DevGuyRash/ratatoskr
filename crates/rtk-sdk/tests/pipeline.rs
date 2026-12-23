@@ -842,10 +842,10 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
     let entry = history.iter().find(|e| e.message == message).unwrap();
     assert_eq!(
         entry.status,
-        HistoryStatus::Denied(Outcome::DeclinedByRecipientPolicy)
+        HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
     eventually(&alice.endpoint, || async {
-        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByExecutor)
     })
     .await;
     a.close().await;
