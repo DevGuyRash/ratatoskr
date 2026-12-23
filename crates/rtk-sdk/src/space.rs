@@ -2073,7 +2073,7 @@ impl Endpoint {
                         Err(declined @ SdkError::Outcome(Outcome::DeclinedByRecipientPolicy))
                             if public =>
                         {
-                            crate::outbox::withdraw(ctx, unpublished)?;
+                            crate::outbox::withdraw_unsent(ctx, unpublished)?;
                             crate::transparent::publish_decided(ctx, space)?;
                             ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
                             return Ok(Err(declined));

@@ -1672,7 +1672,7 @@ pub(crate) fn sign_again(ctx: &mut Ctx<'_>, released: Vec<OutboxEntry>) -> Resul
 }
 
 /// Withdraw `withdrawn`, which this device has not sent.
-pub(crate) fn withdraw(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) -> Result<()> {
+pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) -> Result<()> {
     for entry in withdrawn.into_iter().rev() {
         // To unlink a later one queued this one again.
         let Some(mut entry) = load(ctx.tx, entry.id)?.filter(OutboxEntry::waits) else {

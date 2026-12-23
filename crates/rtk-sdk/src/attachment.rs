@@ -644,7 +644,7 @@ impl Endpoint {
                     .pool
                     .submit(move || opener.open_final(&bytes).map(Zeroizing::new))?
                     .await??;
-                plaintext.extend_from_slice(&unpad(last, attachment.size)?);
+                plaintext.extend_from_slice(&unpad(last, size)?);
                 break;
             }
             let (returned, bytes) = self

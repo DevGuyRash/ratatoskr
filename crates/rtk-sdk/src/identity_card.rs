@@ -93,6 +93,11 @@ impl IdentityCard {
         &self.facts.kt
     }
 
+    /// Check the card and keep what it proves now.
+    pub(crate) fn learn(self, ctx: &Ctx<'_>) -> Result<()> {
+        self.learn_at(ctx, ctx.now)
+    }
+
     /// Check the card and keep what it proves. Its credential is judged at `at`: now, or when the
     /// item that presents it was sequenced, however late this endpoint reads that.
     fn learn_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {

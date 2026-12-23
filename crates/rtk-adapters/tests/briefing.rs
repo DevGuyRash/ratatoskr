@@ -135,7 +135,8 @@ proptest! {
             let expected = briefing("x").render(RUN_LIMIT).text;
             prop_assert_eq!(own_lines(&output), own_lines(&expected));
             // What a reader may take for a line of its own is one.
-            prop_assert!(!output.contains(['\u{2028}', '\u{85}', '\u{b}']));
+            let breaks = ['\u{2028}', '\u{85}', '\u{b}'];
+            prop_assert!(!output.contains(breaks));
         }
     }
 

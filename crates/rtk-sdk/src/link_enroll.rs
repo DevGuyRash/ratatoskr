@@ -361,7 +361,7 @@ impl Endpoint {
         presentation: TicketPresentation,
     ) -> Result<LinkRedemption> {
         self.run_changed(move |ctx| {
-            let mut held = opened(ctx, link)?;
+            let held = opened(ctx, link)?;
             if let Some(redeemed) = &held.redemption {
                 return view(ctx, &held.declaration, &redeemed.redemption.statement, None);
             }

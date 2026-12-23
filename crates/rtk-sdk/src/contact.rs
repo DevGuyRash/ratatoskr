@@ -414,7 +414,7 @@ pub(crate) fn carries(ctx: &Ctx<'_>, invitation: &InvitationDigest) -> Result<bo
         Received::Held(asked) | Received::Answering(asked, _) | Received::Answered(asked) => {
             asked.invitation == *invitation
         }
-        Received::Done => false,
+        Received::Refusing(_) | Received::Done => false,
     }))
 }
 fn put_received(ctx: &Ctx<'_>, id: IntroductionId, state: &Received) -> Result<()> {
