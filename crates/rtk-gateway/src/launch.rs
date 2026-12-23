@@ -378,12 +378,6 @@ async fn serve(
             Ok(())
         });
     }
-    tasks.spawn(control::serve(
-        service.operator,
-        gateway.clone(),
-        Arc::new(config.clone()),
-        shutdown.clone(),
-    ));
     tasks.spawn(
         gateway
             .clone()
@@ -418,7 +412,9 @@ async fn serve(
                     None => std::future::pending().await,
                 }
             } => result,
-            // One of them ending is either the operator's stop or a fault.
+            // Ends when the operator asks the gateway to stop.
+            stopped = control::serve(service.operator, &gateway, config) => stopped,
+            // None of these ends by itself unless something is wrong.
             joined = tasks.join_next() => joined
                 .unwrap_or(Ok(Ok(())))
                 .unwrap_or_else(|_| Err(Error::from(Outcome::Failed))),

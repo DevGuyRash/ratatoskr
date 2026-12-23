@@ -8,8 +8,7 @@ use rtk_sdk::services::{
     ipc,
     types::{HasOutcome, Outcome},
 };
-use std::{path::Path, sync::Arc, time::Duration};
-use tokio_util::sync::CancellationToken;
+use std::{path::Path, time::Duration};
 
 const SOCKET: &str = "control.sock";
 const LIMIT: usize = dto::MAX_JSON_BYTES;
@@ -22,19 +21,14 @@ pub(crate) async fn bind(state: &Path) -> Result<ipc::PeerListener> {
         .map_err(|e| Error::new(e.outcome(), "gateway control socket"))
 }
 
-/// Answer one request after the other until the gateway stops or is asked to.
+/// Answer one request after the other until one asks the gateway to stop.
 pub(crate) async fn serve(
     listener: ipc::PeerListener,
-    gateway: Arc<Gateway>,
-    config: Arc<GatewayConfig>,
-    stop: CancellationToken,
+    gateway: &Gateway,
+    config: &GatewayConfig,
 ) -> Result<()> {
     loop {
-        let accepted = tokio::select! {
-            () = stop.cancelled() => return Ok(()),
-            accepted = listener.accept() => accepted,
-        };
-        let mut stream = match accepted {
+        let mut stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             // Another user, a peer that is already gone, or no descriptor left for a moment.
             Err(_) => {
@@ -50,7 +44,7 @@ pub(crate) async fn serve(
                 }
                 Ok(request) => (
                     request.operation(),
-                    management::manage(&gateway, &config, request).await,
+                    management::manage(gateway, config, request).await,
                 ),
                 Err(error) => (OperationId::GatewayStatus, Err(error.outcome().into())),
             };
@@ -59,13 +53,8 @@ pub(crate) async fn serve(
             ipc::write_frame(&mut stream, reply.as_bytes(), LIMIT).await?;
             Ok::<_, ipc::IpcError>(stopping)
         };
-        tokio::select! {
-            () = stop.cancelled() => return Ok(()),
-            done = tokio::time::timeout(DEADLINE, exchange) => {
-                if matches!(done, Ok(Ok(true))) {
-                    return Ok(());
-                }
-            }
+        if let Ok(Ok(true)) = tokio::time::timeout(DEADLINE, exchange).await {
+            return Ok(());
         }
     }
 }
