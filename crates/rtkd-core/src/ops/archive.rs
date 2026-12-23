@@ -41,6 +41,9 @@ async fn read(input: ArchiveReadRequest, sdk: &rtk_sdk::Endpoint) -> Result<Arch
         custodian: archive.custodian,
         epoch: archive.epoch,
         complete: archive.complete,
+        owed: archive.owed,
+        omitted: archive.omitted,
+        unanswered: archive.unanswered,
         next: more
             .then(|| messages.last().map(|message| message.message.seq))
             .flatten(),

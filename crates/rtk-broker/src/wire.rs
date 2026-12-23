@@ -63,6 +63,10 @@ pub mod ops {
     pub const JOIN_REQUEST: &str = "space.join-request";
     /// [`JoinCardRead`](super::JoinCardRead).
     pub const JOIN_CARD: &str = "space.join-card";
+    /// [`ReadmittersRead`](super::ReadmittersRead).
+    pub const READMITTERS_READ: &str = "space.readmitters";
+    /// [`Readmitters`](super::Readmitters).
+    pub const READMITTERS: &str = "space.readmitters-list";
     /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
     pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
     /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
@@ -537,6 +541,18 @@ pub struct JoinCardRead {
     pub space: SpaceId,
 }
 
+/// Read who may readmit the calling member device after a restore (PRD §4.6 step 4). The restored
+/// device cannot know who joined or left since its snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadmittersRead {
+    pub space: SpaceId,
+}
+/// The principals to ask, best first; empty when the space has no other device that could.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Readmitters {
+    pub principals: Vec<PrincipalId>,
+}
+
 /// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
 /// annotation and its sender-signed header (§6.4: ancestry across brokers is checked against a
 /// signed receipt).
@@ -920,6 +936,12 @@ frame_body!(
     ops::INTRODUCTION_CONTENT
 );
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
+frame_body!(
+    ReadmittersRead,
+    caps::SIGNATURE_BINDING,
+    ops::READMITTERS_READ
+);
+frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);

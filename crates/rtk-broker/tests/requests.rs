@@ -43,7 +43,8 @@ on_both! {
     push_providers_come_from_the_configuration => push_configured;
     the_broker_enforces_header_claims_only => header_only;
     a_member_outside_the_audience_gets_the_header_alone => outside_audience;
-    an_invite_holder_removes_only_a_device_that_asked_to_be_readmitted => readmission_removal;
+    a_readmission_replaces_one_leaf_on_its_devices_request => readmission;
+    a_private_space_answers_an_outsider_as_none_and_readmissions_have_their_own_rate => hidden_space;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
 }
@@ -1054,63 +1055,134 @@ async fn push_absent(env: Env) {
     broker.stop().await;
 }
 
-/// The broker enforces header claims only (SEC-24-T5): prose asking for an action creates none
-/// (no request exists to claim), there is no sealed-sender mode (a header naming another device
-/// is refused), and a commit that would break a direct space's membership lock is refused.
-/// Readmission starts with the removal of the old leaf (§4.6), which its `invite` holder may
-/// commit for a device that asked, once, and for no other.
-async fn readmission_removal(env: Env) {
+/// A readmission replaces a device's leaf in one commit (§4.6 step 4), once for each request of
+/// that device, by a holder of `invite` or, where the device's principal is the only one, by any
+/// member. Neither may remove a device alone, nor add anybody else.
+async fn readmission(env: Env) {
     let broker = env.start(Start::default()).await;
-    let (owner_id, holder_id, bob_id) =
-        (env.org.identity(), env.org.identity(), env.org.identity());
-    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
-    let mut holder = Client::connect(broker.addr, &env.ca, &holder_id).await;
-    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
-    let mut policy = SpacePolicy::new_private(owner_id.principal);
-    policy
-        .roles
-        .insert("inviter".into(), [right("invite"), right("send")].into());
-    policy
-        .assignments
-        .insert(holder_id.principal, ["inviter".to_owned()].into());
-    let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut holder, &mut bob]).await;
-    let removal = |epoch| {
-        commit(
-            &holder_id,
-            space,
-            epoch,
-            Generation(1),
-            &[],
-            &[bob_id.device],
-        )
+    let ids: Vec<Identity> = (0..4).map(|_| env.org.identity()).collect();
+    let [owner_id, holder_id, bob_id, stranger_id] = &ids[..] else {
+        unreachable!()
     };
-    assert_eq!(
-        refused(&holder.call(&removal(1)).await),
-        Outcome::PolicyDenied
-    );
-    let ask = rtk_broker::wire::JoinRequestSubmit {
+    let mut owner = Client::connect(broker.addr, &env.ca, owner_id).await;
+    let mut holder = Client::connect(broker.addr, &env.ca, holder_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, bob_id).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, stranger_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut holder, &mut bob]).await;
+    let ask = |space| rtk_broker::wire::JoinRequestSubmit {
         space,
         sealed: b"readmit me".to_vec(),
         request: rtk_types::RequestId::from_bytes(random16()),
         response: None,
         recipient: None,
     };
-    open_or_refusal::<rtk_broker::wire::Accepted>(&bob.call(&ask).await).unwrap();
-    open_or_refusal::<SendAccepted>(&holder.call(&removal(1)).await).expect("bob asked for it");
-    // Admitted again, it is a member like any other.
-    open_or_refusal::<SendAccepted>(
-        &owner
-            .call(&commit(&owner_id, space, 2, Generation(1), &[&bob_id], &[]))
-            .await,
-    )
-    .unwrap();
+    let swap = |by: &Identity, whom: &Identity, epoch, generation| {
+        let generation = Generation(generation);
+        commit(by, space, epoch, generation, &[whom], &[whom.device])
+    };
+    let named = async |client: &mut Client| {
+        let reply = client
+            .call(&rtk_broker::wire::ReadmittersRead { space })
+            .await;
+        open_or_refusal::<rtk_broker::wire::Readmitters>(&reply).map(|named| named.principals)
+    };
+
+    // The owner alone holds `invite`: any other member may readmit its device, once it asked.
+    let mut others = vec![holder_id.principal, bob_id.principal];
+    others.sort_unstable();
+    assert_eq!(named(&mut owner).await.unwrap(), others);
+    assert_eq!(named(&mut bob).await.unwrap(), [owner_id.principal]);
+    assert_eq!(named(&mut stranger).await, Err(Outcome::NotFound));
+    let early = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
+    assert_eq!(refused(&early), Outcome::PolicyDenied);
+    open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
+    let removal = commit(bob_id, space, 1, Generation(1), &[], &[owner_id.device]);
+    assert_eq!(refused(&bob.call(&removal).await), Outcome::PolicyDenied);
+    let both = [owner_id, stranger_id];
+    let smuggled = commit(bob_id, space, 1, Generation(1), &both, &[owner_id.device]);
+    assert_eq!(refused(&bob.call(&smuggled).await), Outcome::PolicyDenied);
+    open_or_refusal::<SendAccepted>(&bob.call(&swap(bob_id, owner_id, 1, 1)).await).unwrap();
+    let again = bob.call(&swap(bob_id, owner_id, 2, 1)).await;
     assert_eq!(
-        refused(&holder.call(&removal(3)).await),
-        Outcome::PolicyDenied
+        refused(&again),
+        Outcome::PolicyDenied,
+        "one request, one leaf"
     );
-    for client in [owner, holder, bob] {
+    // It is a member throughout: it reads and sends on.
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &Spec::text(), b"back").await)
+        .unwrap();
+
+    // With another holder there, a member without `invite` stands in for nobody.
+    let mut policy = SpacePolicy::new_private(owner_id.principal);
+    policy.generation = Generation(2);
+    let inviter = [right("invite"), right("send"), right("read")];
+    policy.roles.insert("inviter".into(), inviter.into());
+    let roles = ["inviter".to_owned()].into();
+    policy.assignments.insert(holder_id.principal, roles);
+    let change = rtk_broker::wire::PolicyChange { space, policy };
+    open_or_refusal::<AuthorityAck>(&owner.call(&change).await).unwrap();
+    assert_eq!(named(&mut owner).await.unwrap(), [holder_id.principal]);
+    open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
+    let denied = bob.call(&swap(bob_id, owner_id, 2, 2)).await;
+    assert_eq!(refused(&denied), Outcome::PolicyDenied);
+    let removal = commit(holder_id, space, 2, Generation(2), &[], &[owner_id.device]);
+    assert_eq!(refused(&holder.call(&removal).await), Outcome::PolicyDenied);
+    let accepted = holder.call(&swap(holder_id, owner_id, 2, 2)).await;
+    open_or_refusal::<SendAccepted>(&accepted).unwrap();
+    for client in [owner, holder, bob, stranger] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+/// To an outsider a private space is one that does not exist, whatever it asks of it (§13.9).
+/// And a member's readmission requests are not counted as a stranger's join requests.
+async fn hidden_space(env: Env) {
+    let mut rates = RateLimits::default();
+    rates.join_requests.count = 1;
+    let broker = env
+        .start(Start {
+            rates,
+            ..Start::default()
+        })
+        .await;
+    let (owner_id, bob_id) = (env.org.identity(), env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (private, _) = space_with(&mut owner, &mut []).await;
+    let nowhere = SpaceId::from_bytes(random16());
+    let long = vec![7; 64];
+    for (sealed, response, recipient) in [
+        (long.clone(), None, None),
+        (Vec::new(), None, None),
+        (Vec::new(), Some(Vec::new()), None),
+        (Vec::new(), Some(long.clone()), None),
+        (Vec::new(), Some(long.clone()), Some(owner_id.principal)),
+    ] {
+        for space in [private, nowhere] {
+            let probe = rtk_broker::wire::JoinRequestSubmit {
+                space,
+                sealed: sealed.clone(),
+                request: rtk_types::RequestId::from_bytes(random16()),
+                response: response.clone(),
+                recipient,
+            };
+            assert_eq!(refused(&bob.call(&probe).await), Outcome::NotFound);
+        }
+    }
+    for _ in 0..3 {
+        let (space, _) = space_with(&mut owner, &mut [&mut bob]).await;
+        let ask = rtk_broker::wire::JoinRequestSubmit {
+            space,
+            sealed: b"readmit me".to_vec(),
+            request: rtk_types::RequestId::from_bytes(random16()),
+            response: None,
+            recipient: None,
+        };
+        open_or_refusal::<Accepted>(&bob.call(&ask).await).unwrap();
+    }
+    owner.close().await;
+    bob.close().await;
     broker.stop().await;
 }
 
@@ -1159,6 +1231,9 @@ async fn outside_audience(env: Env) {
     broker.stop().await;
 }
 
+/// The broker enforces header claims only (SEC-24-T5): prose asking for an action creates none
+/// (no request exists to claim), there is no sealed-sender mode (a header naming another device
+/// is refused), and a commit that would break a direct space's membership lock is refused.
 async fn header_only(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();

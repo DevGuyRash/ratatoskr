@@ -186,6 +186,10 @@ pub(crate) enum Command {
         recipient: Option<PrincipalId>,
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
+    Readmitters {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<crate::wire::Readmitters>>,
+    },
     JoinCard {
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
@@ -501,6 +505,7 @@ fn refuse(command: Command, error: BrokerError) {
         | Command::SecretRevocation { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
+        Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinCard { reply } => drop(reply.send(Err(error))),
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
         Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
@@ -553,6 +558,18 @@ struct JoinPending {
     handoffs: BTreeMap<PrincipalId, (PrincipalId, Vec<u8>)>,
     #[serde(default)]
     sealed: Vec<u8>,
+    /// Whether a member device asks to be readmitted (§4.6), rather than a stranger to join.
+    #[serde(default)]
+    readmission: bool,
+}
+
+/// A member device's open request to be readmitted (§4.6).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Readmission {
+    /// Until when its old leaf may be replaced on it.
+    until: Timestamp,
+    /// The one request it has open here.
+    request: RequestId,
 }
 
 /// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
@@ -601,13 +618,13 @@ fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("join-pending", request.as_bytes())
 }
 
-/// Until when an `invite` holder may remove `device`: it asked for its readmission (§4.6).
+/// `device`'s open request to be readmitted (§4.6).
 fn readmission_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("readmission", device.as_bytes())
 }
 
-/// How long a device's request to be readmitted lets an `invite` holder remove its old leaf: as
-/// long as the consent it signs with the request stands.
+/// How long a device's request to be readmitted lets a member replace its old leaf: as long as the
+/// consent it signs with the request stands.
 const READMISSION_WINDOW: DurationMs = DurationMs::from_hours(1);
 
 fn join_pending_index_key() -> rtk_proto::DedupKey {
@@ -995,6 +1012,7 @@ where
             | Command::Policy { caller, .. }
             | Command::Burn { caller, .. }
             | Command::JoinRequest { caller, .. }
+            | Command::Readmitters { caller, .. }
             | Command::BridgeHandoff { caller, .. }
             | Command::BridgeHandoffs { caller, .. }
             | Command::Evidence { caller, .. } => Some(caller),
@@ -1273,6 +1291,9 @@ where
             }
             Command::BridgeHandoffs { caller, reply } => {
                 let _ = reply.send(self.bridge_handoffs(&caller).await);
+            }
+            Command::Readmitters { caller, reply } => {
+                let _ = reply.send(self.readmitters(&caller));
             }
             Command::JoinCard { reply } => {
                 let result = if self.policy.visibility != Discoverability::Private {
@@ -2602,6 +2623,40 @@ where
         .await
     }
 
+    /// Whether any other member may readmit a device of `returning`: that principal is the only
+    /// member that holds `invite`, so nobody else could. It is the rule the endpoints apply
+    /// (`rtk_identity::EndpointAdmissionPolicy::stands_in`), over the rights enforced here.
+    fn stands_in(&self, returning: PrincipalId) -> bool {
+        let holders: BTreeSet<PrincipalId> = self
+            .roster
+            .principals()
+            .into_iter()
+            .filter(|principal| holds(&self.policy.rights_of(*principal), rights::INVITE))
+            .collect();
+        holders.iter().eq([&returning])
+    }
+
+    /// Whom a restored member device asks for its readmission: the `invite` holders, its own
+    /// principal last; or, where that principal is the only one, its other devices and then
+    /// every other member.
+    fn readmitters(&self, caller: &Caller) -> BrokerResult<crate::wire::Readmitters> {
+        self.member(caller)?;
+        let others: BTreeSet<PrincipalId> = self
+            .roster
+            .members
+            .iter()
+            .filter(|(device, _)| **device != caller.device)
+            .map(|(_, entry)| entry.principal)
+            .collect();
+        let alone = self.stands_in(caller.principal);
+        let mut principals: Vec<PrincipalId> = others
+            .into_iter()
+            .filter(|principal| alone || holds(&self.policy.rights_of(*principal), rights::INVITE))
+            .collect();
+        principals.sort_by_key(|principal| (alone == (*principal != caller.principal), *principal));
+        Ok(crate::wire::Readmitters { principals })
+    }
+
     async fn admission_validations(
         &self,
         commit: &MembershipCommit,
@@ -2742,9 +2797,33 @@ where
         let role_rights = self.policy.rights_of(caller.principal);
         let registry = &shared.registry;
         let mut added = BTreeSet::new();
+        // Whether the commit takes `invite`: all but a readmission by a stand-in do.
+        let mut invited = false;
         for cert in &commit.adds {
             let statement = &cert.statement;
-            if self.roster.members.contains_key(&statement.device)
+            // A commit that both removes and adds a device replaces its leaf (§4.6 step 4): only
+            // on that device's own request, open for an hour, under the key the roster holds.
+            let replaces = commit.removes.contains(&statement.device);
+            let asked = match self.roster.members.get(&statement.device) {
+                Some(entry)
+                    if replaces
+                        && entry.principal == statement.principal
+                        && entry.key() == statement.device_key =>
+                {
+                    txn.get(StateTable::Registers, readmission_key(statement.device))
+                        .await?
+                        .map(|bytes| decode::<Readmission>(&bytes))
+                        .transpose()?
+                        .is_some_and(|open| open.until > now)
+                        && !shared
+                            .is_revoked(statement.principal, statement.device)
+                            .await?
+                }
+                Some(_) => false,
+                None => !replaces,
+            };
+            invited |= !replaces || !self.stands_in(statement.principal);
+            if !asked
                 || !added.insert(statement.device)
                 || !self.policy.lock_permits(statement.principal)
             {
@@ -2764,15 +2843,17 @@ where
             }
         }
         if !commit.adds.is_empty() {
-            authorize(
-                registry,
-                caller.principal,
-                &role_rights,
-                rights::INVITE,
-                self.space,
-                None,
-                now,
-            )?;
+            if invited {
+                authorize(
+                    registry,
+                    caller.principal,
+                    &role_rights,
+                    rights::INVITE,
+                    self.space,
+                    None,
+                    now,
+                )?;
+            }
             // The Welcome slot holds a Welcome or nothing: anything else there is malformed
             // (there is no header claim for it to mismatch).
             crate::mls::check_welcome(&commit.welcome)
@@ -2810,30 +2891,19 @@ where
             let Some(entry) = self.roster.members.get(device) else {
                 return Err(BrokerError::not_found());
             };
-            if entry.principal != caller.principal {
-                // A device that asked to be readmitted loses its old leaf to whoever may add
-                // its fresh one (§4.6): that takes `invite`, not `remove`.
-                let readmission = txn
-                    .get(StateTable::Registers, readmission_key(*device))
-                    .await?
-                    .map(|bytes| decode::<Timestamp>(&bytes))
-                    .transpose()?
-                    .is_some_and(|until| until > now);
+            // Replaced, and judged with its Add above.
+            if entry.principal != caller.principal && !added.contains(device) {
                 authorize(
                     registry,
                     caller.principal,
                     &role_rights,
-                    if readmission {
-                        rights::INVITE
-                    } else {
-                        rights::REMOVE
-                    },
+                    rights::REMOVE,
                     self.space,
                     None,
                     now,
                 )?;
             }
-            if !removed.insert(*device) || added.contains(device) {
+            if !removed.insert(*device) {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
         }
@@ -2900,6 +2970,9 @@ where
         }
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
+            for device in &c.removes {
+                roster.members.remove(device);
+            }
             // Each added device keeps its join-consent, given in the order of the adds.
             for cert in &c.adds {
                 roster.members.insert(
@@ -2913,9 +2986,6 @@ where
                         journal_admission: Some(crate::wire::JournalAdmission::Pending),
                     },
                 );
-            }
-            for device in &c.removes {
-                roster.members.remove(device);
             }
         }
         if let Some(certificate) = rotated
@@ -3664,11 +3734,28 @@ where
         // state was restored (§4.6): its space need not be listed, and its principal is already
         // a member. Its readmitter answers through the same handoff.
         let rejoining = self.member(&caller).is_ok();
-        if !self.exists()
-            || (self.policy.visibility == Discoverability::Private
-                && !rejoining
-                && response.is_none()
-                && !sealed.is_empty())
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        let key = join_pending_key(request);
+        // A private space answers an outsider as one that does not exist, whatever it asks
+        // (§13.9), unless the outsider has a request open here.
+        let hidden = self.policy.visibility == Discoverability::Private && !rejoining;
+        let open = if hidden || (response.is_none() && sealed.is_empty()) {
+            self.shared
+                .journals
+                .primary
+                .read_register(self.space, key)
+                .await?
+                .map(|bytes| decode::<JoinPending>(&bytes))
+                .transpose()?
+        } else {
+            None
+        };
+        if hidden
+            && open
+                .as_ref()
+                .is_none_or(|open| open.requester != caller.principal || open.expires <= now)
         {
             return Err(BrokerError::not_found());
         }
@@ -3680,17 +3767,9 @@ where
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            let key = join_pending_key(request);
-            let Some(bytes) = self
-                .shared
-                .journals
-                .primary
-                .read_register(self.space, key)
-                .await?
-            else {
+            let Some(value) = open else {
                 return Err(BrokerError::not_found());
             };
-            let value: JoinPending = decode(&bytes)?;
             if value.expires <= now {
                 return Err(BrokerError::not_found());
             }
@@ -3705,7 +3784,6 @@ where
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let key = join_pending_key(request);
         let mut pending = txn
             .get(StateTable::Registers, key)
             .await?
@@ -3738,9 +3816,11 @@ where
                 .insert(caller.principal, (recipient, response.clone()));
             match value.phase {
                 JoinPhase::AwaitApproval => {
+                    let held = self.policy.rights_of(caller.principal);
                     if self.member(&caller).is_err()
-                        || !holds(&self.policy.rights_of(caller.principal), rights::ADMIT)
-                            && !holds(&self.policy.rights_of(caller.principal), rights::INVITE)
+                        || !holds(&held, rights::ADMIT)
+                            && !holds(&held, rights::INVITE)
+                            && !(value.readmission && self.stands_in(value.requester))
                         || recipient != value.requester
                     {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -3821,13 +3901,23 @@ where
         if (!rejoining
             && (self.policy.join_mode == rtk_proto::JoinMode::InviteOnly
                 || self.roster.principals().contains(&caller.principal)))
-            || !self.shared.limiter.allow_identity(
-                "join-request",
-                &caller,
-                self.shared.rates.join_requests,
-                &self.shared.rates,
-                now,
-            )
+            || !if rejoining {
+                self.shared.limiter.allow_identity(
+                    "readmission",
+                    &caller,
+                    self.shared.rates.readmissions,
+                    &self.shared.rates,
+                    now,
+                )
+            } else {
+                self.shared.limiter.allow_identity(
+                    "join-request",
+                    &caller,
+                    self.shared.rates.join_requests,
+                    &self.shared.rates,
+                    now,
+                )
+            }
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
@@ -3851,10 +3941,24 @@ where
                 .await?;
             active.remove(&old);
         }
-        if active.values().filter(|(_, live)| *live).count() >= max_pending {
+        // A member device has one request open here: a new one replaces it. So the roster bounds
+        // them, and strangers' requests cannot keep a member out.
+        if rejoining {
+            let held = txn
+                .get(StateTable::Registers, readmission_key(caller.device))
+                .await?
+                .map(|bytes| decode::<Readmission>(&bytes))
+                .transpose()?;
+            if let Some(held) = held {
+                txn.delete(StateTable::Registers, join_pending_key(held.request))
+                    .await?;
+                active.remove(&held.request);
+            }
+        } else if active.values().filter(|(_, live)| *live).count() >= max_pending {
             return Err(BrokerError::refused(Outcome::Overloaded));
         }
         let value = JoinPending {
+            readmission: rejoining,
             requester: caller.principal,
             approver: None,
             expires: now.saturating_add(DurationMs::from_days(14)),
@@ -3868,7 +3972,10 @@ where
             txn.put(
                 StateTable::Registers,
                 readmission_key(caller.device),
-                encode(&now.saturating_add(READMISSION_WINDOW))?,
+                encode(&Readmission {
+                    until: now.saturating_add(READMISSION_WINDOW),
+                    request,
+                })?,
             )
             .await?;
         }

@@ -8,6 +8,15 @@
 //! the space, sealed to a key only that member's device holds, and the member checks every
 //! message against its author's and the broker's own signatures before it keeps it the same way.
 //!
+//! A member may say it holds everything the archive has only when it knows what there is to hold.
+//! The checkpoint in its Welcome tells it: the signed head of every sender's chain says how many
+//! messages that sender had sent. A page accounts for each of them, with the message or with the
+//! statement that none is archived there (a control, a burn class, one erased since), and the
+//! archive is complete once none is left unaccounted for and every custodian device that was
+//! there has answered. A custodian that joined late, or holds only a part, leaves the rest owed;
+//! one that withholds a message has to say so in its answer, and another custodian's answer
+//! supplies it. A restored device owes itself what was sent while it was away in the same way.
+//!
 //! A burn, a lapsed ceiling or a policy that shortens one deletes the wrapped key at once. The
 //! next rotation re-wraps the surviving keys and destroys the old epoch key, so earlier copies of
 //! this device's wrapped keys open nothing. Copies other devices hold rotate with those devices.
@@ -20,15 +29,15 @@ use crate::{Compose, Endpoint, PrincipalFacts, Result, SdkError};
 use rtk_crypto::{AeadKey, HpkeEnvelope, X25519Public};
 use rtk_mls::HistoryPolicy;
 use rtk_proto::{
-    Audience, ControlPayload, DisclosurePath, Payload, RecipientClass, SignedAnnotation,
-    SignedHeader,
+    Audience, ControlPayload, DisclosurePath, Payload, RecipientClass, SealedBody,
+    SignedAnnotation, SignedHeader,
 };
 use rtk_types::{
     DeviceId, DurationMs, Generation, HasOutcome, Kind, MessageRef, Outcome, PrincipalId,
     RequestId, Seq, SpaceId, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 pub(crate) const REQUEST_CONTROL: &str = "rtk-sdk.archive-request";
@@ -37,10 +46,13 @@ const PAGE_INFO: &[u8] = b"ratatoskr.archive-page";
 const STATE: &str = "space-archive";
 const FETCH: &str = "space-archive-fetch";
 const ASKED: &str = "space-archive-asked";
+/// Which position of which sender's chain each sequenced message of a space is.
+const LOG: &str = "space-log";
 /// Messages one pass archives in one transaction.
 const STEP: usize = 128;
 /// What one page carries, so its message stays well under the broker's frame.
 const PAGE_ITEMS: usize = 64;
+const PAGE_LOG: usize = 1024;
 const PAGE_BYTES: usize = 256 * 1024;
 /// How often lapsed entries are swept; a read never shows one in between.
 const SWEEP: DurationMs = DurationMs::from_hours(1);
@@ -58,24 +70,90 @@ struct State {
     checked: Generation,
     swept: Timestamp,
     rotated: Timestamp,
+    /// Whether the space's ledger names this device's archive.
+    disclosed: bool,
 }
 
-/// A member's retrieval of what was archived before it joined. Its receiving key is the row's
-/// secret and goes with it.
+/// Chain positions by sender, as disjoint ascending ranges.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Positions(BTreeMap<DeviceId, Vec<(u64, u64)>>);
+impl Positions {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn count(&self) -> u64 {
+        let ranges = self.0.values().flatten();
+        ranges.map(|(from, to)| to - from + 1).sum()
+    }
+    /// Add the positions `from..=to` of `sender`.
+    fn insert(&mut self, sender: DeviceId, from: u64, to: u64) {
+        let ranges = self.0.entry(sender).or_default();
+        ranges.push((from, to));
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (from, to) in ranges.drain(..) {
+            match merged.last_mut() {
+                Some(last) if from <= last.1.saturating_add(1) => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
+        *ranges = merged;
+    }
+    /// Take one position out; whether it was there.
+    fn remove(&mut self, sender: DeviceId, position: u64) -> bool {
+        let Some(ranges) = self.0.get_mut(&sender) else {
+            return false;
+        };
+        let Some(at) = ranges
+            .iter()
+            .position(|(from, to)| (*from..=*to).contains(&position))
+        else {
+            return false;
+        };
+        let (from, to) = ranges.remove(at);
+        if position < to {
+            ranges.insert(at, (position + 1, to));
+        }
+        if from < position {
+            ranges.insert(at, (from, position - 1));
+        }
+        if ranges.is_empty() {
+            self.0.remove(&sender);
+        }
+        true
+    }
+}
+
+/// A member's retrieval of what the space sequenced while this device was not in it. Its
+/// receiving key is the row's secret.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Fetch {
+    /// Where that begins: the start of the space, or the last position before a restore.
+    from: Seq,
+    /// What no custodian has accounted for yet.
+    owed: Positions,
+    /// What the custodians say is not in the archive.
+    omitted: Positions,
+    /// The custodian devices that were there when the retrieval began. Each is asked, also when
+    /// another accounted for everything, because only a second answer shows what a first withheld.
+    first: Option<BTreeSet<DeviceId>>,
+    answered: BTreeSet<DeviceId>,
+    ask: Option<Ask>,
+}
+/// The one request that is open.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Ask {
     request: RequestId,
-    custodian: PrincipalId,
+    custodian: DeviceId,
     after: Seq,
     asked: Timestamp,
     attempts: u32,
-    done: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ArchiveRequest {
     request: RequestId,
-    custodian: PrincipalId,
+    custodian: DeviceId,
     key: X25519Public,
     after: Seq,
 }
@@ -84,6 +162,8 @@ struct ArchiveRequest {
 struct Asked {
     device: DeviceId,
     principal: PrincipalId,
+    /// Where it asked: the answer covers the log up to there.
+    at: Seq,
     ask: ArchiveRequest,
 }
 #[derive(Serialize, Deserialize)]
@@ -93,11 +173,21 @@ struct PageControl {
 }
 #[derive(Serialize, Deserialize)]
 struct Page {
-    messages: Vec<PageMessage>,
+    /// Every message the custodian saw sequenced after the last page, in order.
+    items: Vec<Item>,
     /// The authors' authenticated facts, for a member that never met them.
     authors: Vec<PrincipalFacts>,
     /// Where the next page starts, while there is one.
     next: Option<Seq>,
+}
+#[derive(Serialize, Deserialize)]
+struct Item {
+    seq: Seq,
+    sender: DeviceId,
+    /// Its position in the sender's chain.
+    position: u64,
+    /// The message, or nothing where the archive has none.
+    message: Option<PageMessage>,
 }
 #[derive(Serialize, Deserialize)]
 struct PageMessage {
@@ -126,8 +216,17 @@ pub struct SpaceArchive {
     pub custodian: bool,
     /// Its archive epoch, once it holds one.
     pub epoch: Option<u64>,
-    /// Whether what was archived before it joined has all arrived.
+    /// Whether this endpoint holds everything the archive has of the space: every message
+    /// sequenced while it was not a member is held or accounted for, and every custodian device
+    /// has answered.
     pub complete: bool,
+    /// How many of those messages no custodian has accounted for yet.
+    pub owed: u64,
+    /// How many of them the custodians say are not archived: controls, messages with a burn class
+    /// or for some members alone, and what was erased.
+    pub omitted: u64,
+    /// The custodians a device of which has not answered yet.
+    pub unanswered: Vec<PrincipalId>,
 }
 
 /// The archive one space has at every device that keeps it.
@@ -146,6 +245,51 @@ fn policy(record: &SpaceRecord) -> Option<(Vec<PrincipalId>, DurationMs)> {
         } => Some((custodians.iter().copied().collect(), *retention)),
         _ => None,
     }
+}
+
+/// Note a message the space sequenced, at its position in its sender's chain.
+pub(crate) fn sequenced(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    sender: DeviceId,
+    position: u64,
+) -> Result<()> {
+    tx.put(LOG, &seq_key(space, seq), &(sender, position))
+}
+
+/// This device joins `space`, or returns to it, where the senders' chains stand at `heads`: what
+/// lies between them and the heads it knew is owed to it. Called before it takes the new heads.
+pub(crate) fn joined(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    heads: &[rtk_proto::ChainHead],
+) -> Result<()> {
+    let left = space::find(ctx.tx, space)?.map_or(Seq(0), |record| record.cursor);
+    let (from, mut owed) = match ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? {
+        Some(before) if !before.owed.is_empty() => (before.from, before.owed),
+        _ => (left, Positions::default()),
+    };
+    for head in heads {
+        let known = crate::chain::load(ctx.tx, space, head.sender)?.map_or(0, |held| held.position);
+        if known < head.position {
+            owed.insert(head.sender, known + 1, head.position);
+        }
+    }
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(ctx.random());
+    ctx.tx.put_with_secret(
+        FETCH,
+        space.as_bytes(),
+        &Fetch {
+            from,
+            owed,
+            omitted: Positions::default(),
+            first: None,
+            answered: BTreeSet::new(),
+            ask: None,
+        },
+        Some(seed.as_slice()),
+    )
 }
 
 /// Content a member reads. Sealed controls, receipts and what waits in an airlock are not
@@ -238,39 +382,43 @@ fn entry_after(archive: ArchiveId, space: SpaceId, after: Seq) -> Vec<u8> {
     [archive.0.to_vec(), seq_key(space, after)].concat()
 }
 
+fn state(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<State> {
+    let held = ctx.tx.get(STATE, record.space.as_bytes())?;
+    Ok(held.unwrap_or(State {
+        through: Seq(0),
+        checked: record.policy.generation,
+        swept: ctx.now,
+        rotated: ctx.now,
+        disclosed: false,
+    }))
+}
+
 /// Archive what the space sequenced since the last pass.
 fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Result<bool> {
     let space = record.space;
     let archive = archive_id(space)?;
-    let held: Option<State> = ctx.tx.get(STATE, space.as_bytes())?;
-    let started = held.is_none();
-    let mut state = match held {
-        Some(state) => state,
-        None => {
-            // The space reads in its ledger who archives it before anything is archived (§7.10).
-            crate::derivation::disclose_locally(
-                ctx,
-                crate::derivation::LocalDisclosure {
-                    space,
-                    path: DisclosurePath::Archive,
-                    recipient_class: RecipientClass::Custodian,
-                    host_operated: false,
-                    expiry: None,
-                    operation: "archive",
-                },
-                &retention,
-                &archive,
-            )?;
-            State {
-                through: Seq(0),
-                checked: record.policy.generation,
-                swept: ctx.now,
-                rotated: ctx.now,
-            }
-        }
-    };
+    let mut state = state(ctx, record)?;
+    let started = !state.disclosed;
+    if started {
+        // The space reads in its ledger who archives it before anything is archived (§7.10).
+        crate::derivation::disclose_locally(
+            ctx,
+            crate::derivation::LocalDisclosure {
+                space,
+                path: DisclosurePath::Archive,
+                recipient_class: RecipientClass::Custodian,
+                host_operated: false,
+                expiry: None,
+                operation: "archive",
+            },
+            &retention,
+            &archive,
+        )?;
+        state.disclosed = true;
+        ctx.tx.put(STATE, space.as_bytes(), &state)?;
+    }
     if state.through >= record.cursor {
-        return Ok(false);
+        return Ok(started);
     }
     let epoch = epoch_key(ctx, record, retention)?;
     let page: Vec<(Vec<u8>, MessageRecord)> = ctx.tx.scan_after(
@@ -294,13 +442,15 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
             .saturating_add(retention);
         if !matches!(held.status, MessageStatus::Validated | MessageStatus::Own)
             || !is_history(header)
-            || !record.group.history.archive_allowed(header)
             || expires <= ctx.now
             || crate::dispatch::retention_gate(ctx, reference)?.is_err()
         {
             continue;
         }
-        let (bytes, _) = receive::held_opened(ctx.tx, &held)?;
+        let (bytes, body) = receive::held_opened(ctx.tx, &held)?;
+        if !archive::eligible(header, &body, retention) {
+            continue;
+        }
         archive::keep(
             ctx,
             archive,
@@ -319,25 +469,22 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
 }
 
 /// Delete what may no longer be kept, and rotate the epoch that lost an entry a day ago or more.
-fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Result<bool> {
+/// It runs in a space this device left too, and in one that has no archive any more: a copy never
+/// outlives the retention it was archived under (§7.9).
+fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: Option<DurationMs>) -> Result<bool> {
     let space = record.space;
     let archive = archive_id(space)?;
     let Some(epoch) = epoch_number(ctx, archive)? else {
         return Ok(false);
     };
-    let mut state = ctx
-        .tx
-        .get::<State>(STATE, space.as_bytes())?
-        .unwrap_or(State {
-            through: Seq(0),
-            checked: Generation(0),
-            swept: Timestamp::from_millis(0),
-            rotated: ctx.now,
-        });
+    let mut state = state(ctx, record)?;
     let policy_changed = state.checked != record.policy.generation;
     let sweep_due = policy_changed || ctx.now.saturating_since(state.swept) >= SWEEP;
     let rotation_due = ctx.now.saturating_since(state.rotated) >= ROTATE;
     if !sweep_due && !rotation_due {
+        if !ctx.tx.exists(STATE, space.as_bytes())? {
+            ctx.tx.put(STATE, space.as_bytes(), &state)?;
+        }
         return Ok(false);
     }
     if sweep_due {
@@ -346,7 +493,7 @@ fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Resu
             let shortened = crate::space_management::message_envelope(ctx.tx, record, header)?
                 .retention
                 .ceiling()
-                .is_some_and(|ceiling| ceiling < retention);
+                .is_some_and(|ceiling| retention.is_some_and(|retention| ceiling < retention));
             if entry.expires <= ctx.now || shortened {
                 erase(ctx, archive, at)?;
             }
@@ -367,7 +514,7 @@ fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Resu
             lost = page.iter().any(|(_, erased)| *erased == epoch);
         }
         if lost {
-            rotate(ctx, space, archive, retention)?;
+            rotate(ctx, archive)?;
         }
         state.rotated = ctx.now;
     }
@@ -377,14 +524,12 @@ fn sweep(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Resu
 
 /// Re-wrap the surviving message keys under a fresh epoch key; the old one is overwritten in the
 /// same transaction (§7.9).
-fn rotate(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    archive: ArchiveId,
-    retention: DurationMs,
-) -> Result<u64> {
-    let epoch = epoch_number(ctx, archive)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?
+fn rotate(ctx: &mut Ctx<'_>, archive: ArchiveId) -> Result<u64> {
+    let (epoch, plan) = ctx
+        .tx
+        .get::<(u64, ArchivePlan)>(EPOCH, &archive.0)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let epoch = epoch
         .checked_add(1)
         .ok_or_else(|| crate::store::corrupt("archive epoch"))?;
     let old = archive::epoch_key(ctx.tx, archive)?;
@@ -393,7 +538,7 @@ fn rotate(
         archive::rewrap(ctx, archive, &old, &new, at, &mut entry)?;
         Ok(true)
     })?;
-    put_epoch(ctx, space, archive, retention, epoch, &new)?;
+    put_epoch(ctx, plan.space, archive, plan.retention, epoch, &new)?;
     // A snapshot from before the rotation holds the old key: it is detected at startup.
     ctx.next_generation()?;
     Ok(epoch)
@@ -410,7 +555,14 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
     crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
     let archive = archive_id(space)?;
     let roster = space::roster(ctx, space)?;
+    let through = state(ctx, record)?.through;
+    let mut answered = false;
     for (at, asked) in asked {
+        // What this device has not archived yet it would otherwise report as not archived.
+        if through < asked.at {
+            continue;
+        }
+        answered = true;
         ctx.tx.delete(ASKED, &at)?;
         let member = roster
             .iter()
@@ -418,7 +570,7 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
         if !member || !record.policy.holds(asked.principal, "read") {
             continue;
         }
-        let page = build_page(ctx, space, archive, asked.ask.after)?;
+        let page = build_page(ctx, space, archive, asked.ask.after, asked.at)?;
         let aad = page_aad(space, asked.ask.request, asked.device)?;
         let sealed = rtk_crypto::hpke_seal(
             &asked.ask.key,
@@ -437,44 +589,62 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
             },
         )?;
     }
-    Ok(true)
+    Ok(answered)
 }
 
-fn build_page(ctx: &mut Ctx<'_>, space: SpaceId, archive: ArchiveId, after: Seq) -> Result<Page> {
+/// What this device saw sequenced after `after` and up to `until`, as much as one page takes.
+fn build_page(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    archive: ArchiveId,
+    after: Seq,
+    until: Seq,
+) -> Result<Page> {
+    let epoch = match epoch_number(ctx, archive)? {
+        Some(_) => Some(archive::epoch_key(ctx.tx, archive)?),
+        None => None,
+    };
+    let rows: Vec<(Vec<u8>, (DeviceId, u64))> = ctx.tx.scan_after(
+        LOG,
+        space.as_bytes(),
+        Some(&seq_key(space, after)),
+        PAGE_LOG,
+    )?;
+    let full = rows.len() == PAGE_LOG;
     let mut page = Page {
-        messages: Vec::new(),
+        items: Vec::new(),
         authors: Vec::new(),
         next: None,
     };
-    if epoch_number(ctx, archive)?.is_none() {
-        return Ok(page);
-    }
-    let epoch = archive::epoch_key(ctx.tx, archive)?;
     let mut authors = BTreeMap::new();
-    let (mut size, mut last) = (0usize, after);
-    each_entry(
-        ctx,
-        archive,
-        Some(entry_after(archive, space, after)),
-        |ctx, _, entry| {
-            let source = entry.annotation.statement.message_ref();
-            if entry.expires <= ctx.now
-                || crate::facts::burn_notice(ctx.tx, space, source.seq)?.is_some()
-            {
-                last = source.seq;
-                return Ok(true);
-            }
-            let body = archive::entry_bytes(archive, &epoch, &entry)?.to_vec();
-            if !page.messages.is_empty()
-                && (page.messages.len() == PAGE_ITEMS || size + body.len() > PAGE_BYTES)
-            {
+    let (mut messages, mut size, mut last) = (0usize, 0usize, after);
+    for (key, (sender, position)) in rows {
+        let seq: [u8; 8] = crate::store::exact(key.get(16..).unwrap_or_default(), "space log key")?;
+        let seq = Seq(u64::from_be_bytes(seq));
+        if seq > until {
+            break;
+        }
+        let at = [archive.0.to_vec(), key].concat();
+        let entry = match &epoch {
+            Some(epoch) => ctx
+                .tx
+                .get::<ArchivedCiphertext>(ENTRY, &at)?
+                .map(|entry| (epoch, entry)),
+            None => None,
+        };
+        let mut message = None;
+        if let Some((epoch, entry)) = entry
+            && entry.expires > ctx.now
+            && crate::facts::burn_notice(ctx.tx, space, seq)?.is_none()
+        {
+            let body = archive::entry_bytes(archive, epoch, &entry)?.to_vec();
+            if messages > 0 && (messages == PAGE_ITEMS || size + body.len() > PAGE_BYTES) {
                 page.next = Some(last);
-                return Ok(false);
+                break;
             }
+            messages += 1;
             size += body.len();
-            last = source.seq;
-            let device = entry.header.statement.sender_device;
-            if let Some(author) = crate::facts::principal_of(ctx.tx, device)?
+            if let Some(author) = crate::facts::principal_of(ctx.tx, sender)?
                 && let std::collections::btree_map::Entry::Vacant(slot) = authors.entry(author)
                 && let Some(mut facts) = crate::facts::load(ctx.tx, author)?
             {
@@ -482,14 +652,23 @@ fn build_page(ctx: &mut Ctx<'_>, space: SpaceId, archive: ArchiveId, after: Seq)
                 facts.kt.clear();
                 slot.insert(facts);
             }
-            page.messages.push(PageMessage {
+            message = Some(PageMessage {
                 header: entry.header,
                 annotation: entry.annotation,
                 body,
             });
-            Ok(true)
-        },
-    )?;
+        }
+        last = seq;
+        page.items.push(Item {
+            seq,
+            sender,
+            position,
+            message,
+        });
+    }
+    if full && page.next.is_none() && last < until {
+        page.next = Some(last);
+    }
     page.authors = authors.into_values().collect();
     Ok(page)
 }
@@ -517,43 +696,68 @@ fn control<T: Serialize>(
     crate::outbox::queue(ctx, compose).map(|_| ())
 }
 
-/// Ask a custodian for what was archived before this device joined, or ask the next one when the
-/// last did not answer.
+/// The custodian devices, other than this one, that still have to answer: all of them while
+/// something is owed, and those that were there when the retrieval began in any case.
+fn unanswered(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    custodians: &[PrincipalId],
+    fetch: &Fetch,
+) -> Result<Vec<(DeviceId, PrincipalId)>> {
+    let me = ctx.inner.device;
+    let mut devices: Vec<(DeviceId, PrincipalId)> = space::roster(ctx, record.space)?
+        .into_iter()
+        .filter(|member| member.device != me && custodians.contains(&member.principal))
+        .filter(|member| !fetch.answered.contains(&member.device))
+        .filter(|member| {
+            let first = fetch.first.as_ref();
+            !fetch.owed.is_empty() || first.is_none_or(|first| first.contains(&member.device))
+        })
+        .map(|member| (member.device, member.principal))
+        .collect();
+    devices.sort_unstable();
+    Ok(devices)
+}
+
+/// Ask a custodian device for what this one is owed, or ask the next one when the last did not
+/// answer.
 fn fetch(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -> Result<bool> {
     let space = record.space;
-    let me = ctx.principal()?;
-    let others: Vec<PrincipalId> = custodians.iter().copied().filter(|c| *c != me).collect();
-    let held: Option<Fetch> = ctx.tx.get(FETCH, space.as_bytes())?;
-    if others.is_empty()
-        || record.joined_at <= Seq(1)
-        || !record.policy.holds(me, "read")
-        || held.as_ref().is_some_and(|fetch| fetch.done)
-    {
+    let Some(mut fetch) = ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? else {
+        return Ok(false); // It was here from the start.
+    };
+    if !record.policy.holds(ctx.principal()?, "read") {
         return Ok(false);
     }
-    let (custodian, after, attempts, seed) = match held {
-        None => (others[0], Seq(0), 0, Zeroizing::new(ctx.random())),
-        Some(fetch) => {
+    let waiting = unanswered(ctx, record, custodians, &fetch)?;
+    if fetch.first.is_none() {
+        fetch.first = Some(waiting.iter().map(|(device, _)| *device).collect());
+        let seed = fetch_seed(ctx, space)?;
+        ctx.tx
+            .put_with_secret(FETCH, space.as_bytes(), &fetch, Some(seed.as_slice()))?;
+    }
+    if waiting.is_empty() {
+        return Ok(false);
+    }
+    let (next, attempts) = match &fetch.ask {
+        None => (0, 0),
+        Some(ask) => {
             let wait = ANSWER
                 .as_millis()
-                .saturating_mul(1 << fetch.attempts.saturating_sub(1).min(16))
+                .saturating_mul(1 << ask.attempts.min(16))
                 .min(ANSWER_MAX.as_millis());
-            if ctx.now.saturating_since(fetch.asked).as_millis() < wait {
-                return Ok(false);
+            let place = waiting.iter().position(|(d, _)| *d == ask.custodian);
+            match place {
+                Some(_) if ctx.now.saturating_since(ask.asked).as_millis() < wait => {
+                    return Ok(false);
+                }
+                Some(place) => ((place + 1) % waiting.len(), ask.attempts + 1),
+                None => (0, ask.attempts), // It left the space.
             }
-            let next = others
-                .iter()
-                .position(|c| *c == fetch.custodian)
-                .map_or(0, |at| (at + 1) % others.len());
-            (
-                others[next],
-                fetch.after,
-                fetch.attempts,
-                fetch_seed(ctx, space)?,
-            )
         }
     };
-    ask(ctx, record, custodian, after, attempts + 1, &seed)?;
+    let from = fetch.from;
+    ask(ctx, record, fetch, waiting[next], from, attempts)?;
     Ok(true)
 }
 fn fetch_seed(ctx: &Ctx<'_>, space: SpaceId) -> Result<Zeroizing<[u8; 32]>> {
@@ -566,51 +770,52 @@ fn fetch_seed(ctx: &Ctx<'_>, space: SpaceId) -> Result<Zeroizing<[u8; 32]>> {
 fn ask(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    custodian: PrincipalId,
+    mut fetch: Fetch,
+    (custodian, principal): (DeviceId, PrincipalId),
     after: Seq,
     attempts: u32,
-    seed: &Zeroizing<[u8; 32]>,
 ) -> Result<()> {
     let request = RequestId::from_bytes(ctx.random());
+    let seed = fetch_seed(ctx, record.space)?;
+    fetch.ask = Some(Ask {
+        request,
+        custodian,
+        after,
+        asked: ctx.now,
+        attempts,
+    });
     ctx.tx.put_with_secret(
         FETCH,
         record.space.as_bytes(),
-        &Fetch {
-            request,
-            custodian,
-            after,
-            asked: ctx.now,
-            attempts,
-            done: false,
-        },
+        &fetch,
         Some(seed.as_slice()),
     )?;
     control(
         ctx,
         record,
-        custodian,
+        principal,
         REQUEST_CONTROL,
         &ArchiveRequest {
             request,
             custodian,
-            key: crate::keys::agreement_from_seed(seed).public_key(),
+            key: crate::keys::agreement_from_seed(&seed).public_key(),
             after,
         },
     )
 }
 
-/// A member asked for the archive: a named custodian answers at its next pass.
+/// A member asked for the archive at `at`: the named custodian device answers at its next pass.
 pub(crate) fn receive_request(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
+    at: Seq,
     principal: PrincipalId,
     device: DeviceId,
     bytes: &[u8],
 ) -> Result<()> {
     let ask: ArchiveRequest = rtk_codec::from_slice(bytes)?;
     let me = ctx.principal()?;
-    if ask.custodian != me
-        || principal == me && device == ctx.inner.device
+    if ask.custodian != ctx.inner.device
         || !policy(record).is_some_and(|(custodians, _)| custodians.contains(&me))
     {
         return Ok(());
@@ -623,38 +828,42 @@ pub(crate) fn receive_request(
         &Asked {
             device,
             principal,
+            at,
             ask,
         },
     )
 }
 
-/// A custodian's page: keep what verifies, and ask for the next.
+/// A custodian's page: keep what verifies, note what it accounts for, and ask for the next.
 pub(crate) fn receive_page(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    sender: PrincipalId,
+    sender: (DeviceId, PrincipalId),
     bytes: &[u8],
 ) -> Result<()> {
     let space = record.space;
     let control: PageControl = rtk_codec::from_slice(bytes)?;
-    let (Some(fetch), Some((_, retention))) = (
+    let (Some(mut fetch), Some((_, retention))) = (
         ctx.tx.get::<Fetch>(FETCH, space.as_bytes())?,
         policy(record),
     ) else {
         return Ok(());
     };
-    if fetch.done || fetch.request != control.request || fetch.custodian != sender {
+    let Some(ask) = fetch
+        .ask
+        .take_if(|ask| ask.request == control.request && ask.custodian == sender.0)
+    else {
         return Ok(());
-    }
+    };
     let seed = fetch_seed(ctx, space)?;
-    let aad = page_aad(space, fetch.request, ctx.inner.device)?;
+    let aad = page_aad(space, ask.request, ctx.inner.device)?;
     let page: Page = rtk_codec::from_slice(&rtk_crypto::hpke_open(
         &crate::keys::agreement_from_seed(&seed),
         PAGE_INFO,
         &aad,
         &control.sealed,
     )?)?;
-    if page.messages.len() > PAGE_ITEMS || page.authors.len() > PAGE_ITEMS {
+    if page.items.len() > PAGE_LOG || page.authors.len() > PAGE_ITEMS {
         return Err(Outcome::Malformed.into());
     }
     for facts in page.authors {
@@ -671,23 +880,52 @@ pub(crate) fn receive_page(
         }
     }
     let epoch = epoch_key(ctx, record, retention)?;
-    for message in page.messages {
-        let source = message.annotation.statement.message_ref();
-        if let Err(outcome) = verdict(import(ctx, record, retention, &epoch, message))? {
-            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "archived message refused");
+    for item in page.items {
+        if item.seq >= record.joined_at
+            || crate::chain::load(ctx.tx, space, item.sender)?
+                .is_none_or(|head| item.position == 0 || item.position > head.position)
+        {
+            continue;
+        }
+        // Whoever asks this device later gets the same account of the space.
+        if !ctx.tx.exists(LOG, &seq_key(space, item.seq))? {
+            sequenced(ctx.tx, space, item.seq, item.sender, item.position)?;
+        }
+        let Some(message) = item.message else {
+            if fetch.owed.remove(item.sender, item.position) {
+                fetch
+                    .omitted
+                    .insert(item.sender, item.position, item.position);
+            }
+            continue;
+        };
+        let named = message.header.statement.sender_device == item.sender
+            && message.annotation.statement.seq == item.seq;
+        match verdict(if named {
+            import(ctx, record, retention, &epoch, message)
+        } else {
+            Err(Outcome::HeaderMismatch.into())
+        })? {
+            Ok(()) => {
+                fetch.owed.remove(item.sender, item.position);
+                fetch.omitted.remove(item.sender, item.position);
+            }
+            // Still owed: another custodian may have what this one altered.
+            Err(outcome) => {
+                tracing::warn!(target: "rtk_sdk", seq = item.seq.0, %outcome, "archived message refused");
+            }
         }
     }
     match page.next {
         // Each page moves forward, or the custodian is not followed further.
-        Some(next) if next > fetch.after => ask(ctx, record, sender, next, 1, &seed),
-        _ => ctx.tx.put(
-            FETCH,
-            space.as_bytes(),
-            &Fetch {
-                done: true,
-                ..fetch
-            },
-        ),
+        Some(next) if next > ask.after && next < record.joined_at => {
+            self::ask(ctx, record, fetch, sender, next, 0)
+        }
+        _ => {
+            fetch.answered.insert(sender.0);
+            ctx.tx
+                .put_with_secret(FETCH, space.as_bytes(), &fetch, Some(seed.as_slice()))
+        }
     }
 }
 
@@ -711,7 +949,11 @@ fn import(
     if source.space != record.space
         || source.seq >= record.joined_at
         || !is_history(header)
-        || !record.group.history.archive_allowed(header)
+        || !archive::eligible(
+            header,
+            &SealedBody::from_plaintext(&message.body)?,
+            retention,
+        )
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -723,18 +965,7 @@ fn import(
     {
         return Ok(());
     }
-    let sender = crate::evidence::historical_signer(ctx, header.sender_device, &message.header)?;
-    rtk_proto::UnvalidatedMessage::new(
-        message.annotation.clone(),
-        message.header.clone(),
-        Vec::new(),
-    )
-    .open(
-        &ctx.inner.trust.broker,
-        &sender,
-        &message.header.aad()?,
-        &message.body,
-    )?;
+    archive::verify_copy(ctx, &message.header, &message.annotation, &message.body)?;
     archive::keep(
         ctx,
         archive,
@@ -766,11 +997,15 @@ impl Endpoint {
         let mut failure = None;
         let archived = self
             .run(|ctx| {
-                Ok(space::all(ctx.tx)?
-                    .into_iter()
-                    .filter(|record| record.state == SpaceState::Active && policy(record).is_some())
-                    .map(|record| record.space)
-                    .collect::<Vec<_>>())
+                let mut spaces = Vec::new();
+                for record in space::all(ctx.tx)? {
+                    if policy(&record).is_some() && record.state == SpaceState::Active
+                        || ctx.tx.exists(EPOCH, &archive_id(record.space)?.0)?
+                    {
+                        spaces.push(record.space);
+                    }
+                }
+                Ok(spaces)
             })
             .await?;
         for space in archived {
@@ -778,17 +1013,22 @@ impl Endpoint {
                 let result = self
                     .run(move |ctx| {
                         let record = space::load(ctx.tx, space)?;
-                        let Some((custodians, retention)) = policy(&record) else {
+                        let held = policy(&record);
+                        if matches!(step, Step::Sweep) {
+                            return sweep(ctx, &record, held.map(|(_, retention)| retention));
+                        }
+                        let Some((custodians, retention)) = held else {
                             return Ok(false);
                         };
+                        if record.state != SpaceState::Active {
+                            return Ok(false);
+                        }
                         let custodian = custodians.contains(&ctx.principal()?);
                         match step {
-                            _ if record.state != SpaceState::Active => Ok(false),
                             Step::Archive if custodian => archive_new(ctx, &record, retention),
-                            Step::Sweep => sweep(ctx, &record, retention),
                             Step::Answer if custodian => answer(ctx, &record),
                             Step::Fetch => fetch(ctx, &record, &custodians),
-                            Step::Archive | Step::Answer => Ok(false),
+                            Step::Archive | Step::Answer | Step::Sweep => Ok(false),
                         }
                     })
                     .await;
@@ -810,8 +1050,8 @@ impl Endpoint {
     pub async fn rotate_space_archive(&self, space: SpaceId) -> Result<u64> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            let (_, retention) = policy(&record).ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            rotate(ctx, space, archive_id(space)?, retention)
+            policy(&record).ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            rotate(ctx, archive_id(space)?)
         })
         .await
     }
@@ -823,16 +1063,20 @@ impl Endpoint {
             let (custodians, retention) =
                 policy(&record).ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let me = ctx.principal()?;
-            let done = ctx
-                .tx
-                .get::<Fetch>(FETCH, space.as_bytes())?
-                .is_some_and(|fetch| fetch.done);
+            let (mut waiting, mut owed, mut omitted) = (Vec::new(), 0, 0);
+            if let Some(fetch) = ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? {
+                owed = fetch.owed.count();
+                omitted = fetch.omitted.count();
+                waiting = unanswered(ctx, &record, &custodians, &fetch)?;
+            }
+            let unanswered: BTreeSet<PrincipalId> = waiting.iter().map(|(_, p)| *p).collect();
             Ok(SpaceArchive {
                 custodian: custodians.contains(&me),
                 epoch: epoch_number(ctx, archive_id(space)?)?,
-                complete: done
-                    || record.joined_at <= Seq(1)
-                    || custodians.iter().all(|custodian| *custodian == me),
+                complete: owed == 0 && unanswered.is_empty(),
+                owed,
+                omitted,
+                unanswered: unanswered.into_iter().collect(),
                 custodians,
                 retention,
             })

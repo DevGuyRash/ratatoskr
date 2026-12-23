@@ -21,7 +21,10 @@ use deployment::Deployment;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::{Right, SpaceTemplate};
-use rtk_proto::{PrincipalKind, Signed};
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject, PrincipalKind,
+    Signed,
+};
 use rtk_sdk::{AuthorityRules, BrokerClient, RejoinRequest, SpaceKind, SpaceState};
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
@@ -30,6 +33,57 @@ use std::sync::Arc;
 async fn member(world: &Deployment, seed: u64) -> Member {
     let custody = rtk_types::KeyCustody::PrincipalHeld;
     world.member(seed, PrincipalKind::Agent, custody).await
+}
+
+fn rule(action: ConsentAction, decision: ConsentDecision, scope: ConsentScope) -> ConsentRule {
+    let anyone = ConsentSubject::Anyone;
+    ConsentRule::new(
+        anyone, action, decision, None, scope, None, false, None, None,
+    )
+    .unwrap()
+}
+
+/// A human whose manifest asks before every contact and admission, which is the default of one
+/// without a manifest too (§12.9): its controller accepts each join in a ceremony.
+async fn asking(world: &Deployment, seed: u64) -> Member {
+    let custody = rtk_types::KeyCustody::PrincipalHeld;
+    let member = world.member(seed, PrincipalKind::Human, custody).await;
+    ask(world, &member, Vec::new()).await;
+    member
+}
+async fn ask(world: &Deployment, member: &Member, mut rules: Vec<ConsentRule>) {
+    for action in [ConsentAction::Contact, ConsentAction::Admission] {
+        rules.push(rule(action, ConsentDecision::Ask, ConsentScope::Global));
+    }
+    let keep = [ConsentAction::Dispatch, ConsentAction::Wake];
+    member.narrow_consent(&world.pki, rules, &keep).await;
+}
+
+/// Take passes of `device` and of whoever may readmit it until it is back in `spaces`.
+async fn returned(
+    device: (&Member, &BrokerClient),
+    others: &[(&Member, &BrokerClient)],
+    spaces: &[SpaceId],
+) -> bool {
+    tokio::time::timeout(WAIT * 2, async {
+        loop {
+            let mut back = true;
+            for space in spaces {
+                back &= state(device.0, *space).await == SpaceState::Active;
+            }
+            if back {
+                return;
+            }
+            // A pass that meets a step in progress is taken again.
+            let _ = device.0.endpoint.drive_rejoin(device.1).await;
+            for (member, client) in others {
+                let _ = member.endpoint.drive_readmissions(client).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 /// Alice's group space with `others`, each holding `invite` when `inviting`.
@@ -383,6 +437,197 @@ async fn the_restored_creator_of_a_direct_space_is_readmitted_by_its_peer() {
     })
     .await
     .expect("the peer readmits the creator");
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
+/// The consent a controller gave when the device joined carries its return. What it signed since
+/// does not have to allow a first contact today, but a deny withdraws it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_accepted_by_hand_covers_the_devices_return_until_the_controller_denies_it() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7141).await;
+    let mut bob = asking(&world, 7142).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let group = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let b = restore(&world, &mut bob, b, group).await;
+    let before = alice.endpoint.space_info(group).await.unwrap();
+    assert!(returned((&bob, &b), &[(&alice, &a)], &[group]).await);
+    let after = alice.endpoint.space_info(group).await.unwrap();
+    // One commit took the old leaf out and put the new one in (§4.6 step 4).
+    assert_eq!(after.epoch, before.epoch + 1);
+    assert_eq!(after.devices, before.devices);
+    eventually(&bob.endpoint, || async {
+        let _ = bob.endpoint.drive_rejoin(&b).await;
+        !bob.endpoint.resync_pending().await.unwrap()
+    })
+    .await;
+
+    let b = restore(&world, &mut bob, b, group).await;
+    let deny = rule(
+        ConsentAction::Admission,
+        ConsentDecision::Deny,
+        ConsentScope::Space(group),
+    );
+    ask(&world, &bob, vec![deny]).await;
+    let refused = bob.endpoint.drive_rejoin(&b).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    alice.endpoint.drive_readmissions(&a).await.unwrap();
+    assert_eq!(state(&bob, group).await, SpaceState::Rejoining);
+    // Nobody was asked, so the space did not change.
+    assert_eq!(
+        alice.endpoint.space_info(group).await.unwrap().epoch,
+        after.epoch
+    );
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
+/// A group's creator is its only holder of `invite`. Restored, it is readmitted by a member that
+/// holds none, and by that rule nobody else is: not a device of another principal while the
+/// creator is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_invite_holder_is_readmitted_by_any_member_and_nobody_else_is() {
+    let world = Deployment::start().await;
+    let mut alice = member(&world, 7151).await;
+    let mut bob = asking(&world, 7152).await;
+    let carol = member(&world, 7153).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    // Bob joins last, so his controller has no later growth to confirm before he sends.
+    let group = space(&world, &alice, &a, &[(&carol, &c), (&bob, &b)], false).await;
+
+    let a = restore(&world, &mut alice, a, group).await;
+    assert!(returned((&alice, &a), &[(&bob, &b), (&carol, &c)], &[group]).await);
+    let members = [alice.device, bob.device, carol.device].into();
+    for member in [&alice, &bob, &carol] {
+        let info = member.endpoint.space_info(group).await.unwrap();
+        assert_eq!(info.state, SpaceState::Active);
+        assert_eq!(info.devices, members);
+    }
+    // Helping her gave nobody `invite`.
+    let info = carol.endpoint.space_info(group).await.unwrap();
+    assert!(carol.endpoint.invite(group, bob.principal).await.is_err());
+
+    let b = restore(&world, &mut bob, b, group).await;
+    let request = bob
+        .endpoint
+        .rejoin_request(group, carol.principal)
+        .await
+        .unwrap();
+    let refused = carol.endpoint.readmit(request).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(
+        carol.endpoint.space_info(group).await.unwrap().epoch,
+        info.epoch
+    );
+    assert!(returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await);
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}
+
+/// The readmitter commits, and is gone before the device hears of it, until the device's consent
+/// has lapsed. The device never left the roster, so it asks again. A member that was away all the
+/// while judges the commit by when it was sequenced, not by when it reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_readmitter_lost_after_its_commit_leaves_the_device_a_member_that_may_ask_again() {
+    let ago = DurationMs::from_mins(61);
+    let start = SystemClock.now().as_millis() - ago.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let world = Deployment::start_on(clock.clone()).await;
+    let alice = member(&world, 7161).await;
+    let mut bob = member(&world, 7162).await;
+    let carol = member(&world, 7163).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let group = space(&world, &alice, &a, &[(&carol, &c), (&bob, &b)], false).await;
+    let b = restore(&world, &mut bob, b, group).await;
+    close_broker_client(c).await;
+
+    bob.endpoint.drive_rejoin(&b).await.unwrap();
+    let request = bob
+        .endpoint
+        .rejoin_request(group, alice.principal)
+        .await
+        .unwrap();
+    let lost = alice.endpoint.readmit(request).await.unwrap();
+    a.wait_accepted(lost.commit, WAIT).await.unwrap();
+    let info = alice.endpoint.space_info(group).await.unwrap();
+    assert!(info.devices.contains(&bob.device));
+
+    clock.advance(ago);
+    refresh_kt(&world, &[&alice, &bob, &carol]).await;
+    eventually(&alice.endpoint, || async {
+        a.refresh_authority().await.is_ok()
+    })
+    .await;
+    assert!(returned((&bob, &b), &[(&alice, &a)], &[group]).await);
+    let c = world.client(&carol).await;
+    let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
+    eventually(&carol.endpoint, || async {
+        let _ = c.refresh_authority().await;
+        carol.endpoint.space_info(group).await.unwrap().epoch == epoch
+    })
+    .await;
+    assert_eq!(state(&carol, group).await, SpaceState::Active);
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}
+
+/// A member's readmissions are not a stranger's join requests: more spaces than those an hour
+/// allows come back at once. A space whose only member is the restored device has nobody to ask:
+/// it asks nobody, stays readable, and holds up nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_space_comes_back_at_once_and_one_without_another_member_holds_up_none() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7171).await;
+    let mut bob = member(&world, 7172).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let solo = bob
+        .endpoint
+        .create_space(world.pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    world.publish(&bob, &b, solo).await;
+    let mut spaces = Vec::new();
+    for _ in 0..13 {
+        spaces.push(space(&world, &alice, &a, &[(&bob, &b)], false).await);
+    }
+    let b = restore(&world, &mut bob, b, spaces[12]).await;
+    assert!(returned((&bob, &b), &[(&alice, &a)], &spaces).await);
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.drive_rejoin(&b).await.unwrap();
+        !bob.endpoint.resync_pending().await.unwrap()
+    })
+    .await;
+    assert_eq!(state(&bob, solo).await, SpaceState::Rejoining);
+    // The space's log holds no request of its own device to itself.
+    let read = rtk_broker::wire::ReadmittersRead { space: solo };
+    let named: rtk_broker::wire::Readmitters = b.request(&read, WAIT).await.unwrap();
+    assert!(named.principals.is_empty());
+    let log = rusqlite::Connection::open(world.dir.path().join("primary.db")).unwrap();
+    let requests: i64 = log
+        .query_row(
+            "SELECT count(*) FROM space_log WHERE space_id = ?1",
+            [solo.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(requests, 0);
     close_broker_client(a).await;
     close_broker_client(b).await;
 }

@@ -346,11 +346,12 @@ pub(crate) async fn refresh_authority(
     for _ in 0..FEED_ROUNDS {
         let query = endpoint
             .run(|ctx| {
-                let spaces: Vec<SpaceId> = crate::space::all(ctx.tx)?
-                    .into_iter()
-                    .filter(|space| crate::rejoin::reads_feeds(ctx, space))
-                    .map(|space| space.space)
-                    .collect();
+                let mut spaces: Vec<SpaceId> = Vec::new();
+                for record in crate::space::all(ctx.tx)? {
+                    if crate::rejoin::reads_feeds(ctx, &record)? {
+                        spaces.push(record.space);
+                    }
+                }
                 let cursors = ctx
                     .tx
                     .get::<Vec<FeedCursor>>(FEED_CURSORS, b"")?

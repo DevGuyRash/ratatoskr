@@ -934,7 +934,7 @@ impl Endpoint {
                 let entry = crate::outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("pending commit entry"))?;
                 if matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Remove { device: target } if target == device)) { return Ok(id); }
             }
-            let id = space::remove_device(ctx, space, device, false)?;
+            let id = space::remove_device(ctx, space, device)?;
             ctx.tx.put(NATIVE_COMMIT, &id.0, &NativeCommit { carrier: None })?;
             Ok(id)
         }).await
@@ -992,6 +992,7 @@ impl Endpoint {
                         ref consent,
                         ref welcome,
                         candidate,
+                        replaces,
                         ..
                     } => {
                         let facts = crate::facts::load(ctx.tx, candidate)?
@@ -1016,7 +1017,11 @@ impl Endpoint {
                             permissions.push(permission);
                         }
                         consents.push((**consent).clone());
-                        (vec![certificate], vec![], welcome.clone())
+                        (
+                            vec![certificate],
+                            replaces.into_iter().collect(),
+                            welcome.clone(),
+                        )
                     }
                 };
                 Ok(Ok(rtk_broker::wire::MembershipCommit {
@@ -1285,7 +1290,7 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
             .filter(|member| request.devices.contains(&member.device))
             .collect::<Vec<_>>();
         if let Some(member) = remaining.first() {
-            let id = space::remove_device(ctx, space, member.device, false)?;
+            let id = space::remove_device(ctx, space, member.device)?;
             ctx.tx.put("automatic-self-remove", &id.0, &member.device)?;
             return Ok(());
         }

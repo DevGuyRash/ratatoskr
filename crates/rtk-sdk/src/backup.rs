@@ -63,6 +63,8 @@ struct BackedUpMessage {
     source: MessageRef,
     header: SignedHeader,
     annotation: SignedAnnotation,
+    /// When the ceiling it had in its space ends it (§8.3).
+    until: Option<Timestamp>,
     body: Zeroizing<Vec<u8>>,
 }
 
@@ -75,8 +77,8 @@ pub const MAX_BACKUP_HISTORY: usize = 1024;
 pub struct BackupRestored {
     /// Contacts whose authenticated facts were new or newer here.
     pub contacts: usize,
-    /// Whether the backed-up consent manifest is in force here now. One that would loosen what
-    /// is already in force is not restored (§12.9).
+    /// Whether the restrictions of the backed-up consent manifest are in force here now. What it
+    /// allowed is not: only the controller's signature loosens (§12.9).
     pub consent: bool,
     pub messages: usize,
     pub expires: Timestamp,
@@ -144,7 +146,8 @@ fn decode(
         if public.is_empty() {
             continue;
         }
-        let (header, annotation): (SignedHeader, SignedAnnotation) = rtk_codec::from_slice(public)?;
+        let (header, annotation, until): (SignedHeader, SignedAnnotation, Option<Timestamp>) =
+            rtk_codec::from_slice(public)?;
         let body = Zeroizing::new(rtk_codec::read_bytes(&mut rest)?.to_vec());
         let decoded = SealedBody::from_plaintext(&body)?;
         if matches!(decoded.payload, Payload::Secret(_))
@@ -157,6 +160,7 @@ fn decode(
             source: *reference,
             header,
             annotation,
+            until,
             body,
         });
     }
@@ -342,6 +346,9 @@ impl Endpoint {
                 ctx.tx.scan_after(HISTORY, &[], after.as_deref(), limit)?;
             let mut messages = Vec::new();
             for (key, (expires, header, annotation)) in rows {
+                if expires <= ctx.now {
+                    continue; // Its deletion is due.
+                }
                 let bytes = ctx
                     .tx
                     .get_secret(HISTORY, &key)?
@@ -451,7 +458,10 @@ fn restore_contacts(
     Ok(restored)
 }
 
-/// Restore the consent manifest, never to something looser than what is in force here (§12.9).
+/// Bring back what the backed-up consent manifest restricts, on an endpoint that holds none, as a
+/// replacement device does (§7.9, §12.9). The backup is no evidence that its allowances still
+/// stand, or that the controller ever gave them: anyone who knows the public recovery key can make
+/// one. A manifest held here already is at least as recent, and stays.
 fn restore_consent(
     ctx: &mut crate::endpoint::Ctx<'_>,
     manifest: Option<rtk_proto::ConsentManifest>,
@@ -466,11 +476,12 @@ fn restore_consent(
     if let Some(held) = held {
         return Ok(held == manifest);
     }
-    crate::identity_bindings::retain_manifest(ctx, &manifest)?;
+    let seen = crate::consent::highest_published(ctx, manifest.principal)?;
+    let restored = rtk_policy::restrictions_of(&manifest, seen, ctx.now)?;
     ctx.tx.put(
         crate::store::kind::SINGLETON,
         b"consent-manifest",
-        &manifest,
+        &restored,
     )?;
     Ok(true)
 }
@@ -483,18 +494,44 @@ fn restore_history(
     let mut restored = 0;
     for held in history {
         let source = held.source;
-        if crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some() {
+        let statement = &held.header.statement;
+        let sent = held.annotation.statement.delivered_at;
+        let ceiling = statement.retention_class.ceiling();
+        let until = [
+            Some(expires),
+            held.until,
+            ceiling.map(|c| sent.saturating_add(c)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(expires);
+        if until <= ctx.now
+            || !statement.burn_class.triggers.is_none()
+            || crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some()
+        {
+            continue;
+        }
+        // The backup's own seal says nothing of who wrote what is in it: the author's signature
+        // and the broker's annotation over exactly this body do.
+        if let Err(outcome) = crate::receive::verdict(crate::archive::verify_copy(
+            ctx,
+            &held.header,
+            &held.annotation,
+            &held.body,
+        ))? {
+            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up message refused");
             continue;
         }
         let key = seq_key(source.space, source.seq);
         ctx.tx.put_with_secret(
             HISTORY,
             &key,
-            &(expires, held.header, held.annotation),
+            &(until, held.header, held.annotation),
             Some(&held.body),
         )?;
         ctx.tx
-            .put(EXPIRY, &expiry_key(expires, &key), &(expires, key))?;
+            .put(EXPIRY, &expiry_key(until, &key), &(until, key))?;
         restored += 1;
     }
     Ok(restored)
@@ -510,7 +547,12 @@ pub(crate) fn purge_expired(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
             break;
         }
         ctx.tx.delete(DONE, &key)?;
-        ctx.tx.delete(HISTORY, &key)?;
+        // The same message may have been restored since from a backup that keeps it longer.
+        let held: Option<(Timestamp, SignedHeader, SignedAnnotation)> =
+            ctx.tx.get(HISTORY, &key)?;
+        if held.is_some_and(|(until, ..)| until <= ctx.now) {
+            ctx.tx.delete(HISTORY, &key)?;
+        }
         ctx.tx.delete(EXPIRY, &at)?;
         changed = true;
     }
@@ -587,7 +629,14 @@ fn build(
                 // A body this endpoint kept and cannot return fails the backup; it
                 // is not left out of it, as if the message had been excluded.
                 let body = crate::receive::held_plaintext(ctx.tx, &held)?;
-                let public = rtk_codec::to_vec(&(&held.header, &held.annotation))?;
+                let sent = held.annotation.statement.delivered_at;
+                let until = crate::space_management::message_envelope(
+                    ctx.tx,
+                    &record,
+                    &held.header.statement,
+                )?
+                .ceiling_at(sent)?;
+                let public = rtk_codec::to_vec(&(&held.header, &held.annotation, until))?;
                 Some((public, body))
             }
         } else {

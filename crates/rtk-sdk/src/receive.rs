@@ -1735,16 +1735,18 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
+                    let at = annotation.statement.delivered_at;
                     let consents = space::process_commit(
                         tx,
-                        now,
+                        (now, at),
                         &inner.trust,
                         record,
                         header.statement.policy_generation,
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
-                    group.merge(p, *staged, &consents, v, |_| Ok(()))?;
+                    let v = rtk_mls::Validation { now: at, ..*v };
+                    group.merge(p, *staged, &consents, &v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }
             }

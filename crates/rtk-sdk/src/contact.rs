@@ -132,6 +132,9 @@ enum Phase {
 enum Received {
     /// In the airlock, or decided there since.
     Held(X25519Public),
+    /// This device's exact answer, on its way. It is kept before it is sent: an answer the broker
+    /// holds is then never taken for another device's, however its reply was lost.
+    Answering(X25519Public, ByteBuf),
     /// This device sent its join offer.
     Answered(X25519Public),
     Done,
@@ -286,10 +289,19 @@ fn open(
     bytes: &[u8],
 ) -> Result<(DeviceId, X25519Public, JoinHandoff)> {
     let sealed: SealedStep = rtk_codec::from_slice(bytes)?;
-    let share = sealed
-        .shares
-        .get(&ctx.inner.device)
-        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    let Some(share) = sealed.shares.get(&ctx.inner.device) else {
+        // Another device of this principal opens it, or nobody ever will.
+        let mut other = false;
+        for device in sealed.shares.keys() {
+            other |= facts::principal_of(ctx.tx, *device)? == Some(ctx.principal()?);
+        }
+        return Err(if other {
+            Outcome::NotVisible
+        } else {
+            Outcome::Malformed
+        }
+        .into());
+    };
     let secret = ctx
         .inner
         .keystore
@@ -313,6 +325,9 @@ fn put_sent(ctx: &Ctx<'_>, space: SpaceId, sent: &Sent) -> Result<()> {
 }
 fn put_received(ctx: &Ctx<'_>, space: SpaceId, state: Received) -> Result<()> {
     ctx.tx.put(RECEIVED, space.as_bytes(), &state)
+}
+fn answering(ctx: &Ctx<'_>, space: SpaceId, key: X25519Public, answer: &ByteBuf) -> Result<()> {
+    put_received(ctx, space, Received::Answering(key, answer.clone()))
 }
 /// Seal this device's standing join offer for `space` to the inviting device, or `None` when its
 /// controller accepted nothing.
@@ -416,13 +431,28 @@ impl Endpoint {
         self.publish_introduction_card(client).await?;
         let mut failure = None;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
+        // What the broker lists no more has lapsed there.
+        let kept: std::collections::BTreeSet<SpaceId> =
+            listed.introductions.iter().map(|s| s.space).collect();
+        self.run(move |ctx| {
+            for (key, _) in ctx.tx.scan::<Received>(RECEIVED, &[])? {
+                let space = SpaceId::from_bytes(crate::store::exact(&key, "introduction key")?);
+                if !kept.contains(&space) {
+                    ctx.tx.delete(RECEIVED, &key)?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
         for summary in listed.introductions {
             if let Err(error) = self.receive_introduction(client, summary).await {
                 let outcome = error.outcome();
-                if !waits(&error) {
-                    tracing::info!(space = %summary.space, %outcome, "introduction dropped");
-                    self.run_changed(move |ctx| put_received(ctx, summary.space, Received::Done))
-                        .await?;
+                if !waits(&error)
+                    && let Err(error) = self
+                        .drop_introduction(client, summary, outcome != Outcome::NotVisible)
+                        .await
+                {
+                    failure.get_or_insert(error);
                 }
                 failure.get_or_insert(error);
             }
@@ -484,6 +514,34 @@ impl Endpoint {
         .await
     }
 
+    /// Be done with an introduction this device cannot take. Where no other device of this
+    /// principal could either, it ends at the broker too, and gives up its place there.
+    async fn drop_introduction(
+        &self,
+        client: &BrokerClient,
+        summary: IntroductionSummary,
+        end: bool,
+    ) -> Result<()> {
+        let space = summary.space;
+        tracing::info!(%space, "introduction dropped");
+        if end {
+            let recipient = self.run(|ctx| ctx.principal()).await?;
+            let step = IntroductionStep::End;
+            let _: Accepted = client
+                .request(
+                    &IntroductionSubmit {
+                        recipient,
+                        space,
+                        step,
+                    },
+                    WAIT,
+                )
+                .await?;
+        }
+        self.run_changed(move |ctx| put_received(ctx, space, Received::Done))
+            .await
+    }
+
     async fn receive_introduction(
         &self,
         client: &BrokerClient,
@@ -513,6 +571,7 @@ impl Endpoint {
                     WAIT,
                 )
                 .await?;
+            rtk_env::failpoint!("introduction.after_step")?;
             Ok::<_, SdkError>(())
         };
         let read = async || -> Result<IntroductionContent> {
@@ -540,7 +599,7 @@ impl Endpoint {
                 let Some(bytes) = read().await?.introduction else {
                     return settle(Received::Done).await;
                 };
-                let answer = self
+                let decided = self
                     .run_changed(move |ctx| {
                         let (device, key, handoff) = open(ctx, space, sender, &bytes)?;
                         let JoinHandoff::Invitation(invitation) = handoff else {
@@ -557,25 +616,36 @@ impl Endpoint {
                         {
                             return Err(Outcome::PolicyDenied.into());
                         }
-                        let handoff = match space::consider(ctx, invitation)? {
+                        let offer = match space::consider(ctx, invitation)? {
                             JoinDecision::Held { .. } => {
                                 put_received(ctx, space, Received::Held(key))?;
-                                return Ok(None);
+                                return Ok(Some(None));
                             }
                             JoinDecision::Offer(offer) => JoinHandoff::Offer(*offer),
-                            JoinDecision::Declined => JoinHandoff::Declined,
+                            JoinDecision::Declined => return Ok(None),
                         };
-                        seal(ctx, space, sender, &[(device, key)].into(), handoff)
-                            .map(|answer| Some((answer, key)))
+                        let answer = seal(ctx, space, sender, &[(device, key)].into(), offer)?;
+                        answering(ctx, space, key, &answer)?;
+                        Ok(Some(Some((answer, key))))
                     })
                     .await?;
-                match answer {
-                    Some((answer, key)) => {
+                match decided {
+                    Some(Some((answer, key))) => {
                         submit(IntroductionStep::Answer(answer)).await?;
                         settle(Received::Answered(key)).await
                     }
-                    None => Ok(()),
+                    Some(None) => Ok(()),
+                    // Declined by the manifest: its sender learns that it ended, and no more.
+                    None => {
+                        submit(IntroductionStep::End).await?;
+                        settle(Received::Done).await
+                    }
                 }
+            }
+            Some(Received::Answering(..)) if summary.ended => settle(Received::Done).await,
+            Some(Received::Answering(key, answer)) => {
+                submit(IntroductionStep::Answer(answer)).await?;
+                settle(Received::Answered(key)).await
             }
             Some(Received::Held(key)) => {
                 let answer = self
@@ -583,7 +653,11 @@ impl Endpoint {
                         if space::in_airlock(ctx, space)? {
                             return Ok(None);
                         }
-                        seal_offer(ctx, space, sender, key).map(Some)
+                        let answer = seal_offer(ctx, space, sender, key)?;
+                        if let Some(answer) = &answer {
+                            answering(ctx, space, key, answer)?;
+                        }
+                        Ok(Some(answer))
                     })
                     .await?;
                 match answer {
@@ -631,11 +705,18 @@ impl Endpoint {
                         if space::offer_stands(ctx, space)? {
                             return Ok(None);
                         }
-                        seal_offer(ctx, space, sender, key)
+                        let answer = seal_offer(ctx, space, sender, key)?;
+                        if let Some(answer) = &answer {
+                            answering(ctx, space, key, answer)?;
+                        }
+                        Ok(answer)
                     })
                     .await?;
                 match answer {
-                    Some(answer) => submit(IntroductionStep::Answer(answer)).await,
+                    Some(answer) => {
+                        submit(IntroductionStep::Answer(answer)).await?;
+                        settle(Received::Answered(key)).await
+                    }
                     None => Ok(()),
                 }
             }
@@ -670,6 +751,7 @@ impl Endpoint {
                     WAIT,
                 )
                 .await?;
+            rtk_env::failpoint!("introduction.after_step")?;
             Ok::<_, SdkError>(())
         };
         let next = match phase {
@@ -740,44 +822,35 @@ impl Endpoint {
                     let Some(answer) = content.answer else {
                         return Ok(());
                     };
-                    let next = self
-                        .run_changed(move |ctx| {
-                            let (device, key, handoff) = open(ctx, space, recipient, &answer)?;
-                            match handoff {
-                                JoinHandoff::Offer(offer)
-                                    if offer.invitation.statement.space == space
-                                        && offer.certificate.statement.device == device =>
+                    self.run_changed(move |ctx| {
+                        let (device, key, handoff) = open(ctx, space, recipient, &answer)?;
+                        match handoff {
+                            JoinHandoff::Offer(offer)
+                                if offer.invitation.statement.space == space
+                                    && offer.certificate.statement.device == device =>
+                            {
+                                // The recipient signs a consent again before it lapses: the
+                                // Welcome must still find it standing.
+                                if offer.consent.statement.expiry
+                                    <= ctx.now.saturating_add(CONSENT_LEFT)
                                 {
-                                    // The recipient signs a consent again before it lapses: the
-                                    // Welcome must still find it standing.
-                                    if offer.consent.statement.expiry
-                                        <= ctx.now.saturating_add(CONSENT_LEFT)
-                                    {
-                                        return Ok(None);
-                                    }
-                                    let pending = space::admit(ctx, offer)?;
-                                    crate::space_management::bind_admission(ctx, pending)?;
-                                    let next = Phase::Commit {
-                                        pending,
-                                        device,
-                                        key,
-                                    };
-                                    put_sent(ctx, space, &at(next))?;
-                                    Ok(None)
+                                    return Ok(());
                                 }
-                                JoinHandoff::Declined => Ok(Some(Phase::Done(
-                                    IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy),
-                                ))),
-                                _ => Err(Outcome::Malformed.into()),
+                                let pending = space::admit(ctx, offer)?;
+                                crate::space_management::bind_admission(ctx, pending)?;
+                                let next = Phase::Commit {
+                                    pending,
+                                    device,
+                                    key,
+                                };
+                                put_sent(ctx, space, &at(next))
                             }
-                        })
-                        .await?;
-                    let Some(next) = next else {
-                        client.flush();
-                        return Ok(());
-                    };
-                    submit(IntroductionStep::End).await?;
-                    return self.settle_introduction(space, next).await;
+                            _ => Err(Outcome::Malformed.into()),
+                        }
+                    })
+                    .await?;
+                    client.flush();
+                    return Ok(());
                 }
             }
             Phase::Commit {
@@ -804,10 +877,16 @@ impl Endpoint {
                 .await?;
                 return Ok(());
             }
-            Phase::Welcome(bytes) => {
-                submit(IntroductionStep::Welcome(bytes)).await?;
-                Phase::Done(IntroductionStatus::Accepted)
-            }
+            Phase::Welcome(bytes) => match submit(IntroductionStep::Welcome(bytes)).await {
+                // The recipient ended it without ever having had this Welcome.
+                Err(error) if error.outcome() == Outcome::PolicyDenied => Phase::Done(
+                    IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy),
+                ),
+                sent => {
+                    sent?;
+                    Phase::Done(IntroductionStatus::Accepted)
+                }
+            },
         };
         self.settle_introduction(space, next).await
     }

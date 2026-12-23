@@ -187,27 +187,47 @@ fn source_bytes(
     let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
         .filter(|m| m.reference() == reference && m.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    let h = &held.header.statement;
-    // These are the authenticated send-time classes, never a later looser policy.
-    if !h.burn_class.triggers.triggers().is_empty()
-        || h.kind == rtk_types::Kind::Secret
-        || h.retention_class
-            .ceiling()
-            .is_some_and(|c| c < plan.retention)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
     // The source is this endpoint's own record of a message it validated: its body is read, and
     // opened against the commitment it was validated under, as the storage returns it.
     let (bytes, body) = crate::receive::held_opened(ctx.tx, &held)?;
-    crate::derivation::author_consent(
-        ctx,
-        reference,
-        held.sender,
-        &body,
-        rtk_policy::DerivativeKind::Snapshot,
-    )?;
+    if !eligible(&held.header.statement, &body, plan.retention) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     Ok((held, bytes))
+}
+
+/// Whether a message may be archived for `retention` (§7.3, §7.9, §12.9). The message itself
+/// decides, by what its author sealed and signed into it when sending: its kind, its burn and
+/// retention classes, and whether its author denied copies of it outside the log. Nothing said
+/// later admits or withdraws it here; a burn or a shorter ceiling erases it.
+pub(crate) fn eligible(
+    header: &rtk_proto::PublicHeader,
+    body: &rtk_proto::SealedBody,
+    retention: DurationMs,
+) -> bool {
+    let history = rtk_mls::HistoryPolicy::Archive {
+        custodians: Default::default(),
+        retention,
+    };
+    history.archive_allowed(header)
+        && body.derivative_policy.snapshot != rtk_proto::DerivativeValue::Deny
+}
+
+/// Check a copy of a message that came another way than the log: its author's signature, the
+/// broker's annotation, and that exactly this body was committed to. The author may have left or
+/// rotated its key since.
+pub(crate) fn verify_copy(
+    ctx: &Ctx<'_>,
+    header: &SignedHeader,
+    annotation: &SignedAnnotation,
+    body: &[u8],
+) -> Result<()> {
+    let device = header.statement.sender_device;
+    let signer = crate::evidence::historical_signer(ctx, device, header)?;
+    rtk_proto::UnvalidatedMessage::new(annotation.clone(), header.clone(), Vec::new())
+        .open(&ctx.inner.trust.broker, &signer, &header.aad()?, body)
+        .map(|_| ())
+        .map_err(Into::into)
 }
 impl Endpoint {
     /// Declare this endpoint as an archive custodian and bind its HPKE receiving key to the
@@ -355,20 +375,6 @@ impl Endpoint {
                         .statement
                         .delivered_at
                         .saturating_add(package.plan.retention)
-                    || entry
-                        .header
-                        .statement
-                        .retention_class
-                        .ceiling()
-                        .is_some_and(|c| c < package.plan.retention)
-                    || entry.header.statement.kind == rtk_types::Kind::Secret
-                    || !entry
-                        .header
-                        .statement
-                        .burn_class
-                        .triggers
-                        .triggers()
-                        .is_empty()
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -398,36 +404,9 @@ impl Endpoint {
                     &aad(package.plan.archive, entry)?,
                     &entry.ciphertext,
                 )?;
-                let sender =
-                    crate::facts::principal_of(ctx.tx, entry.header.statement.sender_device)?
-                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let sender_key = crate::facts::device_key(
-                    ctx.tx,
-                    ctx.now,
-                    &ctx.inner.trust,
-                    sender,
-                    entry.header.statement.sender_device,
-                )?;
-                rtk_proto::UnvalidatedMessage::new(
-                    entry.annotation.clone(),
-                    entry.header.clone(),
-                    Vec::new(),
-                )
-                .open(
-                    &ctx.inner.trust.broker,
-                    &sender_key,
-                    &entry.header.aad()?,
-                    &bytes,
-                )?;
-                if entry.header.statement.kind == rtk_types::Kind::Secret
-                    || !entry
-                        .header
-                        .statement
-                        .burn_class
-                        .triggers
-                        .triggers()
-                        .is_empty()
-                {
+                verify_copy(ctx, &entry.header, &entry.annotation, &bytes)?;
+                let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+                if !eligible(&entry.header.statement, &body, package.plan.retention) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 ctx.tx.put(ENTRY, &at, entry)?;

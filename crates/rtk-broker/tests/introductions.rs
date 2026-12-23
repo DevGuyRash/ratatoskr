@@ -18,6 +18,7 @@ use rtk_types::{Outcome, PrincipalId, SpaceId};
 
 on_both! {
     an_introduction_is_carried_between_its_two_parties_alone => carried;
+    no_sender_and_no_org_closes_a_principal_to_the_others => shares;
     introductions_are_refused_to_the_closed_the_unknown_and_from_the_probationary => refusals;
 }
 
@@ -110,7 +111,74 @@ async fn carried(env: Env) {
     let ended = read(&mut bob, to, space).await;
     assert!(ended.ended && ended.introduction.is_none() && ended.welcome.is_none());
     assert_eq!(refused(&alice.call(&sealed).await), Outcome::CasConflict);
+    // The Welcome it did take stays accepted, for a sender that lost the reply; another is not.
+    for (bytes, taken) in [(&b"sealed welcome"[..], true), (b"another", false)] {
+        let late = step(to, space, IntroductionStep::Welcome(bytes.to_vec().into()));
+        let reply = open_or_refusal::<Accepted>(&alice.call(&late).await);
+        assert_eq!(
+            reply.map(|_| ()),
+            if taken {
+                Ok(())
+            } else {
+                Err(Outcome::PolicyDenied)
+            }
+        );
+    }
     alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+}
+
+async fn shares(env: Env) {
+    let other = Org::new(false);
+    let broker = env
+        .start(Start {
+            trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+            rates: RateLimits {
+                introductions: Rate {
+                    count: 1_000,
+                    per_ms: 3_600_000,
+                },
+                ..RateLimits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let bob_id = env.org.identity();
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    publish(&mut bob).await;
+    let to = bob_id.principal;
+    let fresh = || step(to, SpaceId::from_bytes(random16()), introduce(b"hello"));
+    // One sender takes its places, and one that ends what it sent leaves no more marks behind.
+    for (ends, share) in [(false, 8), (true, 32)] {
+        let id = env.org.identity();
+        let mut sender = Client::connect(broker.addr, &env.ca, &id).await;
+        for _ in 0..share {
+            let one = fresh();
+            open_or_refusal::<Accepted>(&sender.call(&one).await).unwrap();
+            if ends {
+                let end = step(to, one.space, IntroductionStep::End);
+                open_or_refusal::<Accepted>(&sender.call(&end).await).unwrap();
+            }
+        }
+        assert_eq!(refused(&sender.call(&fresh()).await), Outcome::Overloaded);
+        sender.close().await;
+    }
+    // Its org takes no more than its share either, and everybody else still gets through.
+    let mut full = false;
+    for _ in 0..5 {
+        let id = env.org.identity();
+        let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+        for _ in 0..8 {
+            full |= open_or_refusal::<Accepted>(&client.call(&fresh()).await).is_err();
+        }
+        client.close().await;
+    }
+    assert!(full);
+    let id = other.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    open_or_refusal::<Accepted>(&client.call(&fresh()).await).unwrap();
+    client.close().await;
     bob.close().await;
     broker.stop().await;
 }

@@ -24,6 +24,10 @@ const WINDOW: DurationMs = DurationMs::from_days(14);
 const MAX_HELD: usize = 128;
 /// Introductions one principal's scope keeps, tombstones included.
 const MAX_KEPT: usize = 1024;
+/// How many of those places one sender, and one org, may take: waiting, and in all (§13.3). No
+/// stranger, and no single org, closes a principal to everyone else.
+const SENDER_SHARE: (usize, usize) = (8, 32);
+const ORG_SHARE: (usize, usize) = (32, 256);
 /// Devices of one principal whose cards are kept.
 const MAX_CARDS: usize = 64;
 
@@ -35,6 +39,8 @@ struct Introduction {
     answer: Option<ByteBuf>,
     welcome: Option<ByteBuf>,
     ended: bool,
+    /// The digest of the Welcome that was handed over: repeating it stays accepted after the end.
+    welcomed: Option<[u8; 32]>,
 }
 
 type Index = BTreeMap<SpaceId, IntroductionEntry>;
@@ -43,6 +49,7 @@ type Index = BTreeMap<SpaceId, IntroductionEntry>;
 struct IntroductionEntry {
     summary: IntroductionSummary,
     expires: Timestamp,
+    org: rtk_types::OrgId,
 }
 
 fn index_key() -> DedupKey {
@@ -276,8 +283,16 @@ where
                     retry_after: DurationMs::from_millis(shared.rates.introductions.per_ms),
                 });
             }
-            let waiting = index.values().filter(|entry| !entry.summary.ended).count();
-            if waiting >= MAX_HELD || index.len() >= MAX_KEPT {
+            let full = |share: (usize, usize), of: &dyn Fn(&IntroductionEntry) -> bool| {
+                let kept = index.values().filter(|entry| of(entry));
+                let waiting = kept.clone().filter(|entry| !entry.summary.ended).count();
+                waiting >= share.0 || kept.count() >= share.1
+            };
+            if full(SENDER_SHARE, &|entry| {
+                entry.summary.sender == caller.principal
+            }) || full(ORG_SHARE, &|entry| entry.org == caller.org)
+                || full((MAX_HELD, MAX_KEPT), &|_| true)
+            {
                 return Err(BrokerError::refused(Outcome::Overloaded));
             }
             Introduction {
@@ -287,6 +302,7 @@ where
                 answer: None,
                 welcome: None,
                 ended: false,
+                welcomed: None,
             }
         }
         (None, _) => return Err(BrokerError::not_found()),
@@ -303,11 +319,17 @@ where
                     held.answer = Some(bytes);
                 }
                 IntroductionStep::Welcome(bytes)
+                    if !recipient && held.welcomed == Some(rtk_crypto::sha256(&bytes)) =>
+                {
+                    return Ok(());
+                }
+                IntroductionStep::Welcome(bytes)
                     if !recipient && !held.ended && held.answer.is_some() =>
                 {
                     if held.welcome.as_ref().is_some_and(|old| *old != bytes) {
                         return Err(BrokerError::refused(Outcome::CasConflict));
                     }
+                    held.welcomed = Some(rtk_crypto::sha256(&bytes));
                     held.welcome = Some(bytes);
                 }
                 IntroductionStep::End => {
@@ -321,6 +343,9 @@ where
             held
         }
     };
+    let org = index
+        .get(&request.space)
+        .map_or(caller.org, |entry| entry.org);
     index.insert(
         request.space,
         IntroductionEntry {
@@ -332,6 +357,7 @@ where
                 ended: introduction.ended,
             },
             expires: introduction.expires,
+            org,
         },
     );
     txn.put(key, rtk_codec::to_vec(&introduction)?).await?;

@@ -676,14 +676,6 @@ fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result
     };
     Ok(if name == crate::space_management::LEAVE_CONTROL {
         true
-    } else if name == crate::rejoin::READMISSION_CONTROL {
-        verdict(crate::rejoin::check_readmission(
-            ctx,
-            space,
-            ctx.inner.device,
-            body,
-        ))?
-        .is_ok()
     } else if name == space::ADMISSION_CONTROL {
         verdict(space::check_admission_data(
             ctx,

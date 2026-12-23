@@ -21,8 +21,8 @@ pub struct ArchiveReadRequest {
     pub limit: u32,
 }
 
-/// The archive as this endpoint holds it. A member that joined later receives what came before it
-/// from a custodian; `complete` says that all of it has arrived.
+/// The archive as this endpoint holds it. A member that joined later, or whose device was restored,
+/// receives from the custodians what the space sequenced without it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ArchiveView {
     #[schemars(with = "Vec<Via<PrincipalId>>")]
@@ -33,7 +33,17 @@ pub struct ArchiveView {
     pub custodian: bool,
     /// This endpoint's archive epoch, once it holds one.
     pub epoch: Option<u64>,
+    /// Whether everything the archive has is here: each message sequenced without this device is
+    /// held or accounted for, and every custodian device has answered.
     pub complete: bool,
+    /// How many of those messages no custodian has accounted for yet.
+    pub owed: u64,
+    /// How many of them the custodians say are not archived, such as controls and messages with a
+    /// burn class.
+    pub omitted: u64,
+    /// Custodians that have not answered yet.
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub unanswered: Vec<PrincipalId>,
     pub messages: Vec<MessageView>,
     /// Where the next page starts; none when this is the last.
     #[schemars(with = "Option<Via<Seq>>")]
@@ -118,8 +128,9 @@ pub enum BackupKey {
 pub struct BackupRestoreView {
     /// Contacts whose authenticated facts were new or newer here.
     pub contacts: u64,
-    /// Whether the backed-up consent manifest is in force here now; one that would loosen the
-    /// manifest already in force is not restored.
+    /// Whether the restrictions of the backed-up consent manifest are in force here now. What it
+    /// allowed is not restored: that takes the controller's signature. A manifest already in
+    /// force stays.
     pub consent: bool,
     /// Messages readable through `backup.read` until the backup expires.
     pub messages: u64,

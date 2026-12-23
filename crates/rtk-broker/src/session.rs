@@ -77,6 +77,8 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::NOTICE
                 | wire::ops::POLICY
                 | wire::ops::JOIN_REQUEST
+                | wire::ops::READMITTERS_READ
+                | wire::ops::READMITTERS
                 | wire::ops::BRIDGE_HANDOFF
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | wire::ops::BRIDGE_HANDOFFS
@@ -1467,7 +1469,9 @@ fn after(seq: Seq) -> Seq {
 
 /// Whether `record` removes `device` from the space.
 fn removes(record: &LogRecord, device: DeviceId) -> bool {
-    matches!(record, LogRecord::Commit(c) if c.removes.contains(&device))
+    // A readmission replaces the device's leaf: it stays a member (§4.6).
+    matches!(record, LogRecord::Commit(c) if c.removes.contains(&device)
+        && !c.adds.iter().any(|cert| cert.statement.device == device))
 }
 
 /// The response to a request frame: the frames to send back (each carrying the request's
@@ -2039,6 +2043,14 @@ where
             })
             .await?;
             Ok(vec![Frame::wrap(0, &handoffs)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
+            let request: wire::ReadmittersRead = frame.open()?;
+            let named = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::Readmitters { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &named)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
@@ -2662,6 +2674,9 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_REQUEST) => {
             frame.open::<wire::JoinRequestSubmit>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
+            frame.open::<wire::ReadmittersRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             frame.open::<wire::BridgeHandoffSubmit>().ok()?.space

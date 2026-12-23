@@ -752,6 +752,24 @@ fn rule_live(rule: &ConsentRule, now: Timestamp) -> bool {
     }
 }
 
+/// Whether a live deny in `manifest` covers `world`. No join happens under a deny, so for a space
+/// this principal is already in it is the controller's later word, and withdraws what was
+/// accepted at the join (§4.6, §12.9). An ask, a default or a lapsed allow withdraws nothing.
+pub fn withdraws(
+    now: Timestamp,
+    manifest: &ConsentManifest,
+    action: ConsentAction,
+    world: &ConsentWorld,
+) -> bool {
+    manifest.rules.iter().any(|rule| {
+        rule.action() == action
+            && rule.decision() == ConsentDecision::Deny
+            && rule_live(rule, now)
+            && scope_matches(rule.scope(), world)
+            && subject_matches(rule.subject(), world)
+    })
+}
+
 fn scope_matches(scope: ConsentScope, world: &ConsentWorld) -> bool {
     match scope {
         ConsentScope::Global => true,
@@ -1003,6 +1021,83 @@ pub fn compare_and_set_loosen(
     Ok(replacement)
 }
 
+/// What an endpoint without a manifest may take from one that only a backup vouches for (§7.9,
+/// §12.9): its restrictions. A backup proves neither who wrote it nor that nothing was narrowed
+/// since, and only a controller's signature loosens. So nothing in the result allows more than
+/// this principal's default does: a deny stands, for good where the default could be looser than
+/// what its end would bring, an ask stands where the default allows and otherwise denies, and an
+/// allow stands only where it caps a default allow. The controller loosens it again with a signed
+/// statement. The version follows both the backup's and `seen`, the highest one sequenced.
+pub fn restrictions_of(
+    backed_up: &ConsentManifest,
+    seen: u64,
+    now: Timestamp,
+) -> Result<ConsentManifest, PolicyError> {
+    let base = backed_up.version.max(seen);
+    let mut rules: Vec<ConsentRule> = Vec::new();
+    for rule in &backed_up.rules {
+        let default_cap = match rule.action() {
+            ConsentAction::Wake => Some(WakeLevel::Interrupt),
+            ConsentAction::Mention | ConsentAction::ReplyNotification => Some(WakeLevel::Normal),
+            ConsentAction::Observation => Some(WakeLevel::None),
+            ConsentAction::Derivatives => None,
+            // The default asks or denies, or allows only what the operator's own policy lists.
+            ConsentAction::Contact
+            | ConsentAction::Admission
+            | ConsentAction::Dispatch
+            | ConsentAction::Secrets
+            | ConsentAction::SpacePosture => {
+                let default_asks = matches!(
+                    rule.action(),
+                    ConsentAction::Contact | ConsentAction::Admission
+                );
+                match rule.decision() {
+                    ConsentDecision::Allow => {}
+                    ConsentDecision::Ask if default_asks => {}
+                    ConsentDecision::Ask | ConsentDecision::Deny => rules.push(denial(rule)?),
+                }
+                continue;
+            }
+        };
+        match rule.decision() {
+            ConsentDecision::Deny | ConsentDecision::Ask => rules.push(rule.clone()),
+            ConsentDecision::Allow
+                if rule.bridge().is_none()
+                    && rule.derivative().is_none()
+                    && default_cap
+                        .zip(rule.ceiling())
+                        .is_some_and(|(cap, ceiling)| ceiling <= cap) =>
+            {
+                rules.push(rule.clone());
+            }
+            ConsentDecision::Allow => {}
+        }
+    }
+    Ok(ConsentManifest {
+        principal: backed_up.principal,
+        version: base.checked_add(1).ok_or(PolicyError::NonMonotoneConsent)?,
+        base_version: Some(base),
+        rules,
+        issued_at: now,
+    })
+}
+
+/// A standing deny of `rule`'s domain.
+fn denial(rule: &ConsentRule) -> Result<ConsentRule, PolicyError> {
+    ConsentRule::new(
+        rule.subject().clone(),
+        rule.action(),
+        ConsentDecision::Deny,
+        None,
+        rule.scope(),
+        None,
+        false,
+        rule.bridge().cloned(),
+        rule.derivative().cloned(),
+    )
+    .map_err(|_| PolicyError::NonMonotoneConsent)
+}
+
 /// The manifest a compromised controller key's suspect range reverts `current` to (§4.11,
 /// P11). `floor` is the manifest in force when the range began. The result is no more
 /// permissive than `current`, so every later restriction survives, and no more permissive than
@@ -1051,20 +1146,7 @@ pub fn revert_consent_to_floor(
                     .iter()
                     .any(|narrower| narrowing_candidate(rule, narrower))
             {
-                keep(
-                    ConsentRule::new(
-                        rule.subject().clone(),
-                        rule.action(),
-                        ConsentDecision::Deny,
-                        None,
-                        rule.scope(),
-                        None,
-                        false,
-                        rule.bridge().cloned(),
-                        rule.derivative().cloned(),
-                    )
-                    .map_err(|_| PolicyError::NonMonotoneConsent)?,
-                );
+                keep(denial(rule)?);
             }
         }
     }
