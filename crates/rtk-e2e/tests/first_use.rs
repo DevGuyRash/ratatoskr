@@ -185,6 +185,8 @@ impl Mcp {
             .envs(rtkd_core::process::child_environment())
             .env("RTK_STATE_DIR", machine.state.path())
             .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+            // As the shipped plugin starts it: it joins the daemon that runs.
+            .arg("--start-daemon")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
