@@ -326,7 +326,7 @@ async fn declare<P: JournalApplier, J: JournalStore>(
             .map_err(|_| AuthorityFailure::of(Outcome::SignatureInvalid))?
             .clone();
     let mut records = rtk_identity::CustodyRecords::default();
-    records.standings.insert(device, vec![standing]);
+    records.state(standing);
     if let Some(custodian) = custodian {
         if custodian.statement.certificate.statement.device != device {
             return Err(denied());
