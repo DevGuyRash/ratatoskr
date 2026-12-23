@@ -459,11 +459,15 @@ enum Command {
         declaration: PathBuf,
         /// A log to witness from the start, once for each. Name every log whose operator you know:
         /// others register themselves, and the first key for a name stays.
-        #[arg(long = "log-origin", required = true)]
+        #[arg(long = "log-origin", required_unless_present = "connections")]
         log_origins: Vec<String>,
         /// The public key of each, in the same order, as `release log-key` prints it.
-        #[arg(long = "log-key", required = true)]
+        #[arg(long = "log-key", required_unless_present = "connections")]
         log_keys: Vec<PathBuf>,
+        /// The connection file of a server whose log to witness, instead of its origin and key.
+        /// Compare its fingerprint with the operator first: `rtk connect FILE` shows it.
+        #[arg(long = "connection")]
+        connections: Vec<PathBuf>,
         #[arg(long)]
         listen: std::net::SocketAddr,
         /// The TLS certificate chain in DER, the server's own first.
@@ -950,6 +954,7 @@ fn entry() -> Result<()> {
             declaration,
             log_origins,
             log_keys,
+            connections,
             listen,
             certificates,
         } => {
@@ -968,6 +973,13 @@ fn entry() -> Result<()> {
                         key: release::read(key)?,
                     })
                 })
+                .chain(connections.iter().map(|file| {
+                    let log = rtkd_core::connection::read(file)?.kt;
+                    Ok(rtkd_core::roles::WitnessLogRegistration {
+                        origin: log.origin,
+                        key: log.log_key,
+                    })
+                }))
                 .collect::<Result<_>>()?;
             release::print(&rtkd_core::roles::configure_witness(
                 &state_dir,

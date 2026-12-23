@@ -263,7 +263,36 @@ Keep the address that is in the connection file, because members look for the se
 
 Until independent parties watch the log, members rely on you alone to list every device truthfully, so their spaces are labeled *sealed* and never *host-confidential*. A witness is a small server that another party runs on infrastructure of its own. At least two have to agree, and none may be yours.
 
-Each witness operator sets one up with `rtkd witness-configure` and `rtkd witness`, and sends you the record that the first command prints. Then:
+Send each witness operator your `connection.toml` and tell them its fingerprint as you tell a member. They describe their witness in a file, here `about.json`. The facts under `independence` say who controls it, and two witnesses that share one of them, or share one with you, do not count as independent:
+
+```json
+{
+  "name": "north",
+  "operator": "North Ltd",
+  "infrastructure": "own rack in Oslo",
+  "endpoint": "https://witness.example.net",
+  "independence": {
+    "controlling_entity": "North Ltd",
+    "administrators": ["ops@north.example"],
+    "hosting_account": "none, own hardware",
+    "state_backend": "disk of witness-1",
+    "infrastructure": ["north-oslo-1"]
+  }
+}
+```
+
+They need a TLS certificate for that name and its key, both in DER, and set the witness up on their own machine:
+
+```sh
+rtk connect connection.toml       # shows the fingerprint, stores nothing
+openssl x509 -in cert.pem -outform der -out cert.der
+rtkd witness-configure --state-dir ~/witness --declaration about.json --connection connection.toml \
+  --listen 0.0.0.0:443 --certificate cert.der > north.json
+(umask 077; openssl pkcs8 -topk8 -nocrypt -in key.pem -outform der -out ~/witness/witness/tls-key.der)
+rtkd witness --state-dir ~/witness
+```
+
+`north.json` is public, and they send it to you. Then on the server:
 
 ```sh
 rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness south.json

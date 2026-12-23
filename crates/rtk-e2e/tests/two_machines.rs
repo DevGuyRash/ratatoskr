@@ -1123,3 +1123,91 @@ fn a_team_space_spans_two_machines() {
     bob_daemon.stop();
     running.stop();
 }
+
+/// Two independent parties watch the server's log on machines of their own (§7.6). Members who
+/// connect with the new file require both of them.
+#[test]
+fn independent_witnesses_watch_a_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut server = Server::set_up(rtk_testkit::free_port());
+    let ca = rtk_testkit::TestCa::new();
+    let certificate = ca.issue_localhost();
+    let mut running = Vec::new();
+    let mut records = Vec::new();
+    for name in ["north", "south"] {
+        let party = Machine::new();
+        let file = |name: &str| party.disk.path().join(name);
+        party.receive(&server.directory.join("connection.toml"), "connection.toml");
+        let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
+        let about = json!({
+            "name": name, "operator": name, "infrastructure": name,
+            "endpoint": format!("https://{address}"),
+            "independence": {
+                "controlling_entity": name, "administrators": [format!("{name} admin")],
+                "hosting_account": format!("{name} account"),
+                "state_backend": format!("{name} disk"),
+                "infrastructure": [format!("{name} site")]
+            }
+        });
+        std::fs::write(file("about.json"), about.to_string()).unwrap();
+        let mut configure = party.command(rtkd());
+        configure.args(["witness-configure", "--state-dir", "witness"]);
+        configure.args([
+            "--declaration",
+            "about.json",
+            "--connection",
+            "connection.toml",
+        ]);
+        configure.args(["--listen", &address]);
+        for (index, link) in certificate.chain().iter().enumerate() {
+            let link_file = file(&format!("chain{index}.der"));
+            std::fs::write(&link_file, link.as_ref()).unwrap();
+            configure.arg("--certificate").arg(link_file);
+        }
+        let configured = configure.output().unwrap();
+        let said = String::from_utf8_lossy(&configured.stderr);
+        assert!(configured.status.success(), "{said}");
+        let key = file("witness/witness/tls-key.der");
+        std::fs::write(&key, certificate.key_der().secret_der()).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // What the party sends the operator.
+        let sent = server.machine.disk.path().join(format!("{name}.json"));
+        std::fs::write(&sent, &configured.stdout).unwrap();
+        records.push(sent.to_str().unwrap().to_owned());
+        let mut witness = party.command(rtkd());
+        witness.args(["witness", "--state-dir", "witness"]);
+        let service = Service(witness.stdin(Stdio::null()).spawn().unwrap());
+        running.push((party, service));
+    }
+    let authority = server.machine.disk.path().join("witnesses-ca.pem");
+    std::fs::write(&authority, ca.cert_pem()).unwrap();
+    let mut join = server.machine.command(rtkd());
+    join.args(["server", "witnesses", "--dir"]);
+    join.arg(&server.directory);
+    for record in &records {
+        let authority = authority.display();
+        join.arg("--witness");
+        join.arg(format!("{record},address=127.0.0.1,authority={authority}"));
+    }
+    let joined = join.output().unwrap();
+    let said = String::from_utf8_lossy(&joined.stderr);
+    assert!(joined.status.success(), "{said}");
+
+    let file = server.directory.join("connection.toml");
+    let shown = Machine::new().rtk(&["connect", file.to_str().unwrap()]);
+    assert_eq!(shown["connection"]["required_witnesses"], 2, "{shown}");
+    let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
+    assert_ne!(fingerprint, server.fingerprint);
+    server.fingerprint = fingerprint.to_owned();
+    let service = server.run();
+    // Enrollment and an introduction rest on a log that both witnesses signed.
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "watched by two");
+    hears(&bob, "watched by two");
+    assert!(server.directory.join("witnessed/heads.rce").exists());
+    for daemon in [ada_daemon, bob_daemon, service] {
+        daemon.stop();
+    }
+}
