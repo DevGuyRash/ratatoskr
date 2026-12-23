@@ -398,3 +398,35 @@ async fn a_view_overtaken_by_messages_and_a_commit_still_verifies() {
     c.close().await;
     t.close().await;
 }
+
+/// A comparison that comes back from a backup agreed once, and only the backup says when. It
+/// verifies nothing now: the space stays stale, and what waits for a comparison goes on waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_restored_from_a_backup_verifies_nothing() {
+    let mut t = Team::new(10_201, true).await;
+    t.verified(&t.alice).await;
+    let recovery = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(10_203));
+    let plan = rtk_sdk::BackupPlan {
+        space: t.space,
+        history: Vec::new(),
+        recovery: recovery.public_key(),
+        expires: t.pki.now().saturating_add(DurationMs::from_days(2)),
+    };
+    let alice = t.alice.endpoint.clone();
+    let (backup, _) = alice.create_backup(plan, None).await.unwrap();
+    t.away().await;
+    t.clock.advance(DurationMs::from_mins(61));
+    t.witness(true, true).await;
+    let opened = alice.open_backup(backup, recovery).await.unwrap();
+    assert!(!opened.metadata.verification.is_empty());
+    let before = t.info(&t.alice).await.verification;
+    alice.restore_backup(opened).await.unwrap();
+
+    let info = t.info(&t.alice).await;
+    assert!(matches!(info.verification, VerificationState::Stale { .. }));
+    assert_eq!(info.verification, before);
+    assert!(info.content_held);
+    let waiting = t.say(&t.alice, "waiting").await;
+    t.held(waiting).await;
+    t.close().await;
+}
