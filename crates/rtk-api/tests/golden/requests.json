@@ -1155,8 +1155,12 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.invite": {
-    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": {
+      "kind": "handle",
+      "handle": "bob@example.org"
+    },
+    "note": "join us"
   },
   "space.labels.set": {
     "if_generation": 1,
@@ -1413,5 +1417,9 @@
     "alerts": [
       "00000000000000000000000000000000"
     ]
+  },
+  "space.invite-withdraw": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   }
 }

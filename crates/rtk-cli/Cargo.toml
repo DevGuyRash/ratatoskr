@@ -25,6 +25,7 @@ rtk-ipc.workspace = true
 rtk-kt.workspace = true
 rtk-links.workspace = true
 rtk-net.workspace = true
+rtk-policy.workspace = true
 rtk-proto.workspace = true
 rtk-sdk.workspace = true
 rtk-types.workspace = true

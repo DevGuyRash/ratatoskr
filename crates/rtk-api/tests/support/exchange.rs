@@ -96,6 +96,9 @@ pub fn exchange(
         Request::SpaceUpdate(args) => Box::pin(unary::<ops::SpaceUpdate>(client, args)),
         Request::SpaceLeave(args) => Box::pin(unary::<ops::SpaceLeave>(client, args)),
         Request::SpaceInvite(args) => Box::pin(unary::<ops::SpaceInvite>(client, args)),
+        Request::SpaceInviteWithdraw(args) => {
+            Box::pin(unary::<ops::SpaceInviteWithdraw>(client, args))
+        }
         Request::SpaceRemove(args) => Box::pin(unary::<ops::SpaceRemove>(client, args)),
         Request::SpaceFork(args) => Box::pin(unary::<ops::SpaceFork>(client, args)),
         Request::SpaceRecovery(args) => Box::pin(unary::<ops::SpaceRecovery>(client, args)),

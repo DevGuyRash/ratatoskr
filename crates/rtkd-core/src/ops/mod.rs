@@ -441,6 +441,7 @@ pub async fn dispatch_with_caller(
         | SpaceAutoAdmit
         | SpaceLeave
         | SpaceInvite
+        | SpaceInviteWithdraw
         | SpaceRemove
         | SpaceFork
         | SpaceSearch

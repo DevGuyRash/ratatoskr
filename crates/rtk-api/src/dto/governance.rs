@@ -289,6 +289,19 @@ pub struct MemberRequest {
     pub principal: PrincipalId,
 }
 
+/// Invite a principal to a group space (§4.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InviteRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub target: PrincipalTarget,
+    /// A short note for the invitee, shown to its controller as untrusted text (§12.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 4096))]
+    pub note: Option<String>,
+}
+
 /// Address a device by its existing tier-0 ID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
