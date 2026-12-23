@@ -183,6 +183,7 @@ pub enum AuthorityResponse {
         renewal: Box<rtk_identity::CredentialRenewal>,
         device: rtk_types::DeviceId,
         entry: Box<rtk_kt::KtEntry>,
+        recoveries: Vec<rtk_identity::IdentityRecord>,
     },
     Proposal(Box<Proposal>),
     Revoked(Box<AuthorityEvent>),
