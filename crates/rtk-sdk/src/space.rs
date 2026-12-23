@@ -33,6 +33,7 @@ use rtk_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::IdentityCard;
 use crate::endpoint::{Ctx, Endpoint, with_mls};
 use crate::error::{Result, SdkError};
 use crate::facts;
@@ -1235,6 +1236,9 @@ pub struct Welcome {
     /// The MLS Welcome.
     #[serde(with = "serde_bytes")]
     pub welcome: Vec<u8>,
+    /// Who the members are, for a newcomer that never met them: it checks every member's
+    /// certificate before it joins, so it could not open `state` first.
+    pub introductions: Vec<IdentityCard>,
 }
 
 /// Local routing and replay coordinates. Neither field grants authority.
@@ -1333,6 +1337,8 @@ pub(crate) struct AdmissionData {
     pub committer: Signed<rtk_identity::CommitterAdmission>,
 
     pub join_intent: Option<Signed<crate::JoinIntent>>,
+    /// Who the newcomer is, for the members that never met it.
+    pub candidate: Option<IdentityCard>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -1344,11 +1350,36 @@ struct AdmissionDataFieldsV2 {
     certificate: Signed<DeviceCertificate>,
     committer: Signed<rtk_identity::CommitterAdmission>,
     join_intent: Option<Signed<crate::JoinIntent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate: Option<IdentityCard>,
 }
 #[derive(Serialize)]
 struct AdmissionDataRef<'a>(#[serde(with = "AdmissionDataFieldsV2")] &'a AdmissionData);
-#[derive(Deserialize)]
-struct AdmissionDataOwned(#[serde(with = "AdmissionDataFieldsV2")] AdmissionData);
+/// The payload decodes as a map, so the fields that are omitted while empty may be absent.
+struct AdmissionDataOwned(AdmissionData);
+impl<'de> Deserialize<'de> for AdmissionDataOwned {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = AdmissionDataOwned;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("versioned AdmissionData fields")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                AdmissionDataFieldsV2::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    map,
+                ))
+                .map(AdmissionDataOwned)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
 impl Serialize for AdmissionData {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -3241,6 +3272,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
         )?;
     }
     let admission = AdmissionData {
+        candidate: IdentityCard::candidate(ctx, offer.certificate.statement.principal)?,
         egress: offer.egress.clone(),
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),
@@ -3386,7 +3418,30 @@ pub(crate) fn remove_device(
     Ok(id)
 }
 
-pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
+/// Introduce the members to whoever `welcome` is for, but for those it `met` in the exchange, in
+/// the `room` the transport has for the whole Welcome.
+pub(crate) fn introduce(
+    ctx: &mut Ctx<'_>,
+    welcome: &mut Welcome,
+    met: &BTreeSet<PrincipalId>,
+    room: usize,
+) -> Result<()> {
+    welcome.introductions.clear();
+    let room = room.saturating_sub(rtk_codec::to_vec(&*welcome)?.len());
+    let invitation = &welcome.invitation.statement;
+    let members =
+        crate::identity_card::for_welcome(ctx, invitation.space, invitation.invitee, met, room)?;
+    if !members.complete {
+        tracing::info!(target: "rtk_sdk", space = %invitation.space, "a Welcome has no room to introduce every member");
+    }
+    welcome.introductions = members.cards;
+    Ok(())
+}
+
+pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<SpaceId> {
+    for card in std::mem::take(&mut welcome.introductions) {
+        card.take(ctx)?;
+    }
     let identity = ctx.identity()?;
     let invitation = welcome.invitation.clone();
     // Only invitation expiry may be ignored here; signature/admission/policy failures never
@@ -3695,6 +3750,7 @@ pub(crate) fn commit_accepted(
                 checkpoint,
                 state: Vec::new(),
                 welcome: welcome.clone(),
+                introductions: Vec::new(),
             });
         }
         CommitPurpose::Remove { device } => {
@@ -3740,6 +3796,12 @@ pub(crate) fn commit_accepted(
         crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
+            introduce(
+                ctx,
+                &mut welcome,
+                &BTreeSet::new(),
+                crate::identity_card::HANDOFF,
+            )?;
             ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
         }
     }
@@ -4054,6 +4116,13 @@ pub(crate) fn check_admission_data(
         &held.policy,
         ctx.now,
     )?;
+    // The committer says who the newcomer is. That is checked here like any other source's word.
+    if let Some(card) = &data.candidate {
+        if card.principal() != certificate.principal {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        card.clone().take(ctx)?;
+    }
     let candidate = facts::load(ctx.tx, certificate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let entry = candidate
