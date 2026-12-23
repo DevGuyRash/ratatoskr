@@ -97,7 +97,8 @@ impl Pair {
     /// Bob asks to join, Alice approves, and Bob's daemon is a member.
     async fn bob_joins(&self) {
         let ask = JoinRequest {
-            space: self.space,
+            space: Some(self.space),
+            link: None,
             note: "it is Bob".into(),
             introduction: None,
         };
