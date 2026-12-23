@@ -70,6 +70,32 @@ pub struct SpaceView {
     pub required_capabilities: Vec<CapabilityId>,
     pub confirmation: SpaceConfirmation,
     pub verification: SpaceVerification,
+    /// The members nobody new can be introduced to. While there is one, only people who know it can
+    /// join. Shown when one space is asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub introductions_held: Vec<IntroductionHoldView>,
+}
+
+/// A member nobody new can be introduced to (PRD §4.3, §7.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IntroductionHoldView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub reason: IntroductionHoldReason,
+    /// What ends it.
+    pub way_out: String,
+}
+
+/// Why nobody new can be introduced to a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum IntroductionHoldReason {
+    /// The key-transparency log does not list a device it has here.
+    DeviceNotListed,
+    /// The log was not read for it yet.
+    LogNotRead,
+    /// The root of its org was declared compromised, or is not pinned here.
+    OrgNotTrusted,
 }
 
 /// What this endpoint's comparison with other members says about the space (PRD §7.7), and what
@@ -598,6 +624,9 @@ pub struct RequestView {
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
     pub accepted: bool,
+    /// For a request to join: what its next step waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 /// Acquire, renew or release work under a fencing generation.

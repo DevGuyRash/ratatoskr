@@ -27,6 +27,8 @@ pub struct JoinProgress {
     pub request: RequestId,
     pub expires: Timestamp,
     pub status: JoinStatus,
+    /// What the next step waits for, in words for the person who waits.
+    pub waiting: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum AfterSend {
@@ -145,6 +147,7 @@ pub(crate) fn end_requests(
                         request: asked.request,
                         expires: asked.expires,
                         status: JoinStatus::NotAdmitted,
+                        waiting: None,
                     },
                     phase: Phase::Done,
                     link: None,
@@ -286,6 +289,7 @@ fn start(
             request,
             expires,
             status: JoinStatus::Pending,
+            waiting: None,
         },
         phase,
         link: Some(link),
@@ -388,6 +392,7 @@ impl Endpoint {
                     request: request.request,
                     expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
                     status: JoinStatus::Pending,
+                    waiting: None,
                 },
                 phase: Phase::Submit(bytes),
                 link: None,
@@ -438,6 +443,7 @@ impl Endpoint {
                         request,
                         expires: pending.expires,
                         status: JoinStatus::Pending,
+                        waiting: None,
                     },
                     phase: Phase::Send {
                         recipient: pending.requester,
@@ -496,7 +502,25 @@ impl Endpoint {
                 | Phase::Commit { requester, .. } => Some(*requester),
                 _ => None,
             };
+            let (waited, phase) = (flow.progress.waiting.clone(), waits_for(&flow.phase));
             let result = self.advance_join(client, kt, flow).await;
+            let waiting = match &result {
+                Err(error) if waits_for_retry(error) => Some(match error.outcome() {
+                    Outcome::PolicyInputStale => phase.to_owned(),
+                    outcome => format!("the next try, after `{outcome}`"),
+                }),
+                _ => None,
+            };
+            if waiting != waited {
+                self.run(move |ctx| {
+                    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
+                        flow.progress.waiting = waiting;
+                        store(ctx, &flow)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
             if let Err(error) = result {
                 let outcome = error.outcome();
                 if waits_for_retry(&error) {
@@ -867,6 +891,20 @@ impl Endpoint {
             }
         })
         .await
+    }
+}
+
+/// What a step of a join exchange lacks when an input of it is out of date.
+fn waits_for(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Invitation | Phase::Consent(_) => {
+            "the key-transparency log's word on the device that invites"
+        }
+        Phase::Welcome => "the key-transparency log's word on the members of the space",
+        Phase::Offer { .. } | Phase::Consume { .. } => {
+            "the key-transparency log's word on the newcomer and the members; the view of the space names members nobody new can be introduced to"
+        }
+        _ => "a current view of the org's authority",
     }
 }
 

@@ -93,22 +93,34 @@ impl IdentityCard {
         principal: PrincipalId,
         devices: &[DeviceCertificate],
     ) -> Result<Self> {
+        Self::judged(ctx, principal, devices)?.map_err(|why| {
+            tracing::warn!(target: "rtk_sdk", %principal, ?why, "nobody who never met this principal can be introduced to it");
+            Outcome::PolicyInputStale.into()
+        })
+    }
+
+    fn judged(
+        ctx: &Ctx<'_>,
+        principal: PrincipalId,
+        devices: &[DeviceCertificate],
+    ) -> Result<std::result::Result<Self, HoldReason>> {
         let (now, trust) = (ctx.now, &ctx.inner.trust);
-        let shown = facts::load(ctx.tx, principal)?.and_then(|facts| facts.for_stranger(devices));
-        let refused = |why: &str| {
-            tracing::warn!(target: "rtk_sdk", %principal, why, "nobody who never met this member can be introduced to it");
-            Outcome::PolicyInputStale
+        let Some(held) = facts::load(ctx.tx, principal)?.filter(|f| f.newest_lookup().is_some())
+        else {
+            return Ok(Err(HoldReason::LogNotRead));
         };
-        let facts = shown.ok_or_else(|| refused("the log does not show its devices"))?;
+        let Some(facts) = held.for_stranger(devices) else {
+            return Ok(Err(HoldReason::DeviceNotListed));
+        };
         if !facts.in_log(ctx.tx, None, now, trust)? {
-            return Err(refused("the log does not show its devices").into());
+            return Ok(Err(HoldReason::DeviceNotListed));
         }
         let (credential, authority) = (&facts.credential, &facts.authority);
         let signed = crate::trust::verify_departed(ctx.tx, trust, credential, authority, now);
         if crate::receive::verdict(signed)?.is_err() {
-            return Err(refused("its org does not vouch for it").into());
+            return Ok(Err(HoldReason::OrgNotTrusted));
         }
-        Self::with_postures(ctx, facts)
+        Self::with_postures(ctx, facts).map(Ok)
     }
 
     pub(crate) fn principal(&self) -> PrincipalId {
@@ -206,6 +218,18 @@ impl IdentityCard {
     }
 }
 
+/// Why nobody who never met a member can be introduced to it, and so cannot join its spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldReason {
+    /// The log does not list a device it has in the space, or shows no state of its devices this
+    /// endpoint knows of: it was removed, or its publication is under way.
+    DeviceNotListed,
+    /// The log was not read for it yet.
+    LogNotRead,
+    /// The root of its org was declared compromised, or is not pinned here.
+    OrgNotTrusted,
+}
+
 /// Where a newcomer finds the cards that did not fit its Welcome.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredIntroductions {
@@ -263,16 +287,21 @@ fn digest(card: &IdentityCard) -> Result<[u8; 32]> {
 /// certificate of every device in the group. Fails with `policy-input-stale` while the log does
 /// not show the devices of one of them.
 fn members(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<Vec<IdentityCard>> {
-    let mut members: BTreeMap<PrincipalId, Vec<DeviceCertificate>> = BTreeMap::new();
-    for device in crate::space::roster(ctx, space)? {
-        if device.principal != newcomer {
-            members.entry(device.principal).or_default().push(device);
-        }
-    }
-    members
+    devices_of_members(ctx, space)?
         .into_iter()
+        .filter(|(member, _)| *member != newcomer)
         .map(|(member, devices)| IdentityCard::provable(ctx, member, &devices))
         .collect()
+}
+fn devices_of_members(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<PrincipalId, Vec<DeviceCertificate>>> {
+    let mut members: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for device in crate::space::roster(ctx, space)? {
+        members.entry(device.principal).or_default().push(device);
+    }
+    Ok(members)
 }
 fn size(cards: &[IdentityCard]) -> Result<usize> {
     Ok(rtk_codec::to_vec(cards)?.len())
@@ -386,6 +415,24 @@ pub(crate) fn for_invitation(
 }
 
 impl Endpoint {
+    /// The members of `space` nobody new can be introduced to, and why. While there is one, only
+    /// people who know it can join.
+    pub async fn introduction_holds(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<(PrincipalId, HoldReason)>> {
+        self.run(move |ctx| {
+            let mut holds = Vec::new();
+            for (member, devices) in devices_of_members(ctx, space)? {
+                if let Err(why) = IdentityCard::judged(ctx, member, &devices)? {
+                    holds.push((member, why));
+                }
+            }
+            Ok(holds)
+        })
+        .await
+    }
+
     /// Meet whoever signed `invitation`, and see with `kt` that the log still lists the device it
     /// came from: one that was removed holds an old lookup that shows it.
     pub(crate) async fn meet_inviter(

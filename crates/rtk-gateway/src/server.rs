@@ -481,6 +481,7 @@ impl Gateway {
                     result: None,
                     outcome: None,
                     accepted: false,
+                    waiting: None,
                 })
             }
             api::Request::Result(args) => {
@@ -531,6 +532,7 @@ impl Gateway {
                     result: Some(self.endpoint.sent_ref(id).await?),
                     outcome: None,
                     accepted: false,
+                    waiting: None,
                 })
             }
             _ => Err(Outcome::UnsupportedForReachClass.into()),

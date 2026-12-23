@@ -668,5 +668,6 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             }
         },
         verification: verification_view(info),
+        introductions_held: Vec::new(),
     }
 }
