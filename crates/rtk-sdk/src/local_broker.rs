@@ -326,6 +326,8 @@ pub(crate) fn departures(
                 rights::WAKE_INTERRUPT => (&[name, "interrupt"], rtk_types::WakeLevel::Interrupt),
                 rights::WAKE_URGENT => (&[name], rtk_types::WakeLevel::Urgent),
                 rights::WAKE_NORMAL => (&[name], rtk_types::WakeLevel::Normal),
+                // Endpoints let an administrator remove members (§12.2).
+                rights::REMOVE => (&[name, rights::ADMIN], rtk_types::WakeLevel::None),
                 _ => (&[name], rtk_types::WakeLevel::None),
             };
             let mut may = false;
