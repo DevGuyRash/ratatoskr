@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot, RevokedSecret};
-use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit};
+use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit, SecretRevocationAck};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
 };
@@ -107,7 +107,7 @@ async fn incremental(env: Env) {
     let first = send_text(&mut alice, space, 1, b"burned first").await;
     let second = send_text(&mut alice, space, 1, b"burned second").await;
     open_or_refusal::<AuthorityAck>(&alice.call(&burn(&alice_id, space, &first)).await).unwrap();
-    open_or_refusal::<AuthorityAck>(
+    open_or_refusal::<SecretRevocationAck>(
         &alice
             .call(&RevokeSubmit {
                 id: RevocationId::from_bytes(random16()),
@@ -119,7 +119,7 @@ async fn incremental(env: Env) {
     )
     .unwrap();
     // The end of a generation is told apart from the end of the secret.
-    open_or_refusal::<AuthorityAck>(
+    open_or_refusal::<SecretRevocationAck>(
         &alice
             .call(&RevokeSubmit {
                 id: RevocationId::from_bytes(random16()),

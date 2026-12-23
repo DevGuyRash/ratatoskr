@@ -596,24 +596,34 @@ async fn remove(
                 },
             );
         }
-        // While this principal is still in the space, its journal takes the ends of what it gave.
-        crate::secret_ends::end_all_in(context, endpoint, space).await?;
         if info.state == rtk_sdk::SpaceState::Rejoining {
-            // Nothing can be signed into the space without a fresh leaf (PRD §4.6).
+            // Nothing can be signed into the space without a fresh leaf (PRD §4.6), and what this
+            // device gave there after the backup it was restored from is not known here. Its
+            // readmission ends all of that, so only where nobody is left to readmit it does it
+            // give up.
             endpoint
                 .endpoint()
                 .abandon_rejoin(space)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error.outcome() {
+                    outcome @ Outcome::NotAdmitted => Error::refused(
+                        outcome,
+                        "this device was restored and waits for a member to admit it to the space again; leave once it is back",
+                    ),
+                    _ => domain(error),
+                })?;
             return crate::api::completed(
                 operation,
                 rtk_api::dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
-                    ended_secrets,
+                    // Nobody else was there.
+                    ended_secrets: 0,
                 },
             );
         }
+        // While this principal is still in the space, its journal takes the ends of what it gave.
+        crate::secret_ends::end_all_in(context, endpoint, space).await?;
         if info.state != rtk_sdk::SpaceState::Leaving {
             let outbox = endpoint
                 .endpoint()

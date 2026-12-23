@@ -200,10 +200,14 @@ async fn backup(
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| Error::malformed("recovery key"))?;
+    // Sealed to the recovery key, a value is out of every later end's reach: only what stands now
+    // goes in.
+    let standing = crate::secret_ends::standing_here(&context, &endpoint, peer(&context)?).await?;
     let (backup, included) = peer(&context)?
         .backup(
             rtk_crypto::X25519Public::from_bytes(recovery),
             input.declaration,
+            standing,
         )
         .await?;
     // The backup reaches the caller only after it is recorded and declared: every space of a
@@ -916,6 +920,7 @@ async fn plan_record(
                 current.replaces.is_some() || crate::secret_ends::elsewhere(endpoint, current)
             })
             .map(|current| current.policy.generation),
+        replaced: false,
         outbox: None,
     };
     Ok((record, request))

@@ -7,8 +7,7 @@ mod gifts;
 use common::{Member, Pki, WAIT, eventually, introduce, system_pki};
 use gifts::{burn, give, post, read, sealed, space_with, standing};
 use rtk_proto::PrincipalKind;
-use rtk_sdk::{BrokerClient, SecretEnd, SecretStanding};
-use rtk_types::{HasOutcome, Outcome};
+use rtk_sdk::{BrokerClient, SecretEnd, SecretRevocationAck, SecretStanding};
 
 fn ended(end: SecretEnd) -> SecretStanding {
     SecretStanding::Ended(end)
@@ -188,10 +187,10 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     }
 }
 
-/// What a member that is no longer in the space asks for is `not-admitted`: everything it gave
-/// there ended for each holder with its removal.
+/// Whoever has no device in the space any more is told so, by an answer and not by a refusal:
+/// everything it gave there ended for each holder with its removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_removed_creator_is_told_apart_from_every_other_refusal() {
+async fn a_removed_creator_is_told_so_in_an_answer_of_its_own() {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
     let owner = Member::enroll(&pki, 7321, PrincipalKind::Human).await;
@@ -214,8 +213,8 @@ async fn a_removed_creator_is_told_apart_from_every_other_refusal() {
         creators
             .revoke_secret(space, gift.handle, None)
             .await
-            .map_err(|error| error.outcome()),
-        Err(Outcome::NotAdmitted)
+            .unwrap(),
+        SecretRevocationAck::NoneOfYours
     );
     for client in [owners, creators] {
         client.close().await;

@@ -710,14 +710,33 @@ async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
     let c = world.client(&carol).await;
     let space = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], true).await;
     let (_, given) = gifts::give((&bob, &b), space, 1, 1, &[&carol]).await;
+    let backup = bob.snapshot();
+    let (_, forgotten) = gifts::give((&bob, &b), space, 3, 1, &[&carol]).await;
     gifts::read((&carol, &c), &bob, space).await;
-    assert!(matches!(
-        gifts::standing(&carol, given).await,
-        SecretStanding::Stands { .. }
-    ));
+    for gift in [given, forgotten] {
+        assert!(matches!(
+            gifts::standing(&carol, gift).await,
+            SecretStanding::Stands { .. }
+        ));
+    }
 
     close_broker_client(c).await;
-    let b = restore(&world, &mut bob, b, space).await;
+    close_broker_client(b).await;
+    bob.restore(&world.pki, &backup).await;
+    let b = world.client(&bob).await;
+    eventually(&bob.endpoint, || async {
+        state(&bob, space).await == SpaceState::Rejoining
+    })
+    .await;
+    // It cannot just walk away: its old leaf would stay, and with it a gift it knows nothing of.
+    b.connected(WAIT).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .abandon_rejoin(space)
+            .await
+            .map_err(|error| error.outcome()),
+        Err(Outcome::NotAdmitted)
+    );
     returned((&bob, &b), &[(&alice, &a)], &[space]).await;
     let after = given.after;
     assert!(
@@ -736,10 +755,12 @@ async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
 
     let c = world.client(&carol).await;
     gifts::read((&carol, &c), &bob, space).await;
-    assert_eq!(
-        gifts::standing(&carol, given).await,
-        SecretStanding::Ended(SecretEnd::CreatorAway)
-    );
+    for gift in [given, forgotten] {
+        assert_eq!(
+            gifts::standing(&carol, gift).await,
+            SecretStanding::Ended(SecretEnd::CreatorAway)
+        );
+    }
     assert!(matches!(
         gifts::standing(&carol, new).await,
         SecretStanding::Stands { .. }

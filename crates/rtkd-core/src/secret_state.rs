@@ -75,6 +75,9 @@ pub(crate) struct Record {
     /// it before this one goes out.
     #[serde(default)]
     pub replaces: Option<rtk_types::Generation>,
+    /// The journal carries that end.
+    #[serde(default)]
+    pub replaced: bool,
     /// The `secret` message it goes out in; none until the space's journal ended `replaces`.
     #[serde(default)]
     pub outbox: Option<rtk_sdk::OutboxId>,

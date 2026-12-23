@@ -28,6 +28,7 @@ use parties::*;
 use rtk_api::{dto::*, ops};
 // The enrollment fixture installs the bridges' operations with these.
 use rtk_bridges::{Platform, outbound::operation_descriptors};
+use rtk_env::failpoints;
 use rtk_proto::{Payload, PrincipalKind};
 use rtk_sdk::Compose;
 use rtk_testkit::canary::{Canary, CanaryScanner};
@@ -237,6 +238,102 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     eventually("its end on the desk, which made it", || async {
         let next = credential(space, value.len(), &[(me, 5)], &[]);
         replace(&desk, next, Some(elsewhere)).await.is_err()
+    })
+    .await;
+
+    // ---- Every step can be cut off, and the next round goes on from there ----
+    // A rotation that cannot be sent: its end of the old value is published once, not at every
+    // try, or it would use up what a real revocation needs.
+    let position = async || {
+        let other = SecretHandleId::from_bytes([99; 16]);
+        match agent
+            .client
+            .revoke_secret(space, other, None)
+            .await
+            .unwrap()
+        {
+            rtk_sdk::SecretRevocationAck::Committed { position } => position,
+            answer => panic!("{answer:?}"),
+        }
+    };
+    let stuck = given(&desk).await;
+    eventually("one to rotate", || has(&laptop, stuck)).await;
+    let before = position().await;
+    let next = credential(space, value.len(), &[(me, 5)], &[]);
+    let plan = replace(&desk, next, Some(stuck)).await.unwrap();
+    staged(&plan, &value).await;
+    let cut = |step| failpoints::set(step, failpoints::Action::Error);
+    cut("secret.sent.before");
+    let (_, reply) = confirm(&desk, &phone, plan.proposal.unwrap()).await;
+    assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
+    eventually("the end of the old value", || async {
+        !has(&laptop, stuck).await
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert_eq!(
+        position().await,
+        before + 2,
+        "one entry for the rotation, and this question's own"
+    );
+    failpoints::remove("secret.sent.before");
+    let generation = async |handle| {
+        let given = agent.endpoint().secret_given(handle).await.unwrap();
+        given.map(|given| given.gift.generation.0)
+    };
+    eventually("the message once it can go out", || async {
+        generation(stuck).await == Some(2)
+    })
+    .await;
+
+    // Sent, and stopped before that was noted: it goes out once, and its burn counts.
+    let plan = put(&desk, to_laptop()).await.unwrap();
+    staged(&plan, &value).await;
+    cut("secret.sent.after");
+    let (late, reply) = confirm(&desk, &phone, plan.proposal.unwrap()).await;
+    assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
+    failpoints::remove("secret.sent.after");
+    eventually("the message nobody noted as sent", || has(&laptop, late)).await;
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let message = message_of(&desk, space, late).await;
+    let mut sent = 0;
+    for entry in agent.endpoint().history(space).await.unwrap() {
+        if let Ok(payload) = agent.endpoint().sealed_secret(entry.message).await {
+            sent += u32::from(payload.handle.id() == late);
+        }
+    }
+    assert_eq!(sent, 1);
+
+    // A burn whose end is not published burns nothing yet, and says so.
+    cut("secret.end.before_publication");
+    let refused = desk
+        .daemon
+        .call::<ops::Burn>(&BurnRequest { message })
+        .await
+        .reply;
+    assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");
+    assert!(desk.endpoint().visible_message(message).await.is_ok());
+    assert!(has(&laptop, late).await, "nothing reached it yet");
+    failpoints::remove("secret.end.before_publication");
+    burn_by_daemon(&desk, message).await;
+    eventually("the burn on the laptop", || async {
+        !has(&laptop, late).await
+    })
+    .await;
+
+    // A revocation that was published, and stopped before that was noted.
+    let last = given(&desk).await;
+    eventually("one more to revoke", || has(&laptop, last)).await;
+    cut("secret.end.after_publication");
+    let reply = revoke(&desk, last).await;
+    assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
+    failpoints::remove("secret.end.after_publication");
+    eventually("the revocation on the laptop", || async {
+        !has(&laptop, last).await
+    })
+    .await;
+    eventually("the answer noted", || async {
+        matches!(revoke(&desk, last).await, Reply::Completed { .. })
     })
     .await;
 

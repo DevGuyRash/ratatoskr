@@ -301,6 +301,7 @@ pub use reputation::{
     REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,
     SignalKind,
 };
+pub use rtk_broker::wire::SecretRevocationAck;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use secret_gate::SecretGateState;

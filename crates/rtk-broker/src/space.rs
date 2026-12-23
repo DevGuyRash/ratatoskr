@@ -69,7 +69,7 @@ pub(crate) enum Command {
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
-        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+        reply: oneshot::Sender<BrokerResult<crate::wire::SecretRevocationAck>>,
     },
     ForceClose {
         caller: Caller,
@@ -501,8 +501,8 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. }
         | Command::Burn { reply, .. }
-        | Command::SecretRevocation { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
+        Command::SecretRevocation { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinCard { reply } => drop(reply.send(Err(error))),

@@ -20,6 +20,7 @@ use crate::endpoint::{Ctx, with_mls_read};
 use crate::space::{SpaceRecord, SpaceState};
 use crate::store::seq_key;
 use crate::{Endpoint, Result, SdkError};
+use rtk_broker::wire::SecretRevocationAck;
 use rtk_proto::{SecretAuthority, SecretPayload};
 use rtk_types::{
     DeviceId, Generation, MessageRef, Outcome, PrincipalId, SecretHandleId, Seq, SpaceId,
@@ -29,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const GIVEN: &str = "secret-given";
+/// The key of the gift a message brought, by the message's place in the log.
+const GIVEN_IN: &str = "secret-given-in";
 const SINCE: &str = "secret-member-since";
 const READ: &str = "secret-read-through";
 const REVOKED: &str = "secret-revoked-by";
@@ -158,9 +161,12 @@ pub(crate) fn given(
         return Ok(());
     }
     let recipients = payload.envelopes.iter().map(|to| to.device).collect();
+    let key = given_key(&gift, message.seq);
+    ctx.tx
+        .put(GIVEN_IN, &seq_key(message.space, message.seq), &key)?;
     ctx.tx.put(
         GIVEN,
-        &given_key(&gift, message.seq),
+        &key,
         &GivenSecret {
             message,
             gift,
@@ -348,11 +354,12 @@ pub(crate) fn require(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Timestamp> {
 
 /// The gift `message` brought, where it brought one.
 pub(crate) fn gift_in(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<GivenSecret>> {
-    let all: Vec<(Vec<u8>, GivenSecret)> = ctx.tx.scan(GIVEN, &[])?;
-    Ok(all
-        .into_iter()
-        .map(|(_, given)| given)
-        .find(|given| given.message == message))
+    let key: Option<Vec<u8>> = ctx.tx.get(GIVEN_IN, &seq_key(message.space, message.seq))?;
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let given: Option<GivenSecret> = ctx.tx.get(GIVEN, &key)?;
+    Ok(given.filter(|given| given.message == message))
 }
 
 /// The newest gift of each handle `creator` made in `space` that is not over.
@@ -471,17 +478,16 @@ impl Endpoint {
 impl crate::BrokerClient {
     /// Have the authority journal of `space`, where this principal created the secret `handle`,
     /// carry its end (§7.11 "Revoke", §3.9), or only that of its generations up to `through`, and
-    /// return the position. Every device reads that in its feed and counts it from the creator
+    /// return the answer. Every device reads that in its feed and counts it from the creator
     /// alone. No right is needed: whoever created a secret takes it back, also after losing
-    /// `secret:create`, and from any device. `not-admitted` means that nobody of this principal is
-    /// in the space any more, which ended the secret for every holder there. Asking again is
+    /// `secret:create`, and from any device. Every error leaves it unsettled; asking again is
     /// harmless.
     pub async fn revoke_secret(
         &self,
         space: SpaceId,
         handle: SecretHandleId,
         through: Option<Generation>,
-    ) -> Result<u64> {
+    ) -> Result<SecretRevocationAck> {
         use rtk_proto::RevocationTarget;
         let target = match through {
             None => RevocationTarget::Secret { space, handle },
@@ -502,15 +508,20 @@ impl crate::BrokerClient {
                 })
             })
             .await?;
-        let ack: rtk_broker::wire::AuthorityAck = self
+        let ack: SecretRevocationAck = self
             .request(&request, std::time::Duration::from_secs(30))
             .await?;
-        if ack.position == 0 {
-            return Err(SdkError::Outcome(Outcome::Malformed));
+        match ack {
+            SecretRevocationAck::Committed { position: 0 } => {
+                return Err(SdkError::Outcome(Outcome::Malformed));
+            }
+            SecretRevocationAck::Committed { .. } => {
+                self.endpoint
+                    .run_changed(move |ctx| revoked(ctx, space, handle, ctx.principal()?, through))
+                    .await?;
+            }
+            SecretRevocationAck::NoneOfYours => {}
         }
-        self.endpoint
-            .run_changed(move |ctx| revoked(ctx, space, handle, ctx.principal()?, through))
-            .await?;
-        Ok(ack.position)
+        Ok(ack)
     }
 }

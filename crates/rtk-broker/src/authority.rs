@@ -314,7 +314,7 @@ pub(crate) async fn commit_secret<P, J>(
     lease: SequencerLease,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
-) -> BrokerResult<AuthorityAck>
+) -> BrokerResult<crate::wire::SecretRevocationAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -347,10 +347,8 @@ where
             .await?
             .ok_or_else(BrokerError::not_found)?;
         let roster: crate::wire::Roster = decode(&roster)?;
-        // Told apart from every other refusal: what this principal gave in the space ended for
-        // each holder when its last device was removed, and the asker may rest.
         if roster.devices_of(issuer.principal_id).next().is_none() {
-            return Err(BrokerError::refused(Outcome::NotAdmitted));
+            return Ok(crate::wire::SecretRevocationAck::NoneOfYours);
         }
     }
     if shared.leases.held(Scope::Space(*space)) != Some(lease) {
@@ -369,7 +367,9 @@ where
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    Ok(ack(&outcome))
+    Ok(crate::wire::SecretRevocationAck::Committed {
+        position: ack(&outcome).position,
+    })
 }
 
 /// Every revocation this broker holds (of its own principals, and those peers relayed to it)

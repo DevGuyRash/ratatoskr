@@ -19,7 +19,7 @@ use crate::ops::{DispatchContext, domain};
 use crate::secret_state::{self, End, Published, Record};
 use crate::{Error, Result};
 use rtk_custodian::protocol::{GateAnswer, GateCall};
-use rtk_sdk::{SecretEnd, SecretGift, SecretStanding};
+use rtk_sdk::{SecretEnd, SecretGift, SecretRevocationAck, SecretStanding};
 use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SecretHandleId, SpaceId};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -28,6 +28,11 @@ use std::time::Duration;
 const CATCH_UP: Duration = Duration::from_secs(5);
 /// How long a sent secret waits for its place in the space.
 const ACCEPTANCE: Duration = Duration::from_secs(30);
+
+/// A stop between two steps, for the tests of what goes on after one.
+fn failpoint(name: &'static str) -> Result<()> {
+    rtk_env::failpoint!(name).map_err(|_| Error::refused(Outcome::Failed, name))
+}
 
 /// Whether `gift` stands. Where this device cannot tell, it reads the space's feed and gives the log
 /// a moment to follow.
@@ -134,11 +139,16 @@ async fn publish(
         return Ok(published);
     }
     let client = context.endpoint()?.sequencer().await?;
-    let published = match client.revoke_secret(end.space, handle, None).await {
-        Ok(position) => Published::At(position),
-        Err(error) if error.outcome() == Outcome::NotAdmitted => Published::NobodyThere,
-        Err(error) => return Err(domain(error)),
+    failpoint("secret.end.before_publication")?;
+    let published = match client
+        .revoke_secret(end.space, handle, None)
+        .await
+        .map_err(domain)?
+    {
+        SecretRevocationAck::Committed { position } => Published::At(position),
+        SecretRevocationAck::NoneOfYours => Published::NobodyThere,
     };
+    failpoint("secret.end.after_publication")?;
     end.published = Some(published);
     secret_state::save_end(&context.state_dir, handle, end)?;
     Ok(published)
@@ -238,7 +248,9 @@ pub(crate) async fn deliver(
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret activation"))?;
-        if let Some(through) = record.replaces {
+        if let Some(through) = record.replaces
+            && !record.replaced
+        {
             client
                 .revoke_secret(record.space, handle, Some(through))
                 .await
@@ -248,7 +260,12 @@ pub(crate) async fn deliver(
                         "the new value is active here; it goes out once the end of the one before it is published",
                     )
                 })?;
+            // Once: each request is an entry of its own, and spends the allowance that a real
+            // revocation needs.
+            record.replaced = true;
+            secret_state::save(&context.state_dir, record)?;
         }
+        failpoint("secret.sent.before")?;
         let main_thread = sdk
             .space_info(record.space)
             .await
@@ -259,18 +276,19 @@ pub(crate) async fn deliver(
                 .map_err(domain)?;
         let mut key = [0; 16];
         key.copy_from_slice(&intent[..16]);
+        let mut compose = rtk_sdk::Compose::new(
+            record.space,
+            main_thread,
+            rtk_proto::Payload::Secret(payload),
+        );
+        // A secret has the expiry its creator confirmed (§8.4). The space's default burn would end
+        // it earlier, unseen.
+        compose.burn = Some(Default::default());
         let outbox = sdk
-            .send_idempotent(
-                rtk_sdk::Compose::new(
-                    record.space,
-                    main_thread,
-                    rtk_proto::Payload::Secret(payload),
-                ),
-                RequestId::from_bytes(key),
-                intent,
-            )
+            .send_idempotent(compose, RequestId::from_bytes(key), intent)
             .await
             .map_err(domain)?;
+        failpoint("secret.sent.after")?;
         record.outbox = Some(outbox);
         secret_state::save(&context.state_dir, record)?;
     }
@@ -294,6 +312,8 @@ pub(crate) enum Word {
     Closed {
         burned: bool,
     },
+    /// Its end, or its next generation, was offered to the broker.
+    Asked,
 }
 
 /// Bring every secret here in line with what is known of it: finish what this principal began to
@@ -307,7 +327,8 @@ pub(crate) async fn settle(
 ) -> Result<()> {
     let mut failed = Ok(());
     for created in secret_state::all_created(&context.state_dir)? {
-        if let Err(error) = settle_created(context, endpoint, custodian, &created, told).await {
+        let handle = created.policy.handle;
+        if let Err(error) = settle_created(context, endpoint, custodian, handle, told).await {
             failed = Err(error);
         }
     }
@@ -329,19 +350,26 @@ async fn settle_created(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
-    created: &Record,
+    handle: SecretHandleId,
     told: &mut Told,
 ) -> Result<()> {
-    let (handle, generation) = (created.policy.handle, created.policy.generation);
-    if created.payload.is_none() || secret_state::load_end(&context.state_dir, handle)?.is_some() {
+    // Judged under the lock: a rotation replaces the record.
+    let _write = secret_state::lock(handle).await;
+    let state = &context.state_dir;
+    if secret_state::load_end(state, handle)?.is_some() {
         return Ok(());
     }
+    let mut created = match secret_state::load(state, handle) {
+        Ok(created) if created.payload.is_some() => created,
+        Ok(_) => return Ok(()),
+        Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let standing = endpoint
         .endpoint()
         .secret_standing(created.gift()?)
         .await
         .map_err(domain)?;
-    let _write = secret_state::lock(handle).await;
     match standing {
         // Its message was burned in another way than here, or another device of this principal
         // revoked it.
@@ -353,20 +381,17 @@ async fn settle_created(
                 .await?
                 .published?;
         }
-        SecretStanding::Ended(SecretEnd::Expired) => {}
-        SecretStanding::Ended(_) => {
-            retire(custodian, handle, generation, told).await?;
+        SecretStanding::Ended(SecretEnd::Replaced) => {
+            retire(custodian, handle, created.policy.generation, told).await?;
         }
-        SecretStanding::Stands { .. } | SecretStanding::Unknown if created.outbox.is_none() => {
-            let mut record = secret_state::load(&context.state_dir, handle)?;
-            if record.payload.is_some()
-                && record.outbox.is_none()
-                && secret_state::load_end(&context.state_dir, handle)?.is_none()
-            {
-                deliver(context, endpoint, &mut record).await?;
+        // This device may come back into the space, and what it made itself is still its own.
+        SecretStanding::Ended(SecretEnd::Expired | SecretEnd::Outside | SecretEnd::CreatorAway) => {
+        }
+        SecretStanding::Stands { .. } | SecretStanding::Unknown => {
+            if created.outbox.is_none() && told.insert((handle, Word::Asked)) {
+                deliver(context, endpoint, &mut created).await?;
             }
         }
-        SecretStanding::Stands { .. } | SecretStanding::Unknown => {}
     }
     Ok(())
 }
@@ -378,14 +403,88 @@ async fn settle_end(
     known: &End,
     told: &mut Told,
 ) -> Result<()> {
-    if known.published.is_none() {
+    drop_envelopes(context, handle).await?;
+    // The custodian does not wait for the broker.
+    let closed = close(custodian, handle, known.burned, told).await;
+    if known.published.is_none() && told.insert((handle, Word::Asked)) {
         let _write = secret_state::lock(handle).await;
         if let Some(mut end) = secret_state::load_end(&context.state_dir, handle)? {
             publish(context, handle, &mut end).await?;
         }
     }
-    drop_envelopes(context, handle).await?;
-    close(custodian, handle, known.burned, told).await
+    closed
+}
+
+/// End this principal's secret whose newest generation `message` gave, before that message is
+/// burned (§7.11): the end reaches also a holder that never read the message.
+pub(crate) async fn burning(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    message: rtk_types::MessageRef,
+) -> Result<()> {
+    let Some(gift) = endpoint
+        .endpoint()
+        .secret_ended_by_burning(message)
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(());
+    };
+    let _write = secret_state::lock(gift.handle).await;
+    // The next generation may be installed here and not sent yet.
+    match secret_state::load(&context.state_dir, gift.handle) {
+        Ok(record) if record.policy.generation > gift.generation => return Ok(()),
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+        _ => {}
+    }
+    end(context, gift.space, gift.handle, true)
+        .await?
+        .published
+        .map(drop)
+        .map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "the secret is stopped on this device, but its end is not published yet and its message not burned; ask again once the broker is reachable",
+            )
+        })
+}
+
+/// The secrets here that stand now, once every end known here reached the custodian: what a backup
+/// of its custody may hold.
+pub(crate) async fn standing_here(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+) -> Result<BTreeSet<SecretHandleId>> {
+    let client = endpoint.sequencer().await?;
+    client.refresh_authority().await.map_err(domain)?;
+    if let Err(error) = settle(context, endpoint, custodian, &mut Told::new()).await {
+        tracing::warn!(target: "rtk_service", %error, "ended secrets wait before a custody backup");
+    }
+    let state = &context.state_dir;
+    let mut gifts = Vec::new();
+    for created in secret_state::all_created(state)? {
+        if created.payload.is_some() {
+            gifts.push(created.gift()?);
+        }
+    }
+    for received in secret_state::all_received(state)? {
+        if received.payload.is_some() {
+            gifts.push(received.gift);
+        }
+    }
+    let mut stands = BTreeSet::new();
+    for gift in gifts {
+        if secret_state::load_end(state, gift.handle)?.is_none()
+            && matches!(
+                standing(endpoint, gift).await?,
+                SecretStanding::Stands { .. }
+            )
+        {
+            stands.insert(gift.handle);
+        }
+    }
+    Ok(stands)
 }
 
 /// An ended secret's envelopes leave this daemon's records too (§8.5).
