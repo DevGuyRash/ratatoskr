@@ -895,7 +895,10 @@ fn a_team_space_spans_two_machines() {
     let (bob, bob_daemon, bob_id) = server.enroll_agent();
     let create = ["space", "create", "--name", "Team"];
     let refused = ada.rtk(&create);
-    assert_eq!(refused["reply"]["outcome"], "separation-required", "{refused}");
+    assert_eq!(
+        refused["reply"]["outcome"], "separation-required",
+        "{refused}"
+    );
 
     let phone = second_device::SecondDevice::new(&ada.disk.path().join("phone"), None);
     let invitation = ada.done(&["enroll", "--add-device"]);
