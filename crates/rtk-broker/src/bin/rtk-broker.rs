@@ -68,6 +68,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Some(why) = &broker.copied {
+            eprintln!("rtk-broker: this state is a copy: {why}");
+        }
         // One line a supervisor (or a test) can wait for.
         println!(
             "rtk-broker listening on {} mode {:?}",

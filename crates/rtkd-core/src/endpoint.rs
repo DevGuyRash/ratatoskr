@@ -263,6 +263,8 @@ impl EndpointRuntime {
     /// is never changed by a later call, except that what certifies it is renewed when that is
     /// due. `clock` tells the time to everything this endpoint decides.
     pub async fn open_at(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
+        #[cfg(any(unix, windows))]
+        crate::server::require_original(state_dir)?;
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
