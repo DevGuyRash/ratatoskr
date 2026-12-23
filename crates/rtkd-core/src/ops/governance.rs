@@ -855,6 +855,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             .collect(),
         untrusted_note: request.note,
         expires: request.expires,
+        approved: request.approved,
     }
 }
 
