@@ -519,6 +519,18 @@ pub(crate) fn apply_sequenced(
             crate::reporting::CONTROL if !history_only => {
                 crate::reporting::apply(ctx, record.space, sender, bytes)?;
             }
+            crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
+                crate::space_archive::receive_request(
+                    ctx,
+                    record,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::space_archive::PAGE_CONTROL if !own && !history_only => {
+                crate::space_archive::receive_page(ctx, record, sender, bytes)?;
+            }
             "rtk-sdk.disclosure" => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }

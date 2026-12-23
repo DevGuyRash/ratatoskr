@@ -67,10 +67,10 @@ impl Statement for ArchivePackage {
         StatementClass::new("ratatoskr.sdk.archive", KeyClass::Device)
     }
 }
-const EPOCH: &str = "archive-epoch";
-const ENTRY: &str = "archive-entry";
+pub(crate) const EPOCH: &str = "archive-epoch";
+pub(crate) const ENTRY: &str = "archive-entry";
 const SOURCE: &str = "archive-source";
-const ERASED: &str = "archive-erased";
+pub(crate) const ERASED: &str = "archive-erased";
 const DONE: &str = "archive-effect";
 
 // Completion stores an archive ID, never a second recoverable copy of its message keys.
@@ -115,17 +115,17 @@ fn key_name(id: ArchiveId, epoch: u64) -> String {
         data_encoding::HEXLOWER.encode(&id.0)
     )
 }
-fn entry_key(id: ArchiveId, source: MessageRef) -> Vec<u8> {
+pub(crate) fn entry_key(id: ArchiveId, source: MessageRef) -> Vec<u8> {
     [id.0.to_vec(), seq_key(source.space, source.seq)].concat()
 }
-fn aad(id: ArchiveId, entry: &ArchivedCiphertext) -> Result<Vec<u8>> {
+pub(crate) fn aad(id: ArchiveId, entry: &ArchivedCiphertext) -> Result<Vec<u8>> {
     Ok(rtk_codec::to_vec(&(
         id,
         entry.annotation.statement.message_ref(),
         entry.expires,
     ))?)
 }
-fn epoch_key(tx: &Tx<'_>, id: ArchiveId) -> Result<AeadKey> {
+pub(crate) fn epoch_key(tx: &Tx<'_>, id: ArchiveId) -> Result<AeadKey> {
     let bytes = tx
         .get_secret(EPOCH, &id.0)?
         .ok_or_else(|| crate::store::missing("archive epoch key"))?;
@@ -480,23 +480,7 @@ impl Endpoint {
                 erase_mark(ctx.tx, archive, &at)?;
                 return Ok(Err(Outcome::TargetBurned));
             }
-            // The entry opened when it was imported or made: what no longer opens was damaged
-            // in this endpoint's storage.
-            let damaged = |_| crate::store::corrupt("archive entry");
-            let wrapped = epoch_key(ctx.tx, archive)?
-                .open(
-                    &AeadNonce(entry.wrapping_nonce),
-                    &aad(archive, &entry)?,
-                    &entry.wrapped_key,
-                )
-                .map_err(damaged)?;
-            let key = AeadKey::from_bytes(Zeroizing::new(crate::store::exact(
-                &wrapped,
-                "archive entry key",
-            )?));
-            let bytes = key
-                .open(&AeadNonce::ZERO, &aad(archive, &entry)?, &entry.ciphertext)
-                .map_err(damaged)?;
+            let bytes = entry_bytes(archive, &epoch_key(ctx.tx, archive)?, &entry)?;
             let body = crate::store::stored_body(&bytes)?;
             Ok(Ok(crate::SealedBodyView::of(&body, None, None)))
         })
@@ -547,15 +531,7 @@ impl Endpoint {
                     erase_mark(ctx.tx, archive, &at)?;
                     continue;
                 }
-                let secret = old.open(
-                    &AeadNonce(entry.wrapping_nonce),
-                    &aad(archive, &entry)?,
-                    &entry.wrapped_key,
-                )?;
-                let nonce = AeadNonce::random(ctx.rng);
-                entry.wrapped_key = new.seal(&nonce, &aad(archive, &entry)?, &secret)?;
-                entry.wrapping_nonce = nonce.0;
-                ctx.tx.put(ENTRY, &at, &entry)?;
+                rewrap(ctx, archive, &old, &new, &at, &mut entry)?;
                 entries.push(entry);
             }
             plan.sources = entries
@@ -570,6 +546,76 @@ impl Endpoint {
         .await
     }
 }
+/// Archive one message: encrypt it under a key of its own and wrap that key under the epoch key.
+pub(crate) fn keep(
+    ctx: &mut Ctx<'_>,
+    archive: ArchiveId,
+    epoch: &AeadKey,
+    header: SignedHeader,
+    annotation: SignedAnnotation,
+    expires: Timestamp,
+    bytes: &[u8],
+) -> Result<ArchivedCiphertext> {
+    let source = annotation.statement.message_ref();
+    let key = AeadKey::generate(ctx.rng);
+    let nonce = AeadNonce::random(ctx.rng);
+    let mut entry = ArchivedCiphertext {
+        header,
+        annotation,
+        expires,
+        ciphertext: Vec::new(),
+        wrapping_nonce: nonce.0,
+        wrapped_key: Vec::new(),
+    };
+    let bound = aad(archive, &entry)?;
+    entry.ciphertext = key.seal(&AeadNonce::ZERO, &bound, bytes)?;
+    entry.wrapped_key = epoch.seal(&nonce, &bound, key.expose_secret())?;
+    ctx.tx.put(ENTRY, &entry_key(archive, source), &entry)?;
+    ctx.tx.put(
+        SOURCE,
+        &[seq_key(source.space, source.seq), archive.0.to_vec()].concat(),
+        &(archive, source),
+    )?;
+    Ok(entry)
+}
+
+/// The archived plaintext. The entry opened when it was imported or made: what no longer opens
+/// was damaged in this endpoint's storage.
+pub(crate) fn entry_bytes(
+    archive: ArchiveId,
+    epoch: &AeadKey,
+    entry: &ArchivedCiphertext,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let damaged = |_| crate::store::corrupt("archive entry");
+    let bound = aad(archive, entry)?;
+    let wrapped = epoch
+        .open(&AeadNonce(entry.wrapping_nonce), &bound, &entry.wrapped_key)
+        .map_err(damaged)?;
+    let key = AeadKey::from_bytes(Zeroizing::new(crate::store::exact(
+        &wrapped,
+        "archive entry key",
+    )?));
+    key.open(&AeadNonce::ZERO, &bound, &entry.ciphertext)
+        .map_err(damaged)
+}
+
+/// Wrap a surviving message key under the next epoch key (§7.9).
+pub(crate) fn rewrap(
+    ctx: &mut Ctx<'_>,
+    archive: ArchiveId,
+    old: &AeadKey,
+    new: &AeadKey,
+    at: &[u8],
+    entry: &mut ArchivedCiphertext,
+) -> Result<()> {
+    let bound = aad(archive, entry)?;
+    let secret = old.open(&AeadNonce(entry.wrapping_nonce), &bound, &entry.wrapped_key)?;
+    let nonce = AeadNonce::random(ctx.rng);
+    entry.wrapped_key = new.seal(&nonce, &bound, &secret)?;
+    entry.wrapping_nonce = nonce.0;
+    ctx.tx.put(ENTRY, at, entry)
+}
+
 fn package(
     ctx: &Ctx<'_>,
     plan: ArchivePlan,
@@ -675,27 +721,15 @@ impl ExternalSystem for ArchiveSystem {
                     if expires <= ctx.now {
                         return Err(Outcome::TargetBurned.into());
                     }
-                    let key = AeadKey::generate(ctx.rng);
-                    let nonce = AeadNonce::random(ctx.rng);
-                    let mut entry = ArchivedCiphertext {
-                        header: held.header,
-                        annotation: held.annotation,
+                    entries.push(keep(
+                        ctx,
+                        plan.archive,
+                        &epoch,
+                        held.header,
+                        held.annotation,
                         expires,
-                        ciphertext: Vec::new(),
-                        wrapping_nonce: nonce.0,
-                        wrapped_key: Vec::new(),
-                    };
-                    let bound = aad(plan.archive, &entry)?;
-                    entry.ciphertext = key.seal(&AeadNonce::ZERO, &bound, &bytes)?;
-                    entry.wrapped_key = epoch.seal(&nonce, &bound, key.expose_secret())?;
-                    ctx.tx
-                        .put(ENTRY, &entry_key(plan.archive, *source), &entry)?;
-                    ctx.tx.put(
-                        SOURCE,
-                        &[seq_key(source.space, source.seq), plan.archive.0.to_vec()].concat(),
-                        &(plan.archive, *source),
-                    )?;
-                    entries.push(entry);
+                        &bytes,
+                    )?);
                 }
                 let sealed = package(ctx, plan, 1, &epoch, entries)?;
                 let bytes = rtk_codec::to_vec(&sealed)?;
@@ -756,7 +790,7 @@ pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
     Ok(())
 }
 
-fn erase_mark(tx: &Tx<'_>, archive: ArchiveId, at: &[u8]) -> Result<()> {
+pub(crate) fn erase_mark(tx: &Tx<'_>, archive: ArchiveId, at: &[u8]) -> Result<()> {
     let (epoch, _): (u64, ArchivePlan) = tx.require(EPOCH, &archive.0, "archive epoch")?;
     if !tx.exists(ERASED, at)? {
         tx.put(ERASED, at, &epoch)?;
