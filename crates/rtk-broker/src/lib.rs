@@ -91,6 +91,7 @@ mod push;
 mod raft;
 #[cfg(feature = "raft")]
 mod raft_store;
+pub mod read_claim;
 pub mod registration;
 mod router;
 mod server;

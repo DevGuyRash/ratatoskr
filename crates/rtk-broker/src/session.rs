@@ -62,6 +62,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | "endpoint.feeds"
                 | "burn.sync"
+                | crate::read_claim::READ_CLAIM
                 | "retention.policy"
                 | "endpoint.evidence"
                 | core_ops::SEND_ACCEPTED
@@ -1672,6 +1673,9 @@ where
         (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
+            crate::read_claim::handle(shared, &caller, &frame).await?,
+        ]),
         (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
@@ -2581,6 +2585,9 @@ where
         }
         (caps::SIGNATURE_BINDING, "floor.change") => {
             frame.open::<crate::floor::FloorChange>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => {
+            crate::read_claim::target(frame)?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
             frame

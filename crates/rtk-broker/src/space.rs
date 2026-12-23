@@ -103,6 +103,12 @@ pub(crate) enum Command {
         operation: crate::member_hook::Operation,
         reply: oneshot::Sender<BrokerResult<Seq>>,
     },
+    ReadClaim {
+        caller: Caller,
+        message: rtk_types::MessageRef,
+        request: crate::read_claim::ReadClaimRequest,
+        reply: oneshot::Sender<BrokerResult<crate::read_claim::ReadClaimGrant>>,
+    },
     DeliveryState {
         target: rtk_types::MessageRef,
         device: DeviceId,
@@ -484,6 +490,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::MemberTransport { reply, .. } => drop(reply.send(Err(error))),
+        Command::ReadClaim { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
         Command::Session { command, .. } => refuse(*command, error),
         Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
@@ -1114,6 +1121,15 @@ where
                     Ok(seq)
                 }
                 .await;
+                let _ = reply.send(self.fenced(result).await);
+            }
+            Command::ReadClaim {
+                caller,
+                message,
+                request,
+                reply,
+            } => {
+                let result = self.read_claim(&caller, message, request).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::DeliveryState {
@@ -3440,6 +3456,26 @@ where
             tx.commit().await?;
         }
         Ok(results)
+    }
+
+    async fn read_claim(
+        &mut self,
+        caller: &Caller,
+        message: rtk_types::MessageRef,
+        request: crate::read_claim::ReadClaimRequest,
+    ) -> BrokerResult<crate::read_claim::ReadClaimGrant> {
+        if self.shared.journals.needs_repair(Scope::Space(self.space)) {
+            self.refresh().await?;
+        }
+        self.member_write(caller).await?;
+        let lease = self.writable().await?;
+        match self.delivery_state(message, caller.device).await? {
+            Some(rtk_retention::copy::CopyState::Delivered) => {}
+            Some(_) => return Err(BrokerError::refused(Outcome::TargetBurned)),
+            None => return Err(BrokerError::refused(Outcome::NotVisible)),
+        }
+        let tx = self.begin(lease).await?;
+        crate::read_claim::record(tx, caller, message, request).await
     }
 
     async fn delivery_state(
