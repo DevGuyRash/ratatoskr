@@ -1076,6 +1076,7 @@ pub(crate) fn apply_role_edit(
         });
     }
     let role = edit.role.clone();
+    crate::mention::keep_holders(ctx.tx, space, &record.policy, &role)?;
     record.policy.departed.roles.remove(&role);
     record.policy.roles.insert(role, signed);
     prune_grants(ctx, &mut record.policy, ctx.now)?;
@@ -1946,6 +1947,16 @@ pub(crate) fn publish_narrowing(
         )?;
     }
     Ok(())
+}
+/// The highest version of `principal`'s consent manifest that the members of a space this endpoint
+/// knows hold (§12.9 "Rollback"): they refuse a later one that is not above it.
+pub(crate) fn highest_narrowing(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64> {
+    let held = ctx
+        .tx
+        .scan::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &[])?;
+    let own = held.iter().map(|(_, projection)| &projection.statement);
+    let versions = own.filter(|manifest| manifest.principal == principal);
+    Ok(versions.map(|manifest| manifest.version).max().unwrap_or(0))
 }
 pub(crate) fn apply_narrowing(
     ctx: &Ctx<'_>,

@@ -169,19 +169,18 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                     view.content = proved
                         .body
                         .map(|body| {
-                            let entry = &proved.entry;
-                            super::message::view(
-                                super::message::Shown {
-                                    message: entry.message,
-                                    author: entry.sender,
-                                    thread: entry.thread,
-                                    kind: entry.kind.clone(),
-                                    at: entry.at,
-                                },
+                            // A copy the reporter disclosed: history here, whatever it asks.
+                            endpoint.archived_view(rtk_sdk::HistoricalMessage {
+                                message: proved.entry.message,
+                                author: proved.entry.sender,
+                                thread: proved.entry.thread,
+                                kind: proved.entry.kind,
+                                at: proved.entry.at,
                                 body,
-                            )
+                            })
                         })
-                        .transpose()?;
+                        .transpose()
+                        .map_err(domain)?;
                 }
                 Err(outcome) => view.refused = Some(outcome),
             }

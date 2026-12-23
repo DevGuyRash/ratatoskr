@@ -62,8 +62,19 @@ pub fn exchange(
         Request::CallSetSpeakingMode(args) => {
             Box::pin(unary::<ops::CallSetSpeakingMode>(client, args))
         }
+        Request::ApprovalList(args) => Box::pin(unary::<ops::ApprovalList>(client, args)),
         Request::ApprovalPropose(args) => Box::pin(unary::<ops::ApprovalPropose>(client, args)),
         Request::ApprovalRevoke(args) => Box::pin(unary::<ops::ApprovalRevoke>(client, args)),
+        Request::MentionResults(args) => Box::pin(unary::<ops::MentionResults>(client, args)),
+        Request::MentionPull(args) => Box::pin(unary::<ops::MentionPull>(client, args)),
+        Request::SubscriptionList(args) => Box::pin(unary::<ops::SubscriptionList>(client, args)),
+        Request::QuietHoursSet(args) => Box::pin(unary::<ops::QuietHoursSet>(client, args)),
+        Request::QuietHoursGet(args) => Box::pin(unary::<ops::QuietHoursGet>(client, args)),
+        Request::QuorumArrange(args) => Box::pin(unary::<ops::QuorumArrange>(client, args)),
+        Request::QuorumList(args) => Box::pin(unary::<ops::QuorumList>(client, args)),
+        Request::LocatorRotate(args) => Box::pin(unary::<ops::LocatorRotate>(client, args)),
+        Request::NoticeCancel(args) => Box::pin(unary::<ops::NoticeCancel>(client, args)),
+        Request::StateWriters(args) => Box::pin(unary::<ops::StateWriters>(client, args)),
         Request::SubscriptionRequest(args) => {
             Box::pin(unary::<ops::SubscriptionRequest>(client, args))
         }
@@ -207,6 +218,9 @@ pub fn exchange(
         Request::BridgeList(args) => Box::pin(unary::<ops::BridgeList>(client, args)),
         Request::BridgeLink(args) => Box::pin(unary::<ops::BridgeLink>(client, args)),
         Request::BridgeConfirm(args) => Box::pin(unary::<ops::BridgeConfirm>(client, args)),
+        Request::BridgeProposals(args) => Box::pin(unary::<ops::BridgeProposals>(client, args)),
+        Request::ContactSet(args) => Box::pin(unary::<ops::ContactSet>(client, args)),
+        Request::ContactList(args) => Box::pin(unary::<ops::ContactList>(client, args)),
         Request::NotifyAdd(args) => Box::pin(unary::<ops::NotifyAdd>(client, args)),
         Request::NotifyRemove(args) => Box::pin(unary::<ops::NotifyRemove>(client, args)),
         Request::NotifyList(args) => Box::pin(unary::<ops::NotifyList>(client, args)),
@@ -249,6 +263,13 @@ pub fn exchange(
         Request::Recover(args) => Box::pin(unary::<ops::Recover>(client, args)),
         Request::Report(args) => Box::pin(unary::<ops::Report>(client, args)),
         Request::IntroductionSend(args) => Box::pin(unary::<ops::IntroductionSend>(client, args)),
+        Request::JoinList(args) => Box::pin(unary::<ops::JoinList>(client, args)),
+        Request::JoinGet(args) => Box::pin(unary::<ops::JoinGet>(client, args)),
+        Request::SpaceAutoAdmit(args) => Box::pin(unary::<ops::SpaceAutoAdmit>(client, args)),
+        Request::AvailabilityDeclare(args) => {
+            Box::pin(unary::<ops::AvailabilityDeclare>(client, args))
+        }
+        Request::AvailabilityList(args) => Box::pin(unary::<ops::AvailabilityList>(client, args)),
         Request::DirectoryCard(args) => Box::pin(unary::<ops::DirectoryCard>(client, args)),
         Request::DirectoryList(args) => Box::pin(unary::<ops::DirectoryList>(client, args)),
         Request::DirectoryEdit(args) => Box::pin(unary::<ops::DirectoryEdit>(client, args)),

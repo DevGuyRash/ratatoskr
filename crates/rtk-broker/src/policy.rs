@@ -155,6 +155,8 @@ pub struct SpacePolicy {
     pub max_hops: u32,
     /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+    /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
+    pub webhooks: bool,
 }
 
 impl SpacePolicy {
@@ -203,6 +205,7 @@ impl SpacePolicy {
             card: None,
             max_hops: 8,
             budgets: BTreeMap::new(),
+            webhooks: true,
         }
     }
 
@@ -216,6 +219,7 @@ impl SpacePolicy {
             .iter()
             .filter_map(|role| self.roles.get(role))
             .flatten()
+            .filter(|right| self.webhooks || !right.as_str().starts_with("webhook"))
             .cloned()
             .collect()
     }

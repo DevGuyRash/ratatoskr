@@ -1,6 +1,8 @@
 //! JSON request/result DTOs. Newtype IDs, time, outcomes and signed wire records
 //! come from the tier-0 contracts. Domain checks remain with their owning crates.
+mod admission;
 mod common;
+mod content;
 mod diagnostics;
 mod directory;
 mod extensions;
@@ -8,7 +10,9 @@ mod governance;
 mod history;
 mod integrations;
 mod messaging;
+pub use admission::*;
 pub use common::*;
+pub use content::*;
 pub use diagnostics::*;
 pub use directory::*;
 pub use extensions::*;

@@ -91,6 +91,7 @@ enums!(
     ControllerSeparation,
     DelegateClass,
     WakeTier,
+    ClientClass,
     ReachClass,
     LinkLevel,
     MraClass,
@@ -107,6 +108,12 @@ impl WireSchema for CapabilityId {
     const NAME: &'static str = "CapabilityId";
     fn schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"type":"string", "minLength":1, "maxLength":128, "pattern":"^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$"})
+    }
+}
+impl WireSchema for OperatingParty {
+    const NAME: &'static str = "OperatingParty";
+    fn schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type":"string", "minLength":1, "maxLength":128})
     }
 }
 impl WireSchema for Outcome {

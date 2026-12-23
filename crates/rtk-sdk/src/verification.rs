@@ -433,7 +433,7 @@ pub(crate) fn receive(
     if statement.space != space || statement.signer != device {
         return Err(Outcome::HeaderMismatch.into());
     }
-    observe(ctx, view, at)?;
+    observe(ctx, view, Some(at))?;
     if let Some(round) = asks
         && answers(ctx, space, seq, sender, round)?
     {
@@ -442,11 +442,12 @@ pub(crate) fn receive(
     Ok(())
 }
 
-/// Judge a peer's view that was made at `at`.
+/// Judge a peer's view that was made at `at`. Without an authenticated time, as from a backup, it
+/// can only contradict: that it agrees says nothing of now.
 pub(crate) fn observe(
     ctx: &mut Ctx<'_>,
     remote: ComparisonArtifacts,
-    at: Timestamp,
+    at: Option<Timestamp>,
 ) -> Result<VerificationState> {
     let space = remote.checkpoint.statement.space;
     let previous = state(ctx, space)?;
@@ -506,6 +507,9 @@ pub(crate) fn observe(
         right_device: certificate,
     };
     let result = compare(ctx, &pair, ctx.now)?;
+    if at.is_none() && !matches!(result, VerificationState::Contradicted { .. }) {
+        return state(ctx, space);
+    }
     ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
     match result {
         VerificationState::Contradicted { .. } => {
@@ -513,7 +517,7 @@ pub(crate) fn observe(
         }
         VerificationState::Verified { .. } => {
             let mut exchange = exchange(ctx.tx, space)?;
-            exchange.verified = exchange.verified.max(Some(at.min(ctx.now)));
+            exchange.verified = exchange.verified.max(at.map(|at| at.min(ctx.now)));
             exchange.asked = 0;
             put_exchange(ctx.tx, space, &exchange)?;
         }
@@ -526,7 +530,7 @@ pub(crate) fn observe(
 pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
     for (_, (view, at)) in ctx
         .tx
-        .scan::<(ComparisonArtifacts, Timestamp)>(UNJUDGED, &[])?
+        .scan::<(ComparisonArtifacts, Option<Timestamp>)>(UNJUDGED, &[])?
     {
         crate::receive::verdict(observe(ctx, view, at))?.ok();
     }
@@ -661,7 +665,7 @@ impl Endpoint {
     pub async fn compare_peer(&self, remote: ComparisonArtifacts) -> Result<VerificationState> {
         self.run_changed(move |ctx| {
             let now = ctx.now;
-            observe(ctx, remote, now)
+            observe(ctx, remote, Some(now))
         })
         .await
     }
@@ -711,7 +715,7 @@ impl Endpoint {
             let mut heads = Vec::new();
             for (_, (view, _)) in ctx
                 .tx
-                .scan::<(ComparisonArtifacts, Timestamp)>(UNJUDGED, &[])?
+                .scan::<(ComparisonArtifacts, Option<Timestamp>)>(UNJUDGED, &[])?
             {
                 let head = view.kt_checkpoint.head();
                 if head.size < known.head().size
@@ -734,7 +738,7 @@ impl Endpoint {
             rtk_kt::verify_consistency(&head, known.head(), &proof)?;
             for (_, (view, _)) in ctx
                 .tx
-                .scan::<(ComparisonArtifacts, Timestamp)>(UNJUDGED, &[])?
+                .scan::<(ComparisonArtifacts, Option<Timestamp>)>(UNJUDGED, &[])?
             {
                 if view.kt_checkpoint.head() == &head {
                     view.kt_checkpoint

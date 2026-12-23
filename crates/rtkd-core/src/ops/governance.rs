@@ -185,6 +185,20 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
+            // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
+            if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
+            {
+                endpoint
+                    .endpoint()
+                    .confirm_mention_pull(confirmation)
+                    .await
+                    .map_err(domain)?;
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return stands(operation, &endpoint, space).await;
+            }
             // An invitation held in the airlock is accepted here, and nowhere else (§12.9, §20.1).
             if let rtk_sdk::TypedDecision::IntroductionAccept(_)
             | rtk_sdk::TypedDecision::AirlockAsk(_) =
@@ -207,18 +221,7 @@ pub(super) async fn dispatch(
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));
-                let info = endpoint
-                    .endpoint()
-                    .space_info(growth.space)
-                    .await
-                    .map_err(domain)?;
-                return crate::api::completed(
-                    operation,
-                    rtk_api::dto::Committed {
-                        generation: info.policy_generation,
-                        seq: info.cursor,
-                    },
-                );
+                return stands(operation, &endpoint, growth.space).await;
             }
             if let Some(answer) =
                 super::recovery::confirm(operation, &endpoint, &held.proposal, &confirmation)
@@ -434,6 +437,23 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(views, &input)?)
         }
         (OperationId::Join, Request::Join(input)) => join(&endpoint, input).await,
+        (OperationId::JoinList, Request::JoinList(input)) => {
+            let requests = endpoint
+                .endpoint()
+                .join_requests(input.space)
+                .await
+                .map_err(domain)?;
+            let items = requests.into_iter().map(join_request_view).collect();
+            crate::api::completed(operation, super::thread::page(items, &input)?)
+        }
+        (OperationId::JoinGet, Request::JoinGet(input)) => {
+            let request = endpoint
+                .endpoint()
+                .join_request(input.request)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, join_request_view(request))
+        }
         (OperationId::JoinApprove, Request::JoinApprove(input)) => {
             join_approve(&endpoint, input).await
         }
@@ -864,7 +884,11 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
     let request = rtk_types::RequestId::from_bytes(bytes);
     let client = endpoint.sequencer().await?;
     let key = client
-        .space_join_key(endpoint.endpoint(), input.space)
+        .space_join_key(
+            endpoint.endpoint(),
+            input.space,
+            endpoint.kt_reader().await.ok().as_ref(),
+        )
         .await
         .map_err(domain)?;
     let sealed = endpoint
@@ -878,6 +902,48 @@ async fn join(endpoint: &Arc<EndpointRuntime>, input: rtk_api::dto::JoinRequest)
         .await
         .map_err(domain)?;
     crate::api::completed(OperationId::Join, join_view(progress))
+}
+
+fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinRequestView {
+    use rtk_api::dto::RequesterKind;
+    use rtk_labels::inventory::Placement;
+    rtk_api::dto::JoinRequestView {
+        request: request.request,
+        space: request.space,
+        requester: request.requester,
+        org: request.org,
+        device: request.device,
+        client_class: request.client_class,
+        principal_kind: match request.kind {
+            rtk_proto::PrincipalKind::Human => RequesterKind::Human,
+            rtk_proto::PrincipalKind::Agent => RequesterKind::Agent,
+            rtk_proto::PrincipalKind::Service => RequesterKind::Service,
+            rtk_proto::PrincipalKind::ExtensionHost => RequesterKind::ExtensionHost,
+        },
+        key_custody: request.key_custody.to_string(),
+        destinations: request
+            .destinations
+            .into_iter()
+            .map(|(declared, host_operated)| {
+                let (endpoint_local, operator, infrastructure) = match &declared.placement {
+                    Placement::EndpointLocal => (true, None, None),
+                    Placement::Service {
+                        operator,
+                        infrastructure,
+                    } => (false, operator.clone(), infrastructure.clone()),
+                };
+                rtk_api::dto::DeclaredDestination {
+                    destination: declared.display_name(),
+                    endpoint_local,
+                    host_operated,
+                    operator: operator.map(|party| party.as_str().to_owned()),
+                    infrastructure: infrastructure.map(|party| party.as_str().to_owned()),
+                }
+            })
+            .collect(),
+        untrusted_note: request.note,
+        expires: request.expires,
+    }
 }
 
 fn join_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
@@ -919,8 +985,32 @@ pub async fn join_read(
     }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
-        join_view(progress),
+        rtk_api::dto::RequestDetail {
+            status: join_view(progress),
+            request: None,
+            result: None,
+        },
     )?))
+}
+
+/// Where a space stands at this endpoint, once a decision that sequences nothing took effect.
+async fn stands(
+    operation: OperationId,
+    endpoint: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) -> Result<Value> {
+    let info = endpoint
+        .endpoint()
+        .space_info(space)
+        .await
+        .map_err(domain)?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Committed {
+            generation: info.policy_generation,
+            seq: info.cursor,
+        },
+    )
 }
 
 /// The answer reaches the inviter through the exchange the invitation came by.

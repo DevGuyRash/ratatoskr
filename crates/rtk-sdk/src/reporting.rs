@@ -172,7 +172,8 @@ impl ReportBundle {
             context: draft.context,
         })
     }
-    fn reason(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<String> {
+    /// The reporter's words, on the device they are sealed to.
+    pub(crate) fn reason(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<String> {
         let aad = rtk_codec::to_vec(&(space, ctx.inner.device))?;
         let bytes = rtk_crypto::hpke_open(&moderator_key(ctx)?, REASON, &aad, &self.reason)
             .map_err(|_| Outcome::NotVisible)?;
@@ -437,6 +438,7 @@ fn preserved(ctx: &Ctx<'_>, source: MessageRef) -> Result<Option<EncryptedReport
                 && packet.expires > ctx.now
         }))
 }
+/// Open a packet sealed to this device's moderator key.
 fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
     if packet.recipient != ctx.inner.device || packet.expires <= ctx.now {
         return Err(Outcome::NotVisible.into());
@@ -452,7 +454,7 @@ fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
 }
 /// Open one packet and verify it by itself: who sent the message, that the broker accepted it, and
 /// that this is what it said.
-fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
+pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
     let report = open(ctx, packet)?;
     let header = report.header();
     let device = header.statement.sender_device;
@@ -695,7 +697,7 @@ impl Endpoint {
         if bundle.packets().count() > MAX_REPORTED {
             return Err(Outcome::Malformed.into());
         }
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let reason = bundle.reason(ctx, entry.message.space)?;
             let mut items = Vec::new();
             for (context, packet) in bundle
@@ -707,10 +709,16 @@ impl Endpoint {
                 if packet.source.space != entry.message.space {
                     return Err(Outcome::TargetMismatch.into());
                 }
+                let verified = crate::receive::verdict(verify(ctx, packet))?;
+                if let Ok(proved) = &verified
+                    && !context
+                {
+                    crate::reputation::report_verified(ctx, packet.source, proved.sender_device)?;
+                }
                 items.push(ReportedMessage {
                     message: packet.source,
                     context,
-                    verified: crate::receive::verdict(verify(ctx, packet))?,
+                    verified,
                 });
             }
             Ok(ReceivedReport {
@@ -722,6 +730,7 @@ impl Endpoint {
         .await
     }
 }
+
 pub struct ReportSystem {
     endpoint: Endpoint,
     plan: ReportPlan,

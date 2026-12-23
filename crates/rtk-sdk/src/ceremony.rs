@@ -742,10 +742,10 @@ fn render_sources(sources: &[rtk_types::MessageRef]) -> String {
         .collect()
 }
 
-fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
+pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
     // Extension owners may use this fixed primitive schema. An unknown schema gets no
     // digest-only human confirmation; its owning surface must provide a conforming client.
-    if value.schema == "rtk.scalar.u64/1" {
+    if value.schema == crate::arguments::SCALAR_U64 {
         let amount: u64 = rtk_codec::from_slice(&value.args)?;
         return Ok(format!("Unsigned argument: {amount}\n"));
     }
@@ -765,13 +765,13 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
                 plan.projection
             ))
         }
-        crate::bridge_approval::OP => Ok(rtk_codec::from_slice::<crate::BridgeAttachment>(
-            &value.args,
-        )?
-        .render(value.approval.space_id)),
-        crate::bridge_approval::EGRESS_OP => {
-            Ok(rtk_codec::from_slice::<crate::EgressWebhook>(&value.args)?
-                .render(value.approval.space_id))
+        op @ (crate::bridge_approval::OP | crate::bridge_approval::EGRESS_OP) => {
+            crate::bridge_approval::render_standing(
+                op,
+                &value.args,
+                value.approval.space_id,
+                &value.scope,
+            )
         }
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)

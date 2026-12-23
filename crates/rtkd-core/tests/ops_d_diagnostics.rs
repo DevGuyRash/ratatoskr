@@ -533,7 +533,6 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         lease: rtk_store::SequencerLease::new(head.generation, keys.broker_id()),
         restore: &rtk_store::RestoreDecision::Serve,
         clock: &clock,
-        pending_deposits: &Default::default(),
         apply: apply_authority,
     };
     store.create(row, vec![1]).await.unwrap();

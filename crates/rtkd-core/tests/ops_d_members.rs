@@ -194,6 +194,29 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     )
     .unwrap();
     assert_eq!(verified.message, source);
+    // The moderator reads the reported content itself, checked. The reporter, who holds no
+    // moderator key, is told that its packet proves nothing here.
+    let shown = team.bob.endpoint.message_view(sent.message).await.unwrap();
+    assert_eq!(shown.text.as_deref(), Some(request.reason.as_str()));
+    let Some(MessageContent::Report { reported }) = shown.content else {
+        panic!("report content");
+    };
+    assert!(matches!(
+        reported.as_slice(),
+        [ReportedMessage::Verified { source: reported, sender, text: Some(text), .. }]
+            if *reported == source && *sender == team.bob.device && text == "franked source text"
+    ));
+    let sent_view = team
+        .alice
+        .endpoint
+        .message_view(sent.message)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sent_view.content,
+        Some(MessageContent::Report { reported }) if reported
+            == [ReportedMessage::Unverified { source, outcome: Outcome::NotVisible }]
+    ));
     assert_eq!(
         team.alice
             .endpoint
@@ -611,8 +634,10 @@ fn send(space: SpaceId, text: &str) -> MessageSendRequest {
         text: text.into(),
         idempotency_key: RequestId::from_bytes([71; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: WakeLevel::None,
@@ -692,42 +717,192 @@ async fn notice_replacement_is_active_and_another_author_cannot_replace_it() {
     close_broker_client(team.b).await;
 }
 
+/// §6.8, §12.9: a mention reaches its target in a thread it does not follow only once the target
+/// has let the mentioner pull it in, which takes a ceremony; stopping that takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_pulls_its_target_in_only_with_a_confirmed_allowance() {
+    let team = Team::new().await;
+    let (a, b) = team.sockets().await;
+    let bob = team.bob.principal;
+    let followed = ThreadRequest {
+        space: team.space,
+        thread: team.thread,
+    };
+    completed(b.call::<ops::ThreadUnfollow>(&followed).await);
+    let id = team
+        .bob
+        .endpoint
+        .send_text(team.space, team.thread, "not following".into())
+        .await
+        .unwrap();
+    let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&team.alice.endpoint, || async {
+        let info = team.alice.endpoint.space_info(team.space).await.unwrap();
+        info.cursor >= seq
+    })
+    .await;
+
+    // Whether Bob is flagged, and what Alice is told.
+    let mention = async |key: u8| {
+        let mut request = send(team.space, &format!("ask bob, {key}"));
+        request.idempotency_key = RequestId::from_bytes([key; 16]);
+        request.mentions = vec![rtk_proto::Mention {
+            target: rtk_proto::MentionTarget::Principal(bob),
+            start: 4,
+            end: 7,
+        }];
+        refused(
+            a.call::<ops::MessageSend>(&request).await,
+            Outcome::DurablyQueued,
+        );
+        let search = SearchRequest {
+            space: Some(team.space),
+            query: request.text.clone(),
+            page: page(team.space),
+        };
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let found = completed(b.call::<ops::MessageSearch>(&search).await).items;
+                if let Some(found) = found.into_iter().next() {
+                    break found.message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let flagged = async |message| {
+        completed(
+            b.call::<ops::Inbox>(&InboxRequest {
+                page: page(team.space),
+                wait: DurationMs::ZERO,
+                mentioned: true,
+                replied_to: false,
+            })
+            .await,
+        )
+        .messages
+        .iter()
+        .any(|item| item.message == message)
+    };
+    let told = async |message, expected: Option<Outcome>| {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let results = a
+                    .call::<ops::MentionResults>(&MessageRequest { message })
+                    .await;
+                if completed(results)
+                    .iter()
+                    .any(|report| report.principal == bob && report.outcome == expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let before = mention(81).await;
+    assert!(!flagged(before).await);
+    told(before, Some(Outcome::ValidNotDelivered)).await;
+
+    let mut pull = MentionPullRequest {
+        space: team.space,
+        principal: team.alice.principal,
+        allow: true,
+    };
+    let Reply::Reported {
+        outcome: Outcome::CeremonyRequired,
+        proposal_id: Some(proposal),
+        ..
+    } = b.call::<ops::MentionPull>(&pull).await.reply
+    else {
+        panic!("letting a member pull one in is a loosening");
+    };
+    team.bob
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, team.pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let rendered = team.bob.endpoint.proposal(proposal).await.unwrap();
+    let confirmation = team
+        .bob
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    completed(
+        b.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: Vec::new(),
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+            proposal,
+        })
+        .await,
+    );
+    let allowed = mention(82).await;
+    assert!(flagged(allowed).await);
+    told(allowed, None).await;
+
+    pull.allow = false;
+    completed(b.call::<ops::MentionPull>(&pull).await);
+    let after = mention(83).await;
+    assert!(!flagged(after).await);
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_attestation() {
     let team = Team::new().await;
     let id = team
-        .alice
-        .endpoint
-        .send_text(team.space, team.thread, "observed evidence".into())
-        .await
-        .unwrap();
-    team.a.wait_accepted(id, WAIT).await.unwrap();
-    let evidence = team.alice.endpoint.sent_ref(id).await.unwrap();
-    team.settle().await;
-    team.bob
-        .endpoint
-        .observe_reputation(team.alice.principal, evidence, DurationMs::from_hours(1))
-        .await
-        .unwrap();
-    let inputs = team
         .bob
         .endpoint
-        .reputation_inputs(team.alice.principal, None, 128)
+        .report_defect(
+            team.space,
+            team.thread,
+            team.alice.principal,
+            rtk_proto::DefectReport {
+                target: "build".into(),
+                steps: vec!["run it".into()],
+                observed: "fails".into(),
+                expected: "passes".into(),
+                severity: rtk_proto::Severity::High,
+                fingerprint: "E0001".into(),
+            },
+        )
         .await
         .unwrap();
-    team.alice
-        .endpoint
-        .inspect_reputation_input(inputs[0].clone())
-        .await
-        .unwrap();
+    team.b.wait_accepted(id, WAIT).await.unwrap();
+    let evidence = team.bob.endpoint.sent_ref(id).await.unwrap();
     let (a, b) = team.sockets().await;
-    assert_eq!(
-        completed(b.call::<ops::ReputationInspect>(&page(team.space)).await)
-            .items
-            .len(),
-        1,
-        "the observer can inspect an input about another member"
-    );
+    let observed = completed(b.call::<ops::ReputationInspect>(&page(team.space)).await).items;
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].subject, team.alice.principal);
+    assert_eq!(observed[0].observer, team.bob.device);
+    assert_eq!(observed[0].evidence, evidence);
+    assert_eq!(observed[0].observation, ReputationObservation::DefectReport);
+    assert_eq!(observed[0].weight_permille, 1000);
+    // The subject is shown the same signal, without asking anybody for it.
+    tokio::time::timeout(WAIT, async {
+        while completed(a.call::<ops::ReputationInspect>(&page(team.space)).await).items != observed
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let response = ReputationResponseRequest {
         evidence,
         response: "Additional context from the subject.".into(),
@@ -2104,6 +2279,8 @@ async fn publish_member_webhook(team: &Team) -> rtk_webhooks::records::Declared 
             registrant: team.alice.principal,
             device: team.alice.device,
             space: team.space,
+            operator: None,
+            infrastructure: None,
             space_handle: "diagnostics fixture".into(),
             sink_url: "https://example.org/member-delivery".into(),
             sink_generation: Generation(1),
@@ -2223,6 +2400,8 @@ async fn webhook_registration_and_preflight_refuse_missing_rights_without_contac
     for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
         let request = WebhookRegisterRequest {
             include: Vec::new(),
+            operator: None,
+            infrastructure: None,
             signing_handle: None,
             space: team.space,
             kind,
@@ -2283,6 +2462,8 @@ async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
     let (a, b) = team.sockets().await;
     let mut request = WebhookRegisterRequest {
         include: Vec::new(),
+        operator: None,
+        infrastructure: None,
         signing_handle: None,
         space: team.space,
         kind: WebhookKind::MemberDelivery,

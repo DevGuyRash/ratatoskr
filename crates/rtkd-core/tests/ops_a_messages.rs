@@ -13,8 +13,10 @@ fn send(space: rtk_types::SpaceId) -> MessageSendRequest {
         text: "durable offline draft".into(),
         idempotency_key: RequestId::from_bytes([17; 16]),
         reply_to: None,
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: rtk_types::WakeLevel::None,
@@ -218,7 +220,12 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
         Outcome::NotFound,
     );
     outcome(
-        daemon.call::<Ack>(&AckRequest { message: missing }).await,
+        daemon
+            .call::<Ack>(&AckRequest {
+                message: missing,
+                acted_upon: false,
+            })
+            .await,
         Outcome::NotFound,
     );
     outcome(

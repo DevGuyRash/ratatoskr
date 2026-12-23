@@ -95,9 +95,12 @@ impl DispatchContext {
         }
     }
     pub async fn resume_joins(&self) {
-        let Ok(endpoint) = self.endpoint() else {
-            return;
-        };
+        if let Ok(endpoint) = self.endpoint() {
+            self.resume_joins_of(endpoint).await;
+        }
+    }
+    /// Keep the join exchanges of `endpoint` moving while this daemon runs.
+    pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
         if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
             return;
@@ -105,7 +108,10 @@ impl DispatchContext {
         let device = endpoint.device();
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
-            async move { endpoint.sequencer().await.ok() }
+            async move {
+                let client = endpoint.sequencer().await.ok()?;
+                Some((client, endpoint.kt_reader().await.ok()))
+            }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             crate::link_duties::run(Arc::new(self.for_owned_task())),
@@ -260,8 +266,12 @@ pub async fn dispatch_with_caller(
                     | OperationId::SecretList
                     | OperationId::WebhookList
                     | OperationId::BridgeList
+                    | OperationId::BridgeProposals
+                    | OperationId::ApprovalList
                     | OperationId::NotifyList
                     | OperationId::NoticeList
+                    | OperationId::SubscriptionList
+                    | OperationId::QuorumList
                     | OperationId::CallList
                     | OperationId::ReportList
             ) && spaces.is_empty()
@@ -309,7 +319,7 @@ pub async fn dispatch_with_caller(
         let decision: rtk_sdk::TypedDecision =
             rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
         // Recording a call starts media at this endpoint, so the call driver completes it.
-        #[cfg(feature = "calls")]
+        #[cfg(all(unix, feature = "calls"))]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
             return call::dispatch(operation, request, context).await;
         }
@@ -379,6 +389,9 @@ pub async fn dispatch_with_caller(
         DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
             directory::dispatch(operation, request, context).await
         }
+        AvailabilityDeclare | AvailabilityList => {
+            directory::availability(operation, request, context).await
+        }
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
@@ -390,6 +403,7 @@ pub async fn dispatch_with_caller(
         | SpaceList
         | SpaceGet
         | SpaceUpdate
+        | SpaceAutoAdmit
         | SpaceLeave
         | SpaceInvite
         | SpaceRemove
@@ -405,9 +419,8 @@ pub async fn dispatch_with_caller(
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Burn | Checkpoint | ApprovalPropose | ApprovalRevoke => {
-            Box::pin(message::dispatch(operation, request, context)).await
-        }
+        | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
+        | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
         BackupCreate | BackupRestore | BackupRead => {
@@ -419,7 +432,9 @@ pub async fn dispatch_with_caller(
         SpaceRecovery | SpaceRecover => {
             Box::pin(recovery::dispatch(operation, request, context)).await
         }
-        NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
+        NoticePost | NoticeCancel | NoticeList | MentionResults | MentionPull
+        | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
+        | QuietHoursGet | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
         }
         BudgetApply
@@ -487,10 +502,14 @@ pub async fn dispatch_with_caller(
         | ProposalGet
         | Join
         | JoinApprove
+        | JoinList
+        | JoinGet
         | Andon
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
-        | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
+        | Locate | LocatorResolve | LocatorRotate => {
+            link::dispatch(operation, request, context).await
+        }
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
         GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
@@ -498,9 +517,10 @@ pub async fn dispatch_with_caller(
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
-        | BridgeLink | BridgeConfirm | DirectorySearch => {
+        | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {
             integration::dispatch(operation, request, context).await
         }
+        ContactSet | ContactList => notify::contacts(operation, request, context).await,
         NotifyAdd | NotifyRemove | NotifyList => {
             notify::dispatch(operation, request, context).await
         }
@@ -511,8 +531,8 @@ pub async fn dispatch_with_caller(
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
-        StateRead | StateWrite | StateHistory | StateWatch | Evidence | Explain | Preflight
-        | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
+        StateRead | StateWrite | StateWriters | StateHistory | StateWatch | Evidence | Explain
+        | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };
     joins.resume_joins().await;
     result
