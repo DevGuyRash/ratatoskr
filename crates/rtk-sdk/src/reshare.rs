@@ -20,7 +20,9 @@
 use std::collections::BTreeSet;
 
 use rtk_delivery::{RESHARE_SOURCE, Reshared};
-use rtk_proto::{Audience, DerivativeValue, ExternalPayload, Payload, SealedBody, SignedHeader};
+use rtk_proto::{
+    Audience, DerivativeValue, ExternalPayload, Payload, SealedBody, SignedAnnotation, SignedHeader,
+};
 use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 
 use crate::endpoint::{Ctx, Endpoint};
@@ -168,10 +170,16 @@ fn original(body: &SealedBody) -> Result<Option<Reshared>> {
 
 /// Check a shared message as it arrives, and tie its copy to what it burns with. A copy that
 /// fails is refused like any other message.
-pub(crate) fn record(ctx: &Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Result<()> {
+pub(crate) fn record(
+    ctx: &Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    body: &SealedBody,
+) -> Result<()> {
     let Some(original) = original(body)? else {
         return Ok(());
     };
+    let copy = annotation.statement.message_ref();
     let annotated = original.annotation.verify(&ctx.inner.trust.broker)?;
     let source = annotated.message_ref();
     if source.space != copy.space
@@ -184,9 +192,10 @@ pub(crate) fn record(ctx: &Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Resu
     let inner = original.committed()?;
     let record = space::load(ctx.tx, copy.space)?;
     shareable(&record.group.history, &original.header, &inner)?;
+    follows(ctx, &record, annotation, header, body, &original, &inner)?;
     author(ctx.tx, &original)?;
     for source in std::iter::once(source).chain(quoted(copy.space, &inner)) {
-        if crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some() {
+        if crate::facts::withdrawn(ctx, source.space, source.seq)? {
             return Err(Outcome::TargetBurned.into());
         }
         crate::derivation::record_copy(ctx, source, copy)?;
@@ -194,11 +203,56 @@ pub(crate) fn record(ctx: &Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Resu
     Ok(())
 }
 
+/// Whether the copy keeps every limit its author set. The member who shares it writes its header
+/// and its policy, so it could drop an expiry or a `deny` that the original carries.
+fn follows(
+    ctx: &Ctx<'_>,
+    record: &space::SpaceRecord,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    body: &SealedBody,
+    original: &Reshared,
+    inner: &SealedBody,
+) -> Result<()> {
+    let (copied, source) = (&header.statement, &original.header.statement);
+    let sealed = |body: &SealedBody| -> Vec<[u8; 32]> {
+        let blobs = body.attachments.iter();
+        blobs.map(|a| a.sealed.ciphertext_hash).collect()
+    };
+    if copied.thread != source.thread
+        || matches!(copied.audience, Audience::ThreadSubscribers)
+        || body.derivative_policy != inner.derivative_policy
+        || copied.burn_class.hide_until_floor != source.burn_class.hide_until_floor
+        || sealed(body) != sealed(inner)
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let class = |annotation: &SignedAnnotation, header: &rtk_proto::PublicHeader| {
+        rtk_retention::derivatives::SourceClass {
+            source: annotation.statement.message_ref(),
+            sequenced_at: annotation.statement.delivered_at,
+            burn: header.burn_class.clone(),
+            retention: header.retention_class,
+        }
+    };
+    let envelope = crate::space_management::thread_envelope(ctx.tx, record, copied.thread)?;
+    rtk_retention::derivatives::check_quote_class(
+        &class(annotation, copied),
+        &class(&original.annotation, source),
+        &envelope,
+    )?;
+    Ok(())
+}
+
 /// Whether this endpoint knows the author's device and the header is that device's. A device it
-/// knows as somebody else's, or a signature that fails, refuses the copy.
+/// knows as somebody else's, a signature that fails, or a device it does not know for an author
+/// whose devices it knows, refuses the copy.
 fn author(tx: &Tx<'_>, original: &Reshared) -> Result<bool> {
     let device = original.header.statement.sender_device;
     match crate::facts::principal_of(tx, device)? {
+        None if crate::facts::load(tx, original.author)?.is_some() => {
+            Err(Outcome::SignatureInvalid.into())
+        }
         None => Ok(false),
         Some(known) if known != original.author => Err(Outcome::SignatureInvalid.into()),
         Some(_) => match crate::facts::historical_key(tx, device, &original.header)? {

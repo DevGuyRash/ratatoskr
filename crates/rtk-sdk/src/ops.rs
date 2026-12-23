@@ -430,6 +430,7 @@ pub(crate) fn apply_sequenced(
     if own && !history_only {
         crate::derivation::tell_members(ctx, message, body)?;
     }
+    crate::reshare::record(ctx, annotation, header, body)?;
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
