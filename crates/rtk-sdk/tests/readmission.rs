@@ -80,15 +80,17 @@ async fn asking(world: &Deployment, seed: u64) -> Member {
     member
 }
 
-/// Take passes of `device` and of whoever may readmit it until it is back in `spaces`.
+/// Take passes of `device` and of whoever may readmit it until it is back in `spaces` and its own
+/// hold has ended, so that it may readmit others.
 async fn returned(
     device: (&Member, &BrokerClient),
     others: &[(&Member, &BrokerClient)],
     spaces: &[SpaceId],
-) -> bool {
-    tokio::time::timeout(WAIT * 2, async {
+) {
+    let last = std::sync::Mutex::new(Vec::new());
+    let passes = async {
         loop {
-            let mut back = true;
+            let mut back = !device.0.endpoint.resync_pending().await.unwrap();
             for space in spaces {
                 back &= state(device.0, *space).await == SpaceState::Active;
             }
@@ -96,15 +98,17 @@ async fn returned(
                 return;
             }
             // A pass that meets a step in progress is taken again.
-            let _ = device.0.endpoint.drive_rejoin(device.1).await;
+            let mut pass = vec![device.0.endpoint.drive_rejoin(device.1).await];
             for (member, client) in others {
-                let _ = member.endpoint.drive_readmissions(client).await;
+                pass.push(member.endpoint.drive_readmissions(client).await);
             }
+            *last.lock().unwrap() = pass;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    })
-    .await
-    .is_ok()
+    };
+    if tokio::time::timeout(WAIT * 3, passes).await.is_err() {
+        panic!("the device is not back: {:?}", last.lock().unwrap());
+    }
 }
 
 /// Alice's group space with `others`, each holding `invite` when `inviting`.
@@ -475,7 +479,7 @@ async fn a_join_accepted_by_hand_covers_the_devices_return_until_the_controller_
     let group = space(&world, &alice, &a, &[(&bob, &b)], false).await;
     let b = restore(&world, &mut bob, b, group).await;
     let before = alice.endpoint.space_info(group).await.unwrap();
-    assert!(returned((&bob, &b), &[(&alice, &a)], &[group]).await);
+    returned((&bob, &b), &[(&alice, &a)], &[group]).await;
     let after = alice.endpoint.space_info(group).await.unwrap();
     // One commit took the old leaf out and put the new one in (§4.6 step 4).
     assert_eq!(after.epoch, before.epoch + 1);
@@ -527,7 +531,7 @@ async fn the_only_invite_holder_is_readmitted_by_any_member_and_nobody_else_is()
     let group = space(&world, &alice, &a, &[(&carol, &c), (&bob, &b)], false).await;
 
     let a = restore(&world, &mut alice, a, group).await;
-    assert!(returned((&alice, &a), &[(&bob, &b), (&carol, &c)], &[group]).await);
+    returned((&alice, &a), &[(&bob, &b), (&carol, &c)], &[group]).await;
     let members = [alice.device, bob.device, carol.device].into();
     for member in [&alice, &bob, &carol] {
         let info = member.endpoint.space_info(group).await.unwrap();
@@ -550,7 +554,7 @@ async fn the_only_invite_holder_is_readmitted_by_any_member_and_nobody_else_is()
         carol.endpoint.space_info(group).await.unwrap().epoch,
         info.epoch
     );
-    assert!(returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await);
+    returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await;
     for client in [a, b, c] {
         close_broker_client(client).await;
     }
@@ -595,7 +599,7 @@ async fn a_readmitter_lost_after_its_commit_leaves_the_device_a_member_that_may_
         a.refresh_authority().await.is_ok()
     })
     .await;
-    assert!(returned((&bob, &b), &[(&alice, &a)], &[group]).await);
+    returned((&bob, &b), &[(&alice, &a)], &[group]).await;
     let c = world.client(&carol).await;
     let epoch = alice.endpoint.space_info(group).await.unwrap().epoch;
     eventually(&carol.endpoint, || async {
@@ -638,7 +642,7 @@ async fn every_space_comes_back_at_once_and_one_without_another_member_holds_up_
     };
     let before = items();
     let b = restore(&world, &mut bob, b, spaces[12]).await;
-    assert!(returned((&bob, &b), &[(&alice, &a)], &spaces).await);
+    returned((&bob, &b), &[(&alice, &a)], &spaces).await;
     eventually(&bob.endpoint, || async {
         bob.endpoint.drive_rejoin(&b).await.unwrap();
         !bob.endpoint.resync_pending().await.unwrap()
@@ -650,6 +654,37 @@ async fn every_space_comes_back_at_once_and_one_without_another_member_holds_up_
     let named: rtk_broker::wire::Readmitters = b.request(&read, WAIT).await.unwrap();
     assert!(named.principals.is_empty());
     assert_eq!(items(), before);
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
+/// The broker signs one authority head over all the spaces a member asks about. It is lower once
+/// the member left one, and another one at the same position once it joined one instead: neither is
+/// a rollback or a fork, so its authority stays as fresh as a member's that never moved (§5.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_changes_its_spaces_still_refreshes_its_authority() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7181).await;
+    let bob = member(&world, 7182).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let left = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let kept = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    b.refresh_authority().await.unwrap();
+
+    let id = alice.endpoint.remove_device(left, bob.device).await;
+    a.wait_accepted(id.unwrap(), WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        state(&bob, left).await == SpaceState::Removed
+    })
+    .await;
+    b.refresh_authority().await.unwrap();
+    let other = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    b.refresh_authority().await.unwrap();
+    for space in [kept, other] {
+        assert_eq!(state(&bob, space).await, SpaceState::Active);
+    }
     close_broker_client(a).await;
     close_broker_client(b).await;
 }
