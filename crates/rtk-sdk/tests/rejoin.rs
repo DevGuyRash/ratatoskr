@@ -421,9 +421,7 @@ async fn restored_rejoin_case<P, J>(
         .rejoin_request(space, alice.principal)
         .await
         .unwrap();
-    let removal = alice.endpoint.readmit_remove(&request).await.unwrap();
-    a.wait_accepted(removal, WAIT).await.unwrap();
-    let pending = alice.endpoint.readmit_add(request).await.unwrap();
+    let pending = alice.endpoint.readmit(request).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let mut welcome = alice.endpoint.welcome(pending).await.unwrap();
     if replay_host_assertion {

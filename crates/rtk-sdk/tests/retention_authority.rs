@@ -29,6 +29,7 @@ async fn stale_authority_admits_a_protective_hold_but_not_a_retention_relaxation
         group: Default::default(),
         witness_k: None,
         kt_max_staleness: None,
+        verified_within: None,
     };
     let hold = member
         .endpoint

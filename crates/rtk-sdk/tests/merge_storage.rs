@@ -134,6 +134,7 @@ async fn fork_planning_does_not_report_a_lost_source_body_as_burned() {
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,
                     kt_max_staleness: None,
+                    verified_within: None,
                 },
                 false,
             )

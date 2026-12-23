@@ -823,6 +823,24 @@ pub struct CallStartRequest {
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
     pub hidden_speaking: bool,
+    /// The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's
+    /// own policy decide what is granted.
+    #[serde(default)]
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    /// Whom to wake; empty asks for everyone else in the space.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+}
+
+/// A started call, and the separately reported wake result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallStarted {
+    pub call: CallView,
+    /// Why the wake was not granted as asked; absent when it was, or none was asked for.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub wake_outcome: Option<Outcome>,
 }
 
 /// The call announcement identifies the call without duplicating a tier-3 CallId.
@@ -833,13 +851,24 @@ pub struct CallRequest {
     pub announcement: MessageRef,
 }
 
-/// Public call state, not media keys.
+/// A call as the space's members hold it, not media keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallView {
     #[schemars(with = "Via<MessageRef>")]
     pub announcement: MessageRef,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    /// The device that started the call; its daemon runs the forwarder.
+    #[schemars(with = "Via<DeviceId>")]
+    pub starter: DeviceId,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
+    /// Participants that muted themselves or were muted.
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub muted: Vec<DeviceId>,
+    /// Participants recording the call, each to a declared and ledgered plaintext destination.
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub recorders: Vec<DeviceId>,
     pub active: bool,
     pub hidden_speaking: bool,
     /// Media evidence status. Without the §22.4 review record, surfaces must display
@@ -847,6 +876,10 @@ pub struct CallView {
     #[serde(with = "call_assurance")]
     #[schemars(schema_with = "call_assurance::schema")]
     pub assurance: EvidenceStatus,
+    /// Set while this device has left, muted itself or stopped serving the call and the others
+    /// have not been told: why not yet. The device's own media has stopped or gone silent already.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub awaiting: Option<Outcome>,
 }
 
 mod call_assurance {
