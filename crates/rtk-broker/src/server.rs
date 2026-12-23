@@ -492,6 +492,9 @@ where
     if path == "/v1/enrollment/device-code" {
         return device_code(&server, request, ip).await;
     }
+    if method == Method::POST && path == "/v1/enrollment/request" {
+        return enrollment_request(&server, request, ip).await;
+    }
     if method == Method::POST
         && let Some(registration) = path.strip_prefix("/ratatoskr-ingest/")
     {
@@ -1263,6 +1266,67 @@ where
                 _ => overloaded(StatusCode::SERVICE_UNAVAILABLE, later),
             }
         }
+    }
+}
+
+/// Relay a request of a device without an identity to its org's authority and answer with what
+/// that says (§4.2, §4.6). An org this broker does not serve is not found.
+async fn enrollment_request<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if request.uri().query().is_some()
+        || request.headers().contains_key(header::ORIGIN)
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return closing(not_found());
+    }
+    if !shared.limiter.allow(
+        "enrollment",
+        &[(Subject::Address(ip), shared.rates.sessions)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.sessions.per_ms),
+        ));
+    }
+    let limit = crate::enrollment_relay::MAX_BODY + 1024;
+    let body = match read_body(shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(error) => return error.response(),
+    };
+    let Ok(post) = crate::wire::decode::<crate::wire::EnrollmentPost>(&body) else {
+        return closing(not_found());
+    };
+    if shared.anchor(post.org).is_none() || post.body.len() > crate::enrollment_relay::MAX_BODY {
+        return closing(not_found());
+    }
+    let mut held = match shared.enrollment_relay.hold(post.org, post.body) {
+        Ok(held) => held,
+        Err(error) => return enrollment_failure(error),
+    };
+    let waited = tokio::time::timeout(
+        Duration::from_millis(shared.limits.long_poll_ms),
+        &mut held.answer,
+    );
+    tokio::select! {
+        () = shared.cancel.cancelled() => closing(not_found()),
+        answer = waited => match answer {
+            Ok(Ok(answer)) => respond(
+                StatusCode::OK,
+                "application/octet-stream",
+                Bytes::from(answer),
+            ),
+            // The authority is not attached now. Nothing was decided; the device may ask again.
+            _ => enrollment_failure(BrokerError::refused(Outcome::TargetUnavailable)),
+        },
     }
 }
 

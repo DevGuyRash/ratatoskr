@@ -125,11 +125,29 @@ async fn a_member_manages_its_conversation_from_the_command_line() {
     let night =
         json!({"from": "22:00", "until": "07:00", "utc_offset_minutes": -420, "ceiling": "urgent"});
     let set = run(&["wake", "set-quiet-hours"], json!({ "hours": night })).await;
-    assert_eq!(completed(set), json!({"hours": night, "at_broker": true}));
+    assert_eq!(
+        completed(set),
+        json!({"hours": night, "broker": {"state": "applied", "hours": night}})
+    );
     assert_eq!(
         completed(run(&["wake", "quiet-hours"], json!({})).await)["hours"],
         night
     );
+
+    let soon = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_secs(1));
+    let quorum = json!({"space": space, "quorum": rtk_types::RequestId::from_bytes([3; 16]),
+        "target": {"kind": "message", "value": message}, "required": 1, "participants": [me],
+        "deadline": soon, "wake": "normal", "wake_targets": [me], "text": "all read"});
+    let arranged = completed(run(&["quorum", "arrange"], quorum).await);
+    assert_eq!(arranged["outcome"], Value::Null);
+    tokio::time::timeout(support::WAIT, async {
+        while completed(run(&["quorum", "list"], page.clone()).await)["items"][0]["outcome"]
+            != "expired-unmet"
+        {}
+    })
+    .await
+    .unwrap();
 
     let rotated = run(&["locator", "rotate"], json!({ "space": space })).await;
     assert_eq!(rotated["outcome"], "durably-queued", "{rotated}");

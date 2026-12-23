@@ -779,6 +779,7 @@ impl Endpoint {
             return Ok(false);
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
+        self.meet_members(&welcome, client).await?;
         self.accept_welcome(welcome).await?;
         Ok(true)
     }
@@ -877,6 +878,14 @@ impl Endpoint {
                 }
                 ReadmitPhase::Commit => {
                     let (at, mut value) = (key.clone(), readmission.clone());
+                    // The device knew the members once, so one that cannot be introduced now is
+                    // no reason to leave it out.
+                    if let Err(error) = self
+                        .prepare_introductions(client, None, space, value.requester)
+                        .await
+                    {
+                        tracing::debug!(%space, outcome = %error.outcome(), "members not introduced to a returning device");
+                    }
                     let step = self
                         .run_changed(move |ctx| {
                             let pending = space::readmit(ctx, value.rejoin.clone())?;

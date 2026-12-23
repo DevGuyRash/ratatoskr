@@ -47,8 +47,8 @@ where
             crate::space::handle(shared, declaration.space).submit(
                 crate::space::Command::OpenJoinExchange {
                     request: redemption.exchange().map_err(refused)?,
-                    requester: redemption.principal,
-                    approver: declaration.creator,
+                    requester: (redemption.principal, redemption.device),
+                    approver: (declaration.creator, declaration.device),
                     expires: declaration.expiry,
                     reply,
                 },

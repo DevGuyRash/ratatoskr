@@ -284,6 +284,11 @@ pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> 
     }
 }
 
+/// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
+pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
+    tx.get(WAKE_OUTCOME, &id.0)
+}
+
 fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&order.to_be_bytes());
@@ -954,6 +959,24 @@ pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> 
     }))
 }
 
+/// This device's newest change of a space's policy or of somebody's authority there, by space.
+const NEWEST_CHANGE: &str = "newest-policy-change";
+pub(crate) fn note_change(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    ctx.tx.put(NEWEST_CHANGE, space.as_bytes(), &id)
+}
+/// Whether that change is not applied here yet, so that this device still judges by what it is
+/// about to replace.
+pub(crate) fn change_unapplied(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let Some(id) = tx.get::<OutboxId>(NEWEST_CHANGE, record.space.as_bytes())? else {
+        return Ok(false);
+    };
+    Ok(match load(tx, id)?.map(|entry| entry.state) {
+        None | Some(EntryState::Failed(_)) => false,
+        Some(EntryState::Accepted { seq, .. }) => record.cursor < seq,
+        Some(_) => true,
+    })
+}
+
 /// Queue an already prepared commit after everything queued before it.
 pub(crate) fn queue_commit(
     ctx: &mut Ctx<'_>,
@@ -1293,6 +1316,9 @@ pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
+    if crate::contradiction::lost(ctx.tx, entry.space)? {
+        return Ok(None);
+    }
     let mut refusal = burn_refusal(ctx.tx, &entry)?;
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
@@ -1489,7 +1515,9 @@ pub(crate) fn sendable(
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
-        if crate::device_rotation::holds(ctx.tx, space.space)? {
+        if crate::device_rotation::holds(ctx.tx, space.space)?
+            || crate::contradiction::lost(ctx.tx, space.space)?
+        {
             continue;
         }
         working.space(space.space);
@@ -1734,7 +1762,19 @@ impl Endpoint {
 
     /// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
     pub async fn wake_outcome(&self, id: OutboxId) -> Result<Option<Outcome>> {
-        self.run(move |ctx| ctx.tx.get(WAKE_OUTCOME, &id.0)).await
+        self.run(move |ctx| wake_outcome(ctx.tx, id)).await
+    }
+
+    /// The lowest wake an accepted entry was granted among those it asked to wake.
+    pub async fn wake_granted(&self, id: OutboxId) -> Result<WakeLevel> {
+        self.run(move |ctx| {
+            let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            Ok(match entry.state {
+                EntryState::Accepted { annotation, .. } => annotation.statement.wake_granted,
+                _ => WakeLevel::None,
+            })
+        })
+        .await
     }
 
     /// The sequenced reference of an accepted outbox entry.

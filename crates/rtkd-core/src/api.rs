@@ -6,6 +6,7 @@
 use crate::{
     Error, Result,
     config::{LoopbackConfig, LoopbackDecision},
+    delegates::{Delegates, Door, Live},
 };
 use axum::{
     Router,
@@ -38,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 pub mod mcp;
 
 const MAX_CONNECTIONS: usize = 64;
+/// Connections one confined delegate holds open at a time.
+const MAX_DOOR_CONNECTIONS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 
@@ -114,6 +117,15 @@ struct AgentState {
             PathBuf,
         ),
     >,
+    /// Credentials lent to agent runs in progress. They live in memory and end with the run.
+    runs: std::collections::BTreeMap<TokenId, RunBinding>,
+}
+/// The endpoint an activated run acts for, and the class the run really has (PRD §12.6).
+#[derive(Clone)]
+pub(crate) struct RunBinding {
+    pub endpoint: Arc<crate::endpoint::EndpointRuntime>,
+    pub state_dir: PathBuf,
+    pub class: rtk_adapters::activation::RunClass,
 }
 
 /// The most agents one installation holds.
@@ -172,7 +184,9 @@ pub fn agent_directory(state_dir: &FsPath, name: &str) -> Option<PathBuf> {
 
 /// The file in an agent's directory that holds the name its user calls it by on this machine.
 const AGENT_NAME: &str = "name";
-fn agent_name(directory: &FsPath) -> Option<String> {
+/// In the directory of an agent whose organization has not answered its enrollment yet.
+const ENROLLING: &str = "enrolling";
+pub(crate) fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
 }
 /// The local names of the agents of the installation in `state`.
@@ -221,6 +235,43 @@ impl AgentDirectory {
             ..Default::default()
         })))
     }
+    /// Lend an agent run its own credential for `binding`'s endpoint (PRD §4.9: each agent gets
+    /// its own token). It administers nothing, and [`Self::withdraw_run`] ends it.
+    pub(crate) async fn lend_run(
+        &self,
+        tokens: &TokenRegistry,
+        binding: RunBinding,
+    ) -> Result<rtk_ipc::ClientToken> {
+        let token = mint_agent_token(tokens, &mut rand_core::OsRng)?;
+        self.0.lock().await.runs.insert(token.id(), binding);
+        Ok(token)
+    }
+    pub(crate) async fn classify_run(
+        &self,
+        token: TokenId,
+        class: rtk_adapters::activation::RunClass,
+    ) {
+        if let Some(binding) = self.0.lock().await.runs.get_mut(&token) {
+            binding.class = class;
+        }
+    }
+    pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
+        self.0.lock().await.runs.remove(&token);
+        revoke_agent_token(tokens, token);
+    }
+    pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
+        self.0.lock().await.runs.get(&token).cloned()
+    }
+    /// The endpoint and state directory of every local agent.
+    pub(crate) async fn bindings(&self) -> Vec<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, endpoint, state_dir)| (endpoint.clone(), state_dir.clone()))
+            .collect()
+    }
     /// Re-open existing identities and their sealed credentials before accepting API calls.
     /// Directory names are validated IDs; no caller supplies a filesystem path.
     pub async fn open(
@@ -251,6 +302,10 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
+            // Its user repeats `rtk up --agent NAME --ticket` to finish it.
+            if entry.path().join(ENROLLING).try_exists()? {
+                continue;
+            }
             // One agent that cannot open leaves the others and the daemon working.
             let opened = if state.agents.len() >= MAX_AGENTS {
                 Err(Error::refused(Outcome::Overloaded, "local agents"))
@@ -283,7 +338,7 @@ impl AgentDirectory {
             return Err(Error::denied("agent identity directory"));
         }
         let endpoint = Arc::new(
-            crate::endpoint::EndpointRuntime::open_agent(&entry.path(), installation).await?,
+            crate::endpoint::EndpointRuntime::open_agent(&entry.path(), installation, None).await?,
         );
         let credential = endpoint
             .endpoint()
@@ -439,6 +494,7 @@ impl AgentDirectory {
         caller: ApiCaller,
         name: String,
         create: bool,
+        ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<AgentCredential> {
         if !valid_agent_name(&name) {
             return Err(Error::malformed("agent name"));
@@ -467,7 +523,13 @@ impl AgentDirectory {
                     authorization: rtk_ipc::BearerToken::from_authorization(credential)?,
                 });
             }
-            None if create => Self::add(&mut state, context, Some(&name)).await?,
+            None if create => {
+                let ticket = ticket
+                    .map(|text| rtk_sdk::TicketHandoff::parse(&text))
+                    .transpose()
+                    .map_err(|_| Error::malformed("agent invitation"))?;
+                Self::add(&mut state, context, Some(&name), ticket).await?
+            }
             None => return Err(Error::refused(Outcome::NotFound, "agent name")),
         };
         Ok(AgentCredential {
@@ -486,12 +548,13 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        Self::add(&mut state, context, name).await
+        Self::add(&mut state, context, name, None).await
     }
     async fn add(
         state: &mut AgentState,
         context: &crate::ops::DispatchContext,
         name: Option<&str>,
+        ticket: Option<rtk_sdk::TicketHandoff>,
     ) -> Result<MintedAgent> {
         if state.agents.len() >= MAX_AGENTS {
             return Err(Error::refused(Outcome::Overloaded, "local agents"));
@@ -500,22 +563,48 @@ impl AgentDirectory {
             .installation
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
-        crate::identity::require_founder(&owner).await?;
+        // An invitation is the word of the org's own authority, wherever that is.
+        if ticket.is_none() {
+            crate::identity::require_founder(&owner).await?;
+        }
+        let invited = ticket.is_some();
+        let unfinished = name.filter(|_| invited).and_then(|name| {
+            agent_directory(&context.state_dir, name)
+                .filter(|directory| directory.join(ENROLLING).is_file())
+        });
         // The directory name is independent of registry IDs, which restart from one.
-        let mut random = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context.state_dir.join("agents").join(agent_directory_name(
-            rtk_types::PrincipalId::from_bytes(random),
-        ));
-        let added = Self::add_in(&directory, &owner, context, name).await;
+        let directory = unfinished.unwrap_or_else(|| {
+            let mut random = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+            context.state_dir.join("agents").join(agent_directory_name(
+                rtk_types::PrincipalId::from_bytes(random),
+            ))
+        });
+        if let Some(name) = name.filter(|_| invited) {
+            rtk_ipc::ensure_secure_socket_dir(&directory)?;
+            std::fs::write(directory.join(AGENT_NAME), name)?;
+            std::fs::write(directory.join(ENROLLING), b"")?;
+        }
+        let added = Self::add_in(&directory, &owner, context, name, ticket).await;
         let (endpoint, token) = match added {
             Ok(added) => added,
+            // The organization may have admitted these keys already, and its answer is lost: the
+            // invitation is spent for any others.
+            Err(error)
+                if invited
+                    && !matches!(error.outcome(), Outcome::NotAdmitted | Outcome::Malformed) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 // Nobody was told about this agent: leave nothing that looks like one.
                 let _ = std::fs::remove_dir_all(&directory);
                 return Err(error);
             }
         };
+        if invited {
+            std::fs::remove_file(directory.join(ENROLLING))?;
+        }
         let principal = endpoint.principal();
         let device = endpoint.device();
         // Without a broker session the agent works offline until the installation has one.
@@ -539,9 +628,10 @@ impl AgentDirectory {
         owner: &Arc<crate::endpoint::EndpointRuntime>,
         context: &crate::ops::DispatchContext,
         name: Option<&str>,
+        ticket: Option<rtk_sdk::TicketHandoff>,
     ) -> Result<(Arc<crate::endpoint::EndpointRuntime>, rtk_ipc::ClientToken)> {
         let endpoint =
-            Arc::new(crate::endpoint::EndpointRuntime::open_agent(directory, owner).await?);
+            Arc::new(crate::endpoint::EndpointRuntime::open_agent(directory, owner, ticket).await?);
         if let Some(name) = name {
             std::fs::write(directory.join(AGENT_NAME), name)?;
         }
@@ -655,6 +745,7 @@ pub async fn named_local_agent(
     token: &rtk_ipc::BearerToken,
     name: &str,
     create: bool,
+    ticket: Option<&str>,
 ) -> Result<AgentCredential> {
     if !valid_agent_name(name) {
         return Err(Error::malformed("agent name"));
@@ -665,11 +756,10 @@ pub async fn named_local_agent(
         token,
         &format!("/v1/agents/named/{name}"),
         "application/json",
-        zeroize::Zeroizing::new(if create {
-            b"{\"create\":true}".to_vec()
-        } else {
-            b"{}".to_vec()
-        }),
+        zeroize::Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({ "create": create, "ticket": ticket }))
+                .map_err(|_| Error::malformed("agent request"))?,
+        ),
         1024,
     )
     .await?;
@@ -973,8 +1063,9 @@ impl crate::ops::DispatchContext {
         caller: ApiCaller,
         name: String,
         create: bool,
+        ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<AgentCredential> {
-        self.agents.named(self, caller, name, create).await
+        self.agents.named(self, caller, name, create, ticket).await
     }
     pub async fn issue_agent(
         &self,
@@ -988,7 +1079,10 @@ impl crate::ops::DispatchContext {
         caller: ApiCaller,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        self.agents.revoke(self, caller, principal).await
+        self.agents.revoke(self, caller, principal).await?;
+        // A delegate is worth no more than the agent it acts for (§12.1).
+        self.delegates.end_all_of(principal).await;
+        Ok(())
     }
 }
 
@@ -1035,6 +1129,10 @@ pub trait ApiExecutor: Send + Sync + 'static {
         request: rtk_api::Request,
     ) -> impl Future<Output = Result<Value>> + Send;
     fn changes(&self) -> watch::Receiver<u64>;
+    /// The daemon's local delegates (§12.5). Their tokens are not client tokens.
+    fn delegates(&self) -> Option<&Delegates> {
+        None
+    }
     fn mint_agent(&self, _caller: ApiCaller) -> impl Future<Output = Result<MintedAgent>> + Send {
         async { Err(Error::denied("agent token administration")) }
     }
@@ -1058,6 +1156,7 @@ pub trait ApiExecutor: Send + Sync + 'static {
         _caller: ApiCaller,
         _name: String,
         _create: bool,
+        _ticket: Option<zeroize::Zeroizing<String>>,
     ) -> impl Future<Output = Result<AgentCredential>> + Send {
         async { Err(Error::denied("agent token administration")) }
     }
@@ -1097,7 +1196,24 @@ struct Connection<E> {
     mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
     shared: Arc<Shared<E>>,
     guard: Option<Arc<LoopbackHttpGuard>>,
+    /// Root, asking an installed service of somebody else's account.
     administrator: bool,
+    /// The confined delegate whose own listener this connection came through.
+    door: Option<Arc<Live>>,
+    /// Closes the connection when the delegate that uses it ends.
+    delegate: Arc<watch::Sender<Option<CancellationToken>>>,
+}
+impl<E> Connection<E> {
+    fn new(shared: Arc<Shared<E>>, guard: Option<Arc<LoopbackHttpGuard>>) -> Self {
+        Self {
+            mcp: Default::default(),
+            shared,
+            guard,
+            administrator: false,
+            door: None,
+            delegate: Arc::new(watch::channel(None).0),
+        }
+    }
 }
 impl<E> Clone for Connection<E> {
     fn clone(&self) -> Self {
@@ -1106,6 +1222,23 @@ impl<E> Clone for Connection<E> {
             mcp: self.mcp.clone(),
             guard: self.guard.clone(),
             administrator: self.administrator,
+            door: self.door.clone(),
+            delegate: self.delegate.clone(),
+        }
+    }
+}
+
+/// Who is asking: a client of the daemon, or a delegate of one.
+#[derive(Clone)]
+enum Asking {
+    Client((ApiCaller, [u8; 32])),
+    Delegate(Arc<Live>),
+}
+impl Asking {
+    fn active<E>(&self, state: &Connection<E>) -> bool {
+        match self {
+            Self::Client((caller, _)) => state.shared.tokens.is_active(caller.token),
+            Self::Delegate(live) => live.active(),
         }
     }
 }
@@ -1120,6 +1253,7 @@ pub struct LocalApi<E> {
     socket_inode: (u64, u64),
     loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
+    doors: Option<tokio::sync::mpsc::Receiver<Door>>,
     shared: Arc<Shared<E>>,
 }
 impl<E: ApiExecutor> LocalApi<E> {
@@ -1170,6 +1304,9 @@ impl<E: ApiExecutor> LocalApi<E> {
         #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&socket)?;
         Ok(Self {
+            doors: executor
+                .delegates()
+                .and_then(|delegates| delegates.serve(&socket)),
             local,
             #[cfg(unix)]
             socket,
@@ -1197,8 +1334,10 @@ impl<E: ApiExecutor> LocalApi<E> {
     pub fn loopback_label(&self) -> &'static str {
         self.loopback_label
     }
-    pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let mut tasks = JoinSet::new();
+        // Confined delegates have connections of their own to use up, never the clients'.
+        let mut doors = JoinSet::new();
         tokio::pin!(shutdown);
         loop {
             // accept/join_next are cancellation-safe; no partially parsed message is reused.
@@ -1212,11 +1351,16 @@ impl<E: ApiExecutor> LocalApi<E> {
                         return Err(Error::refused(Outcome::Failed, "local API connection task"));
                     }
                 },
+                Some(_) = doors.join_next(), if !doors.is_empty() => {},
+                Some(door) = async { match &mut self.doors { Some(doors) => doors.recv().await, None => None } } => {
+                    doors.spawn(serve_door(door, self.shared.clone()));
+                },
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, peer)) => {
-                            let administrator = peer.uid == 0 && self.shared.uid != 0;
-                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: None, administrator }));
+                            let mut state = Connection::new(self.shared.clone(), None);
+                            state.administrator = peer.uid == 0 && self.shared.uid != 0;
+                            tasks.spawn(connection(socket, state));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1224,7 +1368,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: Some(guard), administrator: false })); },
+                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection::new(self.shared.clone(), Some(guard)))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 }
@@ -1232,6 +1376,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         }
         self.shared.shutdown.cancel();
         while tasks.join_next().await.is_some() {}
+        while doors.join_next().await.is_some() {}
         Ok(())
     }
 }
@@ -1250,6 +1395,45 @@ impl<E> Drop for LocalApi<E> {
     }
 }
 
+/// Serve the listener inside a confined delegate's sandbox until that delegate ends. Nothing
+/// outside the sandbox can connect to it, and the kernel names the user behind each connection.
+async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
+    let Door {
+        live,
+        listener,
+        namespace_init,
+    } = door;
+    let (Ok(address), Ok(listener)) = (listener.local_addr(), TcpListener::from_std(listener))
+    else {
+        return;
+    };
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = live.ended.cancelled() => break,
+            () = shared.shutdown.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            accepted = listener.accept(), if tasks.len() < MAX_DOOR_CONNECTIONS => match accepted {
+                Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(shared.uid) => {
+                    let mut state = Connection::new(shared.clone(), None);
+                    state.door = Some(live.clone());
+                    tasks.spawn(connection(socket, state));
+                }
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            },
+        }
+    }
+    tasks.shutdown().await;
+}
+#[cfg(target_os = "linux")]
+use crate::delegates::peer_uid as door_peer;
+#[cfg(not(target_os = "linux"))]
+fn door_peer(_: u32, _: SocketAddr, _: SocketAddr) -> Option<u32> {
+    None
+}
+
 async fn connection<
     E: ApiExecutor,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1258,7 +1442,46 @@ async fn connection<
     state: Connection<E>,
 ) {
     let shutdown = state.shared.shutdown.clone();
-    let router = Router::new()
+    let mut delegate = state.delegate.subscribe();
+    let ended = async move {
+        let token = match delegate.wait_for(Option::is_some).await {
+            Ok(token) => token.clone(),
+            Err(_) => None,
+        };
+        match token {
+            Some(token) => token.cancelled_owned().await,
+            None => std::future::pending().await,
+        }
+    };
+    let router = Router::new().route("/v1/operations/{operation}", post(operation::<E>));
+    let router = if state.door.is_some() {
+        router
+    } else {
+        client_routes(router)
+    };
+    let router = router.with_state(state);
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .max_buf_size(32 * 1024)
+        .max_headers(64);
+    let served = builder.serve_connection(TokioIo::new(socket), TowerToHyperService::new(router));
+    tokio::pin!(served);
+    tokio::select! {
+        _ = &mut served => {},
+        // An ended delegate's connections close with it, whatever they are in the middle of.
+        () = ended => {},
+        _ = shutdown.cancelled() => {
+            served.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut served).await;
+        }
+    }
+}
+
+/// What only the daemon's clients reach.
+fn client_routes<E: ApiExecutor>(router: Router<Connection<E>>) -> Router<Connection<E>> {
+    let router = router
         .route(
             &format!("{}/{{operation}}", mcp::PREFIX),
             post(mcp::issue::<E>),
@@ -1271,28 +1494,12 @@ async fn connection<
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
         .route("/v1/authority-feeds", post(authority_feeds::<E>))
         .route("/v1/authority", post(authority_call::<E>))
-        .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
-        .route("/v1/operations/{operation}", post(operation::<E>));
+        .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>));
     #[cfg(feature = "opaque")]
     let router = router
         .route(crate::roles::bridge::GRANT, post(bridge_grant::<E>))
         .route(crate::roles::bridge::REDEEM, post(bridge_redeem::<E>));
-    let router = router.with_state(state);
-    let mut builder = hyper::server::conn::http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(10))
-        .max_buf_size(32 * 1024)
-        .max_headers(64);
-    let served = builder.serve_connection(TokioIo::new(socket), TowerToHyperService::new(router));
-    tokio::pin!(served);
-    tokio::select! {
-        _ = &mut served => {},
-        _ = shutdown.cancelled() => {
-            served.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut served).await;
-        }
-    }
+    router
 }
 
 async fn mint_agent<E: ApiExecutor>(
@@ -1352,8 +1559,10 @@ async fn named_agent<E: ApiExecutor>(
     struct Named {
         #[serde(default)]
         create: bool,
+        #[serde(default)]
+        ticket: Option<String>,
     }
-    let (caller, Named { create }) = match from_shell(&state, request).await {
+    let (caller, Named { create, ticket }) = match from_shell(&state, request).await {
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
@@ -1361,7 +1570,7 @@ async fn named_agent<E: ApiExecutor>(
         state
             .shared
             .executor
-            .named_agent(caller, name, create)
+            .named_agent(caller, name, create, ticket.map(zeroize::Zeroizing::new))
             .await,
     )
 }
@@ -1375,7 +1584,7 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
     if state.guard.is_some() || caller.frontend.is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 256)).await;
+    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 4096)).await;
     let Ok(Ok(bytes)) = body else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -1655,23 +1864,28 @@ fn json_response(value: Value) -> Response {
 }
 async fn execute<E: ApiExecutor>(
     state: &Connection<E>,
-    caller: (ApiCaller, [u8; 32]),
+    asking: &Asking,
     request: rtk_api::Request,
 ) -> Result<Value> {
     let id = request.operation();
-    let (caller, scope) = caller;
-    let result = tokio::time::timeout(
-        REQUEST_DEADLINE,
-        CALLER.scope(
-            caller,
-            TRANSFER_SCOPE.scope(
-                scope,
-                // Keep opaque executor futures out of the task-local poll frames.
-                Box::pin(state.shared.executor.execute(caller, request)),
-            ),
-        ),
-    )
-    .await;
+    let answer = async {
+        match asking {
+            Asking::Client((caller, scope)) => {
+                CALLER
+                    .scope(
+                        *caller,
+                        TRANSFER_SCOPE.scope(
+                            *scope,
+                            // Keep opaque executor futures out of the task-local poll frames.
+                            Box::pin(state.shared.executor.execute(*caller, request)),
+                        ),
+                    )
+                    .await
+            }
+            Asking::Delegate(live) => Box::pin(crate::ops::delegate::serve(live, request)).await,
+        }
+    };
+    let result = tokio::time::timeout(REQUEST_DEADLINE, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), None)?,
@@ -1679,6 +1893,20 @@ async fn execute<E: ApiExecutor>(
     };
     validate(id, &value)?;
     Ok(value)
+}
+/// The delegate a request names, if it came the way that delegate's requests come. No page in a
+/// browser is one, and neither is a client of the opt-in loopback listener.
+fn delegate<E: ApiExecutor>(state: &Connection<E>, headers: &HeaderMap) -> Option<Arc<Live>> {
+    if state.guard.is_some() || headers.contains_key(header::ORIGIN) {
+        return None;
+    }
+    let authorization = one_header(headers, "authorization").ok()??;
+    one_header(headers, "host").ok()??;
+    state
+        .shared
+        .executor
+        .delegates()?
+        .named(authorization, state.door.as_ref())
 }
 async fn operation<E: ApiExecutor>(
     State(state): State<Connection<E>>,
@@ -1689,10 +1917,12 @@ async fn operation<E: ApiExecutor>(
         Ok(value) => value,
         Err(status) => return status.into_response(),
     };
-    let caller = match &invocation {
-        Some(grant) => grant.caller(),
+    let asking = match &invocation {
+        Some(grant) => Asking::Client(grant.caller()),
+        None if let Some(live) = delegate(&state, request.headers()) => Asking::Delegate(live),
+        None if state.door.is_some() => return StatusCode::UNAUTHORIZED.into_response(),
         None => match authorize(&state, request.headers()) {
-            Ok(caller) => caller,
+            Ok(caller) => Asking::Client(caller),
             Err(status) => return status.into_response(),
         },
     };
@@ -1719,16 +1949,18 @@ async fn operation<E: ApiExecutor>(
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let bytes = match tokio::time::timeout(
-        REQUEST_DEADLINE,
-        to_bytes(request.into_body(), MAX_JSON_BYTES),
-    )
-    .await
-    {
+    let (parts, body) = request.into_parts();
+    let bytes = match tokio::time::timeout(REQUEST_DEADLINE, to_bytes(body, MAX_JSON_BYTES)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
+    if let Asking::Delegate(live) = &asking {
+        if !live.signed(&parts, &bytes) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        state.delegate.send_replace(Some(live.ended.clone()));
+    }
     let grant_expires = if let Some(grant) = invocation {
         match grant.verify(&state, name, bytes.clone()).await {
             Ok(expiry) => Some(expiry),
@@ -1748,11 +1980,14 @@ async fn operation<E: ApiExecutor>(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     // A token may have been revoked while a slow client was uploading its body.
-    if !state.shared.tokens.is_active(caller.0.token) {
+    if !asking.active(&state) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let changes = state.shared.executor.changes();
-    let value = match execute(&state, caller, request).await {
+    let changes = match &asking {
+        Asking::Client(_) => state.shared.executor.changes(),
+        Asking::Delegate(live) => live.changes(),
+    };
+    let value = match execute(&state, &asking, request).await {
         Ok(value) => value,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -1760,13 +1995,13 @@ async fn operation<E: ApiExecutor>(
         return json_response(value);
     }
     let events = stream::unfold(
-        (state, changes, Some(value), bytes, caller, false),
-        move |(state, mut changes, initial, arguments, caller, ended)| async move {
+        (state, changes, Some(value), bytes, asking, false),
+        move |(state, mut changes, initial, arguments, asking, ended)| async move {
             if ended {
                 return None;
             }
             let active = || {
-                state.shared.tokens.is_active(caller.0.token)
+                asking.active(&state)
                     && grant_expires
                         .is_none_or(|end| rtk_env::Clock::now(&rtk_env::SystemClock) < end)
             };
@@ -1795,7 +2030,7 @@ async fn operation<E: ApiExecutor>(
                             tokio::select! {
                                 _ = state.shared.shutdown.cancelled() => Ok(None),
                                 _ = &mut expiry => Ok(None),
-                                result = execute(&state, caller, request) => result.map(|value| active().then_some(value)),
+                                result = execute(&state, &asking, request) => result.map(|value| active().then_some(value)),
                             }
                         } else {
                             Err(Error::malformed("SSE request contract"))
@@ -1803,7 +2038,7 @@ async fn operation<E: ApiExecutor>(
                     },
                     _ = tokio::time::sleep(STREAM_HEARTBEAT) => {
                         if active() {
-                            return Some((Ok::<_, Error>(Bytes::from_static(b": keepalive\n\n")), (state, changes, None, arguments, caller, false)));
+                            return Some((Ok::<_, Error>(Bytes::from_static(b": keepalive\n\n")), (state, changes, None, arguments, asking, false)));
                         }
                         Ok(None)
                     }
@@ -1814,7 +2049,7 @@ async fn operation<E: ApiExecutor>(
                 Ok(None) => (Ok(Bytes::from_static(rtk_api::SSE_END.as_bytes())), true),
                 Err(error) => (Err(error), true),
             };
-            Some((event, (state, changes, None, arguments, caller, ended)))
+            Some((event, (state, changes, None, arguments, asking, ended)))
         },
     );
     (

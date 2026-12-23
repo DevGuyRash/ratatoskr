@@ -712,11 +712,27 @@
     "operation": "consent.list",
     "reply": {
       "result": {
-        "manifest": "AglzaWduYXR1cmVAzwgahToScd0E7rCHUungIVAeBgOIHQrVZhVPlwr5hxfPPgcm1RYz13+krETn+nT2nqx5VR3UBIQR4aK5ji4FCAlzdGF0ZW1lbnQFBXJ1bGVzAgkFc2NvcGUFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUGYWN0aW9uBHdha2UGYnJpZGdlAAZleHBpcnkBgJDby4w0BnJldmVhbAAHY2VpbGluZwEGbm9ybWFsB3N1YmplY3QGYW55b25lCGRlY2lzaW9uBWFsbG93CmRlcml2YXRpdmUACQVzY29wZQZnbG9iYWwGYWN0aW9uB2NvbnRhY3QGYnJpZGdlAQhwbGF0Zm9ybQIIb3BlcmF0b3IEYWNtZQhwbGF0Zm9ybQVzbGFjawZleHBpcnkABnJldmVhbAEHY2VpbGluZwAHc3ViamVjdAp2aWEtYnJpZGdlCGRlY2lzaW9uBGRlbnkKZGVyaXZhdGl2ZQAHdmVyc2lvbgQJaXNzdWVkX2F08IbCoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUMYmFzZV92ZXJzaW9uAQM="
+        "manifest": "AglzaWduYXR1cmVAzwgahToScd0E7rCHUungIVAeBgOIHQrVZhVPlwr5hxfPPgcm1RYz13+krETn+nT2nqx5VR3UBIQR4aK5ji4FCAlzdGF0ZW1lbnQFBXJ1bGVzAgkFc2NvcGUFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUGYWN0aW9uBHdha2UGYnJpZGdlAAZleHBpcnkBgJDby4w0BnJldmVhbAAHY2VpbGluZwEGbm9ybWFsB3N1YmplY3QGYW55b25lCGRlY2lzaW9uBWFsbG93CmRlcml2YXRpdmUACQVzY29wZQZnbG9iYWwGYWN0aW9uB2NvbnRhY3QGYnJpZGdlAQhwbGF0Zm9ybQIIb3BlcmF0b3IEYWNtZQhwbGF0Zm9ybQVzbGFjawZleHBpcnkABnJldmVhbAEHY2VpbGluZwAHc3ViamVjdAp2aWEtYnJpZGdlCGRlY2lzaW9uBGRlbnkKZGVyaXZhdGl2ZQAHdmVyc2lvbgQJaXNzdWVkX2F08IbCoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUMYmFzZV92ZXJzaW9uAQM=",
+        "allowances": [
+          {
+            "rule": 0,
+            "subject": {
+              "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "action": "contact",
+            "scope": "global",
+            "ceiling": null,
+            "bridge": null,
+            "expiry": 2,
+            "since": 1,
+            "older_than_30_days": false,
+            "grows_with_membership": false
+          }
+        ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.consent.list/2"
+    "schema": "cli.json.consent.list/3"
   },
   "consent.loosen": {
     "operation": "consent.loosen",
@@ -915,24 +931,92 @@
     "operation": "delegate.create",
     "reply": {
       "result": {
-        "class": "GD",
-        "credential_proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "class": "D1",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "threads": [
+          "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "rights": [
+          "read",
+          "send"
+        ],
+        "secrets": [],
+        "expires": 5000,
+        "state": "active",
+        "credential_proposal": null,
+        "credential_file": null,
+        "started": true,
+        "isolation": "a separate confined process",
+        "isolation_unavailable": null,
+        "exit": null,
+        "output": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.delegate.create/2"
+    "schema": "cli.json.delegate.create/3"
+  },
+  "delegate.list": {
+    "operation": "delegate.list",
+    "reply": {
+      "result": {
+        "delegates": [
+          {
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "D1",
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "threads": [
+              "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "rights": [
+              "read",
+              "send"
+            ],
+            "secrets": [],
+            "expires": 5000,
+            "state": "exited",
+            "credential_proposal": null,
+            "credential_file": null,
+            "started": true,
+            "isolation": "a separate confined process",
+            "isolation_unavailable": null,
+            "exit": 0,
+            "output": "done"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.delegate.list/1"
   },
   "delegate.revoke": {
     "operation": "delegate.revoke",
     "reply": {
       "result": {
-        "generation": 3,
-        "seq": 7
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "class": "D1",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "threads": [
+          "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "rights": [
+          "read",
+          "send"
+        ],
+        "secrets": [],
+        "expires": 5000,
+        "state": "revoked",
+        "credential_proposal": null,
+        "credential_file": null,
+        "started": true,
+        "isolation": "a separate confined process",
+        "isolation_unavailable": null,
+        "exit": null,
+        "output": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.delegate.revoke/2"
+    "schema": "cli.json.delegate.revoke/3"
   },
   "device.get": {
     "operation": "device.get",
@@ -7473,7 +7557,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.explain/5"
+    "schema": "cli.json.explain/6"
   },
   "gateway.start": {
     "operation": "gateway.start",
@@ -7951,6 +8035,15 @@
         "accepted": false,
         "code": "ABCD-EFGH-JKMN-PQRS",
         "deadline": 5000,
+        "guest_of": {
+          "creator": {
+            "handle": "builder@example.org",
+            "kind": "human",
+            "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "space_name": "Example"
+        },
         "outcome": null,
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -8405,7 +8498,8 @@
           "seq": 9,
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
-        "host_readable": true, "provenance": "verified by the host, not by a member; forgeable by the host"
+        "host_readable": true,
+        "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
@@ -8834,11 +8928,12 @@
             "outcome": "capability-absent",
             "parameter": null
           }
-        ]
+        ],
+        "andons": []
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/14"
+    "schema": "cli.json.preflight/15"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -9773,11 +9868,15 @@
     "operation": "space.invite",
     "reply": {
       "result": {
-        "proposal": "BgJpZCNwcm9wb3NhbDpoaTVkdW9yMmhpNWR1b3IyaGk1ZHVvcjJoaQVjbGFzcw5odW1hbi1hcHByb3ZhbAZleHBpcnnAp+aijDQIZGVjaXNpb27+AgwFb3BfaWQNYnJpZGdlLmF0dGFjaAZleHBpcnmAtZ2kjDQIZGVjaXNpb24HYXBwcm92ZQhzcGFjZV9pZCBzcGFjZTphZWFxY2FpYmFlYXFjYWliYWVhcWNhaWJhZQlvcF9kaWdlc3SSIf5Y4FyCpjLCxz2OEA5hBPncPAnKuRaM4k/lJJ+ocApub3RfYmVmb3JlgNjBoow0CnJlcXVlc3RfaWQicmVxdWVzdDphNGRxb2J5aGE0ZHFvYnloYTRkcW9ieWhhNAthcmdzX2RpZ2VzdILYoCS5Ur6EbxzsWxOlUsk6qfhh0ldS6zbCn5pRH9QvDHNjb3BlX2RpZ2VzdIvAl/J3qhOA/iOE9bm97HUxGgEJvV6Yeq+9dTG7DXmiEXBvbGljeV9nZW5lcmF0aW9uAxJhcHByb3Zlcl9wcmluY2lwYWwkcHJpbmNpcGFsOmF5ZGFtYnFnYXlkYW1icWdheWRhbWJxZ2F5EnJlcXVlc3RfZ2VuZXJhdGlvbgEJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQpjcmVhdGVkX2F0gNjBoow0"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "until": 5000,
+        "accepted": true,
+        "outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.invite/2"
+    "schema": "cli.json.space.invite/3"
   },
   "space.labels.set": {
     "operation": "space.labels.set",
@@ -9881,6 +9980,7 @@
           {
             "acknowledged_at": null,
             "broker": 4,
+            "guidance": "Nothing goes out through the broker.",
             "held": 7,
             "scope": "space"
           }
@@ -10251,7 +10351,9 @@
     "reply": {
       "result": {
         "hours": null,
-        "at_broker": false
+        "broker": {
+          "state": "unknown"
+        }
       },
       "status": "completed"
     },
@@ -10267,7 +10369,15 @@
           "utc_offset_minutes": -420,
           "ceiling": "none"
         },
-        "at_broker": true
+        "broker": {
+          "state": "applied",
+          "hours": {
+            "from": "22:00",
+            "until": "07:00",
+            "utc_offset_minutes": -420,
+            "ceiling": "none"
+          }
+        }
       },
       "status": "completed"
     },
@@ -10428,10 +10538,15 @@
             "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "org": null,
             "introduction": true,
-            "direct": true, "confidentiality": "sealed",
+            "direct": false,
             "note": "hello",
             "until": 5000,
-            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "build",
+            "label": "sealed",
+            "history": "none",
+            "without_separation": true,
+            "confidentiality": "sealed"
           }
         ],
         "sent": [
@@ -10446,7 +10561,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.airlock.list/1"
+    "schema": "cli.json.airlock.list/2"
   },
   "airlock.decline": {
     "operation": "airlock.decline",
@@ -10668,5 +10783,208 @@
       "status": "completed"
     },
     "schema": "cli.json.message.moderate/1"
+  },
+  "security.answer": {
+    "operation": "security.answer",
+    "schema": "cli.json.security.answer/1",
+    "reply": {
+      "status": "completed",
+      "result": {
+        "question": "UX-17",
+        "answer": {
+          "outcome-unknown": {
+            "in_progress": 0,
+            "effects": [
+              {
+                "space": "space:aeaqcaibaeaqcaibaeaqcaibae",
+                "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "operation": "egress:deliver",
+                "attempt": null,
+                "effect_class": "E3",
+                "executor": null,
+                "attempted_at": null,
+                "evidence_gap": true,
+                "call_started": null,
+                "may_reconcile": true
+              }
+            ],
+            "unplaced": 0
+          }
+        },
+        "text": "1 effect may or may not have happened.",
+        "not_established": []
+      }
+    }
+  },
+  "defect.report": {
+    "operation": "defect.report",
+    "reply": {
+      "result": {
+        "granted": "none",
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "requested": "none",
+        "wake_outcome": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.defect.report/1"
+  },
+  "andon.list": {
+    "operation": "andon.list",
+    "reply": {
+      "result": {
+        "andons": [
+          {
+            "scope": "space",
+            "pause_dispatch": true,
+            "stop_execution": false
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.andon.list/1"
+  },
+  "consent.publish": {
+    "operation": "consent.publish",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 7
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.consent.publish/1"
+  },
+  "device.alerts": {
+    "operation": "device.alerts",
+    "reply": {
+      "result": {
+        "state": "alert",
+        "at": 1,
+        "alerts": [
+          {
+            "id": "00000000000000000000000000000000",
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "description": "a device"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.device.alerts/1"
+  },
+  "device.accept-alerts": {
+    "operation": "device.accept-alerts",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDpoaTVkdW9yMmhpNWR1b3IyaGk1ZHVvcjJoaQVjbGFzcw5odW1hbi1hcHByb3ZhbAZleHBpcnnAp+aijDQIZGVjaXNpb27+AgwFb3BfaWQNYnJpZGdlLmF0dGFjaAZleHBpcnmAtZ2kjDQIZGVjaXNpb24HYXBwcm92ZQhzcGFjZV9pZCBzcGFjZTphZWFxY2FpYmFlYXFjYWliYWVhcWNhaWJhZQlvcF9kaWdlc3SSIf5Y4FyCpjLCxz2OEA5hBPncPAnKuRaM4k/lJJ+ocApub3RfYmVmb3JlgNjBoow0CnJlcXVlc3RfaWQicmVxdWVzdDphNGRxb2J5aGE0ZHFvYnloYTRkcW9ieWhhNAthcmdzX2RpZ2VzdILYoCS5Ur6EbxzsWxOlUsk6qfhh0ldS6zbCn5pRH9QvDHNjb3BlX2RpZ2VzdIvAl/J3qhOA/iOE9bm97HUxGgEJvV6Yeq+9dTG7DXmiEXBvbGljeV9nZW5lcmF0aW9uAxJhcHByb3Zlcl9wcmluY2lwYWwkcHJpbmNpcGFsOmF5ZGFtYnFnYXlkYW1icWdheWRhbWJxZ2F5EnJlcXVlc3RfZ2VuZXJhdGlvbgEJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQpjcmVhdGVkX2F0gNjBoow0"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.device.accept-alerts/1"
+  },
+  "space.invite-withdraw": {
+    "operation": "space.invite-withdraw",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.space.invite-withdraw/1"
+  },
+  "adapter.status": {
+    "operation": "adapter.status",
+    "reply": {
+      "result": {
+        "agents": [
+          {
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "wake_tier": "D",
+            "enforcement": "X1",
+            "custodian": "SC-3",
+            "reach": "R3",
+            "wake": "normal",
+            "unavailable": null,
+            "activation": {
+              "state": "dormant",
+              "last": {
+                "run": "activation:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "wakes": 1,
+                "ended_at": 1000,
+                "outcome": null,
+                "detail": "completed"
+              },
+              "needs_controller": null
+            },
+            "file_drop": {
+              "directory": "/var/lib/agent/inbox",
+              "messages": 0,
+              "outcome": null,
+              "protection": "only this account writes here"
+            }
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.adapter.status/1"
+  },
+  "adapter.hooks": {
+    "operation": "adapter.hooks",
+    "reply": {
+      "result": {
+        "path": "/home/me/.claude/settings.json",
+        "changed": false,
+        "installed": [
+          "SessionStart",
+          "UserPromptSubmit",
+          "Stop"
+        ],
+        "conflicting": [],
+        "disabled_by": null,
+        "next_step": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.adapter.hooks/1"
+  },
+  "inbox.hook": {
+    "operation": "inbox.hook",
+    "reply": {
+      "result": {
+        "briefing": "One new message.",
+        "shown": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.inbox.hook/1"
+  },
+  "inbox.presented": {
+    "operation": "inbox.presented",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.inbox.presented/1"
+  },
+  "ext.remove": {
+    "operation": "ext.remove",
+    "reply": {
+      "result": {
+        "instance": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.ext.remove/1"
   }
 }

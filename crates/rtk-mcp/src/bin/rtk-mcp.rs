@@ -112,7 +112,7 @@ async fn run(options: Options) -> io::Result<()> {
     } else {
         None
     };
-    let (server, lease) = rtk_mcp::configured_server(
+    let server = rtk_mcp::configured_server(
         options.state_dir.as_deref(),
         options.agent.as_deref(),
         options.start_daemon,
@@ -121,15 +121,13 @@ async fn run(options: Options) -> io::Result<()> {
     .map_err(io::Error::other)?;
     let result = match network {
         Some((listener, access, tls)) => {
-            rtk_mcp::Network::new(server, access)
+            rtk_mcp::Network::new(server.clone(), access)
                 .serve(listener, tls)
                 .await
         }
-        None => rtk_mcp::run_stdio(server).await,
+        None => rtk_mcp::run_stdio(server.clone()).await,
     };
-    if let Some(lease) = lease {
-        lease.shutdown().await;
-    }
+    server.close().await;
     result
 }
 

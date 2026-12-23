@@ -53,6 +53,8 @@ adapter-reference = ["rtk-custodian/adapter-reference"]
 
 [dependencies]
 rtk-custodian.workspace = true
+rtk-adapters.workspace = true
+rtk-retention.workspace = true
 tracing.workspace = true
 rtk-api.workspace = true
 rtk-calls = { workspace = true, optional = true }
@@ -74,7 +76,7 @@ rtk-bridges = { workspace = true, optional = true }
 rtk-webhooks.workspace = true
 rtk-kt.workspace = true
 rtk-wasm.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 http.workspace = true
@@ -102,6 +104,9 @@ toml = { workspace = true, features = ["display"] }
 rand_core.workspace = true
 zeroize.workspace = true
 tempfile.workspace = true
+time.workspace = true
+rcgen.workspace = true
+rusqlite.workspace = true
 url.workspace = true
 mdns-sd = { workspace = true, optional = true }
 
@@ -117,7 +122,6 @@ rustix.workspace = true
 [dev-dependencies]
 rtk-custodian = { workspace = true, features = ["remote-custodian"] }
 rtk-net.workspace = true
-rusqlite.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true
 rtk-testkit.workspace = true
@@ -127,15 +131,12 @@ sha2.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 rtk-store-pg.workspace = true
 rtk-delivery.workspace = true
-rtk-retention.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
 http-body-util.workspace = true
-# A software ES256 authenticator for passkey assertions in the enrollment tests.
-rcgen.workspace = true
 # An SSH key signing `sshsig` attestations in the identity tests.
 ssh-key.workspace = true
 

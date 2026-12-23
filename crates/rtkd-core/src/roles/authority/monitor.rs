@@ -50,8 +50,10 @@ pub struct InternalSource {
     pub addresses: Vec<IpAddr>,
 }
 
-pub(super) fn network(directory: &Path) -> Result<rtk_net::Network> {
-    let path = directory.join("monitor-network.rce");
+pub(crate) const FILE: &str = "monitor-network.rce";
+
+pub(crate) fn network(directory: &Path) -> Result<rtk_net::Network> {
+    let path = directory.join(FILE);
     let configuration = match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() && metadata.len() <= 64 * 1024 => Some(
             rtk_codec::from_slice_with_limits::<AuthorityMonitorNetwork>(

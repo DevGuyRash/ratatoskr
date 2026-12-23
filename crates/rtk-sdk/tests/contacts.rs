@@ -250,9 +250,14 @@ async fn a_declined_introduction_gives_up_its_place() {
     let pair = pair_on(clock.clone(), 7221, ConsentDecision::Deny).await;
     assert!(matches!(pair.settle().await, IntroductionStatus::Ended(_)));
     assert_eq!(pair.live().await, [false, false]);
+    let listed: rtk_broker::wire::Introductions = pair
+        .b
+        .request(&rtk_broker::wire::IntroductionList {}, WAIT)
+        .await
+        .unwrap();
     let read = rtk_broker::wire::IntroductionRead {
         recipient: pair.bob.principal,
-        space: pair.space,
+        id: listed.introductions[0].id,
     };
     let held: rtk_broker::wire::IntroductionContent = pair.b.request(&read, WAIT).await.unwrap();
     assert!(held.ended && held.introduction.is_none());

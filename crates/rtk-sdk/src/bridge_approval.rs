@@ -152,6 +152,12 @@ pub fn platform_effect(name: &str) -> Result<OutboundKind> {
 
 /// The control message that tells a space of an attachment it approved.
 pub const ATTACHMENT: &str = "rtk-bridges.attachment";
+/// The control message that tells a space an attachment has ended. The authority journal ends it for
+/// the broker and the bridge; the members read what the bridge seals, and none of them reads that
+/// journal.
+pub(crate) const DETACHED: &str = "rtk-bridges.detached";
+/// An announcement said again for members who joined after it, with when it was first sequenced.
+pub(crate) const REPEATED: &str = "rtk-bridges.attachment-repeated";
 /// Sequenced member-visible declaration. Local platform credential handles are deliberately
 /// absent; they belong only to the endpoint/custodian configuration, never the space feed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -672,6 +678,62 @@ impl Endpoint {
             .await
     }
 
+    /// Say the announcement of `registration` again, for members who joined after it and cannot
+    /// read it. The approvals in it are the same signed ones, judged as of when it was first said,
+    /// which is this member's word.
+    pub async fn repeat_bridge_announcement(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Result<crate::OutboxId> {
+        let (thread, said) = self
+            .run(move |ctx| {
+                let said = ctx
+                    .tx
+                    .scan::<Announced>(ANNOUNCED, space.as_bytes())?
+                    .into_iter()
+                    .map(|(_, held)| held)
+                    .find(|held| {
+                        held.attachment.registration == registration && held.ended.is_none()
+                    })
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                Ok((
+                    space::load(ctx.tx, space)?.main_thread,
+                    rtk_codec::to_vec(&(said.announcement, said.at))?,
+                ))
+            })
+            .await?;
+        self.send(crate::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: REPEATED.into(),
+                body: said,
+            }),
+        ))
+        .await
+    }
+
+    /// Tell the space that the attachment `registration` has ended. What its bridge seals from then
+    /// on is read as that member's own. The message waits in the durable outbox where the broker
+    /// cannot be reached.
+    pub async fn announce_detached(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Result<crate::OutboxId> {
+        let thread = self.space_position(space).await?.main_thread;
+        self.send(crate::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: DETACHED.into(),
+                body: rtk_codec::to_vec(&registration)?,
+            }),
+        ))
+        .await
+    }
+
     /// Judge the approvals an announcement carries, as the bridge does before it carries anything.
     /// `at` is when the attachment was sequenced: the approvals must have been in force then.
     pub async fn verify_bridge_approval(
@@ -751,11 +813,8 @@ pub(crate) fn record_announcement(
     record: &SpaceRecord,
     sender: PrincipalId,
     at: Timestamp,
-    body: &[u8],
+    attachment: BridgeAnnouncement,
 ) -> Result<()> {
-    let Ok(attachment) = rtk_codec::from_slice::<BridgeAnnouncement>(body) else {
-        return Ok(());
-    };
     if attachment.declaration.registrant != sender
         || attachment.declaration.space != record.space
         || attachment.bridge == sender
@@ -763,7 +822,7 @@ pub(crate) fn record_announcement(
     {
         return Ok(());
     }
-    let Some(approved) = attachment.approved else {
+    let Some(approved) = &attachment.approved else {
         return Ok(());
     };
     let Ok(typed) = attachment_of(
@@ -783,40 +842,81 @@ pub(crate) fn record_announcement(
         at,
     ))?
     .is_ok();
+    let key = [
+        record.space.as_bytes().as_slice(),
+        typed.bridge.as_bytes(),
+        typed.registration.as_bytes(),
+    ]
+    .concat();
+    // Said again, it says nothing new, and does not bring back an attachment that ended.
+    if ctx.tx.exists(ANNOUNCED, &key)? {
+        return Ok(());
+    }
     ctx.tx.put(
         ANNOUNCED,
-        &[
-            record.space.as_bytes().as_slice(),
-            typed.bridge.as_bytes(),
-            typed.registration.as_bytes(),
-        ]
-        .concat(),
+        &key,
         &Announced {
             attachment: typed,
-            approval: approved.approval,
+            announcement: attachment,
             at,
+            ended: None,
             judged,
         },
     )
+}
+/// Keep when an attachment ended, by the word of the member that made it or of one who could have.
+pub(crate) fn record_detached(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    at: Timestamp,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(registration) = rtk_codec::from_slice::<RegistrationId>(body) else {
+        return Ok(());
+    };
+    for (key, mut held) in ctx
+        .tx
+        .scan::<Announced>(ANNOUNCED, record.space.as_bytes())?
+    {
+        if held.attachment.registration == registration
+            && held.ended.is_none()
+            && (held.attachment.attacher == sender || record.policy.holds_at(sender, OP, ctx.now))
+        {
+            held.ended = Some(at);
+            ctx.tx.put(ANNOUNCED, &key, &held)?;
+        }
+    }
+    Ok(())
 }
 const ANNOUNCED: &str = "bridge-announced";
 #[derive(Serialize, Deserialize)]
 struct Announced {
     attachment: BridgeAttachment,
-    approval: StandingApproval,
+    announcement: BridgeAnnouncement,
     /// When the announcement was sequenced.
     at: Timestamp,
+    /// When the space was told that the attachment ended.
+    ended: Option<Timestamp>,
     judged: bool,
 }
+impl Announced {
+    /// Whether the attachment was in force at `at`. Its approval ends with its own expiry.
+    fn covers(&self, at: Timestamp) -> bool {
+        at < self.attachment.expires && self.ended.is_none_or(|ended| at < ended)
+    }
+}
 
-/// Whether `principal` is a bridge this space was told of and approved for `platform` (PRD §17.6),
-/// or the bridge its own membership lock names (§6.11). A member that is neither speaks for no
-/// platform, whatever its messages look like.
+/// Whether `principal` was, when something was sequenced `at`, a bridge this space had approved for
+/// `platform` (PRD §17.6), or is the bridge its own membership lock names (§6.11). A member that is
+/// neither speaks for no platform, whatever its messages look like, and a bridge whose attachment
+/// ended is a member like any other.
 pub(crate) fn is_bridge(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
     principal: PrincipalId,
     platform: &str,
+    at: Timestamp,
 ) -> Result<bool> {
     let record = space::load(ctx.tx, space)?;
     if let space::SpaceKind::BridgedPair { bridge, .. } = &record.policy.kind {
@@ -825,12 +925,14 @@ pub(crate) fn is_bridge(
     let prefix = [space.as_bytes().as_slice(), principal.as_bytes()].concat();
     for (_, held) in ctx.tx.scan::<Announced>(ANNOUNCED, &prefix)? {
         if held.attachment.platform == platform
+            && held.covers(at)
+            && let Some(approved) = &held.announcement.approved
             && (held.judged
                 || crate::receive::verdict(verify_standing(
                     ctx,
                     space,
                     &held.attachment,
-                    &held.approval,
+                    &approved.approval,
                     held.at,
                 ))?
                 .is_ok())
