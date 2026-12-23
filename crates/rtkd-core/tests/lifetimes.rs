@@ -193,7 +193,7 @@ async fn an_installation_that_runs_keeps_working_for_more_than_a_year() {
     let mut renewals = 0;
     let mut last = first.credential.statement.expiry;
     while home.clock.now().saturating_since(start) < days(400) {
-        home.clock.advance(days(3));
+        home.clock.advance(days(8));
         home.round().await;
         home.works().await;
         for principal in [home.founder.principal(), home.agent.principal()] {

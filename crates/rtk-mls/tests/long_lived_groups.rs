@@ -14,14 +14,14 @@ fn ago(now: Timestamp, by: DurationMs) -> Timestamp {
 #[test]
 fn a_newcomer_joins_a_group_with_a_member_whose_key_package_has_lapsed_since() {
     let mut w = World::new();
-    let mut alice = w.device(1);
-    let mut bob = w.device(2);
-    let mut carol = w.device(3);
     let last = DurationMs::from_secs(10);
     let lapses = std::time::Instant::now() + std::time::Duration::from_secs(12);
     let now = w.now;
     // Bob joins in the last seconds of his KeyPackage and never commits.
     w.now = ago(now, KEY_PACKAGE_LIFETIME.saturating_sub(last));
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let mut carol = w.device(3);
     let group = alice.create(&w, space(), GroupPolicy::default());
     invite(&w, group, &mut alice, &mut bob);
     w.now = now;

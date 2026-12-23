@@ -97,11 +97,16 @@ impl Machine {
         let Some(mut child) = self.daemon.take() else {
             return;
         };
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(child.id() as i32),
-            nix::sys::signal::Signal::SIGTERM,
-        )
-        .unwrap();
+        // Bubblewrap waits for the daemon it started and passes no signal on.
+        let id = child.id();
+        let started = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
+        for daemon in started.split_whitespace() {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(daemon.parse().unwrap()),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .unwrap();
+        }
         child.wait().unwrap();
     }
 
@@ -127,10 +132,8 @@ impl Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        if let Some(mut child) = self.daemon.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // After a failure too, nothing is left running.
+        self.stop();
     }
 }
 
