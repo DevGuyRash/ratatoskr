@@ -10,8 +10,9 @@ mod common;
 use common::*;
 use rtk_broker::ServingMode;
 use rtk_broker::wire::{
-    AuthorityAck, IdentityReceipt, IdentitySubmit, KtCurrent, KtPublication, KtPublish,
-    KtPublished, KtRead, MemberRevoke, PolicyChange, RevokeSubmit, SpaceCreate,
+    AuthorityAck, DecidedRemoval, IdentityReceipt, IdentitySubmit, KtCurrent, KtPublication,
+    KtPublish, KtPublished, KtRead, MemberRevoke, PolicyChange, RemovalGround, RevokeSubmit,
+    SpaceCreate,
 };
 use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarget, Scope};
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
@@ -23,6 +24,7 @@ on_both! {
     a_restore_over_local_journals_only_lets_members_read => local_restore;
     an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     an_authority_expels_a_member_and_nobody_else_can => expelled;
+    the_device_a_person_decides_on_is_removed_only_on_a_decision => decided_removal;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
@@ -495,6 +497,177 @@ async fn evidence_gap(env: Env) {
     alice.close().await;
     bob.close().await;
     broker.stop().await;
+}
+
+/// The key of a further device takes away no device that holds the principal's controllers, with
+/// whatever program it is used: only that device's own confirmation of exactly this removal, or the
+/// device that admitted it on its administrator's word.
+async fn decided_removal(env: Env) {
+    use rtk_identity::{
+        ControllerHolding, DeviceStanding, HostMark, IdentityEvent, IdentityRecord,
+        render_device_removal,
+    };
+    use rtk_proto::{
+        Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
+        ControllerSet, KeyMaterial, Proposal, Signed, rendered_digest,
+    };
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let principal = founder.principal;
+    let admitted = || {
+        let mut device = env.org.device_of(principal);
+        device.certificate = certificate(
+            principal,
+            device.device,
+            &device.key,
+            Admitter::Device(founder.device),
+            &founder.key,
+        );
+        device.credential = founder.credential.clone();
+        device
+    };
+    let (phone, tablet, further) = (admitted(), admitted(), admitted());
+    let controllers = [(); 2].map(|()| {
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller)
+    });
+    let mut entry = kt_entry_of(
+        principal,
+        &founder.credential,
+        &[&founder, &phone, &tablet, &further].map(|device| &device.certificate),
+    );
+    entry.controller_set = Some(
+        ControllerSet::new(
+            1,
+            controllers
+                .iter()
+                .map(|key| KeyMaterial::Ed25519(key.verifying_key()))
+                .collect(),
+            1,
+            2,
+        )
+        .unwrap(),
+    );
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let publication = env.org.sign_as_authority(KtPublication {
+        org: env.org.id,
+        entry,
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    let reply = session.call(&KtPublish { publication }).await;
+    open_or_refusal::<KtPublished>(&reply).unwrap();
+    for (device, machine, agents, key) in [
+        (&founder, "server", true, None),
+        (&phone, "phone", false, Some(&controllers[0])),
+        (&tablet, "tablet", false, Some(&controllers[1])),
+    ] {
+        let standing = DeviceStanding {
+            principal,
+            device: device.device,
+            host: HostMark::new(principal, Some(machine.as_bytes()), Some(b"boot")),
+            serves_agents: agents,
+            controllers: key
+                .iter()
+                .map(|key| {
+                    Signed::sign(
+                        ControllerHolding {
+                            principal,
+                            device: device.device,
+                            key: key.verifying_key(),
+                        },
+                        *key,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+            classes: None,
+            at: now(),
+        };
+        let record = IdentityRecord::DeviceStanding(Signed::sign(standing, &device.key).unwrap());
+        let event = IdentityEvent::Record(record).to_authority().unwrap();
+        let reply = session
+            .call(&IdentitySubmit {
+                event,
+                authority: None,
+            })
+            .await;
+        open_or_refusal::<IdentityReceipt>(&reply).unwrap();
+    }
+
+    let revocation = |device: &Identity| RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal,
+            device: device.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let confirmed = |signer: &Identity, removed: &Identity, decision, channel| {
+        let proposal = Proposal {
+            id: rtk_types::ProposalId::from_bytes(random16()),
+            class: CeremonyClass::DeviceLinking,
+            principal,
+            decision: Vec::new(),
+            created_at: now(),
+            expiry: now(),
+        };
+        let shown = render_device_removal(principal, removed.device);
+        let confirmation = CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision,
+            rendered: rendered_digest(&proposal, &shown).unwrap(),
+            channel,
+            // Whoever signs says that it is the device to be removed.
+            device: phone.device,
+            confirmed_at: now(),
+        };
+        RemovalGround::Confirmed(Box::new(Signed::sign(confirmation, &signer.key).unwrap()))
+    };
+    let (yes, apart) = (CeremonyDecision::Confirm, CeremonyChannel::SeparateDevice);
+    let mut stolen = Client::connect(broker.addr, &env.ca, &further).await;
+    let reply = stolen.call(&revocation(&phone)).await;
+    assert_eq!(refused(&reply), Outcome::SeparationRequired);
+    for ground in [
+        // It admitted neither, so no administrator speaks through it.
+        RemovalGround::Administrator,
+        // Its own key under the phone's name, and the phone's word about something else.
+        confirmed(&further, &phone, yes, apart),
+        confirmed(&phone, &further, yes, apart),
+        confirmed(&phone, &phone, CeremonyDecision::Decline, apart),
+        confirmed(&phone, &phone, yes, CeremonyChannel::SharedShell),
+    ] {
+        let reply = stolen
+            .call(&DecidedRemoval {
+                revocation: revocation(&phone),
+                ground,
+            })
+            .await;
+        assert_eq!(refused(&reply), Outcome::SeparationRequired);
+    }
+    let still = Client::connect(broker.addr, &env.ca, &phone).await;
+    still.close().await;
+
+    // The person agreed on the phone: whoever carries that may record it.
+    let reply = stolen
+        .call(&DecidedRemoval {
+            revocation: revocation(&phone),
+            ground: confirmed(&phone, &phone, yes, apart),
+        })
+        .await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    let reply = session
+        .call(&DecidedRemoval {
+            revocation: revocation(&tablet),
+            ground: RemovalGround::Administrator,
+        })
+        .await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    // A device that holds no controller goes as before.
+    let reply = session.call(&revocation(&further)).await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
 }
 
 /// The identity authority that certified a principal expels it (§4.1, §4.7), and nobody else does:

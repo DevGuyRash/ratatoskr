@@ -63,9 +63,7 @@ impl IdentityDecision {
             Self::RotateDevice { device } => format!(
                 "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
             ),
-            Self::RemoveDevice { device } => format!(
-                "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code.\n"
-            ),
+            Self::RemoveDevice { device } => rtk_identity::render_device_removal(owner, *device),
             Self::Recover {
                 principal,
                 lost_devices,
@@ -116,15 +114,30 @@ impl Endpoint {
         client: &crate::BrokerClient,
         record: &rtk_identity::RevocationRecord,
     ) -> Result<rtk_broker::wire::AuthorityAck> {
-        let request = rtk_broker::wire::RevokeSubmit {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let revocation = rtk_broker::wire::RevokeSubmit {
             id: record.id,
             target: record.target.clone(),
             compromised_since: record.compromised_since,
             requested_at: record.sequenced_at,
         };
-        client
-            .request(&request, std::time::Duration::from_secs(20))
-            .await
+        let ground = match record.target {
+            rtk_proto::RevocationTarget::Device { device, .. } => {
+                self.run(move |ctx| {
+                    ctx.tx
+                        .get(crate::identity_confirm::REMOVAL_DECIDED, device.as_bytes())
+                })
+                .await?
+            }
+            _ => None,
+        };
+        match ground {
+            None => client.request(&revocation, WAIT).await,
+            Some(ground) => {
+                let decided = rtk_broker::wire::DecidedRemoval { revocation, ground };
+                client.request(&decided, WAIT).await
+            }
+        }
     }
     /// Private, keystore-sealed KT seeds for the embedded local identity authority.
     pub async fn local_authority_seeds(
@@ -191,6 +204,19 @@ impl Endpoint {
                 || active
                     .iter()
                     .any(|other| records.decides(*other, &set, &active)))
+        })
+        .await
+    }
+
+    /// The administrator of the installed service this endpoint serves removes `device`: the word
+    /// of whoever installed it stands for the confirmation (§17.5).
+    pub async fn removal_decided_by_administrator(&self, device: DeviceId) -> Result<()> {
+        self.run(move |ctx| {
+            ctx.tx.put(
+                crate::identity_confirm::REMOVAL_DECIDED,
+                device.as_bytes(),
+                &rtk_broker::wire::RemovalGround::Administrator,
+            )
         })
         .await
     }
