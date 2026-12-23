@@ -40,6 +40,17 @@ pub(super) async fn dispatch(
 }
 
 async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result<BackupView> {
+    // Whoever asks names the key that opens the backup. On a system install that may be an agent of
+    // the operator's account, and no recovery key is bound to the principal yet (§7.9, §17.5).
+    #[cfg(target_os = "linux")]
+    if matches!(
+        context.custodian,
+        Some(crate::custody::CustodianPeer::Service(_))
+    ) {
+        return Err(Error::absent(
+            "a system install exports no backup to a key its caller names",
+        ));
+    }
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
     let recovery: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
@@ -144,9 +155,9 @@ async fn restore(
 
 async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<BackupHistoryView> {
     let limit = input.limit as usize;
-    let mut messages = context
-        .endpoint()?
-        .endpoint()
+    let runtime = context.endpoint()?;
+    let sdk = runtime.endpoint();
+    let mut messages = sdk
         .restored_messages(input.after, limit + 1)
         .await
         .map_err(domain)?;
@@ -159,16 +170,15 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
         messages: messages
             .into_iter()
             .map(|held| {
-                super::message::view(
-                    super::message::Shown {
-                        message: held.message,
-                        author: held.sender,
-                        thread: held.thread,
-                        kind: held.kind,
-                        at: held.at,
-                    },
-                    held.body,
-                )
+                sdk.archived_view(rtk_sdk::HistoricalMessage {
+                    message: held.message,
+                    author: held.sender,
+                    thread: held.thread,
+                    kind: held.kind,
+                    at: held.at,
+                    body: held.body,
+                })
+                .map_err(domain)
             })
             .collect::<Result<_>>()?,
     })

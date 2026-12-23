@@ -713,8 +713,9 @@ async fn card_through_crash(env: Env) {
     process.stop().await;
 }
 
-/// How often one principal joins spaces is limited, whoever admits it (§13.3); others are
-/// unaffected.
+/// How often one principal joins spaces is limited, whoever admits it (§13.3). Only a join its
+/// own device signed for counts against it: naming it in commits locks it out of nothing, and
+/// neither does repeating a commit it did sign.
 async fn joins(env: Env) {
     let broker = env
         .start(Start {
@@ -728,21 +729,37 @@ async fn joins(env: Env) {
             ..Start::default()
         })
         .await;
-    let owner_id = env.org.identity();
-    let (busy, other) = (env.org.identity(), env.org.identity());
-    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
-    let mut last = None;
-    for _ in 0..3 {
-        let space = create_space(&mut owner).await;
-        let add = commit(&owner_id, space, 0, Generation(1), &[&busy], &[]);
-        last = Some((space, owner.call(&add).await));
-    }
-    let (space, third) = last.unwrap();
-    assert!(
-        retry_after(&third).is_some(),
-        "a third space within the hour, whoever admits it"
+    let (rival_id, owner_id, busy) = (env.org.identity(), env.org.identity(), env.org.identity());
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(busy.principal),
+        kt_entry_of(busy.principal, &busy.credential, &[&busy.certificate]),
     );
-    add_members(&mut owner, space, 0, &[&other]).await;
+    let mut rival = Client::connect(broker.addr, &env.ca, &rival_id).await;
+    for round in 0..3 {
+        let space = create_space(&mut rival).await;
+        let add = commit(&rival_id, space, 0, Generation(1), &[&busy], &[]);
+        let reply = rival.call(&add).await;
+        assert_eq!(
+            retry_after(&reply).is_some(),
+            round == 2,
+            "what nobody signed for is the committer's own"
+        );
+    }
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    for round in 0..3 {
+        let space = create_space(&mut owner).await;
+        let add = permitted_commit(&owner_id, &busy, space, 0, broker.id);
+        let reply = owner.call(&add).await;
+        assert_eq!(
+            retry_after(&reply).is_some(),
+            round == 2,
+            "a third space within the hour that it agreed to join"
+        );
+        if round == 0 {
+            open_or_refusal::<rtk_proto::SendAccepted>(&owner.call(&add).await).unwrap();
+        }
+    }
+    rival.close().await;
     owner.close().await;
     broker.stop().await;
 }

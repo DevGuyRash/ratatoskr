@@ -15,8 +15,8 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let url = if input.web {
                 let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-                let origin = match config.broker_endpoint() {
-                    Some(origin) => Some(origin.to_owned()),
+                let origin = match endpoint.remote_broker(&config)? {
+                    Some(origin) => Some(origin),
                     None => endpoint.embedded_broker_origin().await?,
                 };
                 origin
@@ -46,6 +46,14 @@ pub(super) async fn dispatch(
                     url,
                 },
             )
+        }
+        (OperationId::LocatorRotate, Request::LocatorRotate(input)) => {
+            super::message::queued(
+                operation,
+                endpoint.endpoint().rotate_locator_key(input.space).await,
+                &context,
+            )
+            .await
         }
         (OperationId::LocatorResolve, Request::LocatorResolve(input)) => {
             let locator = input
@@ -216,8 +224,8 @@ pub(super) async fn dispatch(
 /// The HTTPS origin of the attached sequencer, which serves the link pages.
 async fn broker_origin(endpoint: &EndpointRuntime, context: &DispatchContext) -> Result<String> {
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let origin = match config.broker_endpoint() {
-        Some(origin) => origin.to_owned(),
+    let origin = match endpoint.remote_broker(&config)? {
+        Some(origin) => origin,
         None => endpoint
             .embedded_broker_origin()
             .await?
@@ -295,7 +303,7 @@ fn link_view(
 /// whatever the custody.
 fn shortener_of(
     input: &rtk_api::dto::LinkCreateRequest,
-    context: &DispatchContext,
+    classes: &rtk_api::dto::ClassReport,
 ) -> Result<Option<rtk_sdk::links::ShortenSpec>> {
     let Some(shortener) = &input.shortener else {
         return Ok(None);
@@ -308,8 +316,8 @@ fn shortener_of(
         tags: shortener.tags.clone(),
     };
     spec.check(input.level, input.verb).map_err(domain)?;
-    if context.classes.custodian == rtk_types::CustodianClass::Sc3
-        || context.classes.enforcement == rtk_types::EnforcementClass::X0
+    if classes.custodian == rtk_types::CustodianClass::Sc3
+        || classes.enforcement == rtk_types::EnforcementClass::X0
     {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -331,7 +339,7 @@ async fn create(
             "a creation approval is given through its ceremony",
         ));
     }
-    let shortener = shortener_of(&input, context)?;
+    let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,
@@ -783,7 +791,7 @@ async fn open(
     let items = snapshot
         .messages
         .into_iter()
-        .map(snapshot_view)
+        .map(|message| endpoint.endpoint().snapshot_view(message).map_err(domain))
         .collect::<Result<Vec<_>>>()?;
     crate::api::completed(
         operation,
@@ -792,60 +800,6 @@ async fn open(
             next_cursor: None,
         },
     )
-}
-
-fn snapshot_view(
-    message: rtk_links::snapshot::SnapshotMessage,
-) -> Result<rtk_api::dto::MessageView> {
-    let kind = message.payload.kind();
-    let mut provenance = None;
-    let text = match message.payload {
-        rtk_proto::Payload::Text(payload) => Some(payload.text),
-        rtk_proto::Payload::External(payload) => {
-            super::message::outside(&payload).and_then(|(content, statement)| {
-                provenance = Some(statement);
-                String::from_utf8(content).ok()
-            })
-        }
-        // A secret is never a snapshot's content (§13.5).
-        rtk_proto::Payload::Secret(_) => {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "a snapshot holds no secret",
-            ));
-        }
-        _ => None,
-    };
-    Ok(rtk_api::dto::MessageView {
-        message: message.message,
-        author: message.author,
-        on_behalf_of: None,
-        thread: message.thread,
-        kind,
-        text,
-        provenance,
-        secret: None,
-        reply_to: message.reply_to,
-        refs: message
-            .refs
-            .iter()
-            .map(|locator| {
-                rtk_api::dto::Rce::new(locator).map_err(|_| Error::malformed("message locator"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        attachments: message
-            .attachments
-            .into_iter()
-            .enumerate()
-            .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                name: attachment.name,
-                media_type: attachment.media_type,
-                size: attachment.size,
-            })
-            .collect(),
-        at: message.at,
-    })
 }
 
 /// `link.post` (§13.5): deposit the caller's age ciphertext, sealed to the box's receiver,
@@ -881,12 +835,7 @@ async fn post(
     let network = endpoint.link_network(&origin).await?;
     let annotation = endpoint
         .endpoint()
-        .post_deposit(
-            input.link,
-            input.ciphertext,
-            input.idempotency_key,
-            &network,
-        )
+        .post_deposit(input.link, input.ciphertext, &network)
         .await
         .map_err(domain)?;
     context

@@ -261,7 +261,21 @@ impl<T: PlatformTransport> Sender<T> {
                 high = high.max(message.seq);
                 continue;
             }
-            if row.author != me {
+            if row.author != me && row.kind == Kind::Control {
+                if self.asks_for_decision(space, message, me).await? {
+                    observed += self
+                        .absorb(
+                            registration,
+                            message,
+                            Event::DecisionPending,
+                            Some(row.author),
+                            false,
+                            opt_ins,
+                            now,
+                        )
+                        .await?;
+                }
+            } else if row.author != me {
                 let (mentioned, replied) = match self.endpoint.inbox_entry(message).await {
                     Ok(Some(entry)) => (entry.mentioned, entry.replied_to),
                     _ => (false, false),
@@ -298,6 +312,24 @@ impl<T: PlatformTransport> Sender<T> {
             registration.set_cursor(high).await?;
         }
         Ok(observed)
+    }
+
+    /// Whether this control proposes a typed operation from a platform for this principal to
+    /// confirm (PRD §17.6): a decision that waits, like an approval someone asked for.
+    async fn asks_for_decision(
+        &self,
+        space: SpaceId,
+        message: MessageRef,
+        me: PrincipalId,
+    ) -> Result<bool> {
+        let before = rtk_types::Seq(message.seq.0.saturating_sub(1));
+        Ok(crate::dialogue::read(&self.endpoint, space, before, 1)
+            .await?
+            .into_iter()
+            .any(|(record, dialogue)| {
+                record.message == message
+                    && dialogue.is_some_and(|dialogue| dialogue.operation_for(me).is_some())
+            }))
     }
 
     #[allow(clippy::too_many_arguments)]

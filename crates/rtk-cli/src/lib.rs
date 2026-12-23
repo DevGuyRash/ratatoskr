@@ -117,6 +117,10 @@ pub enum SurfaceError {
     NoDaemon,
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
+    #[error(
+        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+    )]
+    NotFounder,
 }
 
 impl HasOutcome for SurfaceError {
@@ -130,6 +134,7 @@ impl HasOutcome for SurfaceError {
             Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
+            Self::NotFounder => Outcome::NotAdmitted,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -218,12 +223,6 @@ impl SurfaceClient {
         let Some(authorization) = authorization_from_environment() else {
             return Ok(None);
         };
-        Self::with_token(socket, authorization.as_str()).map(Some)
-    }
-
-    /// The client that uses `authorization` at `socket`, or at the address `RTK_API_LOOPBACK`
-    /// names.
-    pub fn with_token(socket: &Path, authorization: &str) -> Result<Self, SurfaceError> {
         let route = match std::env::var_os("RTK_API_LOOPBACK") {
             Some(address) => Route::Loopback(
                 address
@@ -237,7 +236,7 @@ impl SurfaceClient {
                 uid: expected_uid_from_environment(),
             },
         };
-        Ok(Self::at(route, authorization))
+        Ok(Some(Self::at(route, authorization.as_str())))
     }
 
     /// Network MCP may exchange this client's identity for one scoped call.
@@ -822,7 +821,7 @@ impl DaemonLease {
     }
 }
 
-fn daemon_binary() -> PathBuf {
+pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
     }
@@ -1233,7 +1232,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
                 author: rtk_types::PrincipalId::from_bytes([2; 16]),
-                value: b"ready".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "ready".into(),
+                },
             },
         })
         .unwrap();
@@ -1291,7 +1292,9 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),
                 author: rtk_types::PrincipalId::from_bytes([4; 16]),
-                value: b"live".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated {
+                    value: "live".into(),
+                },
             },
         })
         .unwrap();

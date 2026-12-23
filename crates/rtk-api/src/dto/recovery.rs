@@ -1,0 +1,173 @@
+//! What stops work in a space and how its members go on (PRD §4.6, §7.7, §19, §20.1).
+use crate::schema::Via;
+use rtk_types::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// What stands in the way of work in a space, whose evidence says so, and what to do about it.
+/// Nothing listed means that nothing does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceRecoveryView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub contradiction: Option<ContradictionView>,
+    /// Where the broker's record is older than what this device holds. While one is not
+    /// acknowledged, nothing leaves this device's outbox and it starts no E2 or E3 work.
+    pub broker_regressions: Vec<BrokerRegressionView>,
+    /// Requests that are `outcome-unknown: evidence-gap`. They are never run again.
+    pub evidence_gaps: Vec<EvidenceGapView>,
+    /// The contradicted space this one goes on from.
+    pub recovered_from: Option<RecoveredFromView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContradictionView {
+    /// The kind of evidence.
+    pub evidence: String,
+    /// SHA-256 of the evidence this device keeps, in hex.
+    pub evidence_digest: String,
+    pub fault: ForkFault,
+    /// What members can do now, in words.
+    pub guidance: String,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub acknowledged_at: Option<Timestamp>,
+}
+
+/// Whose own signature shows that it conflicted (§7.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "party", rename_all = "kebab-case")]
+pub enum ForkFault {
+    /// A member: the others can go on without it.
+    Member {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        /// The last position before the fork.
+        #[schemars(with = "Via<Seq>")]
+        last_before: Seq,
+    },
+    /// The broker: the space needs a new sequencer first (§18.4).
+    Broker {
+        #[schemars(with = "Via<Generation>")]
+        generation: Generation,
+        #[schemars(with = "Via<Seq>")]
+        last_before: Seq,
+    },
+    /// The evidence does not say.
+    Unattributed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegressionScope {
+    /// The space's log: `held` and `broker` are positions in it.
+    Space,
+    /// The broker's record of this device: `held` and `broker` are its state generations.
+    Device,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BrokerRegressionView {
+    pub scope: RegressionScope,
+    pub held: u64,
+    pub broker: u64,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub acknowledged_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EvidenceGapView {
+    #[schemars(with = "Via<RequestId>")]
+    pub request: RequestId,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub acknowledged_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecoveredFromView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub source: SpaceId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub excluded: PrincipalId,
+    /// The last position of the source both sides agreed on.
+    #[schemars(with = "Via<Seq>")]
+    pub agreed: Seq,
+    /// The messages of the source that carried over and that this device still holds. Read them
+    /// as messages of the source.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub carried: Vec<MessageRef>,
+}
+
+/// One step of a recovery. Every acknowledgment and agreement is a ceremony: the step answers
+/// `ceremony-required` with the proposal to confirm. Nothing can be sent in the contradicted
+/// space, so what one member hands another (`text`) is carried outside it; it holds no key and no
+/// message content.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SpaceRecoverRequest {
+    /// Record that the human knows the space is contradicted. It stays stopped.
+    AcknowledgeContradiction {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+    },
+    /// Record that the human knows this request's evidence has a gap. It is not run again.
+    AcknowledgeEvidenceGap {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        #[schemars(with = "Via<RequestId>")]
+        request: RequestId,
+    },
+    /// Take the broker's loss as it is and work through it again: of the space's log, or, without
+    /// a space, of its record of this device.
+    AcknowledgeRegression {
+        #[schemars(with = "Option<Via<SpaceId>>")]
+        #[serde(default)]
+        space: Option<SpaceId>,
+    },
+    /// Propose a new space without the member the evidence names. The result has the proposer's
+    /// own proposal to confirm and one invitation text for each other member.
+    Propose {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        /// Who goes on; every other member when absent.
+        #[schemars(with = "Option<Vec<Via<PrincipalId>>>")]
+        #[serde(default)]
+        members: Option<Vec<PrincipalId>>,
+        /// Messages from before the fork that carry over as history, at most 64.
+        #[schemars(with = "Vec<Via<MessageRef>>")]
+        #[serde(default)]
+        carry: Vec<MessageRef>,
+    },
+    /// Answer an invitation text. After the confirmation the same step returns the answer text to
+    /// carry back; it is good for an hour, and repeating the step makes a fresh one.
+    Answer { invitation: String },
+    /// Create the new space with everybody's answer texts. The result has a welcome text for each.
+    /// Repeating it goes on where it stopped.
+    Complete {
+        /// The new space the proposal named.
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        answers: Vec<String>,
+    },
+    /// Join the new space with the welcome text.
+    Join { welcome: String },
+}
+
+/// What a recovery step produced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceRecoverResult {
+    /// The new space.
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The caller's own decision, to confirm before the space can be created.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
+    pub handovers: Vec<RecoveryHandover>,
+}
+
+/// Text to carry to one member, outside the contradicted space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecoveryHandover {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub to: PrincipalId,
+    pub text: String,
+}

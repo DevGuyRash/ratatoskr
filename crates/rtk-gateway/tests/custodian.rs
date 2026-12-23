@@ -10,7 +10,7 @@ async fn custody_is_separate_and_its_signed_conformance_survives_restart() {
     let client = process.client();
     let first = client.conformance().await.unwrap();
     assert_eq!(
-        first.statement.earned,
+        first.statement.earned_once_published,
         rtk_sdk::services::types::CustodianClass::Sc3
     );
     assert!(!first.statement.attested);

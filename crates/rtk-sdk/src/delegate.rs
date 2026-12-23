@@ -197,6 +197,7 @@ impl DelegatedEndpoint {
         thread: ThreadId,
         target: MessageRef,
         text: String,
+        automatic: Option<bool>,
     ) -> Result<OutboxId> {
         if target.space != space {
             return Err(Outcome::TargetMismatch.into());
@@ -207,7 +208,9 @@ impl DelegatedEndpoint {
             ..OperationRequest::new("send", Vec::new())
         })
         .await?;
-        self.endpoint.reply(target, thread, text, None).await
+        self.endpoint
+            .reply_stating(target, thread, text, None, automatic)
+            .await
     }
     pub async fn claim(
         &self,

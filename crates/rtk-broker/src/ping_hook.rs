@@ -245,6 +245,8 @@ where
                 device: caller.device,
                 space,
                 // Opaque to the sink: it names this registration and no space.
+                operator: None,
+                infrastructure: None,
                 space_handle: id.to_string(),
                 sink_url,
                 sink_generation: Generation(1),
@@ -406,7 +408,12 @@ where
 }
 
 /// The end of what there is to ping about after `after`.
-async fn tail<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId, after: Seq) -> BrokerResult<Seq>
+/// The last sequence number of `space`, looked for from `after` on.
+pub(crate) async fn tail<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    space: SpaceId,
+    after: Seq,
+) -> BrokerResult<Seq>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,

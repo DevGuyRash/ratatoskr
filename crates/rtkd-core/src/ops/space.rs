@@ -36,10 +36,20 @@ pub(super) async fn dispatch(
             ),
         ),
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
-            create(operation, input, &endpoint, &context).await
+            guided(
+                operation,
+                create(operation, input, &endpoint, &context).await,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::TemplateApply, Request::TemplateApply(input)) => {
-            create(operation, input.create, &endpoint, &context).await
+            guided(
+                operation,
+                create(operation, input.create, &endpoint, &context).await,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::TemplateList, Request::TemplateList(input)) => {
             let templates = [
@@ -114,6 +124,7 @@ pub(super) async fn dispatch(
                 kt_max_staleness: input.kt_max_staleness,
                 verified_within: input.verified_within.map(verified_within),
                 witness_k,
+                register_writers: input.register_writers.map(register_writers),
                 ..Default::default()
             };
             commit_policy(
@@ -457,6 +468,35 @@ async fn create(
     )
 }
 
+/// A space refused for where this principal's controller keys are (§12.9, §25 F1) says where they
+/// are and what a person can do about it.
+pub(super) async fn guided(
+    operation: OperationId,
+    result: Result<Value>,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    let Err(error) = result else { return result };
+    if error.outcome() != Outcome::SeparationRequired {
+        return Err(error);
+    }
+    let mut reason = "PRD §12.9: this principal's controller keys must be where its agents cannot reach them. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.".to_owned();
+    if let Ok(custody) = endpoint
+        .endpoint()
+        .controller_custody(endpoint.principal(), endpoint.device())
+        .await
+    {
+        for key in custody
+            .iter()
+            .filter(|key| key.basis.separation() == rtk_types::ControllerSeparation::Cc3)
+        {
+            reason.push_str(" A controller key is ");
+            reason.push_str(&key.basis.label());
+            reason.push('.');
+        }
+    }
+    crate::api::reported(operation, Outcome::SeparationRequired, None, Some(&reason))
+}
+
 fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
     match profile {
         rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
@@ -572,7 +612,7 @@ async fn auto_admit(
                 Outcome::PolicyDenied,
                 None,
                 Some(&format!(
-                    "PRD §13.2: with this admission rule the space is {label}. {meaning} To choose it, repeat the change with \"label\": \"{label}\"."
+                    "PRD §13.2: with this admission rule the space is {label}. {meaning} A member that is removed can come straight back while the rule covers it. To choose it, repeat the change with \"label\": \"{label}\"."
                 )),
             );
         }
@@ -599,6 +639,23 @@ async fn auto_admit(
     )
     .await
 }
+fn register_writers(
+    table: std::collections::BTreeMap<String, rtk_api::dto::RegisterWriters>,
+) -> std::collections::BTreeMap<String, rtk_sdk::RegisterWriters> {
+    table
+        .into_iter()
+        .map(|(register, writers)| {
+            (
+                register,
+                rtk_sdk::RegisterWriters {
+                    roles: writers.roles.into_iter().collect(),
+                    principals: writers.principals.into_iter().collect(),
+                },
+            )
+        })
+        .collect()
+}
+
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,

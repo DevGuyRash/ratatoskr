@@ -109,6 +109,9 @@ struct AgentState {
     >,
 }
 
+/// The most agents one installation holds.
+const MAX_AGENTS: usize = 64;
+
 /// The file that hands the owner's token to later commands of the same account, for as long as a
 /// daemon that was asked to share it runs. It is as private as the key store beside it, which
 /// every process of that account can read too (§4.9: a local token tells accounts apart, not the
@@ -118,14 +121,17 @@ const SHARED_TOKEN: &str = "local-api.token";
 /// Removes the shared token when the daemon that wrote it stops.
 pub struct SharedToken(PathBuf);
 impl SharedToken {
+    /// Remove what a killed daemon left. One daemon owns a state directory, so whoever starts
+    /// knows that no token found here is good.
+    pub fn clear(state_dir: &FsPath) -> Result<()> {
+        match std::fs::remove_file(state_dir.join(SHARED_TOKEN)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
     pub fn publish(state_dir: &FsPath, token: &rtk_ipc::ClientToken) -> Result<Self> {
         use std::io::Write;
         let path = state_dir.join(SHARED_TOKEN);
-        // One daemon owns a state directory: what is here was left by one that was killed.
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
         let mut file = rtk_crypto::private_fs::create(&path)?;
         file.write_all(token.authorization_header().as_str().as_bytes())?;
         Ok(Self(path))
@@ -218,36 +224,49 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
-            if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
-                return Err(Error::denied("agent identity directory"));
-            }
-            if state.agents.len() >= 64 {
-                return Err(Error::malformed("agent identity directory"));
-            }
-            let endpoint = Arc::new(
-                crate::endpoint::EndpointRuntime::open_agent(&entry.path(), &installation).await?,
-            );
-            let token = match endpoint
-                .endpoint()
-                .local_api_credential()
-                .await
-                .map_err(crate::ops::domain)?
-            {
-                Some(value) => {
-                    Some(tokens.restore_issued(&rtk_ipc::BearerToken::from_authorization(value)?)?)
-                }
-                None => None,
+            // One agent that cannot open leaves the others and the daemon working.
+            let opened = if state.agents.len() >= MAX_AGENTS {
+                Err(Error::refused(Outcome::Overloaded, "local agents"))
+            } else {
+                Self::reopen(tokens, &entry, &installation).await
             };
-            if state
-                .agents
-                .insert(endpoint.principal(), (token, endpoint, entry.path()))
-                .is_some()
-            {
-                return Err(Error::denied("duplicate agent principal"));
+            let opened = opened.and_then(|(token, endpoint)| {
+                if state.agents.contains_key(&endpoint.principal()) {
+                    return Err(Error::denied("duplicate agent principal"));
+                }
+                state
+                    .agents
+                    .insert(endpoint.principal(), (token, endpoint, entry.path()));
+                Ok(())
+            });
+            if let Err(error) = opened {
+                let name = agent_name(&entry.path());
+                tracing::warn!(directory = %entry.path().display(), name = name.as_deref().unwrap_or("unnamed"), outcome = %error.outcome(), reason = error.context().unwrap_or_default(), "an agent of this installation cannot open and stays off");
             }
         }
         drop(state);
         Ok(directory)
+    }
+    async fn reopen(
+        tokens: &TokenRegistry,
+        entry: &std::fs::DirEntry,
+        installation: &Arc<crate::endpoint::EndpointRuntime>,
+    ) -> Result<(Option<TokenId>, Arc<crate::endpoint::EndpointRuntime>)> {
+        if !entry.file_type()?.is_dir() {
+            return Err(Error::denied("agent identity directory"));
+        }
+        let endpoint = Arc::new(
+            crate::endpoint::EndpointRuntime::open_agent(&entry.path(), installation).await?,
+        );
+        let credential = endpoint
+            .endpoint()
+            .local_api_credential()
+            .await
+            .map_err(crate::ops::domain)?;
+        let token = credential
+            .map(|value| tokens.restore_issued(&rtk_ipc::BearerToken::from_authorization(value)?))
+            .transpose()?;
+        Ok((token, endpoint))
     }
     /// The endpoint whose installation `runtime` is another agent of, or `None` for that
     /// endpoint itself.
@@ -322,8 +341,11 @@ impl AgentDirectory {
     }
     /// Put the operator's consent lists and any due manifest version in force at every agent.
     pub async fn apply_consent(&self, config: &crate::config::ConsentConfig) -> Result<()> {
+        let Some(founder) = self.0.lock().await.installation.clone() else {
+            return Ok(());
+        };
         for endpoint in self.endpoints().await {
-            crate::consent::apply(&endpoint, config).await?;
+            crate::consent::apply(&endpoint, &founder, config).await?;
         }
         Ok(())
     }
@@ -394,17 +416,16 @@ impl AgentDirectory {
         if !valid_agent_name(&name) {
             return Err(Error::malformed("agent name"));
         }
-        let held = {
-            let state = self.0.lock().await;
-            if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
-                return Err(Error::denied("agent token administration"));
-            }
-            state
-                .agents
-                .values()
-                .find(|(_, _, directory)| agent_name(directory).as_deref() == Some(&name))
-                .map(|(_, runtime, _)| runtime.clone())
-        };
+        // Held until the agent is there, so that two calls for one name end in one agent.
+        let mut state = self.0.lock().await;
+        if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
+            return Err(Error::denied("agent token administration"));
+        }
+        let held = state
+            .agents
+            .values()
+            .find(|(_, _, directory)| agent_name(directory).as_deref() == Some(&name))
+            .map(|(_, runtime, _)| runtime.clone());
         let agent = match held {
             Some(runtime) => {
                 let credential = runtime
@@ -419,7 +440,7 @@ impl AgentDirectory {
                     authorization: rtk_ipc::BearerToken::from_authorization(credential)?,
                 });
             }
-            None if create => self.mint(context, caller, Some(&name)).await?,
+            None if create => Self::add(&mut state, context, Some(&name)).await?,
             None => return Err(Error::refused(Outcome::NotFound, "agent name")),
         };
         Ok(AgentCredential {
@@ -438,41 +459,36 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        if state.agents.len() >= 64 {
+        Self::add(&mut state, context, name).await
+    }
+    async fn add(
+        state: &mut AgentState,
+        context: &crate::ops::DispatchContext,
+        name: Option<&str>,
+    ) -> Result<MintedAgent> {
+        if state.agents.len() >= MAX_AGENTS {
             return Err(Error::refused(Outcome::Overloaded, "local agents"));
         }
+        let owner = state
+            .installation
+            .clone()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
+        crate::identity::require_founder(&owner).await?;
         // The directory name is independent of registry IDs, which restart from one.
         let mut random = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
         let directory = context.state_dir.join("agents").join(agent_directory_name(
             rtk_types::PrincipalId::from_bytes(random),
         ));
-        let owner = state
-            .installation
-            .clone()
-            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
-        let endpoint =
-            Arc::new(crate::endpoint::EndpointRuntime::open_agent(&directory, &owner).await?);
-        if let Some(name) = name {
-            std::fs::write(directory.join(AGENT_NAME), name)?;
-        }
-        endpoint
-            .endpoint()
-            .configure_operational_defaults(context.config.active_operational().clone())
-            .await
-            .map_err(crate::ops::domain)?;
-        crate::consent::apply(&endpoint, context.config.active_consent()).await?;
-        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
-        if let Err(error) = endpoint
-            .endpoint()
-            .store_local_api_credential(Some(zeroize::Zeroizing::new(
-                token.authorization_header().as_str().to_owned(),
-            )))
-            .await
-        {
-            revoke_agent_token(&context.tokens, token.id());
-            return Err(crate::ops::domain(error));
-        }
+        let added = Self::add_in(&directory, &owner, context, name).await;
+        let (endpoint, token) = match added {
+            Ok(added) => added,
+            Err(error) => {
+                // Nobody was told about this agent: leave nothing that looks like one.
+                let _ = std::fs::remove_dir_all(&directory);
+                return Err(error);
+            }
+        };
         let principal = endpoint.principal();
         let device = endpoint.device();
         // Without a broker session the agent works offline until the installation has one.
@@ -489,6 +505,37 @@ impl AgentDirectory {
             principal,
             device,
         })
+    }
+    /// Make an agent of `owner`'s installation in `directory`, with its credential.
+    async fn add_in(
+        directory: &FsPath,
+        owner: &Arc<crate::endpoint::EndpointRuntime>,
+        context: &crate::ops::DispatchContext,
+        name: Option<&str>,
+    ) -> Result<(Arc<crate::endpoint::EndpointRuntime>, rtk_ipc::ClientToken)> {
+        let endpoint =
+            Arc::new(crate::endpoint::EndpointRuntime::open_agent(directory, owner).await?);
+        if let Some(name) = name {
+            std::fs::write(directory.join(AGENT_NAME), name)?;
+        }
+        endpoint
+            .endpoint()
+            .configure_operational_defaults(context.config.active_operational().clone())
+            .await
+            .map_err(crate::ops::domain)?;
+        crate::consent::apply(&endpoint, owner, context.config.active_consent()).await?;
+        let token = mint_agent_token(&context.tokens, &mut rand_core::OsRng)?;
+        if let Err(error) = endpoint
+            .endpoint()
+            .store_local_api_credential(Some(zeroize::Zeroizing::new(
+                token.authorization_header().as_str().to_owned(),
+            )))
+            .await
+        {
+            revoke_agent_token(&context.tokens, token.id());
+            return Err(crate::ops::domain(error));
+        }
+        Ok((endpoint, token))
     }
     async fn revoke(
         &self,
@@ -605,6 +652,7 @@ pub async fn named_local_agent(
         ),
         StatusCode::NOT_FOUND => Err(Error::refused(Outcome::NotFound, "agent name")),
         StatusCode::TOO_MANY_REQUESTS => Err(Error::refused(Outcome::Overloaded, "local agents")),
+        StatusCode::CONFLICT => Err(Error::refused(Outcome::NotAdmitted, "agent enrollment")),
         StatusCode::FORBIDDEN => Err(Error::denied("agent token administration")),
         _ => Err(Error::refused(Outcome::Failed, "agent enrollment")),
     }
@@ -833,14 +881,31 @@ impl crate::ops::DispatchContext {
             None => Err(Error::denied("local API token has no agent binding")),
         }
     }
-    /// Show the operator the consent in force at the caller's agent, or approve it again
-    /// (`rtk consent review`).
-    pub async fn review_consent(&self, caller: ApiCaller, code: Option<String>) -> Result<Value> {
+    /// Take a step of the person who controls the caller's principal about its consent
+    /// (`rtk consent review`, `rtk consent block`).
+    pub async fn consent_step(
+        &self,
+        caller: ApiCaller,
+        step: crate::consent::Step,
+    ) -> Result<Value> {
+        use crate::consent::Step;
         let runtime = self.shell_principal(caller).await?;
-        let operation = rtk_api::OperationId::ConsentReplace;
-        match crate::consent::review(&runtime, code.as_deref()).await? {
-            Some(text) => reported(operation, Outcome::CeremonyRequired, None, Some(&text)),
-            None => reported(operation, Outcome::DurablyQueued, None, None),
+        match step {
+            Step::Review { code } => {
+                let operation = rtk_api::OperationId::ConsentReplace;
+                match crate::consent::review(&runtime, code.as_deref()).await? {
+                    Some((version, text)) => {
+                        let outcome = Outcome::CeremonyRequired;
+                        reported(operation, outcome, Some(version), Some(&text))
+                    }
+                    None => reported(operation, Outcome::DurablyQueued, None, None),
+                }
+            }
+            Step::Block { principal } => {
+                crate::consent::block(&runtime, principal).await?;
+                let operation = rtk_api::OperationId::ConsentNarrow;
+                reported(operation, Outcome::DurablyQueued, None, None)
+            }
         }
     }
     /// Show the caller's person a pending decision, or carry out the one they made in a shell of
@@ -953,10 +1018,10 @@ pub trait ApiExecutor: Send + Sync + 'static {
     fn mint_agent(&self, _caller: ApiCaller) -> impl Future<Output = Result<MintedAgent>> + Send {
         async { Err(Error::denied("agent token administration")) }
     }
-    fn review_consent(
+    fn consent_step(
         &self,
         _caller: ApiCaller,
-        _code: Option<String>,
+        _step: crate::consent::Step,
     ) -> impl Future<Output = Result<Value>> + Send {
         async { Err(Error::denied("shell decisions")) }
     }
@@ -1273,7 +1338,7 @@ fn client_routes<E: ApiExecutor>(router: Router<Connection<E>>) -> Router<Connec
         )
         .route("/openapi.json", get(document::<E>))
         .route("/v1/agents", post(mint_agent::<E>))
-        .route("/v1/consent-review", post(review_consent::<E>))
+        .route("/v1/consent-steps", post(consent_step::<E>))
         .route("/v1/decisions/{proposal}", post(decide_in_shell::<E>))
         .route("/v1/agents/named/{name}", post(named_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
@@ -1404,38 +1469,29 @@ async fn decide_in_shell<E: ApiExecutor>(
     let decided = executor.decide_in_shell(caller, proposal, decision).await;
     shell_response(rtk_api::OperationId::Confirm, Some(proposal), decided)
 }
-/// What `rtk consent review` sends: the code of the version its operator approves, or nothing.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewInput {
-    code: Option<String>,
-}
-async fn review_consent<E: ApiExecutor>(
+async fn consent_step<E: ApiExecutor>(
     State(state): State<Connection<E>>,
     request: Request,
 ) -> Response {
-    let (caller, ReviewInput { code }) = match from_shell(&state, request).await {
+    let (caller, step) = match from_shell(&state, request).await {
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
-    let reviewed = state.shared.executor.review_consent(caller, code).await;
-    shell_response(rtk_api::OperationId::ConsentReplace, None, reviewed)
+    let operation = match &step {
+        crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
+        crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
+    };
+    let taken = state.shared.executor.consent_step(caller, step).await;
+    shell_response(operation, None, taken)
 }
-/// Show or approve the consent of the caller's agent over the private local socket.
-pub async fn review_consent_locally(
+/// Take a step about the consent of the caller's principal over the private local socket.
+pub async fn consent_locally(
     socket: &FsPath,
     uid: u32,
     token: &rtk_ipc::BearerToken,
-    code: Option<String>,
+    step: &crate::consent::Step,
 ) -> Result<Value> {
-    shell_post(
-        socket,
-        uid,
-        token,
-        "/v1/consent-review",
-        &ReviewInput { code },
-    )
-    .await
+    shell_post(socket, uid, token, "/v1/consent-steps", step).await
 }
 async fn shell_post(
     socket: &FsPath,
@@ -1487,6 +1543,7 @@ fn credential_response(issued: Result<AgentCredential>) -> Response {
             Outcome::Overloaded => StatusCode::TOO_MANY_REQUESTS.into_response(),
             Outcome::NotFound => StatusCode::NOT_FOUND.into_response(),
             Outcome::Malformed => StatusCode::BAD_REQUEST.into_response(),
+            Outcome::NotAdmitted => StatusCode::CONFLICT.into_response(),
             _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
     }

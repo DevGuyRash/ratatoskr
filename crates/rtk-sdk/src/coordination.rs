@@ -296,8 +296,7 @@ pub(crate) fn apply(
         }
         Command::RegisterHistory { register, history } => {
             if !record.policy.holds_at(sender, "space:admin", ctx.now)
-                || register.is_empty()
-                || register.len() > 256
+                || !crate::ops::is_register_name(&register)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
