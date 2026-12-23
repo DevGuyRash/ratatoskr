@@ -185,6 +185,7 @@ mod lineage;
 mod link_enroll;
 mod link_join;
 pub mod links;
+mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod local_delegate;

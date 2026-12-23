@@ -753,12 +753,22 @@ pub(crate) async fn fetch_proof(
     broker: &str,
     principal: rtk_types::PrincipalId,
 ) -> Result<crate::KtProof> {
+    let identifier = rtk_kt::LookupIdentifier::Principal(principal);
+    fetch_identified(network, broker, &identifier).await
+}
+
+/// The current lookup of `identifier`, likewise.
+pub(crate) async fn fetch_identified(
+    network: &rtk_net::Network,
+    broker: &str,
+    identifier: &rtk_kt::LookupIdentifier,
+) -> Result<crate::KtProof> {
     // The log can grow between the two reads; the pair is retried once before giving up.
     for _ in 0..2 {
         let lookup = fetch(
             network,
             &format!("{broker}{KT_LOOKUP_PATH}"),
-            kt_lookup_request(principal)?,
+            rtk_codec::to_vec(identifier)?,
         )
         .await?;
         let checkpoint = fetch(

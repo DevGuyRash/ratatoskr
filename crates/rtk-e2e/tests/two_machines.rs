@@ -426,7 +426,9 @@ fn open_direct(from: &Machine, to: &str) -> String {
         assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
         from.wait_for(&["airlock", "list"], |airlock| {
             airlock["sent"].as_array()?.iter().find_map(|sent| {
-                (sent["recipient"] == to && sent["accepted"] == true).then_some(())
+                // By a name there is only one introduction to wait for.
+                let theirs = sent["recipient"] == to || to.contains('@');
+                (theirs && sent["accepted"] == true).then_some(())
             })
         });
     }
@@ -469,11 +471,50 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let with = format!("@{}", invitation.display());
     let carol = ada.done(&["--agent", "carol", "up", "--ticket", &with]);
     let carol = carol["principal"].as_str().unwrap();
+    // The operator gives names in the organization's domain (§13.9). Bob starts a conversation with
+    // one, and nobody finds a name that was never given or was given up.
+    let name = |principal: &str, handle: &str| {
+        json!({ "principal": principal, "handle": handle }).to_string()
+    };
+    let give = name(carol, "Carol@example.org");
+    let given = server.machine.done(&["handle", "issue", "--args", &give]);
+    assert_eq!(given["canonical_handle"], "carol@example.org");
+    let resolve = |handle: &str| {
+        let asked = json!({ "handle": handle }).to_string();
+        bob.rtk(&["handle", "resolve", "--args", &asked])["reply"].take()
+    };
+    let found = resolve("carol@example.org");
+    assert_eq!(found["result"]["principal"], carol, "{found}");
+    assert_eq!(resolve("nobody@example.org")["status"], "reported");
+    // A name that looks like one that is taken is refused, and so is anybody but the operator.
+    let taken = server.machine.rtk(&[
+        "handle",
+        "issue",
+        "--args",
+        &name(&bob_id, "caro1@example.org"),
+    ]);
+    assert_eq!(taken["reply"]["outcome"], "handle-unavailable", "{taken}");
+    let own = bob.rtk(&[
+        "handle",
+        "issue",
+        "--args",
+        &name(&bob_id, "boss@example.org"),
+    ]);
+    assert_eq!(own["reply"]["outcome"], "not-admitted", "{own}");
+    let rename = json!({
+        "principal": carol, "from": "carol@example.org", "to": "carolyn@example.org",
+        "forward_until": null,
+    });
+    server
+        .machine
+        .done(&["handle", "rename", "--args", &rename.to_string()]);
+    assert_eq!(resolve("carolyn@example.org")["result"]["principal"], carol);
+    assert_eq!(resolve("carol@example.org")["outcome"], "handle-retired");
     // It works once.
     let again = ada.rtk(&["--agent", "dave", "up", "--ticket", &with]);
     assert_eq!(again["reply"]["outcome"], "not-admitted", "{again}");
     ada.review_consent(&["--agent", "carol"]);
-    let space = open_direct(&bob, carol);
+    let space = open_direct(&bob, "carolyn@example.org");
     say(&bob, &space, "welcome to the first machine");
     let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
     let args = ["--agent", "carol", "message", "search", "--args", &query];

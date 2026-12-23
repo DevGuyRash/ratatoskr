@@ -331,7 +331,7 @@ async fn publish_with(
         .await
         .map_err(domain)?
     {
-        let _ = publish_principal(endpoint, client, authority, other).await;
+        let _ = publish_principal(endpoint, client, authority, other, None).await;
     }
     Ok(published)
 }
@@ -716,7 +716,7 @@ pub(crate) async fn publish_agent(
         return Ok(());
     };
     let client = owner.sequencer().await?;
-    publish_principal(owner.endpoint(), &client, &authority, principal).await?;
+    publish_principal(owner.endpoint(), &client, &authority, principal, None).await?;
     Ok(())
 }
 
@@ -736,6 +736,72 @@ pub(crate) fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::Controlle
     rtk_proto::ControllerSet::new(1, keys, 1, 2).map_err(domain)
 }
 
+/// A handle this org's authority gave a principal (§13.9).
+struct Named {
+    principal: rtk_types::PrincipalId,
+    handle: String,
+    /// The one it replaces, and until when that says where the principal went.
+    instead_of: Option<(String, Option<rtk_types::Timestamp>)>,
+}
+impl Named {
+    /// Say so in the principal's log entry. A name it had stays there as retired.
+    fn bind(&self, entry: &mut rtk_kt::KtEntry, size: u64) {
+        let mut present = false;
+        for attribute in &mut entry.attributes {
+            let rtk_kt::KtAttribute::Handle(binding) = attribute else {
+                continue;
+            };
+            present |= binding.handle == self.handle;
+            if let Some((old, forward)) = &self.instead_of
+                && binding.handle == *old
+            {
+                binding.status = rtk_kt::HandleStatus::Retired;
+                binding.forward_until = *forward;
+            }
+        }
+        if !present {
+            entry
+                .attributes
+                .push(rtk_kt::KtAttribute::Handle(rtk_kt::HandleBinding {
+                    handle: self.handle.clone(),
+                    principal: self.principal,
+                    status: rtk_kt::HandleStatus::Active,
+                    kt_position: size.saturating_add(1),
+                    forward_until: None,
+                }));
+        }
+    }
+}
+
+/// At the org's identity authority: give `principal` the handle `to`, instead of `from`, and
+/// publish that in the log. Nobody else gives names in this org's namespace.
+pub(crate) async fn give_handle(
+    runtime: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+    to: String,
+    from: Option<(String, Option<rtk_types::Timestamp>)>,
+) -> Result<String> {
+    let authority = org_authority(runtime).await.map_err(|_| {
+        Error::refused(
+            Outcome::NotAdmitted,
+            "the operator of the organization gives handles in its name: ask them",
+        )
+    })?;
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer().await?;
+    let handle = endpoint
+        .give_handle(principal, to, from.as_ref().map(|(old, _)| old.clone()))
+        .await
+        .map_err(domain)?;
+    let named = Named {
+        principal,
+        handle: handle.clone(),
+        instead_of: from,
+    };
+    publish_principal(endpoint, &client, &authority, principal, Some(&named)).await?;
+    Ok(handle)
+}
+
 /// As the org identity authority of `principal`, another principal than this daemon's own,
 /// publish in KT the device set this daemon recorded for it (a principal enrolled by a ticket
 /// it redeemed, one a recovery signer recovered through it) with every change the principal's
@@ -746,6 +812,7 @@ async fn publish_principal(
     client: &BrokerClient,
     authority: &SigningKey,
     principal: rtk_types::PrincipalId,
+    named: Option<&Named>,
 ) -> Result<Option<KtPublished>> {
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
@@ -792,11 +859,19 @@ async fn publish_principal(
         .map(kt_entry_digest)
         .transpose()
         .map_err(domain)?;
-    let Some(entry) = endpoint
-        .principal_kt_entry(principal, current.entry, current.size)
+    let mut held = current.entry.clone();
+    if let Some(named) = named {
+        let entry = held
+            .as_mut()
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "a principal the log names"))?;
+        named.bind(entry, current.size);
+    }
+    let changed = held != current.entry;
+    let entry = endpoint
+        .principal_kt_entry(principal, held.clone(), current.size)
         .await
-        .map_err(domain)?
-    else {
+        .map_err(domain)?;
+    let Some(entry) = entry.or_else(|| held.filter(|_| changed)) else {
         return Ok(None);
     };
     let publication = Signed::sign(
@@ -985,7 +1060,7 @@ pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result
                 .await
                 .map_err(domain)?;
             let principal = approval.credential.statement.principal_id;
-            publish_principal(endpoint, &client, &authority, principal).await?;
+            publish_principal(endpoint, &client, &authority, principal, None).await?;
             client
                 .answer_enrollment(enrollment.link, approval, &authority)
                 .await
@@ -1284,7 +1359,7 @@ pub(crate) async fn enroll_link(
                 .await
                 .map_err(domain)?;
             let principal = approval.credential.statement.principal_id;
-            publish_principal(endpoint, &client, &authority, principal).await?;
+            publish_principal(endpoint, &client, &authority, principal, None).await?;
             if let Some((previous, _)) = reissue {
                 reissued(endpoint, &client, &authority, previous, &approval).await?;
             }
@@ -1367,6 +1442,7 @@ pub(crate) async fn enroll_link(
                 runtime.sequencer().await?.as_ref(),
                 &authority,
                 principal,
+                None,
             )
             .await?;
             completed(

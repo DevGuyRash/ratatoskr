@@ -276,11 +276,13 @@ pub(super) async fn dispatch(
                 DmRequest::Direct { target, new, note } => {
                     let peer = match target {
                         PrincipalTarget::Id { principal } => principal,
-                        PrincipalTarget::Handle { handle } => endpoint
-                            .endpoint()
-                            .resolve_known_handle(handle)
-                            .await
-                            .map_err(domain)?,
+                        PrincipalTarget::Handle { handle } => {
+                            let canonical = rtk_identity::normalize_handle(&handle)
+                                .map_err(domain)?
+                                .as_str();
+                            super::handle::resolve(&endpoint, &context.state_dir, &canonical)
+                                .await?
+                        }
                     };
                     endpoint
                         .endpoint()

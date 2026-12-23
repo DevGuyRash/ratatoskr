@@ -29,6 +29,19 @@ pub struct KtLog {
     cosigned: Mutex<Option<CheckpointNote>>,
 }
 
+/// The handles an entry binds to its principal, retired ones too.
+fn handles(entry: &KtEntry) -> impl Iterator<Item = &rtk_kt::HandleBinding> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding) if binding.principal == entry.principal => {
+                Some(binding)
+            }
+            _ => None,
+        })
+}
+
 impl KtLog {
     /// Open (or create) the log `origin` stored at `path`.
     pub fn open(path: &Path, origin: &str, vrf: VrfKey) -> BrokerResult<Self> {
@@ -89,7 +102,23 @@ impl KtLog {
             }) {
                 return Err(BrokerError::refused(rtk_types::Outcome::PolicyDenied));
             }
+            // A handle is found by its own name too (§13.9), and nobody else ever gets it.
+            let mut named = Vec::new();
+            for binding in handles(&entry) {
+                let identifier = LookupIdentifier::Handle(binding.handle.clone());
+                match log.lookup(identifier.clone())? {
+                    LookupResult::Found(found) if found.entry.principal != entry.principal => {
+                        return Err(BrokerError::refused(rtk_types::Outcome::HandleUnavailable));
+                    }
+                    LookupResult::Found(found)
+                        if handles(&found.entry).any(|held| held == binding) => {}
+                    _ => named.push(identifier),
+                }
+            }
             let digest = crate::wire::kt_entry_digest(&entry)?;
+            for identifier in named {
+                log.append(identifier, entry.clone(), at)?;
+            }
             log.append(LookupIdentifier::Principal(entry.principal), entry, at)?;
             Ok((log.head(), digest))
         })
