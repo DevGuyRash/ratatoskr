@@ -95,8 +95,9 @@ async fn carried<T: DeserializeOwned + Serialize>(
     what: &'static str,
 ) -> Result<T> {
     let line = input.text(MAX_TEXT, what).await?;
-    let line = String::from_utf8(line).map_err(|_| Error::malformed(what))?;
-    let line = line.trim();
+    let line = std::str::from_utf8(&line)
+        .map_err(|_| Error::malformed(what))?
+        .trim();
     let object = serde_json::from_str::<serde_json::Value>(line).ok();
     let encoded = match &object {
         Some(object) => object

@@ -475,7 +475,8 @@ async fn read() -> Result<String> {
     let bytes = DeviceInput::stdin()
         .text(MAX_TEXT, "text carried from the other device")
         .await?;
-    String::from_utf8(bytes).map_err(|_| Error::malformed("text carried from the other device"))
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| Error::malformed("text carried from the other device"))
 }
 
 fn print(value: &serde_json::Value) -> Result<()> {

@@ -187,7 +187,11 @@ impl RecoveryKeyBinding {
             return Ok(None);
         };
         let certificate = self.certificate()?;
-        crate::handles::verified_external_expiry(key, Some((&certificate, fingerprint)), None)
+        crate::handles::verified_external_expiry(
+            key,
+            Some((&certificate, fingerprint.as_slice())),
+            None,
+        )
     }
 
     fn certificate(&self) -> Result<crate::OpenPgpCert, IdentityError> {

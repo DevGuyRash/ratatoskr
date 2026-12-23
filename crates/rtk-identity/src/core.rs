@@ -723,7 +723,7 @@ impl DeviceSet {
                 {
                     return Err(IdentityError::DeviceSetConflict);
                 }
-                binding.verify(self.active_device_keys().copied(), &recovery)?;
+                binding.verify(self.active_device_keys(), &recovery)?;
                 self.recovery_keys.push(binding.clone());
                 Admitter::RecoverySigner(self.principal)
             }
