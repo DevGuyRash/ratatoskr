@@ -1484,11 +1484,15 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> 
     let statement = annotation.statement.clone();
     let message = statement.message_ref();
     let digest = header.digest()?;
+    let record = space::load(ctx.tx, statement.space)?;
+    // Refused for what the broker says about it, whatever was sequenced there never reached this
+    // device: neither the header nor the position it came with says what it was.
+    ctx.unjudged.set(true);
     if statement.space != header.statement.space || statement.header_digest != digest {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
-    let record = space::load(ctx.tx, statement.space)?;
     observe_generation(ctx.tx, statement.space, statement.generation)?;
+    ctx.unjudged.set(false);
     let quiet = DeliveryReport {
         message,
         receipts: Vec::new(),
@@ -1991,7 +1995,13 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
-                space::contradict_with(ctx, space_id, "invalid-commit")?;
+                // One that missed a control may be judging without what the commit rests on.
+                let reason = if crate::newcomer::misses_any(ctx.tx, space_id)? {
+                    "missing-control"
+                } else {
+                    "invalid-commit"
+                };
+                space::contradict_with(ctx, space_id, reason)?;
             }
             if !commit {
                 unread(ctx, &header)?;

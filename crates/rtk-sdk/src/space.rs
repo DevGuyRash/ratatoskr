@@ -3544,6 +3544,9 @@ fn admit_device(
             .policy
             .invitation_right(me.principal, requested.is_some(), ctx.now)?
     };
+    if let Some(right) = right_name(admission_right) {
+        outbox::require_lasting(ctx, &record, right)?;
+    }
     let replaces = readmission.then_some(candidate.device);
     if let Some(intent) = requested {
         crate::join::verify_intent(
@@ -3741,6 +3744,9 @@ pub(crate) fn remove_device(
     } else {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     };
+    if let Some(right) = right {
+        outbox::require_lasting(ctx, &record, right)?;
+    }
     let header = outbox::commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();

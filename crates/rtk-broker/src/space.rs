@@ -51,7 +51,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
-use crate::journal::{SpaceState, policy_key, space_state_key};
+use crate::journal::{AuthorityChanges, SpaceState, policy_key, space_state_key};
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
 use crate::wire::{
@@ -537,6 +537,11 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.roster_version = restored.roster_version.max(current.roster_version);
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+        let latest = |changes: &AuthorityChanges| changes.last.0;
+        restored.changes = [restored.changes, current.changes]
+            .into_iter()
+            .flatten()
+            .max_by_key(latest);
     }
     encode(&restored)
 }
@@ -1629,6 +1634,7 @@ where
             roster_version: 0,
             policy_generation: policy.generation,
             noticed_through: 0,
+            changes: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -1861,6 +1867,11 @@ where
         }
         let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
+        if header.op_class == OpClass::Control && self.policy.may_change_authority(caller.principal)
+        {
+            let changes = AuthorityChanges::then(state.changes, acceptance.seq, caller.device);
+            next.changes = Some(changes);
+        }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
         if retention_next != self.retention_next {
@@ -2781,40 +2792,6 @@ where
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
-    /// Whether something sequenced since `basis`, or the time, may have taken the right the commit of
-    /// `committer` rests on. What changes authority is sealed; its header says that it is a control
-    /// (§6.2, `op_class`), and the committer knows its own. One that is far behind reads first.
-    async fn overtaken(
-        &self,
-        committer: DeviceId,
-        basis: crate::wire::CommitBasis,
-        state: &SpaceState,
-        now: Timestamp,
-    ) -> BrokerResult<bool> {
-        if basis.until.is_some_and(|until| now >= until) {
-            return Ok(true);
-        }
-        let from = Seq(basis.after.0.saturating_add(1));
-        let behind = state.next_seq.0.saturating_sub(from.0);
-        let page = self.shared.limits.catch_up_page;
-        if usize::try_from(behind).is_ok_and(|behind| behind > page) {
-            return Ok(true);
-        }
-        if behind == 0 {
-            return Ok(false);
-        }
-        let primary = &self.shared.journals.primary;
-        for item in primary.read_space_from(self.space, from, page).await? {
-            if let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? {
-                let header = &message.header.statement;
-                if header.op_class == OpClass::Control && header.sender_device != committer {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -2850,10 +2827,17 @@ where
             return self.accepted(prior.seq, true).await;
         }
         crate::mls::check_epoch(envelope.epoch, state.epoch)?;
-        if let Some(basis) = commit.rests_on
-            && self.overtaken(caller.device, basis, &state, now).await?
-        {
-            return Err(BrokerError::refused(Outcome::EpochStale));
+        // Something sequenced since, or the time, may have taken the right this commit rests on. What
+        // changes authority is sealed, so any control counts whose sender could change it then. The
+        // committer knows its own.
+        if let Some(basis) = commit.rests_on {
+            let changes = state.changes.as_ref();
+            let change = changes.and_then(|changes| changes.beside(caller.device));
+            if change.is_some_and(|seq| seq > basis.after)
+                || basis.until.is_some_and(|until| now >= until)
+            {
+                return Err(BrokerError::refused(Outcome::EpochStale));
+            }
         }
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
