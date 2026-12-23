@@ -307,6 +307,7 @@ async fn accept(
         relay_signers,
         activation,
         recipient_root: root,
+        held_before: false,
     };
     let mut received = Received {
         gift,
@@ -338,6 +339,7 @@ async fn accept(
     rtk_env::failpoint!("secret.received.accepted")
         .map_err(|_| Error::refused(Outcome::Failed, "received secret"))?;
     received.accepted = true;
+    received.facts.held_before = !at_first_use(endpoint, custodian, gift.creator);
     secret_state::save_received(&context.state_dir, &received)?;
     Ok(handle)
 }

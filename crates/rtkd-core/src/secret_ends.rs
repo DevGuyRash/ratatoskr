@@ -164,12 +164,13 @@ async fn publish(
 }
 
 /// End everything this principal gave in `space`, before it leaves: afterwards nobody could ask
-/// the journal for it. The first end that is not published yet stops the departure.
+/// the journal for it. Fails where an end could not even be written. Otherwise every end is
+/// written, and the result says whether each is published.
 pub(crate) async fn end_all_in(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     space: SpaceId,
-) -> Result<()> {
+) -> Result<Result<()>> {
     let me = endpoint.principal();
     let given = endpoint
         .endpoint()
@@ -184,19 +185,25 @@ pub(crate) async fn end_all_in(
         }
     }
     handles.extend(ending_in(context, space)?);
+    let mut unwritten = Ok(());
     let mut unpublished = Ok(());
     for handle in handles {
         let _write = secret_state::lock(handle).await;
-        if let Err(error) = end(context, space, handle, false).await?.published {
-            unpublished = Err(error);
+        let ending = end(context, space, handle, false).await;
+        let written = secret_state::load_end(&context.state_dir, handle)?.is_some();
+        match ending.and_then(|ending| ending.published) {
+            Ok(_) => {}
+            Err(error) if written => unpublished = Err(error),
+            Err(error) => unwritten = Err(error),
         }
     }
-    unpublished.map_err(|error| {
+    unwritten?;
+    Ok(unpublished.map_err(|error: Error| {
         Error::refused(
             error.outcome(),
             "the secrets you gave in this space are stopped here, but that is not published yet; leave again once the broker is reachable",
         )
-    })
+    }))
 }
 
 /// Whether any device but this one receives `record`'s secret.
@@ -589,6 +596,10 @@ async fn settle_received(
                 .await?
             {
                 GateAnswer::Accepted(_) => Ok(()),
+                // It lost what was spent of the secret with its store, and gives nothing back.
+                GateAnswer::Refused(Outcome::SecretBudgetExhausted) => {
+                    drop_received(context, handle)
+                }
                 GateAnswer::Refused(outcome) => {
                     Err(Error::refused(outcome, "this device's custodian"))
                 }
@@ -659,11 +670,15 @@ pub(crate) async fn note(
         }));
     }
     let sdk = endpoint.endpoint();
+    let mut lost = false;
     let (gift, given_elsewhere) = match secret_state::load(state, handle) {
         Ok(record) => (record.gift()?, elsewhere(endpoint, &record)),
         Err(error) if error.outcome() == Outcome::NotFound => {
             match secret_state::load_received(state, handle)? {
-                Some(received) => (received.gift, false),
+                Some(received) => {
+                    lost = received.accepted && received.payload.is_none();
+                    (received.gift, false)
+                }
                 None => return Ok(None),
             }
         }
@@ -676,6 +691,9 @@ pub(crate) async fn note(
         SecretStanding::Ended(SecretEnd::Expired) => "it expired",
         SecretStanding::Ended(SecretEnd::CreatorAway) => "the device that gave it left the space",
         SecretStanding::Ended(SecretEnd::Outside) => "this device is not in its space",
+        SecretStanding::Stands { .. } | SecretStanding::Unknown if lost => {
+            "this device's custodian was restored and no longer knows how often it was used"
+        }
         SecretStanding::Stands { .. } | SecretStanding::Unknown => {
             let copies_ended = given_elsewhere
                 && !sdk

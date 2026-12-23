@@ -911,7 +911,7 @@ async fn remove(
             // Nothing can be signed into the space without a fresh leaf (PRD §4.6). The ends of what
             // this device knows it gave are written now, and the daemon goes on publishing them.
             let published = crate::secret_ends::end_all_in(context, endpoint, space)
-                .await
+                .await?
                 .is_ok();
             let alone = endpoint
                 .endpoint()
@@ -944,7 +944,7 @@ async fn remove(
             );
         }
         // While this principal is still in the space, its journal takes the ends of what it gave.
-        crate::secret_ends::end_all_in(context, endpoint, space).await?;
+        crate::secret_ends::end_all_in(context, endpoint, space).await??;
         if info.state != rtk_sdk::SpaceState::Leaving {
             let outbox = endpoint
                 .endpoint()

@@ -414,6 +414,7 @@ impl Custodian {
                     relay_signers: vec![],
                     activation: None,
                     recipient_root: None,
+                    held_before: false,
                 },
             )
             .await?;

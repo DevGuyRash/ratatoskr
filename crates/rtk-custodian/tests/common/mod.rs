@@ -165,6 +165,7 @@ impl Creator {
             relay_signers: vec![],
             activation: None,
             recipient_root: None,
+            held_before: false,
         }
     }
 

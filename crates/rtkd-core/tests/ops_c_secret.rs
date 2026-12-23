@@ -384,6 +384,7 @@ async fn seed(
                 relay_signers: Vec::new(),
                 activation: None,
                 recipient_root: None,
+                held_before: false,
             },
         )
         .await
@@ -1708,6 +1709,7 @@ async fn remote_secret(
                 relay_signers: Vec::new(),
                 activation: None,
                 recipient_root: None,
+                held_before: false,
             },
         )
         .await
