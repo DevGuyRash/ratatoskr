@@ -179,7 +179,7 @@ impl Endpoint {
             let Some(binding) = held else {
                 return Ok(BackupRecipient::Unknown);
             };
-            // A code that was replaced since opens nothing its holder should still need.
+            // What a code said ends with it.
             Ok(if !names(ctx, &binding)? {
                 BackupRecipient::Unknown
             } else if unwritten(ctx, binding.statement.principal)? {

@@ -358,6 +358,10 @@ async fn binary_backs_up_restores_and_reads_history() {
             .await;
             assert_eq!(code, Some(0), "{made}");
             assert_eq!(made["schema"], "cli.json.backup.create/1");
+            assert!(
+                made.to_string()
+                    .contains("without the passphrase nothing does")
+            );
             let mut entries = std::fs::read_dir(&directory).unwrap();
             let file = entries.next().unwrap().unwrap().path();
             let file = file.to_str().unwrap().to_owned();

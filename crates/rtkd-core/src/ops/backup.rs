@@ -19,6 +19,8 @@ const MAX_PASSPHRASE: u64 = 4096;
 /// PRD §7.9 and §8.10, stated with every backup.
 const EXPIRY_NOTICE: &str =
     "A backup taken before a burn trigger fires keeps its copy until the backup itself expires.";
+const PASSPHRASE_NOTICE: &str =
+    "Your recovery code does not open this backup: without the passphrase nothing does.";
 const HISTORY_NOTICE: &str =
     "This device's plaintext declaration in the space now includes: user backup.";
 
@@ -71,6 +73,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
         BackupHistory::Messages { messages } => messages,
         BackupHistory::Recent => sdk.backup_history(input.space).await.map_err(domain)?,
     };
+    let passphrase_alone = recovery.is_none();
     let plan = BackupPlan {
         space,
         history,
@@ -78,6 +81,9 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
         expires: input.expires,
     };
     let mut notices = vec![EXPIRY_NOTICE.to_owned()];
+    if passphrase_alone {
+        notices.push(PASSPHRASE_NOTICE.to_owned());
+    }
     let passphrase = match input.passphrase {
         Some(upload) => Some(passphrase(context, upload).await?),
         None => None,
@@ -145,10 +151,10 @@ pub(super) async fn recipient(
         BackupRecipient::Code(key) => Ok(key),
         BackupRecipient::Unwritten => Err(Error::refused(
             Outcome::PolicyDenied,
-            "nobody wrote down this identity's recovery code yet, so it would be lost with this device: link a device of your own, which shows it (`rtk enroll --add-device`), or give --passphrase-file FILE",
+            "nobody wrote down this identity's recovery code yet, so it would be lost with this device: link a device of your own, which shows it (`rtk enroll --add-device`). `rtk backup create` also takes a passphrase: --passphrase-file FILE",
         )),
         BackupRecipient::Unknown => Err(Error::absent(
-            "this device does not know what your recovery code seals to: run `rtkd recovery backup-key` on a device of your own and give what it prints as --recovery-key, or give --passphrase-file FILE. A recovery key that is no code, such as a card, opens no backup",
+            "this device does not know what your recovery code seals to: run `rtkd recovery backup-key` on a device of your own and give what it prints as `recovery_key` (--recovery-key). `rtk backup create` also takes a passphrase: --passphrase-file FILE. A recovery key that is no code, such as a card, opens no backup",
         )),
     })
 }
