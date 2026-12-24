@@ -84,6 +84,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let phone = human.link_device(&world.pki, 9202).await;
     let mut second = human.link_device(&world.pki, 9203).await;
     second.facts = human.facts.clone();
+    world.register(&human).await;
     let agent = world
         .member(9204, PrincipalKind::Agent, KeyCustody::PrincipalHeld)
         .await;
@@ -341,12 +342,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     .await;
 
     // ---- A device that is removed keeps nothing ----
-    let removal = desk
-        .endpoint()
-        .remove_device(space, laptop.member.device)
-        .await
-        .unwrap();
-    desk.client.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    world
+        .remove((&desk.member, &desk.client), space, laptop.member.device)
+        .await;
     eventually("the end of what the removed device held", || async {
         !has(&laptop, kept).await
     })

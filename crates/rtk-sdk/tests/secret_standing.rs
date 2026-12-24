@@ -1,14 +1,35 @@
 //! What every member records of a secret and how it ends (PRD §7.11 "Revoke and burn", "rotate",
 //! §3.9, §4.7): each end reaches a holder that was away while it happened, and nobody but the
 //! creator brings one about.
-mod common;
+#[path = "../../rtk-bridges/tests/support/deployment.rs"]
+mod deployment;
+mod enrollment {
+    //! What the deployment enrolls its members with.
+    use super::sdk::{Member, Pki};
+    pub async fn enroll_custody(
+        pki: &Pki,
+        seed: u64,
+        kind: rtk_proto::PrincipalKind,
+        custody: rtk_types::KeyCustody,
+    ) -> Member {
+        Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
+    }
+}
 #[path = "common/gifts.rs"]
 mod gifts;
-use common::{Member, Pki, WAIT, confirm_growth, eventually, introduce, system_pki};
-use gifts::{burn, give, post, read, sealed, space_with, standing};
+#[path = "common/mod.rs"]
+mod sdk;
+use deployment::Deployment;
+use gifts::{burn, give, post, read, sealed, standing};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, SecretEnd, SecretRevocationAck, SecretStanding};
 use rtk_types::{HasOutcome, Outcome};
+use sdk::{Member, Pki, WAIT, close_broker_client, confirm_growth, eventually, introduce};
+
+async fn member(world: &Deployment, seed: u64, kind: PrincipalKind) -> Member {
+    let custody = rtk_types::KeyCustody::PrincipalHeld;
+    world.member(seed, kind, custody).await
+}
 
 fn ended(end: SecretEnd) -> SecretStanding {
     SecretStanding::Ended(end)
@@ -20,21 +41,22 @@ fn ended(end: SecretEnd) -> SecretStanding {
 /// though nobody can read that message any more; and it takes in the newer value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_holder_that_was_away_learns_every_end_and_only_those() {
-    let pki: Pki = system_pki();
-    let broker = pki.sqlite_broker();
-    let creator = Member::enroll(&pki, 7301, PrincipalKind::Human).await;
-    let agent = Member::enroll(&pki, 7302, PrincipalKind::Agent).await;
-    let other = Member::enroll(&pki, 7303, PrincipalKind::Agent).await;
+    let world = Deployment::start().await;
+    let creator = member(&world, 7301, PrincipalKind::Human).await;
+    let agent = member(&world, 7302, PrincipalKind::Agent).await;
+    let other = member(&world, 7303, PrincipalKind::Agent).await;
     for (a, b) in [(&creator, &agent), (&creator, &other), (&agent, &other)] {
         introduce(a, b).await;
     }
-    let start = |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
-    let (creators, agents, others) = (start(&creator), start(&agent), start(&other));
-    for client in [&creators, &agents, &others] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let from = (&creator, &creators);
-    let space = space_with(&pki, from, &[&agent, &other]).await;
+    let (creators, agents, others) = (
+        world.client(&creator).await,
+        world.client(&agent).await,
+        world.client(&other).await,
+    );
+    let from: (&Member, &BrokerClient) = (&creator, &creators);
+    let space = world
+        .team(from, &[(&agent, &agents), (&other, &others)])
+        .await;
 
     let (_, kept) = give(from, space, 1, 1, &[&agent]).await;
     let (_, left_out) = give(from, space, 2, 1, &[&agent]).await;
@@ -47,15 +69,14 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
         ));
     }
 
-    agents.close().await;
+    close_broker_client(agents).await;
     let (unrelated, _) = give(from, space, 4, 1, &[&other]).await;
     burn(from, unrelated).await;
     let (without, _) = give(from, space, 2, 2, &[&other]).await;
     burn(from, without).await;
     let (_, newer) = give(from, space, 3, 2, &[&agent]).await;
     burn(from, old).await;
-    let agents = start(&agent);
-    agents.connected(WAIT).await.unwrap();
+    let agents = world.client(&agent).await;
     read((&agent, &agents), &creator, space).await;
 
     assert!(
@@ -72,7 +93,7 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
     assert!(waiting.iter().any(|given| given.gift == newer));
 
     // ---- Nobody else ends, replaces or claims one (§7.11, §8.5) ----
-    let rival = (&other, &others);
+    let rival: (&Member, &BrokerClient) = (&other, &others);
     let copied = {
         let (payload, _) = sealed(&creator, space, 1, 1, &[&agent]).await;
         post(rival, space, payload).await
@@ -102,7 +123,7 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
     );
 
     // ---- The creator's next generation ends it, though the holder's own rules refuse that one ----
-    common::refuse_secrets(&pki, &agent).await;
+    sdk::refuse_secrets(&world.pki, &agent).await;
     give(from, space, 1, 2, &[&agent, &other]).await;
     read((&agent, &agents), &creator, space).await;
     assert_eq!(standing(&agent, kept).await, ended(SecretEnd::Replaced));
@@ -127,7 +148,7 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
         "no generation comes after a revocation"
     );
     for client in [creators, agents, others] {
-        client.close().await;
+        close_broker_client(client).await;
     }
 }
 
@@ -135,13 +156,13 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
 /// stays; for somebody who is not in the space it never stood.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
-    let pki = system_pki();
-    let broker = pki.sqlite_broker();
-    let owner = Member::enroll(&pki, 7311, PrincipalKind::Human).await;
-    let mut creator = Member::enroll(&pki, 7312, PrincipalKind::Human).await;
-    let second = creator.link_device(&pki, 7313).await;
-    let agent = Member::enroll(&pki, 7314, PrincipalKind::Agent).await;
-    let outsider = Member::enroll(&pki, 7315, PrincipalKind::Agent).await;
+    let world = Deployment::start().await;
+    let owner = member(&world, 7311, PrincipalKind::Human).await;
+    let mut creator = member(&world, 7312, PrincipalKind::Human).await;
+    let second = creator.link_device(&world.pki, 7313).await;
+    world.register(&creator).await;
+    let agent = member(&world, 7314, PrincipalKind::Agent).await;
+    let outsider = member(&world, 7315, PrincipalKind::Agent).await;
     for (a, b) in [
         (&owner, &creator),
         (&owner, &second),
@@ -151,12 +172,18 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     ] {
         introduce(a, b).await;
     }
-    let start = |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
-    let (owners, creators, agents) = (start(&owner), start(&creator), start(&agent));
-    for client in [&owners, &creators, &agents] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let space = space_with(&pki, (&owner, &owners), &[&creator, &second, &agent]).await;
+    let (owners, creators) = (world.client(&owner).await, world.client(&creator).await);
+    let (seconds, agents) = (world.client(&second).await, world.client(&agent).await);
+    let space = world
+        .team(
+            (&owner, &owners),
+            &[
+                (&creator, &creators),
+                (&second, &seconds),
+                (&agent, &agents),
+            ],
+        )
+        .await;
     let (_, gift) = give((&creator, &creators), space, 1, 1, &[&agent]).await;
     read((&owner, &owners), &creator, space).await;
     read((&agent, &agents), &creator, space).await;
@@ -174,17 +201,64 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     };
     assert_eq!(shared().await, 1);
 
-    let removal = owner
-        .endpoint
-        .remove_device(space, creator.device)
-        .await
-        .unwrap();
-    owners.wait_accepted(removal, WAIT).await.unwrap();
+    world.remove((&owner, &owners), space, creator.device).await;
     read((&agent, &agents), &owner, space).await;
     assert_eq!(standing(&agent, gift).await, ended(SecretEnd::CreatorAway));
     assert_eq!(shared().await, 0, "nothing is left to end");
+    for client in [owners, creators, seconds, agents] {
+        close_broker_client(client).await;
+    }
+}
+
+/// A holder is on again after a while: its feed is fresh, but a removal still waits in the log. The
+/// feed alone does not say that the secret stands, so uses wait; then the removal ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_feed_does_not_vouch_for_a_log_that_is_behind_it() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let world = Deployment::start_on(std::sync::Arc::new(clock.clone())).await;
+    let owner = member(&world, 7331, PrincipalKind::Human).await;
+    let creator = member(&world, 7332, PrincipalKind::Human).await;
+    let agent = member(&world, 7333, PrincipalKind::Agent).await;
+    for (a, b) in [(&owner, &creator), (&owner, &agent), (&creator, &agent)] {
+        introduce(a, b).await;
+    }
+    let (owners, creators) = (world.client(&owner).await, world.client(&creator).await);
+    let agents = world.client(&agent).await;
+    let space = world
+        .team(
+            (&owner, &owners),
+            &[(&creator, &creators), (&agent, &agents)],
+        )
+        .await;
+    let (_, gift) = give((&creator, &creators), space, 1, 1, &[&agent]).await;
+    read((&agent, &agents), &creator, space).await;
+    let stands = async || matches!(standing(&agent, gift).await, SecretStanding::Stands { .. });
+    assert!(stands().await);
+
+    // ---- Nothing read for longer than the revocation bound ----
+    let long = rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    clock.advance(long);
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+    read((&agent, &agents), &creator, space).await;
+    assert!(stands().await, "its feed and its log are both read");
+
+    // ---- The same, with a removal that the log has not brought yet ----
+    close_broker_client(agents).await;
+    world.remove((&owner, &owners), space, creator.device).await;
+    clock.advance(long);
+    // It asks for its feeds at once, and for its spaces only when it is flushed.
+    let agents = world.client(&agent).await;
+    agents.refresh_authority().await.unwrap();
+    assert_eq!(
+        standing(&agent, gift).await,
+        SecretStanding::Unknown,
+        "the feed is fresh, and the log is behind it"
+    );
+    read((&agent, &agents), &owner, space).await;
+    assert_eq!(standing(&agent, gift).await, ended(SecretEnd::CreatorAway));
     for client in [owners, creators, agents] {
-        client.close().await;
+        close_broker_client(client).await;
     }
 }
 
@@ -192,24 +266,16 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
 /// everything it gave there ended for each holder with its removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_creator_is_told_so_in_an_answer_of_its_own() {
-    let pki = system_pki();
-    let broker = pki.sqlite_broker();
-    let owner = Member::enroll(&pki, 7321, PrincipalKind::Human).await;
-    let creator = Member::enroll(&pki, 7322, PrincipalKind::Human).await;
+    let world = Deployment::start().await;
+    let owner = member(&world, 7321, PrincipalKind::Human).await;
+    let creator = member(&world, 7322, PrincipalKind::Human).await;
     introduce(&owner, &creator).await;
-    let start = |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
-    let (owners, creators) = (start(&owner), start(&creator));
-    for client in [&owners, &creators] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let space = space_with(&pki, (&owner, &owners), &[&creator]).await;
+    let (owners, creators) = (world.client(&owner).await, world.client(&creator).await);
+    let space = world
+        .team((&owner, &owners), &[(&creator, &creators)])
+        .await;
     let (_, gift) = give((&creator, &creators), space, 1, 1, &[&owner]).await;
-    let removal = owner
-        .endpoint
-        .remove_device(space, creator.device)
-        .await
-        .unwrap();
-    owners.wait_accepted(removal, WAIT).await.unwrap();
+    world.remove((&owner, &owners), space, creator.device).await;
     assert_eq!(
         creators
             .revoke_secret(space, gift.handle, None)
@@ -218,7 +284,7 @@ async fn a_removed_creator_is_told_so_in_an_answer_of_its_own() {
         SecretRevocationAck::NoneOfYours
     );
     for client in [owners, creators] {
-        client.close().await;
+        close_broker_client(client).await;
     }
 }
 
@@ -226,18 +292,15 @@ async fn a_removed_creator_is_told_so_in_an_answer_of_its_own() {
 /// says why. What waits behind it goes out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
-    let pki = system_pki();
-    let broker = pki.sqlite_broker();
-    let creator = Member::enroll(&pki, 7341, PrincipalKind::Human).await;
-    let agent = Member::enroll(&pki, 7342, PrincipalKind::Agent).await;
+    let world = Deployment::start().await;
+    let creator = member(&world, 7341, PrincipalKind::Human).await;
+    let agent = member(&world, 7342, PrincipalKind::Agent).await;
     introduce(&creator, &agent).await;
-    let start = |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
-    let (creators, agents) = (start(&creator), start(&agent));
-    for client in [&creators, &agents] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let space = space_with(&pki, (&creator, &creators), &[&agent]).await;
-    creators.close().await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let space = world
+        .team((&creator, &creators), &[(&agent, &agents)])
+        .await;
+    close_broker_client(creators).await;
     let queued = async |nonce| {
         let (payload, gift) = sealed(&creator, space, nonce, 1, &[&agent]).await;
         let thread = creator
@@ -256,7 +319,7 @@ async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
         .withdraw_secret(space, over.handle)
         .await
         .unwrap();
-    let creators = start(&creator);
+    let creators = world.client(&creator).await;
     assert_eq!(
         creators
             .wait_accepted(ended_early, WAIT)
@@ -271,7 +334,7 @@ async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
     assert_eq!(given(over).await, None);
     assert_eq!(given(stands).await.unwrap().gift, stands);
     for client in [creators, agents] {
-        client.close().await;
+        close_broker_client(client).await;
     }
 }
 
@@ -291,7 +354,16 @@ async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
     for client in [&creators, &agents] {
         client.connected(WAIT).await.unwrap();
     }
-    let space = space_with(&pki, (&creator, &creators), &[&agent]).await;
+    let space = creator
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    sdk::join(&pki, &creator, &creators, &agent, space).await;
+    confirm_growth(&creator, space).await;
     let thread = creator
         .endpoint
         .space_info(space)
@@ -317,9 +389,9 @@ async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
         .withdraw_secret(space, gift.handle)
         .await
         .unwrap();
-    // Longer than any delay before a send is tried again.
+    // The answer went with the session, and the next one sends again what it did not answer.
+    broker.cut();
     clock.advance(rtk_types::DurationMs::from_mins(2));
-    creators.flush();
     creators.wait_accepted(secret, WAIT).await.unwrap();
     let text = creator
         .endpoint

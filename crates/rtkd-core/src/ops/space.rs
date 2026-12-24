@@ -945,7 +945,7 @@ async fn remove(
                     Outcome::LeavePending,
                     None,
                     Some(&format!(
-                        "This device gave the space up. It was restored from a backup, so its old place there stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                        "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
                     )),
                 );
             }
