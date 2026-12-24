@@ -644,7 +644,7 @@ where
     let principal = match &appeal {
         RecoveryAppeal::Read(read) => read.statement.principal,
         RecoveryAppeal::Object(veto) => veto.statement.principal,
-        RecoveryAppeal::Remove(removal) => removal.statement.principal,
+        RecoveryAppeal::Remove { removal, .. } => removal.statement.principal,
     };
     let scope = Scope::Principal(principal);
     let revoked = shared
@@ -660,6 +660,7 @@ where
     let now = shared.now();
     let recoveries = recoveries(shared, principal).await?;
     let mut until = None;
+    let mut revokes = None;
     let record = match appeal {
         RecoveryAppeal::Read(read) => {
             let window = shared.limits.replay_window_ms;
@@ -705,7 +706,10 @@ where
             until = Some(announced.event.window_ends());
             IdentityRecord::DeviceVeto(veto)
         }
-        RecoveryAppeal::Remove(removal) => {
+        RecoveryAppeal::Remove {
+            removal,
+            credential,
+        } => {
             let (device, signer) = recoveries
                 .announced
                 .iter()
@@ -729,13 +733,22 @@ where
             if !records.holds_controllers(device, &set) {
                 return Err(refused());
             }
+            // As of its issuance: one that lapsed since still says whose it is.
+            let issued = credential.statement.issued_at;
+            let verified = crate::session::verify_credential(shared, &credential, issued).await?;
+            if verified.principal_id != principal {
+                return Err(refused());
+            }
+            revokes = Some(*credential);
             IdentityRecord::DeviceSet(DeviceSetChange::Removed { removal, signer })
         }
     };
     let event = rtk_identity::IdentityEvent::Record(record)
         .to_authority()
         .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-    let receipt = journal_locked(shared, principal, &event).await?.receipt;
+    let receipt = journal_locked(shared, principal, &event, revokes)
+        .await?
+        .receipt;
     // Its readers go by the time it was journaled at.
     if until.is_some_and(|until| receipt.statement.sequenced_at >= until) {
         return Err(expired());
@@ -812,7 +825,21 @@ where
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     }
-    journal(shared, principal, &submit.event).await
+    let Some(removal) = crate::journal::removal_in(&submit.event) else {
+        return journal(shared, principal, &submit.event).await;
+    };
+    // The journal entry revokes the device, so it takes what a revocation takes. One whose
+    // revocation stands already only tells the members.
+    let lock = shared.scope_lock(Scope::Principal(principal));
+    let _serial = lock.lock().await;
+    let device = removal.statement.device;
+    let mut revokes = None;
+    if !shared.journals.is_revoked(principal, device).await? {
+        let target = rtk_proto::RevocationTarget::Device { principal, device };
+        crate::authority::may_revoke(shared, caller, &target, None).await?;
+        revokes = Some(caller.credential.clone());
+    }
+    journal_locked(shared, principal, &submit.event, revokes).await
 }
 
 /// The time of the next entry of `scope`'s identity journal: later than the last one, also when
@@ -871,15 +898,18 @@ where
 {
     let lock = shared.scope_lock(Scope::Principal(principal));
     let _serial = lock.lock().await;
-    journal_locked(shared, principal, event).await
+    journal_locked(shared, principal, event, None).await
 }
 
 /// [`journal`] for a caller that holds the lock of the principal's scope, because what it checked
-/// must still hold when the event is journaled.
+/// must still hold when the event is journaled. With the principal's credential in `revokes`, the
+/// event is the removal of a device that nothing else revoked: its sessions end here, and the peers
+/// hear of it as of any revocation (§4.7, §18.6).
 pub(crate) async fn journal_locked<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
     event: &AuthorityEvent,
+    revokes: Option<Signed<rtk_proto::PrincipalCredential>>,
 ) -> BrokerResult<IdentityReceipt>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -913,11 +943,20 @@ where
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 present,
+                credential: revokes.clone(),
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
+    if let Some(credential) = revokes
+        && let Some(removal) = crate::journal::removal_in(event)
+    {
+        crate::authority::end_device(shared, principal, removal.statement.device);
+        if let Some(federation) = &shared.federation {
+            federation.broadcast(&credential, &crate::journal::revocation_by(&removal)?);
+        }
+    }
     let (position, sequenced_at) = match outcome {
         AppendOutcome::Committed(head) => (head.position, now),
         // A retry is the same event: it keeps its first position and time.

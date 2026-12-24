@@ -110,6 +110,10 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     if let Err(error) = state_custody(runtime, &client).await {
         tracing::warn!(target: "rtk_service", %error, "where this device stands was not journaled");
     }
+    // Before the round, which journals what this signs and removes the device from the spaces.
+    if let Err(error) = crate::identity_authority::resume_removals(runtime).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off removals were not looked for");
+    }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
