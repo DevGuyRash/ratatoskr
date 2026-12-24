@@ -769,8 +769,14 @@ impl PrincipalFacts {
     ///
     /// The position orders the history. A date in it only says "no later than", because the clock
     /// that wrote it may have run ahead: an entry is no later than what follows it, and the
-    /// certificate and the key an item names are no later than the item.
-    fn known_at(mut self, at: Timestamp, certificate: &DeviceCertificate) -> Self {
+    /// certificate and the key an item names are no later than the item. Nor is the device `beside`
+    /// that signed something the item carries.
+    fn known_at(
+        mut self,
+        at: Timestamp,
+        certificate: &DeviceCertificate,
+        beside: Option<DeviceId>,
+    ) -> Self {
         let named = self.rotations.iter().position(|record| {
             record.rotation.device == certificate.device
                 && record.rotation.new_key == certificate.device_key
@@ -783,7 +789,9 @@ impl PrincipalFacts {
             .iter()
             .rposition(|entry| {
                 let entry = &entry.certificate.statement;
-                entry.issued_at <= at || entry.device == certificate.device
+                entry.issued_at <= at
+                    || entry.device == certificate.device
+                    || beside == Some(entry.device)
             })
             // There was no time at which the principal had no device.
             .map_or(1, |last| last + 1);
@@ -826,13 +834,15 @@ impl PrincipalFacts {
 
     /// The device set at `at`, in which the device of `certificate` holds the key it names: what a
     /// commit sequenced then is judged by. That device may have rotated its key before the commit
-    /// and put the new one into the group after it (§4.5).
+    /// and put the new one into the group after it (§4.5). `beside` is the device that signed what the
+    /// commit carries, if another one did.
     pub(crate) fn device_set_naming(
         mut self,
         tx: &Tx<'_>,
         at: Timestamp,
         trust: &TrustAnchors,
         certificate: &DeviceCertificate,
+        beside: Option<DeviceId>,
     ) -> Result<DeviceSet> {
         let mut reached = self
             .entry(certificate.device)
@@ -846,7 +856,7 @@ impl PrincipalFacts {
             reached |= rotation.new_key == certificate.device_key;
             kept
         });
-        self.known_at(at, certificate)
+        self.known_at(at, certificate, beside)
             .device_set_with_trust(tx, at, trust)
     }
 
@@ -1474,7 +1484,7 @@ pub(crate) fn check_certificate(
     };
     let set = facts
         .clone()
-        .known_at(now, cert)
+        .known_at(now, cert, None)
         .device_set_with_trust(tx, now, trust)
         .map_err(|_| rtk_mls::Error::Credential)?;
     // The certificate as it stands after the device's authenticated key rotations (§4.5).
@@ -1583,7 +1593,7 @@ pub(crate) fn device_keys_at(
         .statement;
     let set = facts
         .clone()
-        .known_at(at, certificate)
+        .known_at(at, certificate, None)
         .device_set_with_trust(tx, at, trust)?;
     let held = set
         .device(device)
@@ -2343,7 +2353,7 @@ fn device_at(
     };
     let certificate = entry.certificate.statement.clone();
     let set = facts
-        .known_at(at, &certificate)
+        .known_at(at, &certificate, None)
         .device_set_with_trust(ctx.tx, at, &ctx.inner.trust);
     let Ok(set) = crate::receive::verdict(set)? else {
         return Ok(None);

@@ -3960,7 +3960,7 @@ pub(crate) fn check_admission(
     // it: the commit counted for the others, and only the root of an org is asked how it stands now.
     let candidate_set = candidate_facts
         .clone()
-        .device_set_naming(tx, at, trust, candidate)?;
+        .device_set_naming(tx, at, trust, candidate, None)?;
     let certificate = candidate_set
         .device(candidate.device)
         .map(rtk_identity::Device::current_certificate)
@@ -4020,6 +4020,11 @@ pub(crate) fn check_admission(
         at,
     )
     .ok();
+    // Whose confirmation the Add carries may have been linked just before it, by a clock ahead.
+    let confirmed_by = data
+        .approval
+        .as_ref()
+        .map(|approval| approval.confirmation.statement.device);
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
@@ -4030,9 +4035,13 @@ pub(crate) fn check_admission(
         policy_generation: authorization.statement.policy_generation,
         committer: authorization,
         committer_certificate: committer_entry.certificate.clone(),
-        committer_device_set: committer_facts
-            .clone()
-            .device_set_naming(tx, at, trust, committer)?,
+        committer_device_set: committer_facts.clone().device_set_naming(
+            tx,
+            at,
+            trust,
+            committer,
+            confirmed_by,
+        )?,
         committer_device_key: committer.device_key,
         label: record.policy.label,
         lock: admission_lock(&record.group),

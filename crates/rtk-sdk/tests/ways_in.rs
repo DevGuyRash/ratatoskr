@@ -7,6 +7,7 @@ mod common;
 mod world;
 
 use common::{Member, WAIT, eventually};
+use rtk_env::Clock;
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{CeremonyDecision, JoinMode, PrincipalKind, Signed};
 use rtk_sdk::space_management::PolicyChange;
@@ -28,7 +29,9 @@ struct Asking {
 }
 impl Asking {
     async fn new(seed: u64) -> Self {
-        let world = world().await;
+        Self::at(world().await, seed).await
+    }
+    async fn at(world: World, seed: u64) -> Self {
         let space = bare_space_of(&world, SpaceTemplate::Community).await;
         let alice = &world.alice.endpoint;
         eventually(alice, || async {
@@ -487,6 +490,62 @@ async fn a_member_waits_for_the_device_that_confirmed_the_comparison() {
         info.members.contains(&asking.carol.principal)
     })
     .await;
+    bob_client.stop().await.ok();
+    asking.close().await;
+}
+
+/// The time, as a clock tells it that somebody can move ahead.
+#[derive(Clone, Default)]
+struct Ahead(std::sync::Arc<std::sync::atomic::AtomicU64>);
+impl Clock for Ahead {
+    fn now(&self) -> rtk_types::Timestamp {
+        let by = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        rtk_env::SystemClock
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_millis(by))
+    }
+}
+
+/// Alice's laptop runs two minutes ahead of the host. With it she links a phone and confirms there
+/// at once, so both are dated after the Add. Bob, who knows the phone, lets Carol in all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_confirmed_by_a_clock_ahead_counts_for_every_member() {
+    let laptop = Ahead::default();
+    let mut pki = broker_pki();
+    let clock = std::mem::replace(&mut pki.clock, std::sync::Arc::new(laptop.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    pki.clock = clock;
+    let mut asking = Asking::at(connect_world(pki, alice).await, 9901).await;
+    asking.host_confidential().await;
+    let (bob, bob_client) = second_member(&asking.world, asking.space, 312).await;
+    let request = asking.asked(1).await;
+
+    laptop
+        .0
+        .store(120_000, std::sync::atomic::Ordering::Relaxed);
+    let phone = asking
+        .world
+        .alice
+        .link_device(&asking.world.pki, 9902)
+        .await;
+    for member in [&asking.world.alice, &bob] {
+        common::introduce(member, &phone).await;
+    }
+    let (alice, me) = (asking.alice(), &asking.world.alice);
+    let (proposal, _) = asking.to_compare(request).await;
+    let yes = common::answered(me, &phone, proposal, CeremonyDecision::Confirm).await;
+    alice.confirm_redemption(proposal, yes).await.unwrap();
+    let invitation = asking.invited(request).await;
+    let honest = asking.offer(&invitation).await;
+    asking.answer(request, JoinHandoff::Offer(honest)).await;
+    asking.welcomed(request).await;
+    eventually(&bob.endpoint, || async {
+        let info = bob.endpoint.space_info(asking.space).await.unwrap();
+        info.members.contains(&asking.carol.principal)
+    })
+    .await;
+    let info = bob.endpoint.space_info(asking.space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Active);
     bob_client.stop().await.ok();
     asking.close().await;
 }
