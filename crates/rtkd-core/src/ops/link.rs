@@ -414,9 +414,21 @@ pub(super) async fn join(
         .await
         .map_err(domain)?;
     frontend(context, ticket.declaration.source_label)?;
+    shown_in_log(endpoint).await?;
     endpoint
         .endpoint()
         .redeem_join_ticket(ticket)
+        .await
+        .map_err(domain)
+}
+
+/// Have what the transparency log shows of this device at hand. The other side of a ticket may know
+/// nobody here, and believes this device's card by that alone (§4.3, §13.5).
+async fn shown_in_log(endpoint: &EndpointRuntime) -> Result<()> {
+    let kt = endpoint.kt_reader().await?;
+    endpoint
+        .endpoint()
+        .refresh_own_lookup(&kt)
         .await
         .map_err(domain)
 }
@@ -486,6 +498,7 @@ async fn create(
         rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll
     ) {
         admission_links()?;
+        shown_in_log(endpoint).await?;
     }
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,

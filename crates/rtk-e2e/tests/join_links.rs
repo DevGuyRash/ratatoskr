@@ -415,15 +415,14 @@ fn enrollment(space: SpaceId, principal: &str) -> Value {
     })
 }
 
-/// A machine that holds nothing but the org's public trust, with `url` in a private file: what
+/// A machine that holds nothing but what the operator hands out, the broker's address and trust and
+/// its log's, with `url` in a private file: what
 /// `rtk enroll --link` takes.
 async fn new_machine(host: &Daemon, url: &str) -> (Daemon, String) {
     let state = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        host.state.path().join("remote-broker.rce"),
-        state.path().join("remote-broker.rce"),
-    )
-    .unwrap();
+    for file in ["remote-broker.rce", "kt-trust.rce"] {
+        std::fs::copy(host.state.path().join(file), state.path().join(file)).unwrap();
+    }
     let machine = Daemon::resume(state).await;
     let file = machine.state.path().join("captures/url");
     support::private(&file, url.as_bytes());

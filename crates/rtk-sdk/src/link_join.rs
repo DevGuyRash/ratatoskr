@@ -546,6 +546,18 @@ pub(crate) fn answerable(ctx: &Ctx<'_>, proposal: ProposalId) -> Result<bool> {
     Ok(crate::ceremony::pending(ctx.tx, proposal)?.is_some_and(|held| ctx.now < held.expiry))
 }
 
+/// This device's join link `link` ended: whoever still waited for a decision is refused, and what
+/// its human was asked about them goes (§13.8). An admission that is under way ends by its own check
+/// ([`redeemed`]).
+pub(crate) fn ended(ctx: &mut Ctx<'_>, link: LinkId) -> Result<()> {
+    for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, link.as_bytes())? {
+        if waiting.decision.is_none() {
+            decide(ctx, waiting, Decision::Refuse)?;
+        }
+    }
+    Ok(())
+}
+
 /// Let go the redeemers whose ceremony lapsed without an answer.
 fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
     for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
@@ -756,7 +768,8 @@ impl BrokerClient {
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
-                let claim = rtk_codec::to_vec(&IdentityCard::own(ctx)?)?;
+                // The creator judges this card once, and bars for good whom it does not prove.
+                let claim = rtk_codec::to_vec(&IdentityCard::own_proven(ctx)?)?;
                 Ok((
                     held.declaration.level,
                     TicketSubmission::new(&credential, held.redemption, claim),

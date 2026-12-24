@@ -3,11 +3,11 @@
 //! their name is verified.
 
 use rtk_proto::{Admitter, PrincipalKind};
-use rtk_types::{OrgId, PrincipalId, Timestamp};
+use rtk_types::{OrgId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
-use crate::{Endpoint, Result, facts};
+use crate::{Endpoint, Result, SdkError, facts};
 
 /// The names this installation's agents have here, by principal.
 const OWN_AGENTS: &str = "own-agent-names";
@@ -41,7 +41,12 @@ pub enum Name {
 impl Who {
     pub(crate) fn of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
         let known = facts::load(ctx.tx, principal)?;
-        let own = facts::load(ctx.tx, ctx.principal()?)?;
+        // A device that is still to be enrolled is nobody, and nobody is its own (§4.2).
+        let own = match ctx.principal() {
+            Ok(me) => facts::load(ctx.tx, me)?,
+            Err(SdkError::Outcome(Outcome::NotAdmitted)) => None,
+            Err(error) => return Err(error),
+        };
         let here: Option<String> = ctx.tx.get(OWN_AGENTS, principal.as_bytes())?;
         let credential = known.as_ref().map(|facts| &facts.credential.statement);
         // A key of the reader's own signed the certificate of its first device. The ID of the device

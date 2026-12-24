@@ -464,9 +464,15 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
 #[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
     #[derive(serde::Serialize)]
+    struct Missed {
+        named: BTreeSet<rtk_types::Seq>,
+        more: bool,
+    }
+    #[derive(serde::Serialize)]
     struct Anchor {
         epoch: u64,
         digest: [u8; 32],
+        missed: Missed,
     }
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;
@@ -487,6 +493,10 @@ async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
     let lie = Anchor {
         epoch: info.epoch,
         digest: [9; 32],
+        missed: Missed {
+            named: BTreeSet::new(),
+            more: false,
+        },
     };
     let lie = Payload::Control(rtk_proto::ControlPayload::Domain {
         name: "rtk-sdk.state-anchor/1".into(),
@@ -535,11 +545,14 @@ async fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
     let fragment = rtk_links::urls::OpenUrl::parse(&url).unwrap().fragment;
     let certificate = alice.identity().await.unwrap().certificate.statement;
     let opened = rtk_links::ticket::open_box(&boxed, &fragment, None, &certificate, link).unwrap();
-    let names = |bytes: &[u8], id: &[u8; 16]| bytes.windows(16).any(|window| window == id);
-    assert!(names(&opened.content, world.alice.principal.as_bytes()));
-    for hidden in [bob.principal.as_bytes(), bob.device.as_bytes()] {
-        assert!(!names(&opened.content, hidden));
-    }
+    // An ID is encoded as its text.
+    let names = |bytes: &[u8], id: &str| {
+        let mut windows = bytes.windows(id.len());
+        windows.any(|window| window == id.as_bytes())
+    };
+    let hidden = [bob.principal.to_string(), bob.device.to_string()];
+    assert!(names(&opened.content, &world.alice.principal.to_string()));
+    assert!(!hidden.iter().any(|id| names(&opened.content, id)));
 
     let seen = redeem(&world, &carol, &url).await.unwrap();
     let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
@@ -555,10 +568,8 @@ async fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
         .await
         .unwrap()
         .expect("an invitation");
-    assert!(names(&invitation, world.alice.principal.as_bytes()));
-    for hidden in [bob.principal.as_bytes(), bob.device.as_bytes()] {
-        assert!(!names(&invitation, hidden));
-    }
+    assert!(names(&invitation, &world.alice.principal.to_string()));
+    assert!(!hidden.iter().any(|id| names(&invitation, id)));
     for client in [bob_client, carol_client] {
         client.stop().await.ok();
     }
