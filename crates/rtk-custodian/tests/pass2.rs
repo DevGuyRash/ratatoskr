@@ -1686,7 +1686,11 @@ async fn a_compressed_echo_never_reaches_the_tool() {
     let api =
         rtk_testkit::destinations::EchoingDestination::start(&ca, http::header::AUTHORIZATION)
             .await;
-    let origin = api.url("").trim_end_matches('/').to_owned();
+    // The name the tool's client asks its session for.
+    let origin = api
+        .url("")
+        .trim_end_matches('/')
+        .replace("127.0.0.1", "localhost");
     let mut config = env.config();
     config.network = Some(network(&ca, &[&origin], env.clock.clone()));
     let custodian = Custodian::open(config).await.unwrap();
