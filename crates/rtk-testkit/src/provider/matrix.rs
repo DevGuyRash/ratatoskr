@@ -13,8 +13,13 @@ pub(super) struct Matrix {
     invited: BTreeMap<String, (usize, Vec<Value>)>,
     /// Who else is in a room, or invited to it.
     members: BTreeMap<String, Vec<(String, &'static str)>>,
+    /// Who made a room, and who can read what was said in it; without an entry the bridge made it
+    /// and its members can.
+    made: BTreeMap<String, (String, &'static str)>,
     /// Rooms the bridge's account left again.
     left: Vec<String>,
+    /// Rooms whose server does not answer when the bridge joins.
+    silent: Vec<String>,
     direct: Value,
     /// Events already taken, by the transaction that sent them.
     transactions: BTreeMap<String, String>,
@@ -114,6 +119,7 @@ impl ProviderFake {
         matrix
             .members
             .insert(room.clone(), vec![(user.into(), "join")]);
+        matrix.made.insert(room.clone(), (user.into(), "shared"));
         matrix.say(
             &room,
             user,
@@ -122,26 +128,38 @@ impl ProviderFake {
         );
         room
     }
-    /// `mallory` invites the bridge and `victim` to a room of their own, and their server puts
-    /// before the real invitation one it made up, as if `victim` had opened the room, and more state
-    /// than an ordinary reply may hold. Returns the room.
-    pub fn matrix_forges_invitation(&self, mallory: &str, victim: &str) -> String {
+    /// Rooms `mallory` prepares so that the bridge takes them for `victim`'s, and invites it to:
+    /// one `victim` is only invited to, one she made and left, and one that anybody can read. Their
+    /// server puts before each real invitation one it made up, as if `victim` had opened the room,
+    /// and more state than an ordinary reply may hold. A last one is never answered when joined.
+    pub fn matrix_sets_traps(&self, mallory: &str, victim: &str) -> (Vec<String>, String) {
         let matrix = &mut lock(&self.state).matrix;
-        let room = matrix.id('!');
         let filler = json!({
             "type": "m.room.topic", "sender": mallory, "state_key": "",
             "content": {"topic": "x".repeat(1024 * 1024)},
         });
-        let at = matrix.stream.len();
-        matrix.invited.insert(
-            room.clone(),
-            (at, vec![invitation(victim), filler, invitation(mallory)]),
-        );
-        matrix.members.insert(
-            room.clone(),
-            vec![(mallory.into(), "join"), (victim.into(), "invite")],
-        );
-        room
+        let mut trap = |members, maker: &str, readable| {
+            let room = matrix.id('!');
+            let said = vec![invitation(victim), filler.clone(), invitation(mallory)];
+            let at = matrix.stream.len();
+            matrix.invited.insert(room.clone(), (at, said));
+            matrix.members.insert(room.clone(), members);
+            matrix.made.insert(room.clone(), (maker.into(), readable));
+            room
+        };
+        let there = |user: &str| (user.to_owned(), "join");
+        let silent = trap(vec![there(victim)], victim, "shared");
+        let traps = vec![
+            trap(
+                vec![there(mallory), (victim.into(), "invite")],
+                mallory,
+                "shared",
+            ),
+            trap(vec![there(victim)], mallory, "shared"),
+            trap(vec![there(victim)], victim, "world_readable"),
+        ];
+        matrix.silent.push(silent.clone());
+        (traps, silent)
     }
     /// Whether the bridge's account left `room` again.
     pub fn matrix_left(&self, room: &str) -> bool {
@@ -204,6 +222,10 @@ impl Inner {
                 return Some(json_reply(200, json!({})));
             }
             ["client", "v3", "rooms", room, "join"] => {
+                if self.matrix.silent.iter().any(|silent| silent == room) {
+                    self.faults.push_front(Fault::LostAnswer);
+                    return None;
+                }
                 if self.matrix.invited.remove(*room).is_none() {
                     return Some(error(403, "M_FORBIDDEN"));
                 }
@@ -320,21 +342,34 @@ impl Inner {
             ["client", "v3", "rooms", room, ..] if !self.matrix.joined.contains_key(*room) => {
                 error(403, "M_FORBIDDEN")
             }
-            ["client", "v3", "rooms", _, "state", "m.room.join_rules"] => {
-                json_reply(200, json!({"join_rule": "invite"}))
-            }
-            ["client", "v3", "rooms", room, "members"] => {
+            ["client", "v3", "rooms", room, "state"] => {
+                let made = self.matrix.made.get(*room);
+                let (maker, readable) = made
+                    .map_or((known::MATRIX_BOT, "shared"), |(maker, readable)| {
+                        (maker.as_str(), *readable)
+                    });
                 let member = |user: &str, membership: &str| {
                     json!({
                         "type": "m.room.member", "state_key": user,
                         "content": {"membership": membership},
                     })
                 };
-                let mut chunk = vec![member(known::MATRIX_BOT, "join")];
+                let mut state = vec![
+                    json!({"type": "m.room.create", "state_key": "", "sender": maker, "content": {}}),
+                    json!({
+                        "type": "m.room.join_rules", "state_key": "", "sender": maker,
+                        "content": {"join_rule": "invite"},
+                    }),
+                    json!({
+                        "type": "m.room.history_visibility", "state_key": "", "sender": maker,
+                        "content": {"history_visibility": readable},
+                    }),
+                    member(known::MATRIX_BOT, "join"),
+                ];
                 for (user, membership) in self.matrix.members.get(*room).into_iter().flatten() {
-                    chunk.push(member(user, membership));
+                    state.push(member(user, membership));
                 }
-                json_reply(200, json!({"chunk": chunk}))
+                json_reply(200, json!(state))
             }
             ["client", "v1", "media", "download", known::HOMESERVER, id] => {
                 match self.media.get(*id) {
