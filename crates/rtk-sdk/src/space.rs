@@ -866,6 +866,36 @@ pub(crate) fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Ge
     Ok(policy.map(|p| p.generation).into_iter().chain(joined).max())
 }
 
+/// Which sealed policy was in force at each generation of the sequencer's, whose number rises
+/// alone when only rights change. A ceiling burn names the sequencer's (PRD §8.3, §8.6).
+const SEALED_GENERATION: &str = "sealed-policy-generation";
+
+pub(crate) fn note_sealed_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+    sealed: Generation,
+) -> Result<()> {
+    let key = crate::store::seq_key(space, Seq(generation.0));
+    tx.put(SEALED_GENERATION, &key, &sealed)
+}
+
+/// The sealed policy in force at `generation` of a header; none when this endpoint did not see it.
+/// Without a policy of the sequencer the header carries the sealed number itself.
+pub(crate) fn sealed_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+) -> Result<Option<Generation>> {
+    if broker_generation(tx, space)?.is_none() {
+        return Ok(Some(generation));
+    }
+    tx.get(
+        SEALED_GENERATION,
+        &crate::store::seq_key(space, Seq(generation.0)),
+    )
+}
+
 /// The native broker's public-header fence is independent of sealed authority snapshots.
 pub(crate) fn header_generation(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Generation> {
     Ok(broker_generation(tx, record.space)?.unwrap_or(record.policy.generation))
@@ -4718,6 +4748,12 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
             BROKER_GENERATION,
             space.as_bytes(),
             &commit_header.policy_generation,
+        )?;
+        note_sealed_generation(
+            ctx.tx,
+            space,
+            commit_header.policy_generation,
+            statement.policy.generation,
         )?;
     }
     ctx.tx
