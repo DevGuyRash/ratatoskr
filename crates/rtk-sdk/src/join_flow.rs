@@ -80,8 +80,6 @@ struct Flow {
     phase: Phase,
     /// The join link this exchange is about, unless it is a join request's.
     link: Option<LinkId>,
-    /// How often the space moved on under this side's Add.
-    retries: u8,
     /// Whether the approver's invitation may have left this device.
     #[serde(default)]
     sent: bool,
@@ -89,8 +87,6 @@ struct Flow {
     #[serde(default)]
     told: bool,
 }
-/// How often an Add is made again for that. Each time takes another commit in between.
-const MAX_RETRIES: u8 = 16;
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
@@ -248,7 +244,6 @@ fn settle(ctx: &Ctx<'_>, asked: &crate::join::PendingJoinRequest) -> Result<()> 
         },
         phase: Phase::Done,
         link: None,
-        retries: 0,
         sent: false,
         told: false,
     };
@@ -468,7 +463,6 @@ fn start(
         },
         phase,
         link: Some(link),
-        retries: 0,
         sent: false,
         told: false,
     };
@@ -575,7 +569,6 @@ impl Endpoint {
                 },
                 phase: Phase::Submit(bytes),
                 link: None,
-                retries: 0,
                 sent: false,
                 told: false,
             };
@@ -663,7 +656,6 @@ impl Endpoint {
                         next,
                     },
                     link: None,
-                    retries: 0,
                     sent: false,
                     told: false,
                 },
@@ -1112,12 +1104,10 @@ impl Endpoint {
                     // The space moved on while the Add was under way: another commit came first,
                     // or a right changed. The offer still stands, and the broker still holds it.
                     // Answer it again with a fresh view of the space, which refuses it if the
-                    // right is gone. A link's ticket is used up by now, so giving up at once
-                    // would waste it.
-                    crate::OutboxStatus::Failed(Outcome::EpochStale)
-                        if flow.retries < MAX_RETRIES =>
-                    {
-                        flow.retries += 1;
+                    // right is gone. A link's ticket is used up by now, so giving up would waste
+                    // it. This ends by itself: every turn takes somebody else's commit, and the
+                    // offer lapses with the consent in it.
+                    crate::OutboxStatus::Failed(Outcome::EpochStale) => {
                         flow.phase = Phase::Offer { requester };
                         return self.run_changed(move |ctx| store(ctx, &flow)).await;
                     }
