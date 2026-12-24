@@ -139,6 +139,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
             .await
             .unwrap();
     }
+    stated(&[&desk, &laptop]).await;
     confer(&desk, &desk, space, &["secret:create", "secret:use"]).await;
 
     // Each secret has a value of its own: a custodian takes one it knows for the secret it has.
