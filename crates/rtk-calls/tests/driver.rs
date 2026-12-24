@@ -1,6 +1,6 @@
 //! The daemon-side owner of a component process (PRD §6.14, §25 B4): authenticated spawn,
 //! typed refusals, and an orderly stop.
-#![cfg(all(unix, feature = "test-support"))]
+#![cfg(feature = "test-support")]
 mod common;
 use common::CallFixture;
 use rtk_calls::{
@@ -32,7 +32,7 @@ async fn components_start_authenticated_keep_typed_refusals_and_stop() {
     let Response::Ready { local: started, .. } = forwarder
         .control(Control::StartForwarder {
             bind: local,
-            call: fixture.call.clone(),
+            call: (&fixture.call).into(),
         })
         .await
         .unwrap()

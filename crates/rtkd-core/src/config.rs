@@ -348,6 +348,10 @@ pub struct CallConfig {
     pub bind_ip: Option<std::net::IpAddr>,
     pub measured_downlink_bps: Option<u64>,
     pub component_directory: Option<PathBuf>,
+    /// The file with the access to a forwarder that somebody else runs, as its operator's
+    /// `rtk-forwarder grant` printed it. Calls started here are forwarded there, and not by a
+    /// process of this daemon at `bind_ip`.
+    pub forwarder_access: Option<PathBuf>,
 }
 impl CallConfig {
     fn validate(&self) -> Result<()> {
@@ -357,10 +361,10 @@ impl CallConfig {
             || self
                 .measured_downlink_bps
                 .is_some_and(|b| b < CALL_STREAM_BPS)
-            || self
-                .component_directory
-                .as_ref()
-                .is_some_and(|p| !p.is_absolute())
+            || [&self.component_directory, &self.forwarder_access]
+                .into_iter()
+                .flatten()
+                .any(|path| !path.is_absolute())
         {
             return Err(Error::malformed("call network provisioning"));
         }

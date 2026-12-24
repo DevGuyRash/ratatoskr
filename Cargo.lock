@@ -5858,14 +5858,18 @@ dependencies = [
 name = "rtk-calls"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "opus-pure",
  "proptest",
+ "rcgen",
  "rtk-codec",
  "rtk-crypto",
  "rtk-env",
  "rtk-ipc",
  "rtk-mls",
+ "rtk-net",
  "rtk-proto",
+ "rtk-testkit",
  "rtk-types",
  "serde",
  "sframe",
@@ -5873,6 +5877,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

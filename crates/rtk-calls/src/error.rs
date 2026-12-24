@@ -25,6 +25,10 @@ pub enum Error {
     DecryptFailed,
     #[error("media transport failed")]
     Transport,
+    #[error("the call's forwarder cannot be reached")]
+    Unreachable,
+    #[error("the forwarder has no room for another call")]
+    Full,
     #[error("media counter exhausted")]
     CounterExhausted,
     /// A component refused a command; its typed outcome passes through unchanged.
@@ -43,8 +47,8 @@ impl HasOutcome for Error {
         match self {
             Self::VideoUnavailable => Outcome::CapabilityAbsent,
             Self::Nonconforming | Self::PolicyDenied | Self::Conflict => Outcome::PolicyDenied,
-            Self::ParticipantCap | Self::AudioQueueFull => Outcome::Overloaded,
-            Self::Inactive => Outcome::TargetUnavailable,
+            Self::ParticipantCap | Self::AudioQueueFull | Self::Full => Outcome::Overloaded,
+            Self::Inactive | Self::Unreachable => Outcome::TargetUnavailable,
             Self::Malformed => Outcome::Malformed,
             Self::EpochStale => Outcome::EpochStale,
             Self::DecryptFailed => Outcome::DecryptFailed,
