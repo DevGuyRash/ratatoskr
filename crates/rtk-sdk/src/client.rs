@@ -766,9 +766,13 @@ struct SendAttempts {
 
 impl SendAttempts {
     /// A pass over the outbox prepared what it had to, and sent it: whatever failed before did not
-    /// fail for good, and the next failure is a first one.
-    fn prepared(&mut self) {
-        self.prepare.clear();
+    /// fail for good, and the next failure is a first one. That says nothing of the spaces the pass
+    /// left out because they were `unread` yet, nor, with any of those, of a fault tied to no space.
+    fn prepared(&mut self, unread: &BTreeMap<SpaceId, Seq>) {
+        self.prepare.retain(|(space, _), _| match space {
+            Some(space) => unread.contains_key(space),
+            None => !unread.is_empty(),
+        });
     }
 
     /// The broker's refusal of the message was recorded.
@@ -1659,12 +1663,16 @@ async fn flush<T: FrameTransport>(
     }
     session.send(frames).await?;
     // What a space's self-removes met is charged once the other spaces have sent: the pass
-    // went on without them, and did not prepare everything it had to.
+    // went on without them, and did not prepare everything it had to. While one of those is still
+    // being read it has sent nothing, and a later pass meets the same again.
     if let Some(fault) = unqueued {
+        if !inflight.catching_up.is_empty() {
+            return Ok(None);
+        }
         return sends.failed((fault.space, fault.entry), fault.error);
     }
     // Everything this pass had to prepare, it prepared and put in a frame.
-    sends.prepared();
+    sends.prepared(&inflight.catching_up);
     Ok(None)
 }
 
@@ -2241,7 +2249,7 @@ mod tests {
             _ => panic!("the bound is spent"),
         }
         // A pass that went through starts the count again.
-        sends.prepared();
+        sends.prepared(&BTreeMap::new());
         for _ in 1..MAX_APPLY_ATTEMPTS {
             assert!(sends.failed(blame(1), storage()).is_err());
         }
@@ -2278,7 +2286,7 @@ mod tests {
         for _ in 1..MAX_APPLY_ATTEMPTS {
             assert!(sends.unsettled(first, storage()).is_err());
             // Every session prepares again what it sends again.
-            sends.prepared();
+            sends.prepared(&BTreeMap::new());
         }
         // The other message is not charged for it, and a recorded refusal starts its own count
         // over.
@@ -2413,9 +2421,10 @@ mod tests {
         assert_eq!(from(20, 5, None), 19);
         assert_eq!(from(20, 5, Some(12)), 12);
         // The loss reaches back before this device was readmitted at 15.
-        assert_eq!(from(20, 15, Some(12)), 15);
-        assert_eq!(from(20, 15, Some(0)), 15);
-        assert_eq!(from(15, 15, None), 15, "nothing of this stay is held yet");
+        // The commit that readmitted it is the first item of this stay, and comes again as well.
+        assert_eq!(from(20, 15, Some(12)), 14);
+        assert_eq!(from(20, 15, Some(0)), 14);
+        assert_eq!(from(15, 15, None), 14);
         assert_eq!(from(0, 0, None), 0);
     }
 
