@@ -1585,7 +1585,7 @@ async fn forgotten_device(env: Env) {
     let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &id).await;
     let (kept, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    let unknown = SpaceId::from_bytes(random16());
+    let unknown = rtk_types::SpaceId::from_bytes(random16());
     let not_in = create_space(&mut alice).await;
     let state = DeviceState {
         device: id.device,

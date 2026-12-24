@@ -781,13 +781,15 @@ impl Endpoint {
         let proof = crate::transparency::look_up(&kt.network, &kt.broker, request)
             .await?
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-        self.meet(client, org, proof).await.map_err(nowhere)?;
+        self.learn_principal(client, org, proof)
+            .await
+            .map_err(nowhere)?;
         self.resolve_known_handle(handle).await
     }
 
     /// Learn who the principal of `proof`, the log's answer about it, is: from the card one of its
     /// devices left at the broker, or at the one of the partner `org`.
-    pub(crate) async fn meet(
+    pub(crate) async fn learn_principal(
         &self,
         client: &BrokerClient,
         org: Option<OrgId>,
