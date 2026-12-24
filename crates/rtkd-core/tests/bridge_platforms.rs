@@ -2,7 +2,7 @@
 //! GitHub, Discord, SMS (Telnyx and Twilio) and Teams through a running bridge process, and a
 //! notice through the recipient's own daemon (PRD §17.6, §17.3 I-1, §25 E3). The bridge is the shipped `BridgeServiceWorker` over a real broker,
 //! with a real custodian behind its own socket; Alice's and Bob's daemons run their shipped
-//! workers. Each provider is a fake of its documented API that accepts a call only with the
+//! workers. Telephone calls (feature `voice`) are in `phone/calls.rs`, with real media processes. Each provider is a fake of its documented API that accepts a call only with the
 //! credential the custodian holds, signs what it delivers, and misbehaves as the real one does.
 #[path = "../../rtk-bridges/tests/support/deployment.rs"]
 mod deployment;
@@ -10,6 +10,9 @@ mod deployment;
 mod enrollment;
 #[path = "support/member_daemon.rs"]
 mod member_daemon;
+#[cfg(feature = "voice")]
+#[path = "phone/calls.rs"]
+mod phone_calls;
 #[path = "../../rtk-bridges/tests/support/platform.rs"]
 mod platform;
 #[path = "support/platform_custody.rs"]
@@ -115,6 +118,14 @@ const TWILIO: Terms = Terms {
     workspace: known::ACCOUNT,
     target: PHONE,
 };
+#[cfg(feature = "voice")]
+const VOICE: Terms = Terms {
+    provider: Provider::Telnyx,
+    platform: Platform::Voice,
+    role: BridgePlatform::Voice,
+    workspace: known::APPLICATION,
+    target: PHONE,
+};
 const TEAMS: Terms = Terms {
     provider: Provider::Teams,
     platform: Platform::Teams,
@@ -128,6 +139,9 @@ impl Terms {
         match self.provider {
             Provider::GitHub => known::REPOSITORY.into(),
             Provider::Discord => "bridge".into(),
+            Provider::Telnyx if self.platform == Platform::Voice => {
+                format!("{}/{}", known::APPLICATION, known::NUMBER)
+            }
             Provider::Telnyx => known::NUMBER.into(),
             Provider::Twilio => known::ACCOUNT.into(),
             Provider::Teams => format!("{}/teams", known::APP),
@@ -254,6 +268,17 @@ impl Running {
         let provisioning = secret_space(&base, &base.member, &base.m).await;
         let port = rtk_testkit::free_port();
         let url = format!("https://localhost:{port}/platform/events");
+        #[cfg(feature = "voice")]
+        let calls = if terms.platform == Platform::Voice {
+            phone_calls::configuration().await
+        } else {
+            String::new()
+        };
+        #[cfg(not(feature = "voice"))]
+        let calls = String::new();
+        if !calls.is_empty() {
+            std::fs::write(state.path().join("daemon.toml"), &calls).unwrap();
+        }
         let config = Self::provision(
             terms,
             &base,
@@ -285,20 +310,20 @@ impl Running {
             },
         )
         .unwrap();
-        let alice = Daemon::start(&base).await;
+        let alice = Daemon::configured(&base, &base.alice, base.a.clone(), &calls).await;
         let alice_worker = BridgeWorker::start(alice.context.clone());
         #[cfg(target_os = "linux")]
         let (bob, person) = if shipped {
             let (daemon, person) = person::Person::start(&base, &base.bob, &base.b).await;
             (daemon, Some(person))
         } else {
-            let daemon = Daemon::start_for(&base, &base.bob, base.b.clone()).await;
+            let daemon = Daemon::configured(&base, &base.bob, base.b.clone(), &calls).await;
             (daemon, None)
         };
         #[cfg(not(target_os = "linux"))]
         let bob = {
             assert!(!shipped);
-            Daemon::start_for(&base, &base.bob, base.b.clone()).await
+            Daemon::configured(&base, &base.bob, base.b.clone(), &calls).await
         };
         let bob_worker = BridgeWorker::start(bob.context.clone());
         #[cfg(target_os = "linux")]
@@ -397,7 +422,7 @@ impl Running {
         let using = |operation: &'static str, gateway: String, gateway_pin: [u8; 32]| Use {
             operation,
             platform: match terms.provider {
-                Provider::Telnyx => "sms",
+                Provider::Telnyx if terms.platform == Platform::Sms => "sms",
                 Provider::Twilio => "twilio",
                 _ => terms.platform.name(),
             },
@@ -409,6 +434,10 @@ impl Running {
         };
         let (gateway, pin) = match terms.provider {
             Provider::Discord => fake.gateway(),
+            // The one place a call's audio may go: the bridge's own listener.
+            Provider::Telnyx if terms.platform == Platform::Voice => {
+                (format!("wss://localhost:{port}"), [0; 32])
+            }
             Provider::Twilio => (known::NUMBER.into(), [0; 32]),
             Provider::Teams => (
                 format!("{}/botframework.com/oauth2/v2.0/token", fake.url()),
@@ -910,7 +939,10 @@ async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -
             .reply
         {
             Reply::Completed { result } => Some(result),
-            _ => None,
+            reply => {
+                tracing::debug!(?reply, "not attached yet");
+                None
+            }
         }
     })
     .await

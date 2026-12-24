@@ -61,6 +61,8 @@ pub mod operator_files;
 #[cfg(any(unix, windows))]
 pub mod ops;
 pub mod org_root;
+#[cfg(all(unix, feature = "voice"))]
+mod phone;
 pub mod platform;
 pub mod process;
 #[cfg(any(unix, windows))]

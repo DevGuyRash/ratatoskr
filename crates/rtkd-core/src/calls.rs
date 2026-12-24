@@ -85,6 +85,9 @@ enum Act {
         id: OutboxId,
         result: Result<MessageRef>,
     },
+    /// One turn of the voice bridge's own exchange with the call.
+    #[cfg(feature = "voice")]
+    Voice(MessageRef, Vec<rtk_calls::audio::PcmFrame>),
 }
 /// What the actor made of a step.
 enum Turn {
@@ -94,6 +97,8 @@ enum Turn {
         id: OutboxId,
         then: Then,
     },
+    #[cfg(feature = "voice")]
+    Voice(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>),
 }
 /// How an operation goes on once the sequencer has answered.
 enum Then {
@@ -195,7 +200,34 @@ impl CallDriver {
                     let result = self.settle(id, deadline).await;
                     act = Act::Settled { then, id, result };
                 }
+                #[cfg(feature = "voice")]
+                Turn::Voice(..) => return Err(Error::malformed("call operation mismatch")),
             }
+        }
+    }
+    /// Send `frames`, when this device is heard, and take what the others said since the last
+    /// time: `call.audio_write` and `call.audio_read` in one step.
+    #[cfg(feature = "voice")]
+    pub(crate) async fn voice(
+        &self,
+        announcement: MessageRef,
+        frames: Vec<rtk_calls::audio::PcmFrame>,
+    ) -> Result<(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>)> {
+        let (response, turn) = oneshot::channel();
+        self.sender
+            .send(Envelope {
+                op: OperationId::CallAudioRead,
+                act: Act::Voice(announcement, frames),
+                response,
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))?;
+        match turn
+            .await
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))??
+        {
+            Turn::Voice(voice, frames) => Ok((voice, frames)),
+            _ => Err(Error::malformed("call operation mismatch")),
         }
     }
     /// Wait for the sequencer to accept a queued control, so a denial is reported here.
@@ -450,6 +482,29 @@ impl Worker {
             }
             Act::Begin(request) => self.begin(op, *request).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
+            #[cfg(feature = "voice")]
+            Act::Voice(announcement, frames) => {
+                let (media, voice) = self.media(announcement).await?;
+                if voice == dto::CallVoice::Sending {
+                    for frame in frames {
+                        match media.component.request(Command::Audio(frame)).await {
+                            // A full queue takes none of the rest either.
+                            Err(error) if error.outcome() == Outcome::Overloaded => break,
+                            Err(error) => return Err(domain(error)),
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                let Response::Audio(frames) = media
+                    .component
+                    .control(Control::ReadAudio)
+                    .await
+                    .map_err(domain)?
+                else {
+                    return Err(Error::malformed("media playback"));
+                };
+                Ok(Turn::Voice(voice, frames))
+            }
         }
     }
 
@@ -1090,6 +1145,15 @@ impl Worker {
             participants: state.call.participants().keys().copied().collect(),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),
+            phones: state
+                .phones
+                .iter()
+                .map(|(device, phone)| dto::CallPhone {
+                    device: *device,
+                    caller: phone.caller.clone(),
+                    heard_by: phone.heard_by.clone(),
+                })
+                .collect(),
             active: state.call.is_active(),
             hidden_speaking: state.call.mode() == SpeakingMode::Hidden,
             assurance: state.assurance(),

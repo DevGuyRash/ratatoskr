@@ -495,6 +495,20 @@ impl Custodian {
             return Box::pin(self.platform_transfer(&opened, dest, value, received)).await;
         }
         match &plan.request {
+            Request::Phone(command) => {
+                let (path, body) = phone(plan, command)?;
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    received,
+                    "POST",
+                    &path,
+                    "application/json",
+                    json_bytes(&body)?,
+                )
+                .await
+            }
             Request::PostMedia { target, text, urls } => {
                 if plan.platform == "sms" {
                     self.platform_http(
@@ -1265,6 +1279,58 @@ impl Custodian {
             _ => Err(Outcome::CapabilityAbsent.into()),
         }
     }
+}
+
+/// The voice of [`PhoneCommand::Speak`]: the provider's own, so that no other speech service takes
+/// part in a call.
+const VOICE: &str = "Telnyx.KokoroTTS.af";
+/// A telephone leg nobody ends is ended by the provider.
+const LONGEST_CALL_SECS: u32 = 4 * 60 * 60;
+/// Telnyx's Call Control API. It ignores a command whose `command_id` it has already taken.
+/// <https://developers.telnyx.com/api-reference/call-commands/dial>
+fn phone(plan: &PlatformPlan, command: &PhoneCommand) -> Result<(String, Value)> {
+    let command_id = effect_id(plan)?;
+    let action = |call: &str, action: &str| format!("/v2/calls/{}/actions/{action}", segment(call));
+    Ok(match command {
+        PhoneCommand::Dial { to, stream_url } => {
+            let (application, number) = plan.account.split_once('/').ok_or_else(outside)?;
+            // The creator fixed where a call's audio may go; no caller chooses another place.
+            if rtk_net::Destination::parse(stream_url)?.origin()
+                != rtk_net::Destination::parse(&plan.gateway)?.origin()
+            {
+                return Err(outside());
+            }
+            (
+                "/v2/calls".into(),
+                json!({
+                    "connection_id": application,
+                    "from": number,
+                    "to": to,
+                    "timeout_secs": 30,
+                    "time_limit_secs": LONGEST_CALL_SECS,
+                    "command_id": command_id,
+                    "stream_url": stream_url,
+                    "stream_track": "inbound_track",
+                    "stream_codec": "PCMU",
+                    "stream_bidirectional_mode": "rtp",
+                    "stream_bidirectional_codec": "PCMU",
+                    "stream_bidirectional_sampling_rate": 8000,
+                }),
+            )
+        }
+        PhoneCommand::Speak { call, text } => (
+            action(call, "speak"),
+            json!({"payload": text, "payload_type": "text", "voice": VOICE, "language": "en-US",
+                   "command_id": command_id}),
+        ),
+        PhoneCommand::Reject { call } => (
+            action(call, "reject"),
+            json!({"cause": "USER_BUSY", "command_id": command_id}),
+        ),
+        PhoneCommand::Hangup { call } => {
+            (action(call, "hangup"), json!({"command_id": command_id}))
+        }
+    })
 }
 
 /// Where a GitHub bridge keeps the files of its posts, in the repository.

@@ -29,6 +29,8 @@ use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
+pub mod telephone;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     GitHub,
@@ -104,6 +106,8 @@ pub mod known {
     /// The bridge's own number, and the messaging profile it belongs to.
     pub const NUMBER: &str = "+15550100001";
     pub const PROFILE: &str = "messaging-profile-1";
+    /// The Call Control application that number's telephone calls belong to.
+    pub const APPLICATION: &str = "1494404757140276705";
     pub const ACCOUNT: &str = "AC00000000000000000000000000000001";
     pub const TENANT: &str = "tenant-1";
     pub const APP: &str = "app-1";
@@ -123,6 +127,8 @@ struct Inner {
     credential: Zeroizing<Vec<u8>>,
     posts: Vec<Posted>,
     faults: VecDeque<Fault>,
+    /// Calls that go well before the next fault.
+    spared: usize,
     next: u64,
     /// Messages people sent the bridge's number, which Twilio's API reports.
     received: BTreeMap<String, Value>,
@@ -136,6 +142,9 @@ struct Inner {
     resumed: usize,
     /// Discord commands and buttons someone used, by their ID.
     interactions: BTreeMap<String, Interaction>,
+    legs: Vec<telephone::Leg>,
+    /// Commands taken, by the key that makes a repeat of one do nothing.
+    commands: Vec<Option<String>>,
     /// How this provider reaches the addresses it is given (Twilio).
     client: reqwest::Client,
     fetched: Vec<Fetched>,
@@ -209,6 +218,7 @@ impl ProviderFake {
             posts: Vec::new(),
             tree: BTreeMap::new(),
             faults: VecDeque::new(),
+            spared: 0,
             next: 1,
             received: BTreeMap::new(),
             media: BTreeMap::new(),
@@ -217,6 +227,8 @@ impl ProviderFake {
             identified: 0,
             resumed: 0,
             interactions: BTreeMap::new(),
+            legs: Vec::new(),
+            commands: Vec::new(),
             client: client(ca),
             fetched: Vec::new(),
             to_fetch: Vec::new(),
@@ -292,6 +304,12 @@ impl ProviderFake {
     }
     pub fn fail_next(&self, fault: Fault) {
         lock(&self.state).faults.push_back(fault);
+    }
+    /// The same, once `spared` calls have gone well.
+    pub fn fail_after(&self, spared: usize, fault: Fault) {
+        let mut state = lock(&self.state);
+        state.spared = spared;
+        state.faults.push_back(fault);
     }
     /// Faults not yet met.
     pub fn faults_left(&self) -> usize {
@@ -845,7 +863,13 @@ impl Inner {
         if let Some(opened) = self.open(path, body) {
             return Some(opened);
         }
-        match self.faults.pop_front() {
+        let fault = if self.spared > 0 {
+            self.spared -= 1;
+            None
+        } else {
+            self.faults.pop_front()
+        };
+        match fault {
             Some(Fault::RateLimited) => return Some(self.limited()),
             Some(Fault::Refused) => return Some(json_reply(403, json!({"message": "Forbidden"}))),
             Some(Fault::LostAnswer) => {
@@ -1011,6 +1035,11 @@ impl Inner {
             })
             .collect();
         let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+        if self.provider == Provider::Telnyx
+            && let Some(answer) = self.call_control(&segments, &json)
+        {
+            return answer;
+        }
         let taken = match (self.provider, segments.as_slice()) {
             (Provider::GitHub, ["repos", owner, repo, "issues", issue, "comments"])
                 if format!("{owner}/{repo}") == known::REPOSITORY =>

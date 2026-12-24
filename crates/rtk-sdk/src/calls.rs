@@ -96,6 +96,13 @@ pub enum CallCommand {
     Serving {
         announcement: MessageRef,
     },
+    /// The sender's participation carries a telephone (§17.6 "Phone: voice"): from here on its voice
+    /// is `caller`'s, who is no member of the space, and what the others say reaches that telephone.
+    Phone {
+        announcement: MessageRef,
+        /// The platform account, as the bridge vouches for it.
+        caller: String,
+    },
 }
 impl CallCommand {
     /// Whether the control tells its readers nothing but that the sender leaves, ends, mutes or
@@ -129,7 +136,7 @@ fn decode(bytes: &[u8]) -> Result<CallCommand> {
 }
 
 /// What a person reads of a call control that everyone in the space is told of (§6.14): that a
-/// call started, and that a member records it. The message itself is the reference `call.join`
+/// call started, that a member records it, and that a telephone joined it. The message itself is the reference `call.join`
 /// takes. Every other call control only moves the call's state.
 pub fn announcement(payload: &Payload) -> Option<&'static str> {
     let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
@@ -141,6 +148,7 @@ pub fn announcement(payload: &Payload) -> Option<&'static str> {
     match decode(body).ok()? {
         CallCommand::Start { .. } => Some("started a call"),
         CallCommand::Record(_) => Some("started recording the call"),
+        CallCommand::Phone { .. } => Some("brought a telephone into the call"),
         _ => None,
     }
 }
@@ -166,6 +174,19 @@ pub enum CallStanding {
     Stopped(Outcome),
 }
 
+/// Somebody on a telephone, whom a bridge's participation carries (§6.14, §17.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallPhone {
+    /// The account as the bridge asserts it: whoever holds that telephone, and nobody's word but
+    /// the bridge's.
+    pub caller: String,
+    /// Who hears the call on the way to the telephone, from the bridge's own declared destination:
+    /// the provider and the carriers, and who operates the bridge and its infrastructure.
+    pub heard_by: String,
+}
+/// The longest account name a bridge may give a telephone.
+const MAX_CALLER: usize = 128;
+
 /// The current call of a space, as every member derives it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CallSession {
@@ -181,6 +202,8 @@ pub struct CallSession {
     pub silenced: BTreeSet<PrincipalId>,
     /// Devices recording, each with its disclosure-ledger entry.
     pub recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    /// Participants that carry a telephone.
+    pub phones: BTreeMap<DeviceId, CallPhone>,
     /// When a member asked the starter whether it still serves the call, until it answers.
     pub checked: Option<Timestamp>,
 }
@@ -197,12 +220,14 @@ impl CallSession {
         self.answers.remove(&device);
         self.muted.remove(&device);
         self.recordings.remove(&device);
+        self.phones.remove(&device);
     }
     fn retire_all(&mut self) {
         self.offers.clear();
         self.answers.clear();
         self.muted.clear();
         self.recordings.clear();
+        self.phones.clear();
         self.checked = None;
     }
     /// Whether the starter left a question unanswered for so long, at `at`, that the call is
@@ -217,6 +242,7 @@ impl CallSession {
         self.answers.retain(|d, _| participants.contains_key(d));
         self.muted.retain(|d| participants.contains_key(d));
         self.recordings.retain(|d, _| participants.contains_key(d));
+        self.phones.retain(|d, _| participants.contains_key(d));
     }
 }
 
@@ -545,6 +571,7 @@ fn apply(
                     muted: BTreeSet::new(),
                     silenced: BTreeSet::new(),
                     recordings: BTreeMap::new(),
+                    phones: BTreeMap::new(),
                     checked: None,
                 },
             )?;
@@ -672,6 +699,21 @@ fn apply(
                     }
                     state.checked = None;
                 }
+                CallCommand::Phone {
+                    announcement,
+                    caller,
+                } => {
+                    reference(&state, announcement)?;
+                    if !state.call.participants().contains_key(&device)
+                        || caller.is_empty()
+                        || caller.len() > MAX_CALLER
+                        || caller.chars().any(char::is_control)
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let heard_by = carrier(ctx, space, device)?;
+                    state.phones.insert(device, CallPhone { caller, heard_by });
+                }
                 CallCommand::Mute {
                     announcement,
                     device: target,
@@ -711,6 +753,41 @@ fn apply(
     ctx.tx
         .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
     Ok(())
+}
+
+/// Who hears what `device` puts on a telephone: the voice bridge its plaintext declaration names to
+/// the space (§7.5, §17.6). A device that declared none carries no telephone.
+fn carrier(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<String> {
+    crate::gateway_inventory::records(ctx, space)?
+        .into_iter()
+        .map(|inventory| inventory.statement.declaration.statement)
+        .find(|declaration| declaration.device == device)
+        .into_iter()
+        .flat_map(|declaration| declaration.destinations)
+        .find_map(|destination| match destination.kind {
+            rtk_labels::inventory::DestinationKind::Bridge { platform, .. }
+                if platform == "voice" =>
+            {
+                let party = |party: Option<rtk_types::OperatingParty>| {
+                    // Whoever is not named may be the space's host (§3.4).
+                    party.map_or_else(|| "nobody it names".to_owned(), |party| party.to_string())
+                };
+                match destination.placement {
+                    rtk_labels::inventory::Placement::Service {
+                        operator,
+                        infrastructure,
+                    } => Some(format!(
+                        "{}; bridge operated by {} on infrastructure of {}",
+                        destination.name,
+                        party(operator),
+                        party(infrastructure)
+                    )),
+                    rtk_labels::inventory::Placement::EndpointLocal => None,
+                }
+            }
+            _ => None,
+        })
+        .ok_or(Outcome::PolicyDenied.into())
 }
 
 /// What the human confirms: this call, this recorder and this local destination.
@@ -1205,6 +1282,23 @@ impl Endpoint {
             Ok(state.checked.is_some()
                 || !lapsed(ctx, &state)?.is_empty()
                 || forfeited(ctx, &state)?)
+        })
+        .await
+    }
+
+    /// Whose device each participant of the call is.
+    pub async fn call_speakers(
+        &self,
+        announcement: MessageRef,
+    ) -> Result<BTreeMap<DeviceId, PrincipalId>> {
+        self.run(move |ctx| {
+            let state = load(ctx.tx, announcement.space)?;
+            reference(&state, announcement)?;
+            Ok(space::roster(ctx, announcement.space)?
+                .iter()
+                .filter(|member| state.call.participants().contains_key(&member.device))
+                .map(|member| (member.device, member.principal))
+                .collect())
         })
         .await
     }
