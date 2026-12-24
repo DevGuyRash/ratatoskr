@@ -1096,12 +1096,18 @@ async fn join(
         .prepare_join_request_with_key(space, request, key, input.note)
         .await
         .map_err(domain)?;
+    let asked = endpoint.endpoint().join_request(request).await;
+    let code = asked.map_err(domain)?.code;
     let progress = endpoint
         .endpoint()
         .queue_join_submission(sealed)
         .await
         .map_err(domain)?;
-    crate::api::completed(OperationId::Join, join_view(progress, None))
+    let view = rtk_api::dto::JoinView {
+        code,
+        ..join_view(progress, None)
+    };
+    crate::api::completed(OperationId::Join, view)
 }
 
 fn join_view(

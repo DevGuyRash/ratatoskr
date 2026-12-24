@@ -249,9 +249,8 @@ async fn a_request_into_a_host_confidential_space_is_let_in_by_a_compared_code()
     // The card of an unlisted space may still be on its way to the broker.
     let ask = json!({"space": space, "note": "it is me", "introduction": null});
     let asked = org_daemons::completes(outsider, &["join"], &ask).await;
-    let request = serde_json::from_value::<RequestView>(asked)
-        .unwrap()
-        .request;
+    let asked: JoinView = serde_json::from_value(asked).unwrap();
+    let request = asked.request;
     eventually(async || {
         let page: Page<JoinRequestView> = done(owner, &["join", "list"], requests(space)).await;
         page.items.into_iter().find(|item| item.request == request)
@@ -260,6 +259,7 @@ async fn a_request_into_a_host_confidential_space_is_let_in_by_a_compared_code()
     let id = json!({"request": request});
     let theirs: JoinRequestView = done(outsider, &["join", "get"], id.clone()).await;
     let code = theirs.comparison_code.expect("a code to compare");
+    assert_eq!(asked.code.as_ref(), Some(&code));
 
     let approve = json!({"request": request, "approve": true, "proposal": null});
     let (outcome, _) = rtk(owner, &["join", "approve"], approve.clone()).await;

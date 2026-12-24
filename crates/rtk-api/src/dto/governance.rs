@@ -319,8 +319,9 @@ pub struct JoinView {
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
     pub accepted: bool,
-    /// For a redeemed link: what to compare with its creator, over a channel the host does not
-    /// control, before they admit this device.
+    /// What to compare with whoever admits this device, over a channel the host does not control.
+    /// The creator of a link compares it where the link asks for that, and whoever approves a
+    /// request where the space is host-confidential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// For a redeemed link: where it leads.
