@@ -58,30 +58,45 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
         recipient: sent.recipient,
         until: sent.until,
         accepted: sent.status == IntroductionStatus::Accepted,
+        notice: notice(&sent),
         outcome: match sent.status {
             IntroductionStatus::Ended(outcome) => Some(outcome),
             _ => None,
         },
         ended_by: sent.ended_by,
-        notice: match (sent.replaces, sent.stays) {
-            (true, _) => Some(REPLACES.to_owned()),
-            (false, true) => Some(STAYS.to_owned()),
-            (false, false) => None,
-        },
     }
 }
 
-/// What an inviter is told before a member of whom nothing was heard is removed.
-const REPLACES: &str = "This member was added before and nothing was heard of it since. Unless \
-    something arrives while this device catches up, its device is removed now and invited anew. \
-    Until it answers it misses what is written in the space.";
-
-/// What an inviter is told while a device that never joined could not be removed.
-const STAYS: &str = "This invitation is over, but a device of the recipient was added to the space \
-    and is still a member there. This daemon goes on trying to remove it. If you may not remove \
-    members, ask whoever administers the space to do it with `rtk space remove`. That command takes \
-    out every device of the recipient. If the recipient uses the space on another one, invite them \
-    again afterwards.";
+/// What the sender of an invitation is told of the devices that it added to the space and that are
+/// not known to have joined.
+fn notice(sent: &SentIntroduction) -> Option<String> {
+    let remove = |device| {
+        format!(
+            "`rtk space remove {} {} --device {device}`",
+            sent.space, sent.recipient
+        )
+    };
+    let unheard = sent.unheard.iter().map(|device| {
+        format!(
+            "It is not known whether device {device} of the recipient joined. It was added to the space and is a member there, and nothing was heard from it since: it may be reading along, or it may never have come. Ask the recipient. If the device is not in the space for them, {} takes out this one device and nobody else, and then you can invite them again.",
+            remove(device)
+        )
+    });
+    let refused = sent.refused.iter().map(|device| {
+        format!(
+            "Device {device} of the recipient was added to the space and then refused to join. It is still a member there, and this daemon goes on trying to take it out. {} does the same.",
+            remove(device)
+        )
+    });
+    let mut said: Vec<_> = unheard.chain(refused).collect();
+    if said.is_empty() {
+        return None;
+    }
+    said.push(
+        "If you may not remove members, ask whoever administers the space to do it.".to_owned(),
+    );
+    Some(said.join(" "))
+}
 
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;
@@ -138,8 +153,9 @@ impl DispatchContext {
                     Some(local) => local.endpoint().airlock().await.map_err(domain)?,
                     None => Vec::new(),
                 };
-                if sent.replaces
-                    || sent.status != IntroductionStatus::Pending
+                // A device here says within moments whether it joined.
+                let joining = local.is_some() && !sent.unheard.is_empty();
+                if sent.status != IntroductionStatus::Pending && !joining
                     || held.iter().any(|item| item.space == space)
                 {
                     return Ok(sent);

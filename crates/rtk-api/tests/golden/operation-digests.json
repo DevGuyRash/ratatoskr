@@ -38,7 +38,7 @@
   "airlock.list": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "ab35a64732ba6361ea44f250856828e7ca97971a7ccab1dcc1a47ee912badd1a",
-    "response": "119bf7e9f3f0a34a0332f91666316dcfe6f64eccfcfe87b702b94de5b498cbed",
+    "response": "982570cbcb0a01ebd070a0f5645561ae9d810177c0d2068a2739a35ac851192c",
     "schema": "cli.json.airlock.list/2"
   },
   "andon": {
@@ -1400,7 +1400,7 @@
   "space.invite": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
     "request": "540ec8ec2ca65bbbda1ae3cedb344a4e27cb4758fec849b10d6ca97ea80c826e",
-    "response": "95522c89307a63d0701a3c4fd8d7b15413a40c9584aa93f9d5fdf5d7b90f95bc",
+    "response": "13e8be4ecc21893004150fdf8879aa42f8459e44674305ca5f495de29663ed9d",
     "schema": "cli.json.space.invite/3"
   },
   "space.invite-withdraw": {
@@ -1459,9 +1459,9 @@
   },
   "space.remove": {
     "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",
-    "request": "bb2a741dcefd5ceb4888d66a7896b6acb9146d9fe934619180905e18d71a8664",
-    "response": "67adbc32e17b0bfa55754ccda422dc3edb2b9f0c22f70cf15018d99ae4afc877",
-    "schema": "cli.json.space.remove/3"
+    "request": "fa9254078c4102139f528bd4a1ba3d2124b54f245ab40378182e9f1a82aebfa2",
+    "response": "e361fb2747054c83621c7423947cad559be8db19fffab6e0f4de493dbdd0590c",
+    "schema": "cli.json.space.remove/4"
   },
   "space.search": {
     "outcomes": "6966e35a54401231128ff79c8c55973cea23e067df128d2ce8b0a8786585d3d1",

@@ -10191,7 +10191,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.remove/3"
+    "schema": "cli.json.space.remove/4"
   },
   "space.update": {
     "operation": "space.update",

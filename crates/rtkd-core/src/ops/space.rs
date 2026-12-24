@@ -276,7 +276,8 @@ pub(super) async fn dispatch(
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            remove(operation, input.space, input.principal, &context, &endpoint).await
+            let member = (input.principal, input.device);
+            remove(operation, input.space, member, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
             let sdk = endpoint.endpoint();
@@ -295,7 +296,7 @@ pub(super) async fn dispatch(
             remove(
                 operation,
                 input.space,
-                endpoint.principal(),
+                (endpoint.principal(), None),
                 &context,
                 &endpoint,
             )
@@ -923,25 +924,33 @@ fn register_writers(
         .collect()
 }
 
+/// Take `principal` out of a space, or only `device` of it. This principal itself leaves.
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
-    principal: rtk_types::PrincipalId,
+    (principal, device): (rtk_types::PrincipalId, Option<rtk_types::DeviceId>),
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    if device == Some(endpoint.device()) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is the device you are using, and it cannot take itself out. To leave the space, use `rtk space leave`",
+        ));
+    }
+    let leaves = principal == endpoint.principal() && device.is_none();
     // Counted before anything is taken away here, with what an earlier try could not publish.
-    let ending = if principal == endpoint.principal() {
+    let ending = if leaves {
         crate::secret_ends::ending_in(context, space)?
     } else {
         Default::default()
     };
     let ended_secrets = endpoint
         .endpoint()
-        .shared_secrets(space, principal, ending)
+        .shared_secrets(space, principal, device, ending)
         .await
         .map_err(domain)?;
-    if principal == endpoint.principal() {
+    if leaves {
         let info = endpoint
             .endpoint()
             .space_info(space)
@@ -1022,14 +1031,20 @@ async fn remove(
             )),
         );
     }
-    let devices = endpoint
+    let mut devices = endpoint
         .endpoint()
         .managed_member_devices(space, principal, true)
         .await
         .map_err(domain)?;
+    devices.retain(|member| device.is_none_or(|device| device == *member));
+    if devices.is_empty() {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "this device of theirs is not in the space",
+        ));
+    }
     let client = endpoint.sequencer().await?;
-    // Whoever is being invited again is taken out as well: this decision is the later one, also
-    // where the removal that invitation ordered is under way already.
+    // This decision is the later one: an open invitation does not bring them back.
     endpoint
         .endpoint()
         .end_invitations(space, principal)

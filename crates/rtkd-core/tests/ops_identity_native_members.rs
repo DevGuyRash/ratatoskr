@@ -271,9 +271,10 @@ async fn members() {
     );
     let removed = completed(
         alice
-            .call::<ops::SpaceRemove>(&MemberRequest {
+            .call::<ops::SpaceRemove>(&RemoveRequest {
                 space: space.space,
                 principal: bob.runtime.principal(),
+                device: None,
             })
             .await,
     );

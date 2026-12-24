@@ -317,9 +317,10 @@ async fn a_removal_that_another_commit_overtook_is_made_again() {
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let_bob_administer(&f).await;
     admit(&f.members[0], &f.members[2], &f.members[1], f.space).await;
-    let carol = MemberRequest {
+    let carol = RemoveRequest {
         space: f.space,
         principal: f.members[2].principal(),
+        device: None,
     };
     let unheard = overtaken_by_bob(&f, 1500).await;
     let removed = api::completed(a.call::<ops::SpaceRemove>(&carol).await);
@@ -500,9 +501,10 @@ async fn a_change_without_an_answer_is_said_to_be_unknown_and_is_finished() {
     drop(failing);
     until(async || maintain().await.policy_generation > before).await;
 
-    let carol = MemberRequest {
+    let carol = RemoveRequest {
         space: f.space,
         principal: f.members[2].principal(),
+        device: None,
     };
     let failing = Held::failing();
     reported(a.call::<ops::SpaceRemove>(&carol).await, unknown);

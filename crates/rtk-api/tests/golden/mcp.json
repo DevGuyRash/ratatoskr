@@ -4817,13 +4817,32 @@
   },
   {
     "name": "space_remove",
-    "description": "Remove a principal under membership policy. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
+    "description": "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.",
     "inputSchema": {
       "$defs": {
-        "MemberRequest": {
+        "DeviceId": {
+          "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RemoveRequest": {
           "additionalProperties": false,
-          "description": "Scope membership decisions to one principal in a space.",
+          "description": "Remove a principal from a space, or one of its devices.",
           "properties": {
+            "device": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeviceId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Remove this device of the principal and leave its others in, as for one that `airlock.list`\nsays is not known to have joined."
+            },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             },
@@ -4837,20 +4856,27 @@
           ],
           "type": "object"
         },
-        "PrincipalId": {
-          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.remove/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.remove/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Scope membership decisions to one principal in a space.",
+      "description": "Remove a principal from a space, or one of its devices.",
       "properties": {
+        "device": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Remove this device of the principal and leave its others in, as for one that `airlock.list`\nsays is not known to have joined."
+        },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
         },

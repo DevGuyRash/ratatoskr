@@ -2685,9 +2685,10 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     until(async || waiting(&a).await.is_none()).await;
 
     // `admit` pulls in nobody that did not ask, and removes nobody.
-    let target = MemberRequest {
+    let target = RemoveRequest {
         space: f.space,
         principal: carol,
+        device: None,
     };
     let refused = b.call::<ops::SpaceRemove>(&target).await;
     assert!(
@@ -2797,6 +2798,10 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
         info.unwrap().cursor
     };
     let before = cursor(0).await;
+    let target = MemberRequest {
+        space: f.space,
+        principal: carol,
+    };
     reported(
         a.call::<ops::SpaceInviteWithdraw>(&target).await,
         Outcome::DurablyQueued,

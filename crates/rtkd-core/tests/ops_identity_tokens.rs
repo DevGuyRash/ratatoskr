@@ -667,9 +667,10 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         Outcome::PolicyDenied,
     );
     refuse(
-        bob.call::<ops::SpaceRemove>(&MemberRequest {
+        bob.call::<ops::SpaceRemove>(&RemoveRequest {
             space: space.space,
             principal: alice.runtime.principal(),
+            device: None,
         })
         .await,
         Outcome::PolicyDenied,

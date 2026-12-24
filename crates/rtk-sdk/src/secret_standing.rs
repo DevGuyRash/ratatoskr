@@ -545,15 +545,18 @@ impl Endpoint {
     }
 
     /// How many secrets of `creator`'s went to somebody else in `space` and are not over, and those
-    /// of `ending` that did: what ends for everybody when its creator is no longer there.
+    /// of `ending` that did: what ends for everybody when its creator is no longer there, or `device`
+    /// of the creator's, where it names one.
     pub async fn shared_secrets(
         &self,
         space: SpaceId,
         creator: PrincipalId,
+        device: Option<DeviceId>,
         ending: BTreeSet<SecretHandleId>,
     ) -> Result<u32> {
         self.run(move |ctx| {
             let mut given = current(ctx, space, creator)?;
+            given.retain(|given| device.is_none_or(|device| given.gift.device == device));
             for handle in ending {
                 if given.iter().all(|given| given.gift.handle != handle) {
                     given.extend(gifts(ctx, space, handle)?.pop());
