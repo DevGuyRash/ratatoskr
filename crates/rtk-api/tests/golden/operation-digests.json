@@ -1296,7 +1296,7 @@
     "schema": "cli.json.secret.forward/1"
   },
   "secret.get": {
-    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "outcomes": "db9ecce65ed927521dccfedbecc9b5bf8babb77b3affc18ae8ad38e6cd301347",
     "request": "585ef5246d42a68e5cedbcf5988dd62a997846333db6930300be27ec9c41fa60",
     "response": "373bd49c915fbbd73ddb8b38da62f5cef5ccbea9740737236513c1df0245495e",
     "schema": "cli.json.secret.get/3"

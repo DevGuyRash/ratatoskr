@@ -67787,6 +67787,7 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "secret-use-denied",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
