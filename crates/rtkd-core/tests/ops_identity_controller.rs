@@ -4255,16 +4255,14 @@ async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
         )
         .await
         .unwrap();
-    // Only the revocations are ahead: bob holds a later head of the log than the fixture's first.
+    // Bob has heard since of a log that went on without the file's author.
     let mut feeds = f.feeds.clone();
-    (feeds.kt_head, feeds.kt_at, feeds.burn_head) = (None, None, None);
-    feeds.revocation_head = Some((
-        rtk_proto::FeedHead {
-            position: 1_000,
-            hash: [9; 32],
-        },
-        bob.now(),
-    ));
+    (feeds.revocation_head, feeds.burn_head) = (None, None);
+    feeds.kt_at = Some(bob.now());
+    feeds.kt_head = Some(rtk_proto::KtTreeHead {
+        tree_size: 1_000,
+        root_hash: [9; 32],
+    });
     bob.apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
         .await
         .unwrap();
