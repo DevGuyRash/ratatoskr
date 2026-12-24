@@ -1949,7 +1949,14 @@ async fn rotated_custodian(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
     let key = serde_json::json!({"kind": "ed25519-signing-key"});
-    let (handle, proposal) = fixture.generate(key, None, jwt_signing).await;
+    // One use before the rotation, one after it, one after another start.
+    let (handle, proposal) = fixture
+        .generate(key, None, |metadata| {
+            jwt_signing(metadata);
+            metadata["policy"]["budget"]["uses"] = 3.into();
+            metadata["policy"]["budget"]["slices"][0]["size"] = 3.into();
+        })
+        .await;
     let proposal = proposal.expect_err("the JWT use's grant needs the ceremony");
     completed(
         fixture
@@ -1990,6 +1997,14 @@ async fn rotated_custodian(backend: common::Backend) {
     let (_, after) = fixture.daemon.cli(&["custodian", "get"], None).await;
     assert_eq!(after["reply"]["result"]["key"], rotated["key"]);
     signs(&fixture).await;
+    // The rotation neither gave a use back nor took one.
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(view.handle.decode().unwrap().budget_remaining(), Some(0));
     let (_, unknown) = fixture
         .daemon
         .cli(

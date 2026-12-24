@@ -78,6 +78,15 @@ impl Member {
             rtk_codec::to_vec(provision).unwrap(),
         )
         .unwrap();
+        // As `rtk connect` leaves a machine that joins: each daemon it starts attaches there.
+        let config = rtkd_core::config::DaemonConfig::default()
+            .with_broker_endpoint(&provision.endpoint)
+            .unwrap();
+        std::fs::write(
+            member.state.path().join("daemon.toml"),
+            config.to_toml().unwrap(),
+        )
+        .unwrap();
         let bundle = member.workspace.path().join("public-kt.rce");
         std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
         member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
