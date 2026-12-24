@@ -843,7 +843,7 @@ fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
     let rt = runtime();
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let (alice, bob, phone, a, alone, shared) = rt.block_on(async {
+    let (alice, mut bob, phone, a, [alone, lost, copied], shared) = rt.block_on(async {
         let alice = Member::enroll(&pki, 880, PrincipalKind::Human).await;
         let mut bob = Member::enroll(&pki, 881, PrincipalKind::Human).await;
         introduce(&alice, &bob).await;
@@ -870,11 +870,17 @@ fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
             a.wait_accepted(id, WAIT).await.unwrap();
             alice.endpoint.sent_ref(id).await.unwrap()
         };
-        let alone = send("for one device").await;
-        eventually(&bob.endpoint, || async {
-            bob.endpoint.inbox_entry(alone).await.unwrap().is_some()
-        })
-        .await;
+        let alone = [
+            send("for one device").await,
+            send("lost in a crash").await,
+            send("in a copy").await,
+        ];
+        for message in alone {
+            eventually(&bob.endpoint, || async {
+                bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+            })
+            .await;
+        }
         let phone = bob.link_device(&pki, 882).await;
         introduce(&alice, &phone).await;
         let c = BrokerClient::start(phone.endpoint.clone(), broker.connector());
@@ -917,6 +923,25 @@ fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
         assert_eq!(gone.value, 0);
     }
 
+    // A second app opens the store while the first has a view it did not acknowledge: to the store
+    // that is the start after a crash. Neither shows that view again, nor one the other took.
+    let shown = |client, message| value(client, take(message))["payload"]["text"]["text"].clone();
+    assert_eq!(shown(client, lost), "lost in a crash");
+    let before = bob.snapshot();
+    rt.block_on(bob.reopen(&pki));
+    let second = open(&bob);
+    assert_eq!(value(client, receive(copied)), waiting);
+    assert_eq!(shown(second, copied), "in a copy");
+    for app in [client, second] {
+        for message in [lost, copied] {
+            for again in [receive(message), take(message)] {
+                assert_eq!(outcome(&call(app, again)), "view-consumed-unconfirmed");
+            }
+        }
+    }
+    success(rtk_free(client));
+    let client = second;
+
     // The count is the broker's: without a connection nothing is shown and nothing is spent.
     assert_eq!(outcome(&call(client, take(shared))), "target-unavailable");
     assert_eq!(value(client, receive(shared)), waiting);
@@ -944,6 +969,14 @@ fn an_embedded_app_takes_each_view_once_across_a_persons_devices() {
     );
     success(rtk_free(client));
     success(rtk_free(other));
+
+    // A copy of the store from before the view cannot know of it, so it gives the content up.
+    rt.block_on(bob.restore(&pki, &before));
+    let restored = open(&bob);
+    let gone = call(restored, take(copied));
+    assert_ne!(gone.code, 0);
+    assert_eq!(gone.value, 0);
+    success(rtk_free(restored));
     rt.block_on(a.close());
     drop((alice, bob, phone));
 }
