@@ -24,7 +24,7 @@ use rtk_env::failpoints::{self, Action};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{SecretEnd, SecretStanding};
 use rtk_types::{DurationMs, defaults};
-use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
+use sdk::{Member, close_broker_client, eventually, introduce};
 
 async fn member(world: &Deployment, seed: u64, kind: PrincipalKind) -> Member {
     let custody = rtk_types::KeyCustody::PrincipalHeld;
@@ -77,12 +77,7 @@ async fn a_fresh_feed_does_not_vouch_for_a_log_that_is_behind_it() {
     // ---- The same, with a removal that the log has not brought yet ----
     clock.advance(long);
     failpoints::set(APPLY, Action::Error);
-    let removal = owner
-        .endpoint
-        .remove_device(space, creator.device)
-        .await
-        .unwrap();
-    owners.wait_accepted(removal, WAIT).await.unwrap();
+    world.remove((&owner, &owners), space, creator.device).await;
     refreshed().await;
     assert_eq!(
         standing(&agent, gift).await,
@@ -92,6 +87,8 @@ async fn a_fresh_feed_does_not_vouch_for_a_log_that_is_behind_it() {
     failpoints::remove(APPLY);
     close_broker_client(agents).await;
     let agents = world.client(&agent).await;
+    // A client that comes back reads its spaces on once it is told to, as a daemon tells it.
+    agents.flush();
     eventually(&agent.endpoint, || async {
         standing(&agent, gift).await == SecretStanding::Ended(SecretEnd::CreatorAway)
     })

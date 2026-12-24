@@ -201,12 +201,7 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     };
     assert_eq!(shared().await, 1);
 
-    let removal = owner
-        .endpoint
-        .remove_device(space, creator.device)
-        .await
-        .unwrap();
-    owners.wait_accepted(removal, WAIT).await.unwrap();
+    world.remove((&owner, &owners), space, creator.device).await;
     read((&agent, &agents), &owner, space).await;
     assert_eq!(standing(&agent, gift).await, ended(SecretEnd::CreatorAway));
     assert_eq!(shared().await, 0, "nothing is left to end");
@@ -228,12 +223,7 @@ async fn a_removed_creator_is_told_so_in_an_answer_of_its_own() {
         .team((&owner, &owners), &[(&creator, &creators)])
         .await;
     let (_, gift) = give((&creator, &creators), space, 1, 1, &[&owner]).await;
-    let removal = owner
-        .endpoint
-        .remove_device(space, creator.device)
-        .await
-        .unwrap();
-    owners.wait_accepted(removal, WAIT).await.unwrap();
+    world.remove((&owner, &owners), space, creator.device).await;
     assert_eq!(
         creators
             .revoke_secret(space, gift.handle, None)

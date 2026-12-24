@@ -267,6 +267,22 @@ impl Deployment {
         space
     }
 
+    /// Take `device` out of `space`, as `space.remove` does: the broker learns whom the commit removes,
+    /// which it cannot read in an ordinary message.
+    pub async fn remove(
+        &self,
+        owner: (&sdk::Member, &BrokerClient),
+        space: rtk_types::SpaceId,
+        device: rtk_types::DeviceId,
+    ) {
+        let endpoint = &owner.0.endpoint;
+        let removal = endpoint.queue_native_removal(space, device).await.unwrap();
+        endpoint
+            .commit_native_change(owner.1, removal)
+            .await
+            .unwrap();
+    }
+
     /// Publish a newly created space to the broker and let every client pick it up.
     pub async fn publish(
         &self,

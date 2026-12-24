@@ -342,12 +342,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     .await;
 
     // ---- A device that is removed keeps nothing ----
-    let removal = desk
-        .endpoint()
-        .remove_device(space, laptop.member.device)
-        .await
-        .unwrap();
-    desk.client.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    world
+        .remove((&desk.member, &desk.client), space, laptop.member.device)
+        .await;
     eventually("the end of what the removed device held", || async {
         !has(&laptop, kept).await
     })

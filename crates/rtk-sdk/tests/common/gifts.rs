@@ -98,6 +98,8 @@ pub async fn burn(by: (&Member, &BrokerClient), message: MessageRef) {
 /// `member` reads its feeds and the space's log up to where `ahead` stands.
 pub async fn read(member: (&Member, &BrokerClient), ahead: &Member, space: SpaceId) {
     let head = ahead.endpoint.space_info(space).await.unwrap().cursor;
+    // A client that was started again reads its spaces on once it is told to, as a daemon tells it.
+    member.1.flush();
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         let cursor = member.0.endpoint.space_info(space).await.unwrap().cursor;

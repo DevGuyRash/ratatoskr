@@ -173,6 +173,7 @@ impl Party {
         peer: Option<CustodianPeer>,
     ) -> Self {
         let client = world.client(&member).await;
+        client.flush();
         let daemon = Daemon::start_under(
             &world.pki,
             &member,
