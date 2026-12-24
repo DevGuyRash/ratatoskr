@@ -618,9 +618,24 @@ pub async fn run_maintenance(
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
         // The agents journal first: the owner, as their org's authority, publishes what they said.
         for agent in agents.endpoints().await {
-            let _ = maintenance_round(&agent, &runtime, &consent).await;
+            unfinished(
+                &runtime,
+                maintenance_round(&agent, &runtime, &consent).await,
+            );
         }
-        let _ = maintenance_round(&runtime, &runtime, &consent).await;
+        unfinished(
+            &runtime,
+            maintenance_round(&runtime, &runtime, &consent).await,
+        );
+    }
+}
+
+/// Say in an installed service's log why a round stopped: SC-2 waits for one that finishes (§17.5).
+fn unfinished(runtime: &EndpointRuntime, round: Result<()>) {
+    if runtime.is_installed()
+        && let Err(error) = round
+    {
+        tracing::warn!(target: "rtk_service", %error, "identity maintenance; trying again next round");
     }
 }
 
