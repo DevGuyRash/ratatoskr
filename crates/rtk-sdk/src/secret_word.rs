@@ -204,14 +204,12 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
             Some(_) => {
                 state.ended.insert(handle, Some(newest.generation));
             }
-            // What this device gave before it came back into the space is over for its holders.
+            // What this device gave before it came back into the space is over for its holders
+            // already, by the roster they read.
             None if made_here
                 && secret_standing::stayed(ctx, space, newest.device, newest.after)? =>
             {
                 state.stands.insert(handle, newest.generation);
-            }
-            None if made_here => {
-                state.ended.insert(handle, Some(newest.generation));
             }
             None => {}
         }
