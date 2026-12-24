@@ -196,6 +196,11 @@ impl Fixture {
         let template = rtk_policy::SpaceTemplate::Community;
         Self::build(3, &[], Arc::new(SystemClock), false, template).await
     }
+    /// [`Self::community`], where the first member is a person.
+    pub async fn community_of_a_person() -> Self {
+        let template = rtk_policy::SpaceTemplate::Community;
+        Self::build(3, &[0], Arc::new(SystemClock), false, template).await
+    }
     /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
     /// Every other member is an agent.
     pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
