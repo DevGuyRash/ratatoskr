@@ -445,7 +445,9 @@ async fn attend<G: Gate + 'static>(
         if let Err(error) = bridge.sync(&registration).await {
             tracing::debug!(outcome = %error.0, "attachment not checked");
         }
-        if bridge.serving(&registration).await {
+        // One in a space the operator no longer names is not served, though it still stands.
+        let named = role.config.spaces.contains(&registration.config().space);
+        if named && bridge.serving(&registration).await {
             live = Some(registration);
         }
     }
