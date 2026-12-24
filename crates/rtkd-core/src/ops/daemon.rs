@@ -315,6 +315,9 @@ async fn partner_organizations(
                 Outcome::PolicyInputStale => {
                     "the organization's root was declared stolen: pin the root that replaces it, then have the operator sign the list again with `rtkd org-root partners`"
                 }
+                Outcome::Malformed => {
+                    "the list names this organization's own domain, or one domain twice: have the operator find out whose it is and sign a list without the other"
+                }
                 _ => {
                     "the organization's present root did not sign this list: have the operator sign it again with `rtkd org-root partners`, install it with `rtk install --partner-orgs`, and restart the daemon"
                 }

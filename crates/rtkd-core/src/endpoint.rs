@@ -105,8 +105,10 @@ pub use rtk_sdk::provision::RemoteBrokerProvision;
 const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// How often it asks the servers and the logs of the partner orgs it shares a space with.
-const PARTNER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long after asking the partner orgs' servers they are asked again at the earliest.
+const PARTNER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often it reads the logs of the partner orgs it shares a space with.
+const PARTNER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often it looks for messages that time alone made due.
 const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -237,27 +239,7 @@ impl BrokerSession {
                 }
             }
         });
-        let follow = endpoint.clone();
-        let worker = Arc::downgrade(&client);
-        let partners = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(PARTNER_INTERVAL);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                let Some(client) = worker.upgrade() else {
-                    break;
-                };
-                // The home server relays the questions, so the first ones wait for its session.
-                if client.connected(PARTNER_INTERVAL).await.is_ok()
-                    && let Err(error) = client.follow_partners().await
-                {
-                    tracing::debug!(outcome = %error.outcome(), "the partners' servers were not followed");
-                }
-                if let Err(error) = follow.refresh_partner_logs().await {
-                    tracing::debug!(outcome = %error.outcome(), "the partners' logs were not read");
-                }
-            }
-        });
+        let partners = tokio::spawn(with_partners(endpoint.clone(), Arc::downgrade(&client)));
         Self {
             _links: tokio_util::task::AbortOnDropHandle::new(links),
             _partners: tokio_util::task::AbortOnDropHandle::new(partners),
@@ -266,6 +248,50 @@ impl BrokerSession {
             local,
             remote,
         }
+    }
+}
+
+/// Follow the servers of the partner orgs whose spaces this endpoint is in, as soon as something of
+/// one is due, and read the logs of the orgs it shares spaces with, until `client` is gone.
+async fn with_partners(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::BrokerClient>) {
+    let servers = async {
+        let mut changes = endpoint.changes();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut asked: Option<tokio::time::Instant> = None;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                result = changes.changed() => if result.is_err() { break; }
+            }
+            let Some(client) = client.upgrade() else {
+                break;
+            };
+            // The home server relays the questions.
+            if asked.is_none_or(|asked| asked.elapsed() >= PARTNER_RETRY)
+                && client.connected(std::time::Duration::ZERO).await.is_ok()
+                && endpoint.partners_due().await.unwrap_or(false)
+            {
+                if let Err(error) = client.follow_partners().await {
+                    tracing::debug!(outcome = %error.outcome(), "the partners' servers were not followed");
+                }
+                asked = Some(tokio::time::Instant::now());
+            }
+        }
+    };
+    let logs = async {
+        let mut tick = tokio::time::interval(PARTNER_LOG_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = endpoint.refresh_partner_logs().await {
+                tracing::debug!(outcome = %error.outcome(), "the partners' logs were not read");
+            }
+        }
+    };
+    tokio::select! {
+        () = servers => {}
+        () = logs => {}
     }
 }
 impl Drop for BrokerSession {
