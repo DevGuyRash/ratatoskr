@@ -104,6 +104,20 @@ fn load(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<LocalDelegate> {
         .ok_or_else(|| Outcome::NotFound.into())
 }
 
+/// Whether `op` is a use of a secret by a delegate of this endpoint that was handed some and can
+/// still act. Which secret it is was decided when its capability was minted.
+pub(crate) fn may_use_secrets(ctx: &Ctx<'_>, principal: PrincipalId, op: &str) -> Result<bool> {
+    if op != "secret.use" {
+        return Ok(false);
+    }
+    let delegate: Option<LocalDelegate> = ctx.tx.get(RECORD, principal.as_bytes())?;
+    Ok(delegate.is_some_and(|delegate| {
+        delegate.ended.is_none()
+            && ctx.now < delegate.scope.expires
+            && !delegate.scope.secrets.is_empty()
+    }))
+}
+
 /// The scope is refused, never narrowed: every right must be this endpoint's own now, in a space
 /// and in threads it has.
 fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {

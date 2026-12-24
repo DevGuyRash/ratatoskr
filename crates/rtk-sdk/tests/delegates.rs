@@ -283,6 +283,17 @@ async fn a_members_own_delegates_keep_to_their_threads_and_their_claims() {
         );
     }
     let request = |byte| RequestId::from_bytes([byte; 16]);
+    // It was handed no secret, and its other rights say so too.
+    let secret = rtk_types::SecretHandleId::from_bytes([5; 16]);
+    assert_eq!(
+        bob.endpoint
+            .as_local_delegate_using(delegates[0].principal, secret, request(9))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotFound
+    );
     let first = bob
         .endpoint
         .as_local_delegate(delegates[0].principal, request(1))
