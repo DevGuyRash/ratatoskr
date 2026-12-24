@@ -357,7 +357,8 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
             assert!(lines.is_empty(), "{boundary}: nothing had been launched");
             assert!(!earlier, "{boundary}: {shown:?}");
         }
-        assert!(lines.is_empty() || earlier, "{boundary}: {shown:?}");
+        // The repeated run may have ended before the first look. Only the earlier one can fail.
+        assert!(shown.outcome.is_none() || earlier, "{boundary}: {shown:?}");
         assert!(w.read("briefing").contains("  | work\n"));
         until(async || {
             w.told(message)
@@ -376,6 +377,33 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
             "a settled run leaves nothing behind"
         );
     }
+}
+
+/// A daemon whose memory is dumped as it crashes holds on to its agent until the dump is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_run_waits_until_the_agent_of_a_crashed_daemon_is_gone() {
+    let mut w = World::new().await;
+    let config = w.tier_d(
+        "echo begin >> log\ncat > briefing\n\
+         if [ -e first ]; then kill -0 \"$(cat first)\" 2> /dev/null && echo both >> log\n\
+         else echo $$ > first; sleep 60; fi\necho end >> log",
+        "confined = false",
+    );
+    w.start(&config, Some("agent.launched=crash")).await;
+    w.send("work", WakeLevel::Normal).await;
+    w.daemon
+        .as_mut()
+        .unwrap()
+        .expect_crash("agent.launched")
+        .await;
+    w.restart().await;
+    until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
+    // Where the crash came before the agent began, its first run is the only one.
+    let log = w.read("log");
+    assert!(
+        ["begin\nbegin\nend\n", "begin\nend\n"].contains(&log.as_str()),
+        "{log}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
