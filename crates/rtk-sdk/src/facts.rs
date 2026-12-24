@@ -1222,39 +1222,53 @@ pub(crate) fn verify_tombstone_with(
         }
         roster
     };
-    let generation = match statement.burn_authorization {
-        rtk_proto::BurnAuthorization::Ceiling { policy_generation } => policy_generation,
-        _ => verified_generation.unwrap_or(record.policy.generation),
-    };
     let mut envelope = match statement.burn_authorization {
-        rtk_proto::BurnAuthorization::Ceiling { .. } => {
-            let policy_generation = generation;
-            if policy_generation == record.policy.generation
-                || policy_generation < statement.signed_header.statement.policy_generation
-            {
-                record.policy.envelope()?
-            } else if policy_generation > record.policy.generation {
+        rtk_proto::BurnAuthorization::Ceiling { policy_generation } => {
+            let sent = statement.signed_header.statement.policy_generation;
+            if policy_generation.max(sent) > crate::space::header_generation(ctx.tx, &record)? {
                 return Err(rtk_retention::Error::Unverifiable(
                     "future ceiling policy is unavailable",
                 )
                 .into());
+            }
+            // Upgrade/join prehistory cannot be reconstructed from the notice. Keep it as
+            // metadata without deleting content or stalling native catch-up.
+            let (Some(sealed), Some(sealed_at_send)) = (
+                crate::space::sealed_generation(ctx.tx, space, policy_generation)?,
+                crate::space::sealed_generation(ctx.tx, space, sent)?,
+            ) else {
+                return Ok(None);
+            };
+            // The number may be older than the header's when only rights changed in between, but
+            // not the envelope: that one was replaced before the message was sent.
+            if sealed < sealed_at_send {
+                return Err(
+                    rtk_retention::Error::Contradicted("ceiling policy was not in force").into(),
+                );
+            }
+            let envelope = if sealed == record.policy.generation {
+                record.policy.envelope()?
             } else {
-                let Some(envelope) =
-                    crate::space::retention_envelope(ctx.tx, space, policy_generation)?
-                else {
-                    // Upgrade/join prehistory cannot be reconstructed from the notice. Keep
-                    // it as metadata without deleting content or stalling native catch-up.
-                    return Ok(None);
-                };
-                envelope
+                match crate::space::retention_envelope(ctx.tx, space, sealed)? {
+                    Some(envelope) => envelope,
+                    None => return Ok(None),
+                }
+            };
+            rtk_retention::policy::Envelope {
+                generation: policy_generation,
+                ..envelope
             }
         }
-        _ if generation != record.policy.generation => {
-            crate::space::retention_envelope(ctx.tx, space, generation)?.ok_or(
-                rtk_retention::Error::Unverifiable("verified burn policy history is unavailable"),
-            )?
-        }
-        _ => record.policy.envelope()?,
+        _ => match verified_generation {
+            Some(generation) if generation != record.policy.generation => {
+                crate::space::retention_envelope(ctx.tx, space, generation)?.ok_or(
+                    rtk_retention::Error::Unverifiable(
+                        "verified burn policy history is unavailable",
+                    ),
+                )?
+            }
+            _ => record.policy.envelope()?,
+        },
     };
     envelope.retention = rtk_retention::policy::live_retention(
         envelope.retention,
@@ -1402,6 +1416,7 @@ pub(crate) fn verify_tombstone_with(
         devices: &roster,
         annotation: &annotation,
         envelope: &envelope,
+        applied_generation: crate::space::header_generation(ctx.tx, &record)?,
         effective_burn: &statement.signed_header.statement.burn_class,
         // Checked against the recipients this endpoint knows before it was kept.
         recipient_endpoints: &acknowledged

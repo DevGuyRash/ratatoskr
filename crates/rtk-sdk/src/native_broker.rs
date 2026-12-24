@@ -283,6 +283,15 @@ fn apply_notice_payload(
             }
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
+            let sealed = crate::space::load(ctx.tx, annotation.space)?
+                .policy
+                .generation;
+            crate::space::note_sealed_generation(
+                ctx.tx,
+                annotation.space,
+                policy.generation,
+                sealed,
+            )?;
         }
         rtk_broker::wire::Notice::Burn(burn) => {
             // The burned message must precede its notice in the ordered log (§8.5).
