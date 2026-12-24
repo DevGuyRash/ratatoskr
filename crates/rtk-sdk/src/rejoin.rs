@@ -123,7 +123,7 @@ pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Re
     for record in space::all(ctx.tx)? {
         if record.state != SpaceState::Removed
             && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())?
-                || record.state == SpaceState::Rejoining)
+                || space::returns(ctx.tx, &record)?)
             && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == Some(partner)
         {
             held.push(record.space);
@@ -503,7 +503,8 @@ impl Endpoint {
         .await
     }
 
-    /// Ask to be admitted again to a space this restored device must rejoin, with a fresh
+    /// Ask to be admitted again to a space this device must rejoin, because it was restored or missed
+    /// a change of the space for good, with a fresh
     /// KeyPackage and a join-consent naming the readmitting principal (an `invite` holder).
     pub async fn rejoin_request(
         &self,
@@ -513,7 +514,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let identity = ctx.identity()?;
             let record = space::load(ctx.tx, space)?;
-            if record.state != SpaceState::Rejoining {
+            if !space::returns(ctx.tx, &record)? {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             if !space::knew_member(ctx, &record, readmitter)? {
@@ -750,7 +751,8 @@ impl Endpoint {
         .await
     }
 
-    /// Drive safe rejoin (§4.6 steps 4–5) on the restored device's side: ask a member that may to
+    /// Drive safe rejoin (§4.6 steps 4–5) on the side of a restored device, or of one that missed a
+    /// change of a space for good and stopped there: ask a member that may to
     /// readmit it to each rejoining space with a fresh leaf through the broker's admission handoff,
     /// join through the Welcome it returns, and once no space is still rejoining and the burn
     /// and revocation feeds are current, end the hold on E2/E3 work. One space's fault never
@@ -758,11 +760,13 @@ impl Endpoint {
     pub async fn drive_rejoin(&self, client: &crate::BrokerClient) -> Result<()> {
         let rejoining: Vec<SpaceId> = self
             .run(|ctx| {
-                Ok(space::all(ctx.tx)?
-                    .into_iter()
-                    .filter(|record| record.state == SpaceState::Rejoining)
-                    .map(|record| record.space)
-                    .collect())
+                let mut spaces = Vec::new();
+                for record in space::all(ctx.tx)? {
+                    if space::returns(ctx.tx, &record)? {
+                        spaces.push(record.space);
+                    }
+                }
+                Ok(spaces)
             })
             .await?;
         // Those a partner's broker sequences go with the rest of what it is asked for.
@@ -785,6 +789,13 @@ impl Endpoint {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Whether this device waits to be admitted to `space` again: it was restored, or it stopped there
+    /// because it missed a change for good.
+    pub async fn awaits_return(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| space::returns(ctx.tx, &space::load(ctx.tx, space)?))
+            .await
+    }
+
     /// Whether effects in `space` wait for a resynchronization.
     pub(crate) async fn resync_held(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| resync_held(ctx.tx, space)).await
@@ -798,11 +809,12 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
+        // A device that stopped because it missed a control is not held, and comes back all the same.
         let (held, away) = self
             .run(move |ctx| {
                 Ok((
                     ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
-                    space::load(ctx.tx, space)?.state == SpaceState::Rejoining,
+                    space::returns(ctx.tx, &space::load(ctx.tx, space)?)?,
                 ))
             })
             .await?;
@@ -826,9 +838,10 @@ impl Endpoint {
         .await
     }
 
-    /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to
+    /// Leave a space that still waits for its readmission (§12.4): this device has no leaf it could
     /// sign a leave with, so it gives up the readmission, and the space no longer holds E2/E3
-    /// work in the others. It is the way out of a space that nobody is left to readmit it to.
+    /// work in the others. It is the way out of a space that nobody is left to readmit it to, or
+    /// that removed it meanwhile. An invitation from then on is one like any other.
     ///
     /// Returns whether it was alone there. Otherwise its old leaf stays until a member removes it,
     /// and so does what it gave there after the backup it was restored from, which it knows nothing
@@ -836,15 +849,19 @@ impl Endpoint {
     pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<bool> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
-            if record.state != SpaceState::Rejoining {
+            if !space::returns(ctx.tx, &record)? {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
             let alone = stranded(ctx, &record)?;
             crate::outbox::cancel_space_sends(ctx, space)?;
+            if record.state == SpaceState::Contradicted {
+                space::end_stay(ctx, space)?;
+            }
             record.state = SpaceState::Removed;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
             ctx.tx.delete(FLOW, space.as_bytes())?;
+            ctx.tx.delete(READMITTERS, space.as_bytes())?;
             Ok(alone)
         })
         .await

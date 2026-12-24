@@ -70,10 +70,16 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// A change of the members or the policy waits, because this device may have lost the right to it
+    /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
+    #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
+    MayBeBehind,
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
 }
+
+const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members and needs an answer from one who read it. Try again when one of them has been online.";
 
 /// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -153,6 +159,7 @@ impl HasOutcome for SdkError {
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
             SdkError::SpaceIsPublic => Outcome::PolicyDenied,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::MayBeBehind => Outcome::PolicyInputStale,
         }
     }
 
@@ -166,6 +173,7 @@ impl HasOutcome for SdkError {
     fn explanation(&self) -> Option<String> {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
             _ => None,
         }
     }

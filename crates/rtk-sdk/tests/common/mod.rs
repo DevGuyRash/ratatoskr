@@ -1181,12 +1181,14 @@ pub fn false_anchor(epoch: u64) -> Vec<u8> {
     }
     #[derive(serde::Serialize)]
     struct Missed {
-        named: std::collections::BTreeSet<rtk_types::Seq>,
-        more: bool,
+        absent: std::collections::BTreeSet<rtk_types::Seq>,
+        received: std::collections::BTreeSet<rtk_types::Seq>,
+        older: Option<()>,
     }
     let missed = Missed {
-        named: Default::default(),
-        more: false,
+        absent: Default::default(),
+        received: Default::default(),
+        older: None,
     };
     let digest = [0; 32];
     rtk_codec::to_vec(&Anchor {

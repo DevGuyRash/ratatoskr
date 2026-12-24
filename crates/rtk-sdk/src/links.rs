@@ -666,7 +666,7 @@ fn authorize_creation(
     // A link an agent makes is an effect of its own, and it makes none while this device may have
     // missed a stop.
     if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
-        && crate::newcomer::may_be_behind(ctx.tx, declaration.space)?
+        && crate::missed::unsettled(ctx.tx, declaration.space)?.is_some()
     {
         return Err(Outcome::PolicyDenied.into());
     }
