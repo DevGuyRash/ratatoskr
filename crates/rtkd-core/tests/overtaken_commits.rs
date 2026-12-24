@@ -29,6 +29,8 @@ impl Held {
     const UNHEARD: &str = "broker.before_fanout";
     /// The broker takes late a commit that a device made in a space.
     const UNTAKEN: &str = "broker.before_membership_commit";
+    /// The broker takes late a message that a device sent to a space.
+    const UNREAD: &str = "broker.before_send_commit";
     fn at(place: &'static str) -> Self {
         Self::until(place, 4000)
     }
@@ -510,6 +512,33 @@ async fn a_change_without_an_answer_is_said_to_be_unknown_and_is_finished() {
     reported(a.call::<ops::SpaceRemove>(&carol).await, unknown);
     drop(failing);
     until(async || !maintain().await.members.contains(&carol.principal)).await;
+    a.close().await;
+    f.close().await;
+}
+
+fn listed_as(f: &Fixture, before: rtk_types::Generation, to: &str) -> SpaceUpdateRequest {
+    let asked = serde_json::json!({
+        "space": f.space, "if_generation": before, "discoverability": to, "goes_public": true,
+    });
+    serde_json::from_value(asked).unwrap()
+}
+
+/// Who may see a space is changed by a message and not by a commit. The broker takes longer to take
+/// it than the request waits: the answer is the same, and the change is made when the broker has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_visibility_that_the_broker_takes_late_is_said_to_be_unknown() {
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let alice = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let generation = async || alice.space_info(f.space).await.unwrap().policy_generation;
+    let before = generation().await;
+    let slow = Held::until(Held::UNREAD, 25_000);
+    let update = listed_as(&f, before, "unlisted");
+    let answer = a.client.call::<ops::SpaceUpdate>(&update, WAIT * 3).await;
+    reported(answer.unwrap(), Outcome::OutcomeUnknown { reason: None });
+    drop(slow);
+    until(async || generation().await > before).await;
     a.close().await;
     f.close().await;
 }

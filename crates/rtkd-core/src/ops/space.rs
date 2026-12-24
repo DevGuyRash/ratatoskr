@@ -1156,7 +1156,9 @@ async fn not_done(
     commit: rtk_sdk::OutboxId,
     error: rtk_sdk::SdkError,
 ) -> Error {
-    match sdk.is_undecided(commit).await {
+    // A change that needs no commit is a message, which stays queued until the broker answers.
+    let queued = error.outcome() == Outcome::DurablyQueued;
+    match sdk.is_undecided(commit).await.map(|open| open || queued) {
         Ok(true) => Error::refused(
             Outcome::OutcomeUnknown { reason: None },
             "the broker has not confirmed this, so whether it happened is not known yet. This daemon goes on trying by itself. Look at the space again in a minute or two before you repeat it",
