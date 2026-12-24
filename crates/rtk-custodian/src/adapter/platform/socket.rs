@@ -396,7 +396,7 @@ impl Custodian {
         resume: Option<&Cursor>,
     ) -> Result<Session> {
         // The one address the policy names, or none where Slack may name any host of its own. That
-        // host is good only under a certificate for exactly its name.
+        // host is good only under a certificate valid for its name.
         let gateway = if plan.platform == "slack" && plan.gateway == slack_sockets::SLACK_SOCKETS {
             if plan.gateway_pin != [0; 32] {
                 return Err(outside());

@@ -3507,7 +3507,13 @@ async fn slack_names_a_host_directly_below_its_own_name() {
     let mut config = env.config();
     config.network = Some(network(
         &ca,
-        &[&fake.origin, "wss://wss-primary.slack.com"],
+        &[
+            &fake.origin,
+            "wss://wss-primary.slack.com",
+            // The network would allow these two, so only the rule for the name refuses them.
+            "wss://a.b.slack.com",
+            "wss://wss-primary.slack.com:8443",
+        ],
         env.clock.clone(),
     ));
     config.reviewed_adapters.insert(reviewed("bridge-platform"));

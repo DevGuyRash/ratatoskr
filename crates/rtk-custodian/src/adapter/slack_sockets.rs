@@ -50,7 +50,7 @@ pub(crate) fn check(uses: &[UseClause]) -> Result<()> {
 /// What the person confirming a use, and whoever looks at the secret afterwards, reads about it.
 pub fn said_of(clause: &UseClause) -> Option<&'static str> {
     matches!(wide(clause), Ok(true)).then_some(
-        "its socket may be at any host directly below slack.com, whichever Slack names each time; the token is not sent there",
+        "its socket may be at any host directly below slack.com, whichever Slack names each time; the token is not sent there, but what that host sends counts as coming from Slack",
     )
 }
 
