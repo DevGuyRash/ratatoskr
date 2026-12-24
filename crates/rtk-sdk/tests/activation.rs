@@ -37,6 +37,7 @@ impl Pair {
         let clock = ManualClock::new(SystemClock.now());
         let pki = Pki::new(Arc::new(clock.clone()));
         let broker = pki.sqlite_broker();
+        broker.forward_receipts();
         let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
         let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
         introduce(&alice, &bob).await;
@@ -124,6 +125,24 @@ impl Pair {
     }
 
     /// The dispatches of `message` Alice has been told about, with the tier each names.
+    /// Wait until the sender has been told exactly `expected` about dispatches of `message`.
+    async fn tells(&self, message: MessageRef, expected: &[(ReceiptKind, WakeTier)]) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let told = self.told(message).await;
+            if told == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "told {told:?}, all receipts {:?}, issued {:?}",
+                self.alice.endpoint.receipts(message).await.unwrap(),
+                self.bob.endpoint.receipts(message).await.unwrap(),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     async fn told(&self, message: MessageRef) -> Vec<(ReceiptKind, WakeTier)> {
         self.b.flush();
         self.alice
@@ -197,25 +216,21 @@ async fn one_run_takes_every_due_wake_and_the_sender_learns_the_tier() {
         Outcome::NotFound,
         "a run ends once"
     );
-    eventually(&t.alice.endpoint, || async {
-        t.told(sent[0]).await
-            == [
-                (ReceiptKind::DispatchAttempted, WakeTier::D),
-                (ReceiptKind::InjectedIntoContext, WakeTier::D),
-            ]
-    })
+    t.tells(
+        sent[0],
+        &[
+            (ReceiptKind::DispatchAttempted, WakeTier::D),
+            (ReceiptKind::InjectedIntoContext, WakeTier::D),
+        ],
+    )
     .await;
     // What the briefing showed besides the wakes was injected, not dispatched.
-    eventually(&t.alice.endpoint, || async {
-        t.told(quiet).await == [(ReceiptKind::InjectedIntoContext, WakeTier::D)]
-    })
-    .await;
+    t.tells(quiet, &[(ReceiptKind::InjectedIntoContext, WakeTier::D)])
+        .await;
 
     // The wake the briefing could not show was dispatched and not injected.
-    eventually(&t.alice.endpoint, || async {
-        t.told(sent[2]).await == [(ReceiptKind::DispatchAttempted, WakeTier::D)]
-    })
-    .await;
+    t.tells(sent[2], &[(ReceiptKind::DispatchAttempted, WakeTier::D)])
+        .await;
 
     // Shown once: what was not shown is still new. Acknowledging removes a message for good.
     let unread = bob.unread(16).await.unwrap();
@@ -260,7 +275,8 @@ async fn a_failing_agent_is_retried_with_backoff_and_then_quarantined() {
         }
     }
     assert_eq!(t.state(message).await, InboxState::Held(Outcome::Failed));
-    t.clock.advance(DurationMs::from_hours(2));
+    // Past every retry, and within the hour for which authority stays fresh.
+    t.clock.advance(DurationMs::from_mins(30));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
     // The sender is told; the message is still there to read.
     t.b.flush();
@@ -456,7 +472,7 @@ async fn a_view_once_wake_leaves_the_view_to_the_agent() {
     // It took the view and failed: nobody is shown the message again, and its sender is told.
     bob.finish_activation(run, failed).await.unwrap();
     assert_eq!(t.state(message).await, InboxState::ViewConsumedUnconfirmed);
-    t.clock.advance(DurationMs::from_hours(1));
+    t.clock.advance(DurationMs::from_mins(30));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
     assert!(bob.unread(16).await.unwrap().messages.is_empty());
     t.b.flush();
@@ -499,13 +515,13 @@ async fn the_operators_ceiling_turns_a_wake_into_an_inbox_entry() {
     bob.presented(vec![wake], vec![], WakeTier::B)
         .await
         .unwrap();
-    eventually(&t.alice.endpoint, || async {
-        t.told(wake).await
-            == [
-                (ReceiptKind::DispatchAttempted, WakeTier::B),
-                (ReceiptKind::InjectedIntoContext, WakeTier::B),
-            ]
-    })
+    t.tells(
+        wake,
+        &[
+            (ReceiptKind::DispatchAttempted, WakeTier::B),
+            (ReceiptKind::InjectedIntoContext, WakeTier::B),
+        ],
+    )
     .await;
     t.close().await;
 }
