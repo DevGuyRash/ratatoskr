@@ -829,7 +829,13 @@ pub(crate) fn operation_authority_constraints(
     }
     let token = CapabilityToken::from_bytes(capability.0.clone())?;
     let marks = facts::marks(ctx.tx)?;
-    let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
+    let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
+    // What is known up to a later moment covers an earlier one: a device that was away has read the
+    // feeds up to now before it reads what was sent meanwhile. A mark ahead of this device's own
+    // clock says nothing.
+    if revocation_as_of <= ctx.clock {
+        revocation_as_of = revocation_as_of.min(ctx.now);
+    }
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
     // Grants are issued to a principal but remain holder-bound. A principal may have more than

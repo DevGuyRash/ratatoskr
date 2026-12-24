@@ -139,6 +139,11 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     assert!(context.is_empty());
     let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
     assert_eq!(read.reason, request.reason);
+    let shown = read.items[0].verified.as_ref().unwrap().body.as_ref();
+    assert!(
+        matches!(&shown.unwrap().payload, Payload::Text(text) if text.text == "franked source text"),
+        "the moderator reads what was reported"
+    );
     assert_eq!(packets.len(), 1);
     use rtk_types::HasOutcome;
     let mut wrong_device = packets[0].clone();

@@ -10,7 +10,9 @@ use rtk_delivery::{
 };
 use rtk_proto::{Audience, PrincipalKind, ResultStatus};
 use rtk_sdk::{BrokerClient, EffectRunner, RequestSpec, SpaceKind};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, Seq, SpaceId, WakeLevel};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, Outcome, PrincipalId, RequestId, Seq, SpaceId, WakeLevel,
+};
 use std::sync::Arc;
 
 struct Team {
@@ -123,41 +125,16 @@ impl Team {
         self.submit_as(&self.alice, &self.a).await
     }
     async fn submit_as(&self, author: &Member, client: &BrokerClient) -> RequestId {
-        let thread = author
-            .endpoint
-            .space_info(self.space)
-            .await
-            .unwrap()
-            .main_thread;
-        let capability = self
-            .alice
-            .endpoint
-            .grant_capability(
-                self.space,
-                author.endpoint.device_key(),
-                [rtk_policy::Right::new("send").unwrap()].into(),
-                DurationMs::from_hours(2),
-            )
-            .await
-            .unwrap();
-        let (outbox, request) = author
-            .endpoint
-            .request(RequestSpec {
-                space: self.space,
-                thread,
-                op: "send".into(),
-                args: Vec::new(),
-                capability,
-                deadline: self.pki.now().saturating_add(DurationMs::from_hours(2)),
-                parent: None,
-                audience: Audience::ThreadSubscribers,
-                wake: WakeLevel::Normal,
-                wake_targets: [self.bob.principal].into_iter().collect(),
-            })
-            .await
-            .unwrap();
-        self.through(client.wait_accepted(outbox, WAIT).await.unwrap())
-            .await;
+        let (seq, request) = ask(
+            &self.pki,
+            self.space,
+            &self.alice,
+            author,
+            client,
+            self.bob.principal,
+        )
+        .await;
+        self.through(seq).await;
         request
     }
     async fn coordinate_as(&self, actor: &Member, client: &BrokerClient, command: Coordinate) {
@@ -285,6 +262,45 @@ impl Team {
         self.c.close().await;
     }
 }
+/// `author` asks for something in `space` under a capability `issuer` grants.
+async fn ask(
+    pki: &Pki,
+    space: SpaceId,
+    issuer: &Member,
+    author: &Member,
+    client: &BrokerClient,
+    wakes: PrincipalId,
+) -> (Seq, RequestId) {
+    let info = author.endpoint.space_info(space).await.unwrap();
+    let capability = issuer
+        .endpoint
+        .grant_capability(
+            space,
+            author.endpoint.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_hours(2),
+        )
+        .await
+        .unwrap();
+    let (outbox, request) = author
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread: info.main_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_hours(2)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [wakes].into_iter().collect(),
+        })
+        .await
+        .unwrap();
+    (client.wait_accepted(outbox, WAIT).await.unwrap(), request)
+}
+
 async fn through(member: &Member, space: SpaceId, seq: Seq) {
     eventually(&member.endpoint, || async {
         member.endpoint.space_info(space).await.unwrap().cursor >= seq
@@ -3055,6 +3071,35 @@ async fn successful_dispatch_clears_previous_dispatch_failures() {
         message
     );
     drop(db);
+    team.close().await;
+}
+
+/// Carol is away while Alice asks for something. When she comes back, her device reads the authority
+/// feeds up to now before it reads what was sent meanwhile. The request counts all the same (§5.1,
+/// §6.13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_read_after_fresher_feeds_counts() {
+    let mut team = Team::new(8015).await;
+    team.c.close().await;
+    let (seq, request) = ask(
+        &team.pki,
+        team.space,
+        &team.alice,
+        &team.alice,
+        &team.a,
+        team.carol.principal,
+    )
+    .await;
+    team.clock.advance(DurationMs::from_mins(1));
+    let carol = &team.carol.endpoint;
+    carol.apply_feeds(team.pki.feeds(2)).await.unwrap();
+    team.c = BrokerClient::start(carol.clone(), team.broker.connector());
+    through(&team.carol, team.space, seq).await;
+    let history = carol.history(team.space).await.unwrap();
+    let row = history.iter().find(|row| row.message.seq == seq).unwrap();
+    assert_eq!(row.status, rtk_sdk::HistoryStatus::Validated);
+    let held = carol.request_snapshot(team.space, request).await.unwrap();
+    assert!(held.is_some());
     team.close().await;
 }
 
