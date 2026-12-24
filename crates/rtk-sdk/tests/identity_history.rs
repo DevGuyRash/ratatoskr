@@ -8,24 +8,17 @@ use std::sync::Arc;
 use common::broker::JournalPage;
 use common::recovery::{Device, device_key, journaled, objection, signed, with_code};
 use common::{Member, Pki, WAIT, eventually, introduce, join};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_crypto::SeededRng;
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_identity::{
-    DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceControllerVeto, DeviceKeyRotation, DeviceSetChange,
-    IdentityEvent, IdentityRecord, RecoveryAnnouncement, RecoveryCode, RecoveryEventKind,
-    RecoveryKeyRotation, SpentCode, recovery_event,
+    DeviceKeyRotation, DeviceSetChange, IdentityRecord, RecoveryCode, RecoveryKeyRotation,
 };
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{
-    Admitter, ControlPayload, DeviceCertificate, Payload, PrincipalKind, Signed, Statement,
-};
+use rtk_proto::{Admitter, ControlPayload, Payload, PrincipalKind, Signed};
 use rtk_sdk::{
-    BackupRecipient, BrokerClient, ChainEntry, Compose, DeviceSetNotice, IdentityNotice,
-    PrincipalFacts, SpaceKind,
+    BackupRecipient, BrokerClient, ChainEntry, Compose, DeviceSetNotice, PrincipalFacts, SpaceKind,
 };
-use rtk_types::{
-    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp,
-};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome};
 
 fn devices(facts: &PrincipalFacts) -> Vec<DeviceId> {
     facts
