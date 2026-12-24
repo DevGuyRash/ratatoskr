@@ -32,7 +32,7 @@ pub(crate) const ISSUED: StatementClass = StatementClass::new(
 );
 /// How long an authority's declaration stands, and when it is made again unchanged. A change of
 /// what it rests on replaces it at once.
-const VALIDITY: DurationMs = DurationMs::from_days(7);
+const VALIDITY: DurationMs = NamedDevice::LIFETIME;
 const RENEWAL: DurationMs = DurationMs::from_days(3);
 /// Whether a declaration made at `at` need not be made again yet. Nobody accepts one from a day that
 /// has not come, which a clock that ran ahead made.
@@ -219,7 +219,10 @@ impl MemberPosture {
                         && held.stated == issued.stated
                         && held.custodian == issued.custodian
                         && match (&held.named, keys) {
-                            (Some(named), Some(keys)) => keys.said_in(&named.statement),
+                            // It counts only while the certificate that came with it does.
+                            (Some(named), Some(keys)) => {
+                                keys.said_in(&named.statement) && held.authority == issued.authority
+                            }
                             (None, None) => true,
                             _ => false,
                         }

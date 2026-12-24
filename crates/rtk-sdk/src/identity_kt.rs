@@ -618,6 +618,26 @@ impl crate::Endpoint {
         })
     }
 
+    /// Whether the org's identity authority has named a device this principal decides on
+    /// ([`Self::named_key`]), so that asking for a confirmation there can lead to anything.
+    pub async fn deciding_device_named(&self) -> Result<bool> {
+        self.run(|ctx| {
+            let trust = &ctx.inner.trust;
+            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
+                .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotAdmitted))?;
+            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, trust)?;
+            for device in devices.active_devices() {
+                let named = crate::posture::signed(ctx.tx, trust, device, ctx.now)?
+                    .and_then(|posture| posture.statement.issued?.named);
+                if named.is_some_and(|named| !named.statement.controllers.is_empty()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
     /// The evidence for whose key the key of `principal`'s `device` is, for a custodian that takes
     /// no key on this endpoint's word (§7.11, §17.5): what the org's identity authority says of it
     /// and the log's current entry. `policy-input-stale` until the authority has named the device,

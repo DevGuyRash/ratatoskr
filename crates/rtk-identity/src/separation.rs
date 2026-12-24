@@ -321,6 +321,9 @@ impl Statement for NamedDevice {
 }
 
 impl NamedDevice {
+    /// The longest one counts.
+    pub const LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
+
     /// Check who said it against the pinned root of the org, and that it counts at `now`. The
     /// custodian certificate, where there is one, is the named device's own.
     pub fn verify<'a>(
@@ -330,14 +333,19 @@ impl NamedDevice {
         now: Timestamp,
     ) -> Result<&'a Self, IdentityError> {
         let named = &signed.statement;
-        root.certified(authority).verify(root, named.at)?;
+        // The signer chose the date: a key that lapsed since could date itself back.
+        for at in [named.at, now] {
+            root.certified(authority).verify(root, at)?;
+        }
         signed
             .verify(&authority.key)
             .map_err(|_| IdentityError::SignatureInvalid)?;
         if now < named.at || now >= named.expires {
             return Err(IdentityError::PolicyInputStale);
         }
-        if named.controllers.len() > MAX_KEYS {
+        if named.controllers.len() > MAX_KEYS
+            || named.expires > named.at.saturating_add(Self::LIFETIME)
+        {
             return Err(IdentityError::PolicyDenied);
         }
         if let Some(custodian) = &named.custodian {
