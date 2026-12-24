@@ -568,7 +568,7 @@ pub(crate) mod enabled {
                 placement: rtk_labels::inventory::Placement::EndpointLocal,
                 expires: identity.credential.statement.expiry,
             };
-            Registration::create(
+            let registration = Registration::create(
                 config,
                 RegistrationChecks {
                     caller: owner,
@@ -591,6 +591,8 @@ pub(crate) mod enabled {
             )
             .await
             .map_err(domain)?;
+            // Notices are of what happens from now on, not of what the space said before.
+            registration.set_cursor(info.cursor).await.map_err(domain)?;
         }
         let view = NotifyView {
             registration: id,

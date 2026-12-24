@@ -2595,6 +2595,8 @@ async fn notices(terms: &'static Terms) {
             .any(|notice| notice["sender_alias"] == "Ally")
     })
     .await;
+    // Of that message alone: what was said before he registered again is not reported to him.
+    assert_eq!(notices()[before..].len(), 1, "{:?}", notices());
     let named = notices().len();
     tells(&base.carol, &base.c, "and others").await;
     awaited("a notice of Carol's message", || async {
