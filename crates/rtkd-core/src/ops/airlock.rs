@@ -76,6 +76,22 @@ const REPLACES: &str = "This member was added before and nothing was heard of it
 const IDLE_BEATS: u32 = 10;
 
 impl DispatchContext {
+    /// Wait until `peer` can be reached by strangers, where this daemon serves it: an agent that was
+    /// added a moment ago has not left its card at the broker yet, and the broker then knows nobody
+    /// of that identity.
+    pub(super) async fn introducible(&self, peer: rtk_types::PrincipalId) {
+        let Some(local) = self.agents.local(peer).await else {
+            return;
+        };
+        let ready = async {
+            while !local.endpoint().takes_introductions().await.unwrap_or(true) {
+                self.lifecycle.introductions.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), ready).await;
+    }
+
     /// Where what `endpoint` just sent `peer` about `space` stands. Where both are served by this
     /// daemon, what the peer's consent decides is known at once and waited for: unless it asks
     /// its controller, or takes longer than a caller should be kept. Another machine takes a few

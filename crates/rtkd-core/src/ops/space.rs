@@ -243,6 +243,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::SpaceInvite, Request::SpaceInvite(input)) => {
             let principal = super::handle::target(&context, &endpoint, input.target).await?;
+            context.introducible(principal).await;
             endpoint
                 .endpoint()
                 .invite_member(input.space, principal, input.note)
@@ -297,6 +298,7 @@ pub(super) async fn dispatch(
                 }
                 DmRequest::Direct { target, new, note } => {
                     let peer = super::handle::target(&context, &endpoint, target).await?;
+                    context.introducible(peer).await;
                     let sdk = endpoint.endpoint();
                     if !new && sdk.direct_space(peer).await.map_err(domain)?.is_none() {
                         // They started it: this side joins theirs instead of opening another.

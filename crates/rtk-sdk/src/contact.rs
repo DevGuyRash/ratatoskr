@@ -905,6 +905,12 @@ impl Endpoint {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Whether the broker has this device's card, so that strangers can introduce themselves to it.
+    pub async fn takes_introductions(&self) -> Result<bool> {
+        self.run(|ctx| ctx.tx.exists(crate::store::kind::SINGLETON, PUBLISHED))
+            .await
+    }
+
     async fn publish_introduction_card(&self, client: &BrokerClient) -> Result<()> {
         let due = self
             .run(|ctx| {
