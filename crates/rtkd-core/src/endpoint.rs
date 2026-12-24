@@ -1948,7 +1948,12 @@ impl EndpointRuntime {
 
     /// Create the local solo space used by `rtk up`. This operation is idempotent after the
     /// first successful bootstrap.
+    ///
+    /// Each computer of a person makes a solo space before it can be let into another one's, and a
+    /// paste is a solo space as well. The one that most of the person's devices share is their
+    /// note-to-self (§6.11), and every device that is in it comes to the same answer.
     pub async fn ensure_solo(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
+        let mut solo = Vec::new();
         for space in self
             .endpoint
             .spaces()
@@ -1967,8 +1972,15 @@ impl EndpointRuntime {
                     rtk_sdk::SpaceState::Rejoining | rtk_sdk::SpaceState::Removed
                 )
             {
-                return Ok((space, info));
+                solo.push((space, info));
             }
+        }
+        let shared = solo.into_iter().min_by_key(|(space, info)| {
+            let named = info.name != info.template.id();
+            (std::cmp::Reverse(info.devices.len()), named, *space)
+        });
+        if let Some(shared) = shared {
+            return Ok(shared);
         }
         let space = self
             .endpoint

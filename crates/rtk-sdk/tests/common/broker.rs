@@ -385,10 +385,11 @@ where
         &self,
         event: rtk_proto::AuthorityEvent,
     ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
-        let rtk_proto::AuthorityEvent::IdentityRecord { principal, .. } = &event else {
-            return None;
+        let principal = match &event {
+            rtk_proto::AuthorityEvent::IdentityRecord { principal, .. } => *principal,
+            rtk_proto::AuthorityEvent::ControllerSetChange(signed) => signed.statement.principal,
+            _ => return None,
         };
-        let principal = *principal;
         let digest = event.dedup_key().ok()?.0;
         let mut kept = self.inner.kept_journal.lock().unwrap();
         if let Some(held) = kept

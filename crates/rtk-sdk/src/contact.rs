@@ -139,7 +139,8 @@ struct Sent {
     /// The invitation the recipient's answer has to be to.
     invitation: InvitationDigest,
     note: Option<String>,
-    /// The recipient is in the space; what goes on is for its other devices.
+    /// The recipient is in the space; what goes on is for its other devices. Of this device's own
+    /// person it says that this brought in another device.
     joined: bool,
     phase: Phase,
     /// Who ended it through the space.
@@ -222,11 +223,18 @@ impl Sent {
     /// its roster says, where this device has it.
     fn status(&self, ctx: &mut Ctx<'_>) -> Result<Option<IntroductionStatus>> {
         let (space, recipient) = (self.space, self.recipient);
+        let own = recipient == ctx.principal()?;
         match &self.phase {
             Phase::Close(Next::Forget) | Phase::Remove(_, Next::Forget) => return Ok(None),
             Phase::Done(status @ IntroductionStatus::Ended(_))
             | Phase::Close(Next::Report(status @ IntroductionStatus::Ended(_)))
             | Phase::Remove(_, Next::Report(status)) => return Ok(Some(status.clone())),
+            // This person is in the space through this device: another one is in once it says so.
+            Phase::Commit { .. } | Phase::Welcome { .. } | Phase::Joining { .. }
+                if own && !self.joined =>
+            {
+                return Ok(Some(IntroductionStatus::Pending));
+            }
             _ => {}
         }
         let came = self.joined
@@ -239,8 +247,8 @@ impl Sent {
             );
         let replaced = matches!(self.phase, Phase::Remove(..));
         Ok(Some(
-            if (!is_member(ctx, space)? && came)
-                || (!replaced && !members_of(ctx, space, recipient)?.is_empty())
+            if ((own || !is_member(ctx, space)?) && came)
+                || (!own && !replaced && !members_of(ctx, space, recipient)?.is_empty())
             {
                 IntroductionStatus::Accepted
             } else if permission::is_open(ctx, space, recipient, &self.invitation)? {
@@ -563,6 +571,11 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<O
         Phase::Remove(device, _) => Some(device),
         _ => None,
     };
+    let joined = if recipient == ctx.principal()? {
+        sent.joined
+    } else {
+        members.iter().any(|member| Some(*member) != replaced)
+    };
     Ok(Some(Sent {
         id: sent.id,
         space,
@@ -570,7 +583,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<O
         until: invitation.statement.expires,
         invitation: space::invitation_digest(&invitation)?,
         note,
-        joined: members.iter().any(|member| Some(*member) != replaced),
+        joined,
         phase,
         ended_by: None,
     }))
@@ -585,6 +598,19 @@ fn members_of(ctx: &mut Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Resu
         .filter(|member| member.principal == principal)
         .map(|member| member.device)
         .collect())
+}
+
+/// Whether an invitation may bring `device` of `principal` into `space`. A note-to-self is closed to
+/// a device whose recovery met an objection (§4.6), although it is the owner's.
+fn may_enter(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<bool> {
+    let solo = space::find(ctx.tx, space)?
+        .is_some_and(|record| matches!(record.group.membership, rtk_mls::MembershipLock::Solo(_)));
+    Ok(!solo || !crate::identity_journal::withholds_high_risk(ctx, principal, device)?)
 }
 
 /// Whether `device` has sent anything in `space`, which only a device that joined can.
@@ -712,7 +738,9 @@ impl Endpoint {
             }
             let invitation = space::invite(ctx, space, invitee, note)?;
             room_to_send(ctx)?;
-            let joined = !members_of(ctx, space, invitee)?.is_empty();
+            // An invitation to oneself is for a device that is not in the space yet.
+            let joined =
+                invitee != ctx.principal()? && !members_of(ctx, space, invitee)?.is_empty();
             let sent = Sent::new(ctx, invitation, joined)?;
             put_sent(ctx, &sent)
         })
@@ -1187,16 +1215,22 @@ impl Endpoint {
         let (id, space, recipient) = (sent.id, sent.space, sent.recipient);
         let org = self.homed_at(recipient).await?;
         let submit = async |step| submit(client, org, recipient, id, step).await;
+        let own = self
+            .run(move |ctx| Ok(recipient == ctx.principal()?))
+            .await?;
         // Another member brought the recipient in meanwhile.
-        if !sent.joined
-            && matches!(
-                sent.phase,
-                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer
-            )
-            && self
-                .run(move |ctx| Ok(!members_of(ctx, space, recipient)?.is_empty()))
-                .await?
-        {
+        let brought_in = match sent.phase {
+            _ if sent.joined => false,
+            Phase::Submit(_) | Phase::Answer if own => {
+                !self.own_device_outside(space, recipient).await?
+            }
+            Phase::Seal(_) | Phase::Submit(_) | Phase::Answer if !own => {
+                self.run(move |ctx| Ok(!members_of(ctx, space, recipient)?.is_empty()))
+                    .await?
+            }
+            _ => false,
+        };
+        if brought_in {
             let joined = Sent {
                 joined: true,
                 ..sent
@@ -1247,7 +1281,7 @@ impl Endpoint {
                     // This person's new device has shown no card yet: it was just linked, or is off.
                     None if self.own_device_outside(space, recipient).await? => return Ok(None),
                     // Every device it has here is in.
-                    None if sent.joined => Phase::Done(IntroductionStatus::Accepted),
+                    None if own || sent.joined => Phase::Done(IntroductionStatus::Accepted),
                     None => return Err(Outcome::PolicyInputStale.into()),
                 }
             }
@@ -1511,7 +1545,7 @@ impl Endpoint {
                 let statement = &offer.invitation.statement;
                 if matches!(
                     statement.group.membership,
-                    rtk_mls::MembershipLock::Unlocked
+                    rtk_mls::MembershipLock::Unlocked | rtk_mls::MembershipLock::Solo(_)
                 ) && !space::invitation_stands(ctx, statement)?
                 {
                     let next = sent.at(Phase::Close(Next::Again));
@@ -1635,10 +1669,13 @@ impl Endpoint {
         let outside: Vec<_> = self
             .run(move |ctx| {
                 let members = members_of(ctx, space, recipient)?;
-                let cards = cards.cards.into_iter();
-                Ok(cards
-                    .filter(|(device, _)| !members.contains(device))
-                    .collect())
+                let mut outside = Vec::new();
+                for (device, card) in cards.cards {
+                    if !members.contains(&device) && may_enter(ctx, space, recipient, device)? {
+                        outside.push((device, card));
+                    }
+                }
+                Ok(outside)
             })
             .await?;
         // Nothing to learn, which wakes nobody who waits for a change.
@@ -1746,13 +1783,17 @@ fn decide(
 ) -> Result<Decided> {
     let (device, key) = from;
     let statement = &invitation.statement;
-    if statement.inviter != sender
-        || statement.inviter_device != device
-        || !matches!(
-            statement.group.membership,
-            rtk_mls::MembershipLock::Pair(..) | rtk_mls::MembershipLock::Unlocked
-        )
-    {
+    let open = match statement.group.membership {
+        rtk_mls::MembershipLock::Pair(..) | rtk_mls::MembershipLock::Unlocked => true,
+        // The note-to-self of this device's own person, from another device of theirs (§6.11).
+        rtk_mls::MembershipLock::Solo(owner) => {
+            owner == sender
+                && owner == ctx.principal()?
+                && !crate::identity_journal::withholds_high_risk(ctx, sender, device)?
+        }
+        rtk_mls::MembershipLock::BridgedPair { .. } => false,
+    };
+    if !open || statement.inviter != sender || statement.inviter_device != device {
         return Err(Outcome::PolicyDenied.into());
     }
     let asked = Asked {

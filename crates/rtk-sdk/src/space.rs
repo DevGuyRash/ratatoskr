@@ -3794,7 +3794,7 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
 
 /// Decide again what waits in the airlock, by the consent in force now: what it allows joins, and
 /// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
-fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
+pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
     burn_lapsed_airlock(ctx)?;
     for (_, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
         let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
@@ -3994,6 +3994,18 @@ pub(crate) fn check_admission(
     // A committer whose principal is inside a recovery window, or whose recovered device was
     // vetoed, holds no `invite` or `admit` until the window closes (§4.6).
     if crate::identity_journal::withheld_from(tx, trust, at, committer.principal, committer.device)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    // Nor does such a device get into the note-to-self of its principal (§6.11).
+    if matches!(record.group.membership, MembershipLock::Solo(_))
+        && crate::identity_journal::withheld_from(
+            tx,
+            trust,
+            at,
+            candidate.principal,
+            candidate.device,
+        )?
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -4915,6 +4927,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     crate::label_state::advance(ctx, space)?;
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
+    crate::blocks::pass_on(ctx, space)?;
     crate::availability::announce(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
@@ -5089,6 +5102,8 @@ pub(crate) fn commit_accepted(
         // And every withdrawal this member holds, which it may have applied before the
         // newcomer could read the space (§23.4).
         crate::withdrawal::republish(ctx, space)?;
+        // As with this person's blocks, where a device of theirs came into their note-to-self.
+        crate::blocks::pass_on(ctx, space)?;
         crate::availability::pass_on(ctx, space)?;
     }
     Ok(())

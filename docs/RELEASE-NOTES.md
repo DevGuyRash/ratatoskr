@@ -85,7 +85,6 @@ Do not rely on these.
 ### Known faults
 
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
-- **A person's second computer is not let into their own space by an invitation.** The first computer says that it was sent, and the second one never shows it. The cause is unknown ([more](FOLLOWUPS.md#not-proven-yet)).
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
 
 ### What is missing
@@ -106,7 +105,6 @@ Do not rely on these.
 - **Coming back by itself, for a device that missed a change of a space's rules,** such as a removed right or an emergency stop. Its own agents pause in that space until the members compare. If it is behind, the space stops on that device and does not come back by itself; go on in a new space.
 - **Sharing a space with people on another organization's server.** It is written and switched off, because its test across two servers has not passed.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
-- **Blocking somebody on all your devices at once.** A block holds on one device, so repeat it on every one.
 - **Seeing the threads that existed before you joined.**
 - **Telling a device that it was removed while it was off.** It goes on showing the space as active.
 - **Refusals and receipts for a sender who was away.** They see only that a request ran out of time.

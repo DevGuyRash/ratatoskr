@@ -537,7 +537,14 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
         state = state_of(ctx, principal)?;
     }
     crate::identity_bindings::revert_suspect(ctx, &state)?;
+    crate::blocks::settle(ctx, Some(&state))?;
     Ok(state)
+}
+
+/// The last entry of this endpoint's own identity journal it holds.
+pub(crate) fn last_position(ctx: &Ctx<'_>) -> Result<u64> {
+    let entries = entries(ctx.tx, ctx.principal()?, true)?;
+    Ok(entries.last().map_or(0, |entry| entry.position))
 }
 
 /// As the org identity authority of `principal`, another principal than this endpoint's own,
@@ -1402,7 +1409,8 @@ impl Endpoint {
                             // One that another device journaled was made from that device's
                             // version, whoever submits it here again.
                             if !known {
-                                crate::consent_review::submitted_here(ctx, digest)?;
+                                let body = &statement.statement.body;
+                                crate::consent_review::submitted_here(ctx, digest, body)?;
                             }
                         }
                     }

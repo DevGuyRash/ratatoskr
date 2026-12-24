@@ -179,9 +179,10 @@ pub enum Step {
 }
 
 /// `rtk consent block`: refuse `other` at once and in everything it could ask of `runtime`, on
-/// this device (§12.9, `consent:narrow`). Only denials are added, so this needs no controller and no manifest
+/// this device and on the others that share its note-to-self (§12.9, `consent:narrow`). Says where
+/// else it holds. Only denials are added, so this needs no controller and no manifest
 /// in force: without one, the defaults go on deciding everything else.
-pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Result<()> {
+pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Result<&'static str> {
     let endpoint = runtime.endpoint();
     let me = runtime.principal();
     if other == me {
@@ -227,7 +228,13 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
     next.version = next.version.saturating_add(1);
     next.issued_at = endpoint.now();
     // What it already sent burns with this: it has nothing to wait for any more.
-    endpoint.narrow_consent(next).await.map_err(domain)
+    endpoint.narrow_consent(next).await.map_err(domain)?;
+    let left_out = endpoint.devices_without_blocks().await;
+    Ok(if left_out.is_ok_and(|devices| devices.is_empty()) {
+        "on this device, and on every other one that is in the same note-to-self, now or later, as soon as it is online"
+    } else {
+        "on this device, and on those that are in the same note-to-self. There is another device that is not in it: bring it in with `rtk invite`, or repeat the block there"
+    })
 }
 
 /// `rtk consent widen`: let others do more again with what this principal sends in `space` than it

@@ -144,6 +144,12 @@ impl Fixture {
             &anchors.iter().collect::<Vec<_>>(),
             "",
         );
+        // As `rtkd server` writes it. Without it nobody dates the log that is pinned below, and no
+        // device counts as being in it.
+        let text = std::fs::read_to_string(&config).unwrap();
+        let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
+        assert!(own.contains("member_operated_log"));
+        std::fs::write(&config, own).unwrap();
         let (broker, address, mode) =
             Process::broker(&config, &env.path("captures"), None, false).await;
         assert_eq!(mode, "Serving");

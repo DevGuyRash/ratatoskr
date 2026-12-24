@@ -126,7 +126,13 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
         "space": space, "target": {"kind": "id", "principal": desk.up.principal},
     })
     .to_string();
+    // The laptop made a note-to-self of its own at its first `rtk up`.
+    assert_ne!(up["solo"]["space"], space, "{up}");
     done(&desk.daemon, &["space", "invite", "--args", &own]).await;
+    let accepted = async || {
+        let listed = done(&desk.daemon, &["airlock", "list"]).await;
+        listed["sent"][0]["accepted"].clone()
+    };
     // A person's device joins no space unasked, not even at the person's own invitation.
     let invitation = eventually("the invitation on the laptop", async || {
         let held = done(laptop, &["airlock", "list"]).await;
@@ -140,6 +146,7 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
         }
     })
     .await;
+    assert_eq!(accepted().await, false, "the laptop has not joined yet");
     confirmed(desk, laptop, &invitation).await;
     let ask = json!({ "space": space }).to_string();
     eventually("the space on the laptop", async || {
@@ -154,6 +161,17 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
         }
     })
     .await;
+    eventually("the desk to hear of it", async || match accepted().await {
+        Value::Bool(true) => Ok(()),
+        other => Err(other),
+    })
+    .await;
+    // Both computers now name the shared one, so that is where the person's notes land.
+    for device in [&desk.daemon, &*laptop] {
+        let up = json!({"broker": desk.remote, "display_name": null}).to_string();
+        let up = completes("the shared note-to-self", device, &["up", "--args", &up]).await;
+        assert_eq!(up["solo"]["space"], space, "{up}");
+    }
 }
 
 /// The person puts `value` on the laptop from the desk, under the fixture's policy adjusted by

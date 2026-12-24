@@ -655,6 +655,7 @@ fn restore_consent(
             b"consent-manifest",
             &restored,
         )?;
+        crate::blocks::tell(ctx, None)?;
     }
     Ok(true)
 }
