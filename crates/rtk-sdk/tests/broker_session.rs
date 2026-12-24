@@ -144,6 +144,28 @@ async fn a_client_that_starts_sending_works_on_in_the_spaces_it_had() {
     close_broker_client(a).await;
 }
 
+/// The log of keys could not be checked for once, and that takes its head away at once. Whoever keeps
+/// the device ready sees that the feeds have to be read again, however young the rest of them is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_that_cannot_be_checked_leaves_nobody_waiting_for_the_next_regular_read() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7351).await;
+    let a = world.client(&alice).await;
+    solo(&world, &alice, &a).await;
+    a.refresh_authority().await.unwrap();
+    alice.endpoint.require_fresh_authority().await.unwrap();
+    assert!(!alice.endpoint.authority_due().await.unwrap());
+
+    alice.endpoint.monitoring_unavailable().await.unwrap();
+    let refused = alice.endpoint.require_fresh_authority().await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    assert!(alice.endpoint.authority_due().await.unwrap());
+    a.refresh_authority().await.unwrap();
+    alice.endpoint.require_fresh_authority().await.unwrap();
+    assert!(!alice.endpoint.authority_due().await.unwrap());
+    close_broker_client(a).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
     let world = Deployment::start().await;
