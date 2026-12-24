@@ -318,6 +318,21 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
     grant_link_rights(&mut policy);
     policy.generation = Generation(2);
+    // Signed in the order of the log: the sequencer dates no item before the one it follows.
+    let join = Notice::JoinRequest {
+        requester: PrincipalId::from_bytes([172; 16]),
+        request: RequestId::from_bytes([173; 16]),
+        sealed: vec![0xff],
+    };
+    let settled = Notice::BudgetSettled {
+        request: RequestId::from_bytes([174; 16]),
+        ledger: "notice-test".into(),
+        settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+    };
+    let missing = [
+        notice(&pki, space, 2, join),
+        notice(&pki, space, 3, settled),
+    ];
     let later = notice(&pki, space, 4, Notice::Policy(Box::new(policy)));
     // A notice past a gap cannot acknowledge missing deliveries.
     member
@@ -330,32 +345,9 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         Seq(1)
     );
     frames.send(later).await.unwrap();
-    frames
-        .send(notice(
-            &pki,
-            space,
-            2,
-            Notice::JoinRequest {
-                requester: PrincipalId::from_bytes([172; 16]),
-                request: RequestId::from_bytes([173; 16]),
-                sealed: vec![0xff],
-            },
-        ))
-        .await
-        .unwrap();
-    frames
-        .send(notice(
-            &pki,
-            space,
-            3,
-            Notice::BudgetSettled {
-                request: RequestId::from_bytes([174; 16]),
-                ledger: "notice-test".into(),
-                settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
-            },
-        ))
-        .await
-        .unwrap();
+    for earlier in missing {
+        frames.send(earlier).await.unwrap();
+    }
     eventually(&member.endpoint, || async {
         member.endpoint.space_info(space).await.unwrap().cursor == Seq(4)
     })
@@ -1555,17 +1547,18 @@ async fn only_a_matching_proof_carries_a_member_past_a_burned_position() {
         let burned = find(target);
         let genuine = tombstone(target.seq, burned.header.clone());
         let noticed = Seq(later.seq.0 + 1);
-        let with = |proof| {
-            let mut delivered: NoticeDeliver = notice(
-                &pki,
-                space,
-                noticed.0,
-                Notice::Burn(genuine.statement.notice().unwrap()),
-            )
-            .open()
-            .unwrap();
-            delivered.burn_proof = proof;
-            delivered
+        // One notice, signed once: another time for it would be another history.
+        let delivered: NoticeDeliver = notice(
+            &pki,
+            space,
+            noticed.0,
+            Notice::Burn(genuine.statement.notice().unwrap()),
+        )
+        .open()
+        .unwrap();
+        let with = |proof| NoticeDeliver {
+            burn_proof: proof,
+            ..delivered.clone()
         };
         // The broker has nothing to send for the burned position, only what follows it.
         bob.endpoint.process_delivery(find(later)).await.unwrap();
