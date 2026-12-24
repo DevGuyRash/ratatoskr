@@ -34,7 +34,8 @@ enum DeviceStep {
         invitation: PathBuf,
     },
     /// Say whether the recovery code on your paper, which you type, is the one that a message names by
-    /// its key. Only on a computer of your own where no agent runs. The code is kept nowhere.
+    /// its key. Only on a computer of your own where no agent runs. The code is kept nowhere, but what
+    /// you type stays visible in the terminal and its scrollback: clear them afterwards.
     CheckCode {
         #[arg(long)]
         key: String,

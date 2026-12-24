@@ -18,6 +18,7 @@ use rtk_identity::{
 use rtk_kt::MonitorAlert;
 use rtk_proto::Signed;
 use rtk_types::{DeviceId, Outcome, PrincipalId, Timestamp};
+use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
 use crate::facts::{PrincipalFacts, check_binding};
@@ -26,8 +27,37 @@ use crate::{BrokerClient, Endpoint, Result};
 
 /// Why a recovery was ignored here, by `principal ‖ device ‖ reason`: said once, not in every round.
 const IGNORED: &str = "recovery-ignored";
-/// First codes this device did not make and its owner accepted, by key.
+/// First codes this device did not make and its owner accepted, by key: an [`Acceptance`]. None is
+/// ever removed, because an agent that linked a device of its own could have accepted it (§20.1).
 const ACCEPTED: &str = "recovery-code-accepted";
+
+#[derive(Serialize, Deserialize)]
+struct Acceptance {
+    at: Timestamp,
+    /// The device that confirmed it.
+    device: DeviceId,
+}
+
+/// A first recovery code that this device did not make and that was accepted for its principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedCode {
+    pub key: VerifyingKey,
+    pub at: Timestamp,
+    /// The device it was confirmed on.
+    pub device: DeviceId,
+}
+
+impl AcceptedCode {
+    /// What the person reads about it from then on.
+    pub fn describe(&self) -> String {
+        format!(
+            "The recovery code with the key {}, which this device did not make, was accepted at {} on device {}. If that was not you, somebody else decides for this identity: ask whoever runs your organization to issue it anew.",
+            data_encoding::HEXLOWER.encode(&self.key.to_bytes()),
+            self.at.rfc3339(),
+            self.device
+        )
+    }
+}
 
 /// What a principal's journal, as this endpoint read it, says about the first recovery code.
 #[derive(Debug, PartialEq, Eq)]
@@ -156,7 +186,10 @@ pub(crate) fn displaced(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
 /// Take on the first code that `principal`'s journal names, where none is held here. A device of the
 /// principal goes by the journal also where it made another code or was told of one: it sees what the
 /// others accept, and its owner can object to a recovery with a code that is not theirs. The alert
-/// about that code stays until they accept it.
+/// about that code stays until they accept it. One case is left out: a device that made a code and
+/// already changed it when it first reads another one before it keeps its own, because what it changed
+/// may not be journaled yet. Members accept a recovery with the other code then, and this device does
+/// not show it.
 ///
 /// What followed the code in the journal rests on it: a later code did not check without it, and a
 /// change after that one is held in its place already. So the changes are taken again in the order of
@@ -266,9 +299,13 @@ fn report_foreign(ctx: &Ctx<'_>, facts: &PrincipalFacts, journaled: &FirstCode) 
     Ok(())
 }
 
-/// The owner said that the first code `key` is theirs.
-pub(crate) fn accept(ctx: &Ctx<'_>, key: VerifyingKey) -> Result<()> {
-    ctx.tx.put(ACCEPTED, &key.to_bytes(), &())
+/// The owner said on `device` that the first code `key` is theirs.
+pub(crate) fn accept(ctx: &Ctx<'_>, key: VerifyingKey, device: DeviceId) -> Result<()> {
+    let accepted = Acceptance {
+        at: ctx.now,
+        device,
+    };
+    ctx.tx.put(ACCEPTED, &key.to_bytes(), &accepted)
 }
 
 pub(crate) fn is_accepted(ctx: &Ctx<'_>, key: VerifyingKey) -> Result<bool> {
@@ -372,6 +409,23 @@ impl Endpoint {
     /// device did not make and nobody accepted here: somebody else may have the first device's key.
     pub async fn foreign_first_code(&self) -> Result<Option<MonitorAlert>> {
         self.run(|ctx| foreign(ctx)).await
+    }
+
+    /// Every first recovery code that this device did not make and that was accepted here.
+    pub async fn accepted_first_codes(&self) -> Result<Vec<AcceptedCode>> {
+        self.run(|ctx| {
+            let accepted = ctx.tx.scan::<Acceptance>(ACCEPTED, &[])?.into_iter();
+            accepted
+                .map(|(key, Acceptance { at, device })| {
+                    let key = <[u8; 32]>::try_from(key.as_slice())
+                        .ok()
+                        .and_then(|key| VerifyingKey::from_bytes(&key).ok())
+                        .ok_or_else(|| crate::store::corrupt("accepted recovery code"))?;
+                    Ok(AcceptedCode { key, at, device })
+                })
+                .collect()
+        })
+        .await
     }
 
     /// When the server recorded the recovery code that is in force for this principal, with its key.

@@ -587,9 +587,18 @@ impl Met {
             alerts: alerts.to_vec(),
         };
         let proposal = endpoint.prepare_identity_decision(accept).await?;
+        self.confirm_in_shell(proposal).await
+    }
+
+    /// Alice confirms `proposal` in a shell of her computer.
+    async fn confirm_in_shell(
+        &self,
+        proposal: rtk_types::ProposalId,
+    ) -> rtk_sdk::Result<rtk_sdk::IdentityOutcome> {
         let mut shell = common::confirmed(&self.alice, proposal).await.statement;
         shell.channel = rtk_proto::CeremonyChannel::SharedShell;
         let shell = Signed::sign(shell, &self.first_device().0).unwrap();
+        let endpoint = &self.alice.endpoint;
         endpoint.confirm_identity(&self.a, proposal, shell).await
     }
 
@@ -947,7 +956,7 @@ async fn nobody_accepts_a_code_in_a_shell() {
     assert_eq!(met.alerts().await, [(written.verifying_key(), true)]);
     let read = rtk_sdk::describe_alert(&code[0]);
     let recorded = met.recorded_at(&written).await.rfc3339();
-    for told in [&*recorded, "takes effect", "check-code", "do not accept"] {
+    for told in [&*recorded, "takes effect", "check-code", "Do not accept"] {
         assert!(read.contains(told), "{told}: {read}");
     }
     for (generation, separation) in [
@@ -999,6 +1008,41 @@ async fn a_separate_device_that_is_gone_still_counts() {
     met.alice.endpoint.record_posture(posture).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
     assert!(had(&met).await);
+}
+
+/// §20.1: a device that decides for Alice is in her journal, and her computer has not read that yet.
+/// Before its shell links another one it reads the journal, and then it does not link it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_reads_the_journal_before_it_links_a_device() {
+    let mut met = Met::new([9_761]).await;
+    met.declare(2, ControllerSeparation::Cc3).await;
+    let phone = met.link(9_762).await;
+    let p = BrokerClient::start(phone.endpoint.clone(), met.broker.connector());
+    p.connected(WAIT).await.unwrap();
+    let principal = met.alice.principal;
+    let keys = common::controller_keys(principal).into();
+    let host = rtk_identity::HostMark::default();
+    let standing = phone.endpoint.standing_for(principal, host, keys).await;
+    let standing = IdentityRecord::DeviceStanding(standing.unwrap());
+    let stated = phone.endpoint.submit_identity_record(&p, standing).await;
+    stated.unwrap();
+    let alice = &met.alice.endpoint;
+    assert!(!alice.had_separate_device().await.unwrap());
+
+    let place = tempfile::tempdir().unwrap();
+    let store = rtk_store::EndpointStore::open(place.path().join("endpoint.db")).unwrap();
+    let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
+    let other = rtk_sdk::Endpoint::create(store, met.pki.config(keystore, 9_763)).await;
+    let invitation = alice.link_invitation().await.unwrap();
+    let offer = other.unwrap().link_offer(invitation.clone()).await;
+    let proposed = alice.propose_link(invitation, offer.unwrap().0).await;
+    let rtk_sdk::LinkProposal::Pending(proposal) = proposed.unwrap() else {
+        panic!("nobody confirmed the link yet");
+    };
+    let refused = met.confirm_in_shell(proposal).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SeparationRequired);
+    let facts = alice.identity_facts(principal).await.unwrap();
+    assert_eq!(devices(&facts), [met.alice.device, phone.device]);
 }
 
 /// §4.5, §4.6: Alice's only device announces its new key to Bob and is lost before it journals that.

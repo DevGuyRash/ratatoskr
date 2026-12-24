@@ -134,6 +134,21 @@ pub struct DaemonStatus {
     /// are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_codes: Vec<ForeignRecoveryCode>,
+    /// Those of them that were accepted since, for good: an agent could have linked a device of its
+    /// own and accepted one there (PRD §20.1). Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_codes: Vec<AcceptedRecoveryCode>,
+}
+
+/// A first recovery code that this installation did not make for its identity `principal`, and that
+/// was accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcceptedRecoveryCode {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// Which one, when, on which device, and what to do if that was somebody else, in words for a
+    /// person.
+    pub description: String,
 }
 
 /// A first recovery code that this installation did not make for its identity `principal`.

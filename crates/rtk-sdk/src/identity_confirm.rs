@@ -192,7 +192,7 @@ impl Endpoint {
                     }
                     IdentityDecision::RotateDevice { .. } => Confirmed::Pending(Action::Rotate),
                     IdentityDecision::AcceptAlerts { alerts } => {
-                        crate::transparency::accept(ctx, &alerts)?;
+                        crate::transparency::accept(ctx, &alerts, confirmation.statement.device)?;
                         Confirmed::Done(IdentityOutcome::AlertsAccepted)
                     }
                 };

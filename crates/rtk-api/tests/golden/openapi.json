@@ -50,6 +50,23 @@
         ],
         "type": "object"
       },
+      "AcceptedRecoveryCode": {
+        "description": "A first recovery code that this installation did not make for its identity `principal`, and that\nwas accepted.",
+        "properties": {
+          "description": {
+            "description": "Which one, when, on which device, and what to do if that was somebody else, in words for a\nperson.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "description"
+        ],
+        "type": "object"
+      },
       "AckRequest": {
         "additionalProperties": false,
         "description": "Record an explicit member acknowledgment, or the claim that the member acted.",
@@ -4988,6 +5005,13 @@
       "DaemonStatus": {
         "description": "Observed role state, without process credentials.",
         "properties": {
+          "accepted_codes": {
+            "description": "Those of them that were accepted since, for good: an agent could have linked a device of its\nown and accepted one there (PRD §20.1). Absent while there are none.",
+            "items": {
+              "$ref": "#/components/schemas/AcceptedRecoveryCode"
+            },
+            "type": "array"
+          },
           "classes": {
             "$ref": "#/components/schemas/ClassReport"
           },

@@ -324,6 +324,7 @@ pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KeyRotationRecord, KtProof, KtTrust,
     PrincipalFacts, RecoveryBinding, RecoveryChange,
 };
+pub use first_code::AcceptedCode;
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
 pub use governance::{

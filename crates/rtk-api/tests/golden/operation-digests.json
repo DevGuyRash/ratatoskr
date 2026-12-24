@@ -476,19 +476,19 @@
   "daemon.start": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
     "request": "ce523aea0680e24aef57a54f2cf8f14051d38af1bc3584e6ee80d14b543a8c79",
-    "response": "a90921ea4cc873fe0bbc7658e73ccb97e1885e23d0cf850e6fb747657c5f5c13",
+    "response": "993df3ac954228ab967a96237ca7c3179098e9b571cec68027759642a25f7216",
     "schema": "cli.json.daemon.start/4"
   },
   "daemon.status": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "d202cdbb7e12129d4e795b7f62e7f2865d523d47e7439b7b36161b876b54ad1e",
-    "response": "9a4f4ab9f133e7989f50d703b398bbed49225206ace1916938e3bd98dda9e36c",
+    "response": "7ddc675731353b89ce03214082f1fad15bbece97a0b4cd02332b508ab22d2ac7",
     "schema": "cli.json.daemon.status/4"
   },
   "daemon.stop": {
     "outcomes": "6a5e77a606661b3a9fa1629b1f04877e5eedfa62c1c06fd52ae109c1fdd4f1cf",
     "request": "5fc12932d7eb0ce828a73e06376dc44ff0ed0dafd2f1a36292dec32870f62ac1",
-    "response": "22cce079c1b57ef0b8d48e6186150b1c7f75580ad78eff8a91fc6f04a708d6fb",
+    "response": "3bfb1248b0754c875e8200338262771aaf31680655c320550b049fb945f50f57",
     "schema": "cli.json.daemon.stop/4"
   },
   "defect.report": {

@@ -77,9 +77,13 @@ fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
     ctx.tx.put(kind::SINGLETON, EXPECTED, expected)
 }
 
-/// Take exactly `alerts`, which a ceremony approved, into the expected entry. One that is no
-/// longer raised leaves nothing to approve.
-pub(crate) fn accept(ctx: &crate::endpoint::Ctx<'_>, alerts: &[MonitorAlert]) -> Result<()> {
+/// Take exactly `alerts`, which a ceremony on `device` approved, into the expected entry. One that is
+/// no longer raised leaves nothing to approve.
+pub(crate) fn accept(
+    ctx: &crate::endpoint::Ctx<'_>,
+    alerts: &[MonitorAlert],
+    device: rtk_types::DeviceId,
+) -> Result<()> {
     let raised = raised(ctx.tx)?;
     if alerts.is_empty() || alerts.iter().any(|alert| !raised.contains(alert)) {
         return Err(Outcome::NotFound.into());
@@ -93,7 +97,9 @@ pub(crate) fn accept(ctx: &crate::endpoint::Ctx<'_>, alerts: &[MonitorAlert]) ->
                 expected.controller_set = controller_set;
             }
             MonitorAlert::UnexpectedAttribute(attribute) => expected.attributes.push(attribute),
-            MonitorAlert::UnexpectedRecoveryKey { key, .. } => crate::first_code::accept(ctx, key)?,
+            MonitorAlert::UnexpectedRecoveryKey { key, .. } => {
+                crate::first_code::accept(ctx, key, device)?;
+            }
         }
     }
     expect(ctx, &expected)
@@ -166,7 +172,7 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
             let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
             let then = if *counts {
                 format!(
-                    "Nobody confirmed it on a device of yours yet, and it is the code that counts for this identity: a recovery with it takes effect after 72 hours. `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says whether the code on your paper is this one. Accept it if it is, or if you know that your first computer was put back from a copy older than the code. You accept it on a device of yours that your agents cannot reach, and `rtk enroll --add-device` links one. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity. If that computer was never put back from a copy, somebody else has had its key, so do not accept the code. Link a device of yours, then give that computer a new key with `rtk device rotate`, object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
+                    "Nobody confirmed it on a device of yours yet, and it is the code that counts for this identity: a recovery with it takes effect after 72 hours. Find out first whether it is yours. It is if `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says that it is the code on your paper, or if you know that your first computer was put back from a copy older than the code.\nIf it is yours: 1. Link a device that your agents cannot reach with `rtk enroll --add-device`, unless you have one. 2. Accept the code with `rtk device accept-alerts`, and confirm it on that device. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity.\nIf it is not yours, somebody else has had the key of your first computer. Do not accept the code. 1. Link a device of yours with `rtk enroll --add-device`. If that is refused because there is one that you never linked, somebody else decides for this identity, and step 2 does not help: go on with step 3. 2. Give your first computer a new key with `rtk device rotate`. 3. Object to every recovery that you did not begin: `rtk` then tells you how. 4. Ask whoever runs your organization to issue this identity anew."
                 )
             } else {
                 "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none".to_owned()

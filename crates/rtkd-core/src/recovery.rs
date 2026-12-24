@@ -106,8 +106,13 @@ pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
             data_encoding::HEXLOWER.encode(&key.to_bytes())
         )
     });
+    let accepted = endpoint.accepted_first_codes().await.map_err(domain)?;
+    let accepted: String = accepted
+        .iter()
+        .map(|code| format!(" {}", code.describe()))
+        .collect();
     Ok(format!(
-        "This identity already has a recovery code. It is not kept on this device, so it cannot be shown here.{which} If nobody has it on paper, losing every device means a new identity from your organization."
+        "This identity already has a recovery code. It is not kept on this device, so it cannot be shown here.{which} If nobody has it on paper, losing every device means a new identity from your organization.{accepted}"
     ))
 }
 /// Whether the recovery code brings back a lost device that decides for a person (§12.9). Without
@@ -420,7 +425,9 @@ pub async fn check_code(key: &str) -> Result<()> {
         .ok()
         .and_then(|bytes| VerifyingKey::from_bytes(&bytes.try_into().ok()?).ok())
         .ok_or_else(|| Error::malformed("key of a recovery code"))?;
-    eprintln!("rtkd: type the recovery code from your paper");
+    eprintln!(
+        "rtkd: type the recovery code from your paper. It stays visible in this terminal: clear it and its scrollback afterwards"
+    );
     let code = typed_code(&mut DeviceInput::stdin()).await?;
     let code = RecoveryCode::from_bytes(code.as_ref()).map_err(domain)?;
     print(&serde_json::json!({ "same_code": code.verifying_key() == key }))

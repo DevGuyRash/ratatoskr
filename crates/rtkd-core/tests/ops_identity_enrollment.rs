@@ -1322,7 +1322,7 @@ async fn a_recovery_code_that_somebody_else_made_is_shown_to_the_person() {
         panic!("{:?}", status.foreign_codes);
     };
     assert_eq!(shown.principal, first.principal());
-    assert!(shown.description.contains("object to every recovery"));
+    assert!(shown.description.contains("Object to every recovery"));
     let listed =
         |alert: &IdentityAlert| alert.id == shown.alert && alert.description == shown.description;
     assert!(alerts.alerts.iter().any(listed));

@@ -199,6 +199,22 @@ async fn a_person_who_put_their_only_computer_back_keeps_their_code_and_links_a_
     decided(&daemon, &phone, &endpoint, &accept).await;
     let status = done(&daemon, &["daemon", "status"]).await;
     assert!(status["foreign_codes"].is_null(), "{status}");
+
+    // An agent could have linked that device and accepted the code there. So what was accepted, when
+    // and on which device stays, and whoever never linked one reads what that means.
+    let device = text(&finished["device"]);
+    let (_, key) = note.split_once("--key ").expect(&note);
+    let accepted = status["accepted_codes"][0]["description"].as_str();
+    let refused = reply(&daemon, &["enroll", "--add-device"]).await;
+    let refused = refused["reason"].as_str();
+    assert!(
+        accepted.is_some_and(|line| line.contains(&key[..64]) && line.contains(device))
+            && refused.is_some_and(|line| line.contains("If you never linked one")),
+        "{accepted:?} {refused:?}"
+    );
+    let up = attach(&daemon, &endpoint).await;
+    let note = up.recovery_note.unwrap();
+    assert!(note.contains(accepted.unwrap()), "{note}");
 }
 
 /// What `rtkd device check-code` says of `code` on `phone`.
