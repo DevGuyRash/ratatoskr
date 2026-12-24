@@ -1245,6 +1245,22 @@ impl Endpoint {
                 .wait_accepted(carrier, std::time::Duration::from_secs(20))
                 .await?;
         }
+        // Its header follows what this device signed before it, which may still be tried again. Of
+        // that, whatever is refused takes the commit with it.
+        let signed_before = async || {
+            self.run(move |ctx| crate::outbox::signed_before(ctx, id))
+                .await
+        };
+        while let Some(earlier) = signed_before().await? {
+            let settled = client
+                .wait_accepted(earlier, std::time::Duration::from_secs(20))
+                .await;
+            if let Err(error) = settled
+                && signed_before().await? == Some(earlier)
+            {
+                return Err(error);
+            }
+        }
         let commit = self
             .run(move |ctx| {
                 // The marker binds this endpoint's own commit entry, which is there.
@@ -1629,6 +1645,12 @@ impl Endpoint {
         self.run_changed(move |ctx| leave(ctx, space)).await
     }
 }
+/// The entry with which this device asked to leave `space`, in this stay or an earlier one.
+pub(crate) fn own_leave(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    let key = rtk_codec::to_vec(&(space, ctx.principal()?))?;
+    ctx.tx.get("outgoing-space-leave", &key)
+}
+
 /// [`Endpoint::request_space_leave`] inside a transaction.
 pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     let mut record = space::load(ctx.tx, space)?;
@@ -1642,6 +1664,13 @@ pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
         return Ok(id);
     }
     space::require_sendable(&record)?;
+    // A commit that goes out by itself may have been sequenced without this device knowing, and the
+    // leave would take its place in the chain.
+    if let Some(commit) = record.pending_commit
+        && native_commit(ctx.tx, commit)?
+    {
+        return Err(Outcome::CasConflict.into());
+    }
     let devices: BTreeSet<_> = space::roster(ctx, space)?
         .iter()
         .filter(|device| device.principal == principal)
@@ -1650,7 +1679,7 @@ pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     if devices.is_empty() {
         return Err(Outcome::NotFound.into());
     }
-    crate::outbox::cancel_space_sends(ctx, space)?;
+    crate::outbox::cancel_unsent(ctx, space)?;
     let request = LeaveRequest { principal, devices };
     let id = crate::outbox::queue(
         ctx,
@@ -1697,7 +1726,7 @@ pub(crate) fn apply_leave(
     ctx.tx.put(LEAVING, &leave_key(space, sender), &request)?;
     ctx.tx.delete(LEAVING_REFUSED, &leave_key(space, sender))?;
     if sender == ctx.principal()? {
-        crate::outbox::cancel_space_sends(ctx, space)?;
+        crate::outbox::cancel_unsent(ctx, space)?;
         let mut record = space::load(ctx.tx, space)?;
         record.state = crate::SpaceState::Leaving;
         return space::store(ctx.tx, &record);

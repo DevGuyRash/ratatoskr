@@ -1875,6 +1875,9 @@ pub(crate) fn sendable(
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
+        if space.state == space::SpaceState::Leaving {
+            cancel_refused(ctx, space.space)?;
+        }
         if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
             && !missing(ctx, &entry, reading)?
@@ -1900,11 +1903,14 @@ pub(crate) fn sendable(
             continue;
         }
         if record.state == space::SpaceState::Leaving {
-            let leave = ctx.tx.get::<OutboxId>(
-                "outgoing-space-leave",
-                &rtk_codec::to_vec(&(space.space, ctx.principal()?))?,
-            )?;
-            if next.as_ref().is_none_or(|entry| Some(entry.id) != leave) {
+            let leave = crate::space_management::own_leave(ctx, space.space)?;
+            // The leave, and before it what may have been sequenced when it was asked for.
+            let goes = match &next {
+                Some(entry) if Some(entry.id) == leave => true,
+                Some(entry) => crate::transmission::attempted(ctx, entry.id)?,
+                None => false,
+            };
+            if !goes {
                 continue;
             }
         }
@@ -1952,21 +1958,74 @@ pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) ->
     Ok(())
 }
 
+/// Cancel everything this device has not sent in `space`, or does not know to be sequenced, once it
+/// signs nothing more there.
 pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
-        if matches!(
-            entry.state,
-            EntryState::Queued | EntryState::Prepared { .. }
-        ) {
-            unlink_refused(ctx, &entry)?;
-            if matches!(entry.kind, EntryKind::Commit(_)) {
-                crate::space::commit_refused(ctx, &entry)?;
-            }
-            entry.state = EntryState::Failed(Outcome::PolicyDenied);
-            store(ctx.tx, &entry)?;
+    for entry in entries(ctx.tx, space)?.into_iter().rev() {
+        cancel(ctx, entry)?;
+    }
+    Ok(())
+}
+
+/// Cancel what surely was not sequenced in `space`. What may have been stays, with everything
+/// signed before it: whatever this device signs next follows it, or the members would find two of
+/// its messages in one place of its chain (§6.3).
+pub(crate) fn cancel_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let mut sent = false;
+    for entry in entries(ctx.tx, space)?.into_iter().rev() {
+        sent |= crate::transmission::attempted(ctx, entry.id)?;
+        if !sent || matches!(entry.state, EntryState::Queued) {
+            cancel(ctx, entry)?;
         }
     }
     Ok(())
+}
+
+/// Of what was sent before this device asked to leave `space`, cancel what turned out not to be
+/// sequenced: the leave waits behind it, and nothing else is said there any more.
+fn cancel_refused(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some(leave) = crate::space_management::own_leave(ctx, space)? else {
+        return Ok(());
+    };
+    let Some(leave) = load(ctx.tx, leave)? else {
+        return Ok(());
+    };
+    for entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if entry.order < leave.order
+            && (matches!(entry.state, EntryState::Queued)
+                || !crate::transmission::attempted(ctx, entry.id)?)
+        {
+            cancel(ctx, entry)?;
+        }
+    }
+    Ok(())
+}
+
+fn cancel(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
+    if matches!(
+        entry.state,
+        EntryState::Queued | EntryState::Prepared { .. }
+    ) {
+        unlink_refused(ctx, &entry)?;
+        if matches!(entry.kind, EntryKind::Commit(_)) {
+            crate::space::commit_refused(ctx, &entry)?;
+        }
+        entry.state = EntryState::Failed(Outcome::PolicyDenied);
+        store(ctx.tx, &entry)?;
+    }
+    Ok(())
+}
+
+/// The first entry this device signed in the space of `id` before it and that is not settled yet:
+/// `id` follows it in the chain.
+pub(crate) fn signed_before(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<OutboxId>> {
+    let Some(entry) = load(ctx.tx, id)? else {
+        return Ok(None);
+    };
+    let earlier = entries(ctx.tx, entry.space)?.into_iter().find(|earlier| {
+        earlier.order < entry.order && matches!(earlier.state, EntryState::Prepared { .. })
+    });
+    Ok(earlier.map(|earlier| earlier.id))
 }
 
 /// Take back a queued entry that never left this device: it fails with `reason` and is not sent any
