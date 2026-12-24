@@ -78,7 +78,7 @@ pub struct EndpointRuntime {
     own_space: Arc<Mutex<()>>,
     /// The custodian a system install runs beside this endpoint, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     custodian: Arc<std::sync::OnceLock<Arc<crate::custody::ServicePeer>>>,
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
@@ -581,7 +581,7 @@ impl EndpointRuntime {
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
             own_space: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             custodian: Default::default(),
             installed: false,
             monitor: Default::default(),
@@ -609,14 +609,14 @@ impl EndpointRuntime {
     }
 
     /// Publish `custodian` as this device's from now on.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_installed_custodian(mut self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
         self.installed = true;
         self
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
         self.custodian.get()
     }
@@ -631,7 +631,7 @@ impl EndpointRuntime {
         if let Some(configured) = config.broker_endpoint() {
             return Ok(Some(configured.to_owned()));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.installed_custodian().is_some() {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
@@ -642,7 +642,7 @@ impl EndpointRuntime {
     /// start and without a session behind it, trying again until it can or `stop` is cancelled;
     /// the broker client then keeps the session. The custodian's class waits for this
     /// principal's KT entry, so the identity is maintained at once.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
         let mut wait = std::time::Duration::from_secs(1);
         loop {

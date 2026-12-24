@@ -16,9 +16,9 @@ use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
 use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod service;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use service::{ServicePeer, run_service};
 use std::{
     collections::BTreeMap,
@@ -657,7 +657,7 @@ pub enum CustodianPeer {
     Local(RoleHandle),
     /// The custodian a system install runs as its own service under a dedicated user (§17.5
     /// "Linux, system install": SC-2 while that construction verifies).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Service(Arc<ServicePeer>),
     /// A remote custodian (§17.5 "Any platform, remote custodian": SC-1), reached only through
     /// its mutually authenticated use API.
@@ -670,7 +670,7 @@ impl CustodianPeer {
     pub fn ingests_locally(&self) -> Result<()> {
         match self {
             Self::Local(_) => Ok(()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Service(_) => Ok(()),
             #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Err(Error::refused(
@@ -685,7 +685,7 @@ impl CustodianPeer {
     pub(crate) fn published_class(&self) -> Option<CustodianClass> {
         match self {
             Self::Local(_) => Some(CustodianClass::Sc3),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) if remote.apart => Some(CustodianClass::Sc1),
@@ -699,7 +699,7 @@ impl CustodianPeer {
     pub(crate) fn withheld(&self) -> Option<&'static str> {
         match self {
             Self::Local(_) => None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) if remote.apart => None,
@@ -715,7 +715,7 @@ impl CustodianPeer {
     pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
         let apart = match self {
             Self::Local(_) => false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Service(_) => true,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) => !remote.apart,
@@ -735,7 +735,7 @@ impl CustodianPeer {
         self.ingests_locally()?;
         match self {
             Self::Local(handle) => handle.call(std::mem::take(&mut *frame)).await,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Service(peer) => peer.call(&frame).await,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Err(Error::malformed("custodian command")),
@@ -744,7 +744,7 @@ impl CustodianPeer {
     /// The user this host's custodian runs as: what every connection to it must find.
     fn uid(&self) -> u32 {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Service(peer) => peer.custodian_uid(),
             _ => rtk_ipc::current_user_id(),
         }
@@ -948,7 +948,7 @@ impl CustodianPeer {
     /// Whether this custodian exports its keys and secrets, or takes on others', for the caller of
     /// this daemon's API. An installed one does neither: the custodian refuses it itself.
     pub fn exports_custody(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Self::Service(_) = self {
             return Err(Error::refused(
                 Outcome::CapabilityAbsent,
@@ -1388,7 +1388,7 @@ struct Calls {
     /// because the client cannot write to its directory, and it neither exports nor replaces its
     /// keys: what asks for either may be an agent of the operator's account, which SC-2 is
     /// against, and no recovery key is bound to the principal yet (§7.9, §17.5).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     installed: bool,
     cancellation: CancellationToken,
     sessions: TaskTracker,
@@ -1519,7 +1519,7 @@ impl Calls {
                         .await,
                 ))
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Ok(Command::Backup { .. }) if self.installed => {
                 Answer::Refused(Outcome::CapabilityAbsent)
             }
@@ -1625,7 +1625,7 @@ impl Calls {
                     cancel.clone(),
                 )
                 .await?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if self.installed {
                     service::hand_off(&socket, &token)?;
                 }
@@ -1775,7 +1775,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         creator_uid: context.supervisor_uid,
         tokens: context.tokens.clone(),
         token: context.token.clone(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         installed: false,
         cancellation: context.cancellation.clone(),
         sessions: TaskTracker::new(),

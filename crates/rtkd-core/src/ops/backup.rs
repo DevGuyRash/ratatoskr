@@ -44,7 +44,7 @@ pub(super) async fn dispatch(
 async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result<BackupView> {
     // Whoever asks names the key that opens the backup. On a system install that may be an agent of
     // the operator's account, and no recovery key is bound to the principal yet (§7.9, §17.5).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(
         context.custodian,
         Some(crate::custody::CustodianPeer::Service(_))

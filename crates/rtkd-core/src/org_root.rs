@@ -799,7 +799,7 @@ pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
             pinned_in(file, &pin.anchor)?
         }
         Pinned::State(state) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if crate::service::administered(state)?.is_some() {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,

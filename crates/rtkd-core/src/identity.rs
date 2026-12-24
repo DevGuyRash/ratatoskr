@@ -95,7 +95,7 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let custodian = match runtime.installed_custodian() {
         Some(custodian) => custodian
             .certify(runtime.endpoint())
@@ -133,7 +133,7 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     // The class waits for what KT holds, whoever publishes this principal's entry.
     let mut custodian_published = true;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(custodian) = custodian {
         let current: KtCurrent = client
             .request(

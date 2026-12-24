@@ -10,7 +10,7 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, context.config.get()?)
         }
         (OperationId::ConfigSet, Request::ConfigSet(document)) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(crate::custody::CustodianPeer::Service(_)) = context.custodian {
                 use crate::config::DaemonConfig;
                 let next = DaemonConfig::from_toml(&document.toml)?;

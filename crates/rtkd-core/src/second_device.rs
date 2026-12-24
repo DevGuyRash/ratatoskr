@@ -433,7 +433,7 @@ pub async fn answer(
 }
 
 /// The local API of the installed `service`, for root alone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
     if !nix::unistd::geteuid().is_root() {
         return Err(Error::denied(
@@ -449,7 +449,7 @@ fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
 }
 
 /// What the service completed, or its refusal with the reason on the error output.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn asked_as_root<O: rtk_api::Operation>(
     service: crate::service::Service,
     request: &O::Request,
@@ -474,7 +474,7 @@ async fn asked_as_root<O: rtk_api::Operation>(
 /// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
 /// device printed comes on the input, and what to carry back is printed. This executable is root's
 /// own, where `rtk` may lie in a directory the agents write to.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
     let answer = read().await?;
     let request = rtk_api::dto::EnrollRequest {
@@ -490,7 +490,7 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
 
 /// As root, remove a device of the installed `service`'s own principal, also the one its person
 /// decides on: when that is lost, nobody else could.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn revoke_as_root(
     service: crate::service::Service,
     device: rtk_types::DeviceId,
@@ -501,7 +501,7 @@ pub async fn revoke_as_root(
 }
 
 /// As root, expel `member` from the organization that the installed `service` runs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn expel_as_root(
     service: crate::service::Service,
     member: rtk_types::PrincipalId,
@@ -520,7 +520,7 @@ pub async fn expel_as_root(
 /// As root, object to the recovery of the installed `service`'s principal that is shown under
 /// `proposal` (§4.6). An objection stops whoever recovered from deciding for good, so on a system
 /// install it is root's or the person's own device's, and no agent's.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn object_as_root(
     service: crate::service::Service,
     proposal: rtk_types::ProposalId,
