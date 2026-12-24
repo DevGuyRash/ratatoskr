@@ -53,7 +53,7 @@ Use GNU tar for release archives. Set `TAR` to its absolute executable path when
 
 `xtask/ci-seconds.toml` has the time each test program took, by which the machines share them out. To change the number of machines, change `shared` in `src/ci.rs` and the matrix in `ci.yml`; a test compares the two.
 
-The same workflow runs a few test programs of another commit, one machine for each list of `cargo test` arguments: `gh workflow run ci.yml -f commit=COMMIT -f tests='["-p rtk-sdk --features test-support --test newcomer"]'`. Such a run says nothing about the whole check. With `-f windows=true` it walks through the first use on Windows.
+The same workflow runs a few test programs of another commit, one machine for each list of `cargo test` arguments: `gh workflow run ci.yml -f commit=COMMIT -f tests='["-p rtk-sdk --features test-support --test newcomer"]'`. Such a run says nothing about the whole check. With `-f windows=true` it runs those tests on Windows, or without `tests` walks through the first use there.
 
 To run the whole check on a machine of your own, install PostgreSQL 18, QEMU, bubblewrap, cpio, age, lld, a C compiler, the toolchain in `rust-toolchain.toml` with rustfmt and clippy, and the tools with `cargo install --locked cargo-deny cargo-auditable cargo-vet` and `cargo install --locked cargo-audit --features binary-scanning`. `/dev/kvm` and the running kernel's image must be readable, and user namespaces allowed. Fetch the dependencies and advisories first (`cargo fetch --locked`, `cargo deny fetch db`, and a clone of `https://github.com/RustSec/advisory-db.git` at `${CARGO_HOME:-$HOME/.cargo}/advisory-db`), because the gates work offline. Allow 40 GB.
 
