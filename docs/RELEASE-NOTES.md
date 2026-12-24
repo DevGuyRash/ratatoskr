@@ -67,7 +67,7 @@ No run through the shipped programs had passed for these when this was written. 
 - **Telephones in calls,** and calls on Windows.
 - **Matrix and Telegram.**
 - **On a system install: showing a secret's value, or passing a secret on.**
-- **Secrets on macOS and Windows** that agents of the same account cannot reach. The custodian on another machine that would do this cannot be set up yet.
+- **Keeping secrets from your agents on macOS and Windows.** Only the system install on Linux is built for that. A custodian on another machine, which would do it everywhere, cannot be set up.
 - **Hardware keys for recovery,** and a new recovery code for somebody who only lost the paper.
 - **A backup that your recovery code opens.** A backup is sealed by a passphrase you choose. Whoever forgets it has no backup.
 - **Going on with a space after its server signed two different histories.** Members start a new space.
