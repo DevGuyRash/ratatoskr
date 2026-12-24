@@ -2735,7 +2735,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text,
         auditor: record.policy.auditor,
         confirmation: crate::newcomer::confirmation(ctx, space)?,
-        agents_held: crate::newcomer::may_be_behind(ctx.tx, space)?,
+        agents_held: crate::missed::unsettled(ctx.tx, space)?.is_some(),
         verification: if epoch == 0 && roster.is_empty() {
             rtk_kt::VerificationState::Unchecked
         } else {
@@ -3188,9 +3188,7 @@ fn verify_invitation_signature(
     // that it can authenticate let the inviter invite. What the space is comes with the Welcome.
     let authentic = crate::governance::authentic(ctx, statement.policy.clone())?;
     let returning = match find(ctx.tx, statement.space)? {
-        Some(record) if record.state == SpaceState::Rejoining => {
-            knew_member(ctx, &record, statement.inviter)?
-        }
+        Some(record) if returns(ctx.tx, &record)? => knew_member(ctx, &record, statement.inviter)?,
         _ => false,
     };
     let right = match authentic.invitation_right(
@@ -3258,7 +3256,13 @@ fn admission_world(
     Ok((action, world))
 }
 
-/// Whether this restored device knew `principal` as a member of `record`'s space, or it is this
+/// Whether this device has to be admitted to the space of `record` again with a fresh leaf (§4.6): it
+/// was restored, or it stopped there because it missed a control for good.
+pub(crate) fn returns(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
+    Ok(record.state == SpaceState::Rejoining || crate::contradiction::only_behind(tx, record)?)
+}
+
+/// Whether this returning device knew `principal` as a member of `record`'s space, or it is this
 /// device's own (§4.6 step 4). Everything else it learns of the space now, it learns from the
 /// broker, or from somebody the broker chose. So it returns only through a member of its own
 /// record: anybody else could lead it into a false copy of the space, and read what it sends.
@@ -3297,9 +3301,9 @@ fn admission_consent(
     invitation: &Invitation,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let identity = ctx.identity()?;
-    // A restored device returns to the space it was in under the consent given when it joined.
+    // A device returns to the space it was in under the consent given when it joined.
     if let Some(record) = find(ctx.tx, invitation.space)?
-        && record.state == SpaceState::Rejoining
+        && returns(ctx.tx, &record)?
         && record.group.membership == invitation.group.membership
         && knew_member(ctx, &record, invitation.inviter)?
         && !consent_withdrawn(ctx, &record, invitation.inviter)?
@@ -3356,10 +3360,13 @@ fn admission_consent(
     );
     // Everyone who joins a transparent space is told that it is one (§6.2). A person is told by
     // the ceremony that accepts it, so a standing allowance does not stand in for it.
+    let returning = match find(ctx.tx, invitation.space)? {
+        Some(record) => returns(ctx.tx, &record)?,
+        None => false,
+    };
     let untold = invitation.group.is_transparent()
         && identity.credential.statement.kind == rtk_proto::PrincipalKind::Human
-        && !find(ctx.tx, invitation.space)?
-            .is_some_and(|record| record.state == SpaceState::Rejoining);
+        && !returning;
     let introduction = !shares_a_space;
     // A service asks to join when its operator has it ask (§13.9), and no agent can make it: the
     // invitation that answers its own live request is not put to the operator a second time.
@@ -4574,7 +4581,12 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // become an expiry exception. The pending join-consent still bounds this Welcome.
     let right = verify_invitation_signature(ctx, &invitation)?;
     let statement = invitation.statement.clone();
-    if find(ctx.tx, statement.space)?.is_some_and(|space| space.state == SpaceState::Contradicted) {
+    // One that stopped only because it missed a control comes back this way, with what it held.
+    let behind =
+        find(ctx.tx, statement.space)?.filter(|record| record.state == SpaceState::Contradicted);
+    if let Some(record) = &behind
+        && !crate::contradiction::only_behind(ctx.tx, record)?
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     if statement.invitee != identity.certificate.statement.principal {
@@ -4602,18 +4614,19 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     let commit_seq = commit.seq;
     let previous = find(ctx.tx, statement.space)?;
-    let mut returns = false;
+    let mut joins_again = false;
     if let Some(record) = &previous {
         // A device that left or was removed may be invited again (§4.3); a direct space ended for
         // both when one of them left it (§6.11).
-        returns = record.state == SpaceState::Removed
+        joins_again = record.state == SpaceState::Removed
             && !matches!(record.group.membership, MembershipLock::Pair(..));
         // The Add has to come after what this device applied. One from before its removal admits it
         // to nothing, and a position it passed already would be signed for twice, as an epoch would.
-        if (record.state != SpaceState::Rejoining && !returns) || commit_seq <= record.cursor {
+        if !(returns(ctx.tx, record)? || joins_again) || commit_seq <= record.cursor {
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
-        if returns {
+        // Nor does what was written under rights that may be gone go out under the new ones.
+        if joins_again || behind.is_some() {
             outbox::abandon(ctx, statement.space)?;
             crate::links::abandon_deposits(ctx, statement.space)?;
         }
@@ -4638,9 +4651,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // A space this restored device is to return to takes a stranger to it only on its controller's
     // word. One that removed it invites it like anybody else.
     let stranger = match &previous {
-        Some(record) if record.state == SpaceState::Rejoining => {
-            !knew_member(ctx, record, statement.inviter)?
-        }
+        Some(record) if returns(ctx.tx, record)? => !knew_member(ctx, record, statement.inviter)?,
         _ => false,
     };
     // The consent had to stand when the commit was sequenced. A device that was away since reads
@@ -4677,6 +4688,13 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let consented = authorized(&pending);
     let expected = statement.group.clone();
     let space = statement.space;
+    if behind.is_some() {
+        // Nothing is opened or sent with the state it stopped with again, and what waited behind it
+        // comes anew to the leaf that can read it.
+        with_mls(ctx, |p, _| Ok(Group::from_space(space).retire(p)?))?;
+        ctx.tx.delete_prefix(kind::AHEAD, space.as_bytes())?;
+        crate::contradiction::returned(ctx.tx, space)?;
+    }
     let joined = with_mls(ctx, |p, v| {
         let v = &rtk_mls::Validation {
             now: commit.delivered_at,
@@ -4765,14 +4783,14 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // the invitation's; an agent saw none.
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
     let known = match &previous {
-        Some(record) if !returns => Some(record.policy.clone()),
+        Some(record) if !joins_again => Some(record.policy.clone()),
         _ => human.then(|| statement.policy.clone()),
     };
     // A restored device may have lost what the space last saw of its chain, or know more of it than
     // the checkpoint says. What it only signed is no part of it: nobody else saw that, and it is
     // signed anew. A device that comes back after its removal has nothing in flight: the space's word
     // is all.
-    let own = previous.as_ref().filter(|_| !returns);
+    let own = previous.as_ref().filter(|_| !joins_again);
     let chain = [own.and(own_sequenced), own_head]
         .into_iter()
         .flatten()
@@ -4825,6 +4843,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         (statement.inviter_device, statement.inviter),
         &inviter_key,
         &welcome.state,
+        behind.as_ref(),
     );
     ctx.now = local_now;
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
@@ -5271,10 +5290,15 @@ pub(crate) fn contradict_after(
 }
 
 fn note_contradiction(ctx: &Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
-    let mut key = space.as_bytes().to_vec();
-    key.extend_from_slice(&ctx.now.as_millis().to_be_bytes());
+    // Each reason counts, also where two are found at one time: one that is evidence against somebody
+    // keeps this device from returning ([`crate::contradiction::only_behind`]).
+    let mut at = ctx.now.as_millis();
+    let key = |at: u64| [space.as_bytes().as_slice(), &at.to_be_bytes()].concat();
+    while ctx.tx.exists(kind::CONTRADICTION, &key(at))? {
+        at = at.saturating_add(1);
+    }
     ctx.tx
-        .put(kind::CONTRADICTION, &key, &evidence.to_owned())?;
+        .put(kind::CONTRADICTION, &key(at), &evidence.to_owned())?;
     crate::contradiction::mark(ctx, space, false)
 }
 

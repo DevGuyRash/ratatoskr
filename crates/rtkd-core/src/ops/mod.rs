@@ -732,7 +732,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             }
         },
         agents_held: info.agents_held.then(|| {
-            "This device never read something that was sent in this space. It may have been an emergency stop or a changed right, so its agents start nothing here. You can read and write as before. It ends by itself once another member is seen to hold the same, which they compare after the next member joins or leaves.".into()
+            "This device never read something that was sent in this space. It may have been an emergency stop or a changed right, so its agents start nothing here. You can read and write as before. It asks the other members by itself. If somebody who read it holds the same, this ends. If they hold something else, or nobody who read it answers within a week, this device stops in the space and asks to be let in again. Until then it also adds and removes nobody and changes no policy here, unless what it missed reached it damaged.".into()
         }),
         verification: verification_view(info),
         introductions_held: Vec::new(),
