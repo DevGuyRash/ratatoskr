@@ -171,6 +171,38 @@ async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
     assert_eq!(removed(&alice, space, device).await, before + 1);
 }
 
+/// The only administrator of a space is told what it leaves behind, and leaves all the same where it
+/// says so: whoever stays takes it out, although nobody there may remove anybody else (§12.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_administrator_leaves_a_space_to_the_others() {
+    let alice = Daemon::start().await;
+    let up = done(&alice, &["up"]).await;
+    let (bob, _, bob_up) = enrolled(&alice).await;
+    let (carol, _, carol_up) = enrolled(&alice).await;
+    let space = team(&alice).await;
+    joins(&bob, &alice, &json!(space)).await;
+    joins(&carol, &alice, &json!(space)).await;
+    let id = space.to_string();
+
+    let first = reply(&alice, &["space", "leave", &id]).await;
+    assert_eq!(first["outcome"], "policy-denied", "{first}");
+    let reason = first["reason"].as_str().unwrap();
+    assert!(reason.contains("rtk role create"), "{reason}");
+    assert!(reason.contains("--unadministered"), "{reason}");
+    assert_eq!(roster(&alice, space).await.1.len(), 3);
+
+    let left = reply(&alice, &["space", "leave", &id, "--unadministered"]).await;
+    assert_eq!(left["outcome"], "leave-pending", "{left}");
+    let device: DeviceId = serde_json::from_value(up["device"].clone()).unwrap();
+    removed(&bob, space, device).await;
+    removed(&carol, space, device).await;
+    let mut stay = roster(&bob, space).await.1;
+    let mut expected = vec![bob_up.device, carol_up.device];
+    stay.sort();
+    expected.sort();
+    assert_eq!(stay, expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expelled_member_is_removed_once_where_two_may_do_it() {
     let alice = Daemon::start().await;

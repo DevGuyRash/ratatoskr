@@ -79,6 +79,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::JOIN_REQUEST
                 | wire::ops::READMITTERS_READ
                 | wire::ops::READMITTERS
+                | wire::ops::LEAVE
                 | wire::ops::BRIDGE_HANDOFF
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | wire::ops::BRIDGE_HANDOFFS
@@ -2141,6 +2142,14 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &named)?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::LEAVE) => {
+            let request: wire::SpaceLeave = frame.open()?;
+            let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::Leave { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
             let read = ask_session(session, retry, handle(shared, request.space), |reply| {
@@ -2996,6 +3005,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
             frame.open::<wire::ReadmittersRead>().ok()?.space
         }
+        (caps::SIGNATURE_BINDING, wire::ops::LEAVE) => frame.open::<wire::SpaceLeave>().ok()?.space,
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             frame.open::<wire::BridgeHandoffSubmit>().ok()?.space
         }

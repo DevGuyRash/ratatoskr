@@ -862,7 +862,7 @@ pub enum SpaceCommand {
     #[command(about = OperationId::SpaceGet.spec().description)]
     Get(SpaceArgs),
     #[command(about = OperationId::SpaceLeave.spec().description)]
-    Leave(SpaceArgs),
+    Leave(SpaceLeaveArgs),
     #[command(about = OperationId::SpaceRecovery.spec().description)]
     Recovery(SpaceArgs),
     #[command(flatten)]
@@ -905,6 +905,15 @@ pub struct SpaceArgs {
     /// The complete JSON request instead; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SpaceLeaveArgs {
+    #[command(flatten)]
+    pub space: SpaceArgs,
+    /// Leave although nobody who stays can administer the space.
+    #[arg(long, conflicts_with = "args")]
+    pub unadministered: bool,
 }
 
 #[derive(Args, Debug)]
@@ -3364,9 +3373,16 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
             SpaceCommand::Create(args) => space_create_invocation(&args),
-            SpaceCommand::Get(args) | SpaceCommand::Leave(args) | SpaceCommand::Recovery(args) => {
+            SpaceCommand::Get(args) | SpaceCommand::Recovery(args) => {
                 space_invocation(operation, &args)
             }
+            SpaceCommand::Leave(args) => match &args.space.space {
+                Some(space) => plain::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                    space: parse_id(space)?,
+                    leave_unadministered: args.unadministered,
+                }),
+                None => space_invocation(operation, &args.space),
+            },
             SpaceCommand::Remove(args) => match (args.space, args.principal) {
                 (Some(space), Some(principal)) => {
                     plain::<ops::SpaceRemove>(&MemberRequest { space, principal })

@@ -1520,6 +1520,23 @@ pub(crate) fn leaving(
         .collect())
 }
 
+/// The spaces this device is leaving, because its principal asked to and until it is out.
+pub(crate) fn leaving_here(ctx: &mut Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
+    let mut spaces = BTreeSet::new();
+    for (key, request) in ctx.tx.scan::<LeaveRequest>(LEAVING, &[])? {
+        if request.devices.contains(&ctx.inner.device) {
+            let space = SpaceId::from_bytes(crate::store::exact(
+                key.get(..16).unwrap_or_default(),
+                "leave request",
+            )?);
+            if space::load(ctx.tx, space)?.state == crate::SpaceState::Leaving {
+                spaces.insert(space);
+            }
+        }
+    }
+    Ok(spaces)
+}
+
 /// Forget the requests to leave that commits carried out.
 pub(crate) fn drop_left(
     tx: &crate::store::Tx<'_>,
@@ -1573,6 +1590,23 @@ pub(crate) fn replace_leaving(
     Ok(())
 }
 impl Endpoint {
+    /// Whether this principal administers `space` and nobody else of its other members does: once
+    /// it left, nobody could. Nothing is said of a space it is not at work in.
+    pub async fn administers_alone(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let administers = |member| administers(&record.policy, member, ctx.now);
+            let mut others = record.policy.rights.keys().filter(|member| **member != me);
+            Ok(record.state == crate::SpaceState::Active
+                && record.policy.kind == SpaceKind::Group
+                && administers(me)
+                && record.policy.rights.len() > 1
+                && !others.any(|member| administers(*member)))
+        })
+        .await
+    }
+
     /// Request removal by another committer. MLS cannot create a commit that removes its own
     /// signing leaf; a leave remains pending until a peer sequences that Remove.
     pub async fn request_space_leave(&self, space: SpaceId) -> Result<OutboxId> {
@@ -1674,24 +1708,27 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         return Ok(());
     }
     // The roster loads the space's MLS group, so read it only where somebody is leaving.
-    let mut leaving = leaving(ctx.tx, space)?;
-    for principal in leaving.keys().copied().collect::<Vec<_>>() {
+    let mut due = Vec::new();
+    for (principal, request) in leaving(ctx.tx, space)? {
         let key = leave_key(space, principal);
-        let refused = ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)?;
-        if refused.is_some_and(|refused| !refused.is_over(ctx.now)) {
-            leaving.remove(&principal);
+        match ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)? {
+            None => due.push((request, 0)),
+            Some(refused) if refused.is_over(ctx.now) => due.push((request, refused.times)),
+            Some(_) => {}
         }
     }
-    if leaving.is_empty() {
+    if due.is_empty() {
         return Ok(());
     }
     let members = space::roster(ctx, space)?;
-    for request in leaving.into_values() {
+    for (request, refused) in due {
         let remaining = members
             .iter()
             .filter(|member| request.devices.contains(&member.device))
             .collect::<Vec<_>>();
-        if let Some(member) = remaining.first() {
+        // Each device asks the sequencer for itself: after a refusal it is another one's turn.
+        let turn = usize::try_from(refused).unwrap_or(0) % remaining.len().max(1);
+        if let Some(member) = remaining.get(turn) {
             let id = space::remove_device(ctx, space, member.device)?;
             ctx.tx.put(SELF_REMOVE, &id.0, &member.device)?;
             return Ok(());

@@ -92,7 +92,7 @@ rtk invite SPACE bob
 rtk invite SPACE carol
 ```
 
-`rtk space list` shows the IDs of your spaces. `rtk space leave SPACE` leaves one, and a new invitation brings you back.
+`rtk space list` shows the IDs of your spaces. `rtk space leave SPACE` leaves one, and a new invitation brings you back. If you are the only one who administers it, you are told so first: give somebody a role with the right `space:admin`, or add `--unadministered` to leave it without an administrator.
 
 On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and the space's label and every invitation say so from then on. A person reads it before deciding. An agent joins by its standing rule and is not shown it first. Leave the flag out once a second device of yours controls the agent.
 

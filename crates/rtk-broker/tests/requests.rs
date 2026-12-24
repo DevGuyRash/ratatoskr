@@ -54,6 +54,7 @@ on_both! {
     the_broker_enforces_header_claims_only => header_only;
     a_member_outside_the_audience_gets_the_header_alone => outside_audience;
     a_readmission_replaces_one_leaf_on_its_devices_request => readmission;
+    a_device_that_asked_to_leave_is_taken_out_by_any_member => leaving;
     a_private_space_answers_an_outsider_as_none_and_readmissions_have_their_own_rate => hidden_space;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
@@ -1817,6 +1818,69 @@ async fn readmission(env: Env) {
     let accepted = holder.call(&swap(holder_id, owner_id, 2, 2)).await;
     open_or_refusal::<SendAccepted>(&accepted).unwrap();
     for client in [owner, holder, bob, stranger] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+/// A device that asked to leave is taken out by any member, across a restart, for the stay it asked
+/// in and by a commit that does nothing else (§12.4). Nobody asks for somebody else, and a member
+/// that is only offline stays.
+async fn leaving(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let ids: Vec<Identity> = (0..4).map(|_| env.org.identity()).collect();
+    let [owner_id, bob_id, carol_id, stranger_id] = &ids[..] else {
+        unreachable!()
+    };
+    let mut owner = Client::connect(broker.addr, &env.ca, owner_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, carol_id).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, stranger_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut bob, &mut carol]).await;
+    let leave = rtk_broker::wire::SpaceLeave { space };
+    let takes_out = |by: &Identity, epoch, whom: &[DeviceId]| {
+        commit(by, space, epoch, Generation(1), &[], whom)
+    };
+
+    assert_eq!(refused(&stranger.call(&leave).await), Outcome::NotFound);
+    let unasked = bob.call(&takes_out(bob_id, 1, &[carol_id.device])).await;
+    assert_eq!(refused(&unasked), Outcome::PolicyDenied);
+    // Asking twice is one request.
+    for _ in 0..2 {
+        open_or_refusal::<Accepted>(&carol.call(&leave).await).unwrap();
+    }
+    for client in [owner, bob, carol, stranger] {
+        client.close().await;
+    }
+    broker.stop().await;
+
+    // Carol is away from here on, and so is the owner for a while.
+    let broker = env.start(Start::default()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, bob_id).await;
+    let both = [carol_id.device, owner_id.device];
+    let mut smuggled = vec![takes_out(bob_id, 1, &both)];
+    smuggled.push(takes_out(bob_id, 1, &[owner_id.device]));
+    let (adds, removes) = (&[stranger_id], &[carol_id.device]);
+    smuggled.push(commit(bob_id, space, 1, Generation(1), adds, removes));
+    for more in smuggled {
+        assert_eq!(refused(&bob.call(&more).await), Outcome::PolicyDenied);
+    }
+    let out = bob.call(&takes_out(bob_id, 1, &[carol_id.device])).await;
+    open_or_refusal::<SendAccepted>(&out).unwrap();
+
+    // She comes back, and what she asked in her last stay is over.
+    let mut owner = Client::connect(broker.addr, &env.ca, owner_id).await;
+    let back = commit(owner_id, space, 2, Generation(1), &[carol_id], &[]);
+    open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
+    let again = bob.call(&takes_out(bob_id, 3, &[carol_id.device])).await;
+    assert_eq!(refused(&again), Outcome::PolicyDenied);
+
+    // The only administrator leaves the same way.
+    open_or_refusal::<Accepted>(&owner.call(&leave).await).unwrap();
+    let out = bob.call(&takes_out(bob_id, 3, &[owner_id.device])).await;
+    open_or_refusal::<SendAccepted>(&out).unwrap();
+    assert_eq!(refused(&owner.call(&leave).await), Outcome::NotFound);
+    for client in [owner, bob] {
         client.close().await;
     }
     broker.stop().await;
