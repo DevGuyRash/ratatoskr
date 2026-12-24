@@ -13,7 +13,7 @@ use biscuit_auth::{
     Authorizer, AuthorizerBuilder, AuthorizerLimits, Biscuit, PrivateKey, PublicKey,
 };
 use rtk_crypto::Rng;
-use rtk_types::{EffectClass, Generation, Param, Timestamp, WakeLevel, defaults};
+use rtk_types::{DurationMs, EffectClass, Generation, Param, Timestamp, WakeLevel, defaults};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -465,6 +465,13 @@ pub fn capability_constraints(
         .constraints)
 }
 
+/// Whether what is known of revocations up to `as_of` is recent enough to act on at `now` (§3.9): no
+/// older than `freshness`, and dated ahead of `now` by no more than two machines' clocks may differ.
+pub fn revocations_fresh(as_of: Timestamp, now: Timestamp, freshness: DurationMs) -> bool {
+    as_of <= now.saturating_add(defaults::REVOCATION_FEED_LEAD)
+        && now.saturating_since(as_of) <= freshness
+}
+
 /// Verify a token at one action boundary. Time facts are injected into the authorizer; no wall
 /// clock is read by this function. Any proven ancestor or delegate holder may present the token;
 /// all receive the same intersected child authority, never the ancestor's broader rights.
@@ -491,8 +498,7 @@ pub fn verify_capability(
     {
         return Err(PolicyError::TokenRevoked);
     }
-    let age = now.saturating_since(revocation_as_of);
-    if revocation_as_of > now || age > defaults::REVOCATION_FEED_FRESHNESS {
+    if !revocations_fresh(revocation_as_of, now, defaults::REVOCATION_FEED_FRESHNESS) {
         return Err(PolicyError::PolicyInputStale);
     }
     let mut params = HashMap::new();

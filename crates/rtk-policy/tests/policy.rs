@@ -611,10 +611,33 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
             "endpoint",
             holder,
             &[],
-            now.saturating_add(rtk_types::DurationMs::from_mins(1))
+            now.saturating_add(rtk_types::DurationMs::from_mins(2))
         ),
         Err(PolicyError::PolicyInputStale)
     ));
+}
+
+/// §3.9: revocations count for five minutes, and one minute ahead of the clock that judges them is
+/// as far as two machines' clocks may differ.
+#[test]
+fn revocations_count_from_a_minute_ahead_to_five_minutes_old() {
+    let now = Timestamp::from_millis(1_700_000_000_000);
+    let five = rtk_types::DurationMs::from_mins(5);
+    for (ahead, fresh) in [
+        (60_001, false),
+        (60_000, true),
+        (1, true),
+        (0, true),
+        (-300_000, true),
+        (-300_001, false),
+    ] {
+        let as_of = Timestamp::from_millis(now.as_millis().checked_add_signed(ahead).unwrap());
+        assert_eq!(
+            revocations_fresh(as_of, now, five),
+            fresh,
+            "{ahead} ms ahead"
+        );
+    }
 }
 
 #[test]

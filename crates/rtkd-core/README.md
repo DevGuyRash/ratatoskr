@@ -267,6 +267,8 @@ After every update of `rtkd` on the custodian's machine, give it the record of t
 - Both sides find that they run on different machines. A virtual machine or container host that the daemon's machine controls passes this check and separates nothing, so do not use one.
 - The daemon has read the digest of the custodian's statement in its principal's KT entry, which takes a minute or two after the start.
 
+Keep the clocks of both machines right. The custodian counts what the daemon knows of revocations for five minutes by its own clock, and refuses it when it is dated more than a minute ahead. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.
+
 ### Put a secret into it
 
 You never type the value on the daemon's machine. You put it there from **another computer of yours**, sealed to the remote custodian ([link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) first). That computer runs a daemon with its own custodian and is in the same space. It can be the custodian's machine, with a state directory of its own for the daemon. For an Ed25519 key that signs JWTs, write this to `key.json`:

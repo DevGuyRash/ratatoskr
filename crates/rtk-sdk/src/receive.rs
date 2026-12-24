@@ -831,7 +831,7 @@ pub(crate) fn operation_authority_constraints(
     let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     // What is known up to a later moment covers an earlier one: a device that was away has read the
     // feeds up to now before it reads what was sent meanwhile. A mark ahead of this device's own
-    // clock says nothing.
+    // clock stays as it is, for the check of the token to judge.
     if revocation_as_of <= ctx.clock {
         revocation_as_of = revocation_as_of.min(ctx.now);
     }

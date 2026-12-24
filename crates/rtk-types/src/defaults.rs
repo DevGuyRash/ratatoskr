@@ -308,6 +308,9 @@ pub const KT_WITNESS_N: u64 = 3;
 pub const CAPABILITY_TOKEN_LIFETIME: DurationMs = DurationMs::from_hours(1);
 /// Revocation-feed freshness for a secret use (§3.9).
 pub const REVOCATION_FEED_FRESHNESS: DurationMs = DurationMs::from_mins(5);
+/// How far ahead of the clock of whoever acts on them revocations may be dated. The clocks of two
+/// machines never agree exactly.
+pub const REVOCATION_FEED_LEAD: DurationMs = DurationMs::from_mins(1);
 /// `consent-freshness` (§3.9).
 pub const CONSENT_FRESHNESS: DurationMs = DurationMs::from_hours(1);
 /// `burn-sync-max-staleness` (§3.9).

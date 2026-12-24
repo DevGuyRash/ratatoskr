@@ -778,9 +778,16 @@ impl CustodianPeer {
     }
     /// What the person is told when this custodian refused a use with `outcome`.
     pub(crate) fn refusal(&self, outcome: Outcome) -> Error {
-        match outcome {
-            Outcome::CeremonyRequired => no_grant(),
-            outcome => Error::refused(outcome, "custodian refused the secret use"),
+        match (self, outcome) {
+            #[cfg(feature = "remote-custodian")]
+            (Self::Remote(remote), Outcome::PolicyInputStale) if remote.standing().clocks_apart => {
+                Error::refused(
+                    Outcome::PolicyInputStale,
+                    "the clocks of this machine and of the custodian's are more than a minute apart; set both right",
+                )
+            }
+            (_, Outcome::CeremonyRequired) => no_grant(),
+            (_, outcome) => Error::refused(outcome, "custodian refused the secret use"),
         }
     }
     /// Whether this custodian stands apart from this daemon and so takes no key on its word
@@ -1290,6 +1297,8 @@ struct Standing {
     certified: Option<[u8; 32]>,
     /// The digest the principal's KT entry was last seen to publish.
     published: Option<[u8; 32]>,
+    /// Whether the clocks of the two machines were too far apart.
+    clocks_apart: bool,
 }
 #[cfg(feature = "remote-custodian")]
 impl RemoteCustodian {
@@ -1364,6 +1373,7 @@ impl RemoteCustodian {
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
                 certified: None,
                 published: None,
+                clocks_apart: false,
             }),
             vouched: false,
         })
@@ -1391,7 +1401,10 @@ impl RemoteCustodian {
             .await
             .map_err(|error| Error::refused(error.outcome(), "the remote custodian"))?;
         let accepted = Self::accept(&seen);
-        self.standing().accepted = accepted;
+        let mut standing = self.standing();
+        standing.accepted = accepted;
+        standing.clocks_apart = seen.clocks_apart;
+        drop(standing);
         Ok((answer, seen))
     }
     /// Whether what an exchange showed earns SC-1 from here, once published.
