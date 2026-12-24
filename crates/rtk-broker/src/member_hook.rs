@@ -780,7 +780,7 @@ where
         if frames.is_empty() {
             // Catch-up has separate notice, item and tail passes. An empty
             // page can end just the notice pass, with items still pending.
-            if session.catching_up().await {
+            if session.delivery_pending().await {
                 tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
                 continue;
             }

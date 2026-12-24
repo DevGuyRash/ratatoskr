@@ -1055,9 +1055,13 @@ impl Session {
     {
         let recovery = shared.journals.mode() == crate::journal::ServingMode::FailClosed;
         if let Err(error) = self.current(shared, recovery).await {
-            if error.outcome() == Outcome::JournalUnavailable {
+            if matches!(
+                error.outcome(),
+                Outcome::JournalUnavailable | Outcome::Overloaded
+            ) {
                 // Keep the authenticated connection available for recovery reads/retries,
-                // but release no queued content while standing cannot be established.
+                // but release no queued content while standing cannot be established. An
+                // authority with too many questions says nothing about this device.
                 return Ok(Vec::new());
             }
             return Err(error);
@@ -1067,12 +1071,8 @@ impl Session {
         outbox.fill(shared, &mut live, max).await
     }
 
-    /// Whether any subscription still has catch-up work.
-    pub(crate) async fn catching_up(&self) -> bool {
-        self.outbox.lock().await.catching_up()
-    }
-
-    /// A page can stop at the response byte limit with live frames still buffered.
+    /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
+    /// limit or unavailable standing left buffered.
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
         !outbox.ready.is_empty() || outbox.catching_up()

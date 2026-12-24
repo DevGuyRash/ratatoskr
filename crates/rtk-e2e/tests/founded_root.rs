@@ -178,7 +178,16 @@ impl Member {
         let up = member.up().await;
         assert_eq!(up["status"], "completed", "{up}");
         member.principal = text(&up["result"]["principal"]).to_owned();
+        member.review_consent().await;
         member
+    }
+    /// Whoever controls the member decides that its organization may write to it. On a joined
+    /// machine nobody has decided that for them (§25 F3).
+    async fn review_consent(&self) {
+        let shown = reply(&self.daemon, &["consent", "review"]).await;
+        let (_, code) = text(&shown["reason"]).rsplit_once("Code: ").unwrap();
+        let approved = reply(&self.daemon, &["consent", "review", "--code", code]).await;
+        assert_eq!(approved["outcome"], "durably-queued", "{approved}");
     }
     async fn up(&self) -> Value {
         reply(&self.daemon, &["up", "--broker", &self.endpoint]).await
