@@ -31,7 +31,9 @@ struct Unfinished {
     to: PathBuf,
     /// The final backup it is made from, by that one's ID.
     of: Option<String>,
-    /// It holds everything, and may be the only whole server there is.
+    /// It becomes a final backup, which it is only once it is marked as one.
+    last: bool,
+    /// It holds everything, so a final backup or a restore of one may be the only whole server.
     ready: bool,
 }
 
@@ -262,6 +264,7 @@ impl Staging {
                 from: from.to_owned(),
                 to: to.to_owned(),
                 of,
+                last: false,
                 ready: false,
             },
             working,
@@ -322,14 +325,17 @@ impl Staging {
         Layout::new(&self.path)?.declare_copy()
     }
 
-    /// From here on it may be the only whole server.
+    /// It holds everything from here on.
     fn ready(&mut self) -> Result<()> {
         self.made.ready = true;
         put(&self.path, UNFINISHED, &self.made)
     }
 
     /// Give the finished directory its name. The caller still holds the right to make it.
-    fn publish(self) -> Result<Working> {
+    fn publish(mut self) -> Result<Working> {
+        if !self.made.ready {
+            self.ready()?;
+        }
         std::fs::rename(&self.path, &self.made.to)?;
         if let Some(parent) = self.made.to.parent() {
             rtk_crypto::private_fs::sync_directory(parent)?;
@@ -367,11 +373,17 @@ fn is_marked(directory: &Path) -> Result<bool> {
 /// Refuse a backup that is still being made, or was cut off: the command that began it would go on
 /// from it, beside what was restored.
 fn require_finished(backup: &Path) -> Result<()> {
-    let making: Option<Unfinished> = read(backup.join(UNFINISHED));
-    let cut_off = making.is_some_and(|making| {
-        beside(&making.to, ".partial").file_name() == backup.file_name() || making.ready
-    });
-    if cut_off && !is_marked(backup)? {
+    let made = backup.join(UNFINISHED);
+    if !made.try_exists()? {
+        return Ok(());
+    }
+    // By what it says and not by its name, which somebody may have changed.
+    let finished = match read(made) {
+        Some(Unfinished { last: true, .. }) => is_marked(backup)?,
+        Some(Unfinished { ready, .. }) => ready,
+        None => false,
+    };
+    if !finished {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "this backup is not finished: type the `rtkd server backup` command that began it again",
@@ -427,12 +439,13 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
         Standing::Copy(_) | Standing::Whole => None,
     };
     let mut staging = Staging::new(&layout.root, &target, None)?;
+    staging.made.last = last;
     let left = staging.left()?;
     match (moved, left) {
         (Some(moved), Some(left)) if left.ready && left.id == moved.id => staging.made = left,
         (Some(moved), _) => return Err(moved_away(moved)),
         // What was taken from a server that stands here no more is nowhere else.
-        (None, Some(left)) if left.ready && standing != Standing::Whole => {
+        (None, Some(left)) if left.last && left.ready && standing != Standing::Whole => {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "beside the new directory lies the server that stood here before, from a final backup that was interrupted: move that directory away first",
@@ -445,6 +458,7 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
                 false => &[WITNESSED],
             };
             copy_server(&layout.root, &staging.path, without)?;
+            rtk_env::failpoint!("server.backup.copied").map_err(domain)?;
         }
     }
     if last {
