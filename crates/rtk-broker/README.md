@@ -32,7 +32,7 @@ credentials = ["journal-writer-role"]
 - **What you declare:** the broker cannot see what the primary shares with the store, or where the store keeps a write before acknowledging it. State it truthfully. `retention_days` must be at least `operator.backup_retention_days` + 7.
 - **Private stores:** `ca` names the CA certificate (PEM), and `addresses` lists the store's private addresses, which are refused otherwise.
 - **Choose before the first start.** Journals are not moved from one store to another.
-- **Cost:** a journaled event takes about ten requests, each over its own TLS connection. A start reads both journals from the beginning, one entry at a time.
+- **Cost:** a journaled event takes about twelve requests, each over its own TLS connection. A start reads both journals from the beginning, one entry at a time.
 
 For the embedded broker, put the same `[journal…]` tables in `broker/journal.toml` under the daemon's state directory before the first `rtk up`. It declares `retention_days` − 7 as its backup retention.
 
