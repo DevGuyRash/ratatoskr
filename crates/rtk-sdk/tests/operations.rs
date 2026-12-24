@@ -290,8 +290,9 @@ impl Pair {
         Self::with_clock(Arc::new(SystemClock), seed, None).await
     }
 
+    /// Two agents in a team space: a direct one between agents takes their operator's word (F3).
     async fn agents(seed: u64) -> Pair {
-        Self::of(PrincipalKind::Agent, Arc::new(SystemClock), seed, None).await
+        Self::of(PrincipalKind::Agent, Arc::new(SystemClock), seed, Some(())).await
     }
 
     async fn with_clock(clock: Arc<dyn Clock>, seed: u64, team: Option<()>) -> Pair {
@@ -1248,25 +1249,34 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
     );
 
     // An approval of an operation whose registry entry needs a human decision is a ceremony.
-    let request = |op: &str| ApprovalRequest {
+    let request = |op: &str, args: Vec<u8>| ApprovalRequest {
         space: p.space,
         thread: p.thread,
         request: rtk_types::RequestId::from_bytes([7; 16]),
         request_generation: Generation(1),
         op: op.into(),
-        args: vec![3],
+        args,
         scope: ApprovalScope::Resolved(vec![(mention.seq, mention.header_digest)]),
     };
+    // The human is shown what the arguments say, so they have to be those of the operation.
+    let archive = rtk_codec::to_vec(&rtk_sdk::ArchivePlan {
+        archive: rtk_sdk::ArchiveId([31; 16]),
+        space: p.space,
+        sources: vec![mention],
+        retention: DurationMs::from_days(1),
+        custodians: Vec::new(),
+    })
+    .unwrap();
     p.alice
         .endpoint
-        .request_approval(request("declassify"))
+        .request_approval(request("declassify", archive.clone()))
         .await
         .unwrap();
     assert_eq!(
         p.bob
             .endpoint
             .approve(
-                request("declassify"),
+                request("declassify", archive),
                 ApprovalDecision::Approve,
                 p.bob
                     .endpoint
@@ -1282,7 +1292,7 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
         .bob
         .endpoint
         .approve(
-            request(common::CHARGE_E2),
+            request(common::CHARGE_E2, vec![3]),
             ApprovalDecision::Approve,
             p.bob
                 .endpoint

@@ -765,11 +765,16 @@ async fn a_mention_pulls_its_target_in_only_with_a_confirmed_allowance() {
             query: request.text.clone(),
             page: page(team.space),
         };
+        // Bob may hold the message before Alice has read that it was accepted.
         tokio::time::timeout(WAIT, async {
             loop {
-                let found = completed(b.call::<ops::MessageSearch>(&search).await).items;
-                if let Some(found) = found.into_iter().next() {
-                    break found.message;
+                let mut found = Vec::new();
+                for member in [&a, &b] {
+                    let page = completed(member.call::<ops::MessageSearch>(&search).await);
+                    found.extend(page.items.into_iter().next());
+                }
+                if let [_, held] = &found[..] {
+                    break held.message;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
