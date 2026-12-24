@@ -115,7 +115,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 - **What a passed check means.** A state is merged into `main` only after the complete check (`cargo xtask ci`) passed on exactly that commit, on GitHub's Linux machines. So it passed for what you read on `main`. On another branch it may not have. Tests that are marked as ignored prove nothing, and neither does a rehearsal (`rtk rehearse`): it checks decisions in a model, and says nothing of isolation, delivery by a provider, faults of PostgreSQL or capacity.
 - **Journeys that have not been seen passing through the shipped programs:**
-  - A person's second computer gets into their own spaces, and a secret is used there (`secret_second_device` in `rtk-e2e`). It stopped at the invitation because of the test's own set-up, not of the program.
+  - **A person's second computer is not let into their own space by an invitation; cause unknown** (`secret_second_device` and `remote_custodian` in `rtk-e2e`, ignored). The first computer lists the invitation as sent and accepted, and the second holds none.
   - A person decides on a second device what a bridge asks (`a_person_decides_what_a_bridge_asks_on_their_second_device` in `bridge_platforms`, ignored). The other member's daemon goes on refusing the change of the person's devices as `not-admitted`; the cause is not known.
   - What is switched off: [spaces with members on two servers](#spaces-and-members), [a custodian on another machine](#rtk-secrets) and [telephones in calls](#rtk-calls).
 - **The new tests of the last days were mostly not shown to fail without their repair.** Do that first for those that guard a secret, a removal or a loss of data.
