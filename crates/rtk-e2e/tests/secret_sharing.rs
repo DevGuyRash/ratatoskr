@@ -278,7 +278,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
                 .unwrap();
         }
     }
-    for party in [&b, &c, &d] {
+    for party in [&person, &b, &c, &d] {
         // The person's other device, whose declaration says agents cannot reach it.
         party
             .endpoint()
