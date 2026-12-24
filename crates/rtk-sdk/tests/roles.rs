@@ -1273,7 +1273,7 @@ async fn payer_grants(t: &Team, holder: rtk_crypto::VerifyingKey) -> CapabilityR
 /// space's own key signed it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_capability_attenuated_from_a_grant_is_worth_what_its_issuer_is() {
-    use rand_core::RngCore;
+    use rtk_crypto::rand_core::RngCore;
     let t = team(9851).await;
     // A grant is held by a device of its grantee. A device of this fixture draws its ID and then
     // its key from its seed.
