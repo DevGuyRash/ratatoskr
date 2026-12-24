@@ -142,7 +142,7 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     {
         return Err(Outcome::Malformed.into());
     }
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, plan.space)?;
     crate::recovery_evidence::require_ready(ctx)?;
     let space = crate::space::load(ctx.tx, plan.space)?;
     crate::space::require_sendable(&space)?;
@@ -228,7 +228,12 @@ pub(crate) fn verify_copy(
     let device = header.statement.sender_device;
     let signer = crate::evidence::historical_signer(ctx, device, header)?;
     rtk_proto::UnvalidatedMessage::new(annotation.clone(), header.clone(), Vec::new())
-        .open(&ctx.inner.trust.broker, &signer, &header.aad()?, body)
+        .open(
+            &crate::sequencer::key(ctx, header.statement.space)?,
+            &signer,
+            &header.aad()?,
+            body,
+        )
         .map(|_| ())
         .map_err(Into::into)
 }

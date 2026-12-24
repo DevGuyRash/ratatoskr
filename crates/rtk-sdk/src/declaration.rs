@@ -14,7 +14,8 @@ use crate::store::Tx;
 use crate::trust::SignedBy;
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_identity::{
-    CustodyBasis, DeviceClasses, IdentityAuthorityKeyCertificate, IdentityRecord, OrgRoot,
+    CustodyBasis, DeviceClasses, IdentityAuthorityKeyCertificate, IdentityRecord, NamedDevice,
+    OrgRoot,
 };
 use rtk_policy::MemberDeclaration;
 use rtk_proto::{ControllerSet, CustodianKeyCertificate, Signed};
@@ -31,7 +32,7 @@ pub(crate) const ISSUED: StatementClass = StatementClass::new(
 );
 /// How long an authority's declaration stands, and when it is made again unchanged. A change of
 /// what it rests on replaces it at once.
-const VALIDITY: DurationMs = DurationMs::from_days(7);
+const VALIDITY: DurationMs = NamedDevice::LIFETIME;
 const RENEWAL: DurationMs = DurationMs::from_days(3);
 /// Whether a declaration made at `at` need not be made again yet. Nobody accepts one from a day that
 /// has not come, which a clock that ran ahead made.
@@ -45,7 +46,7 @@ const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_seq_len: 256,
 };
 /// What the identity authority adds to a declaration it signs itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IssuedPosture {
     /// The authority key, certified by the org root.
     pub authority: IdentityAuthorityKeyCertificate,
@@ -59,6 +60,78 @@ pub struct IssuedPosture {
     /// The device's certificate of its custodian, whose class `declaration` repeats (§25 F2). It is
     /// the device's word: the authority read it and proved nothing about it.
     pub custodian: Option<Signed<CustodianKeyCertificate>>,
+    /// Whose key the device's key is, signed apart for a custodian that reads no journal and takes
+    /// no key on its endpoint's word (§7.11, §17.5). Omitted where there is none, which keeps the
+    /// encoding declarations had before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named: Option<Signed<NamedDevice>>,
+}
+impl<'de> Deserialize<'de> for IssuedPosture {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_proto::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            authority: IdentityAuthorityKeyCertificate,
+            controller_set: ControllerSet,
+            basis: Vec<CustodyBasis>,
+            stated: Option<Signed<DeviceClasses>>,
+            custodian: Option<Signed<CustodianKeyCertificate>>,
+            #[serde(default)]
+            named: compat::Newer<Option<Signed<NamedDevice>>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(Self {
+            authority: fields.authority,
+            controller_set: fields.controller_set,
+            basis: fields.basis,
+            stated: fields.stated,
+            custodian: fields.custodian,
+            named: fields.named.0,
+        })
+    }
+}
+/// The key of a device, and the controller keys in force it holds apart from the agents, as its
+/// principal's journal has them: what a [`NamedDevice`] says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKeys {
+    pub key: rtk_crypto::VerifyingKey,
+    pub controllers: Vec<rtk_proto::KeyMaterial>,
+}
+impl DeviceKeys {
+    /// Of `device` of `principal`, or nothing where no active key of it is known here.
+    fn of(
+        ctx: &Ctx<'_>,
+        principal: PrincipalId,
+        device: DeviceId,
+        set: &ControllerSet,
+        active: &BTreeSet<DeviceId>,
+        records: &rtk_identity::CustodyRecords,
+    ) -> Result<Option<Self>> {
+        let key = crate::receive::verdict(crate::facts::device_key(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            principal,
+            device,
+        ))?;
+        let Ok(key) = key else { return Ok(None) };
+        let controllers = if records.decides(device, set, active) {
+            rtk_identity::controller_custody(set, device, active, records)
+                .into_iter()
+                .filter(|held| held.basis == CustodyBasis::OwnDevice)
+                .map(|held| held.key)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(Self { key, controllers }))
+    }
+    fn said_in(&self, named: &NamedDevice) -> bool {
+        named.key == self.key && named.controllers == self.controllers
+    }
 }
 /// `declaration` with the classes its device published, where they verify with `key`, the
 /// device's key now. Without them it keeps the weakest.
@@ -89,6 +162,8 @@ pub(crate) fn with_stated(
 impl MemberPosture {
     /// What the identity authority `authority` declares of `device` now, from what `records` hold
     /// about the keys of `set` (§12.1, §12.9). Nothing when `previous` says the same and is young.
+    /// `keys` are what it is to name the device by, with [`Self::name`]; an authority that reads no
+    /// journal of the principal names none.
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         principal: PrincipalId,
@@ -97,6 +172,7 @@ impl MemberPosture {
         set: &ControllerSet,
         active: &BTreeSet<DeviceId>,
         records: &rtk_identity::CustodyRecords,
+        keys: Option<&DeviceKeys>,
         previous: Option<&Self>,
         now: Timestamp,
     ) -> Option<Self> {
@@ -123,6 +199,7 @@ impl MemberPosture {
                 .latest(device)
                 .and_then(|standing| standing.classes.clone()),
             custodian,
+            named: None,
         };
         let controllers: Vec<_> = infos
             .into_iter()
@@ -141,6 +218,14 @@ impl MemberPosture {
                         && held.basis == issued.basis
                         && held.stated == issued.stated
                         && held.custodian == issued.custodian
+                        && match (&held.named, keys) {
+                            // It counts only while the certificate that came with it does.
+                            (Some(named), Some(keys)) => {
+                                keys.said_in(&named.statement) && held.authority == issued.authority
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        }
                 })
                 && stands(held.at, now)
         }) {
@@ -159,6 +244,27 @@ impl MemberPosture {
             controllers,
             issued: Some(issued),
         })
+    }
+
+    /// Say in it, signed apart by the identity authority `authority`, whose key `keys` are (§7.11).
+    pub fn name(&mut self, keys: DeviceKeys, authority: &rtk_crypto::SigningKey) -> Result<()> {
+        let issued = self
+            .issued
+            .as_mut()
+            .ok_or(crate::SdkError::Outcome(Outcome::PolicyDenied))?;
+        issued.named = Some(Signed::sign(
+            NamedDevice {
+                principal: self.principal,
+                device: self.device,
+                key: keys.key,
+                controllers: keys.controllers,
+                custodian: issued.custodian.clone(),
+                at: self.at,
+                expires: self.expires,
+            },
+            authority,
+        )?);
+        Ok(())
     }
 }
 /// Check who signed a declaration against the pinned root of its principal's org.
@@ -373,19 +479,24 @@ fn owed(
         {
             continue;
         }
-        let Some(posture) = MemberPosture::issue(
+        let keys = DeviceKeys::of(ctx, principal, device, &set, &active, &records)?;
+        let Some(mut posture) = MemberPosture::issue(
             principal,
             device,
             &certificate,
             &set,
             &active,
             &records,
+            keys.as_ref(),
             said.get(&device)
                 .or(previous.as_ref().map(|held| &held.statement)),
             ctx.now,
         ) else {
             continue;
         };
+        if let Some(keys) = keys {
+            posture.name(keys, authority)?;
+        }
         let signed = Signed::sign(posture, authority)?;
         owed.push(IdentityRecord::Posture {
             principal,

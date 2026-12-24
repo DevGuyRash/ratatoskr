@@ -131,9 +131,11 @@ where
         .await?;
     let ack = ack(&result);
     if !ack.deduplicated {
-        shared
-            .hub
-            .close_all(sessions.devices_of(principal), &Outcome::PolicyInputStale);
+        // The reason also answers the request that is under way, which its space may still finish.
+        shared.hub.close_all(
+            sessions.devices_of(principal),
+            &Outcome::OutcomeUnknown { reason: None },
+        );
     }
     Ok(ack)
 }

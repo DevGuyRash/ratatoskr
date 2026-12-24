@@ -106,9 +106,9 @@ pub enum SurfaceError {
     #[error("malformed local API request")]
     Malformed,
     #[error(
-        "no command makes a recovery key for a backup yet: give --passphrase-file FILE, a passphrase in a private file"
+        "say what opens the backup: --key-file FILE, which `rtkd recovery open-backup` writes with your recovery code, or --passphrase-file FILE"
     )]
-    NoRecoveryKey,
+    NoBackupKey,
     #[error("capability is unavailable in this build")]
     CapabilityAbsent,
     #[error("local API bound violated")]
@@ -163,7 +163,7 @@ pub enum SurfaceError {
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed | Self::TwoAgents | Self::NoRecoveryKey => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents | Self::NoBackupKey => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,

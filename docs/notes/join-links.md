@@ -46,7 +46,7 @@ A guest takes about 100 bytes of the space's state (its entry and its rights), o
 4. The ordinary join exchange runs: invitation, consent, then, with every check of the Add already made, the creator consumes the ticket at the broker, sends the admission data and commits the Add. The redeemer's join-consent names the digest of the declaration and its redemption, and the admission data carries the redemption and the confirmed ceremony.
 5. Every member checks the Add with one function, `rtk_links::ticket::approve_join`: the link is open in the state at the commit's sequenced time, the redemption is signed by the added device's key and names this KeyPackage, the consent names both, the committer is the link's creator, still holds `invite` and `link:create`, and its capability is not revoked, and the confirmation is there if the link or the label demands it. The broker asks the same of what it can see at the reservation and at the consumption. A failure is an invalid commit, as for every check of §4.3.
 
-Each step is a stored phase of one flow on each side, so a restart resumes it. A decline releases the reservation and bars that principal from the link; the creator revokes the link if the URL leaked.
+Each step is a stored phase of one flow on each side, so a restart resumes it. A decline releases the reservation and bars that device from the link; the creator revokes the link if the URL leaked.
 
 An **enrollment link** (`crates/rtk-sdk/src/link_enroll.rs`) puts the enrollment ticket of §4.2 in the box. Its creator keeps the org's identity authority, because only that can enroll whoever redeems it. The new device has no principal and so no session: it `POST`s to the public URL what it would otherwise carry back by hand, the presentation of the ticket with the token sealed to the creator. A human's first device passes its own ceremony before that (§4.2, §20.1), and a human's link always asks its creator to compare codes. The creator's daemon checks the claim whole, takes the use of the link at the broker, and only then makes the principal, publishes it in the transparency log and leaves the answer at the link. Nobody can unmake a principal, and the broker takes a use only while the link stands, whoever revoked it. Only the bytes of the same redemption get that answer. The new principal joins no space by it and is probationary (§13.3).
 
@@ -80,6 +80,8 @@ Whoever joins by link may know nobody in the space, and nobody in it may know th
 | Broker | redeems one ticket for more than it admits, or after the end | The state counts who came by a link and remembers closed ones, and expiry and revocation count at the sequenced time. |
 | Broker | hides a redemption, or reserves for a stranger | Denial of service only. The creator declines or makes another link. |
 | Second redeemer, or a replay | takes the reservation | It is bound to the first redemption. The replayer cannot sign as that device. |
+| Whoever finds the URL of an enrollment link | carries the ticket in its box to the organization by hand, past the code | The ticket is redeemed through its link alone. |
+| A guest that was removed | redeems a link for several again, also with another device | A link admits a principal once. |
 | Redeemer | sends another device's KeyPackage | The redemption, the certificate and the Add must name one key and one KeyPackage. |
 | Guest | sends elsewhere, wakes, reacts, edits, claims, approves, uses a token it was handed | The table above. A role that names it gives nothing. |
 | Guest | says it is no guest | It is not asked. |

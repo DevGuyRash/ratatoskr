@@ -85,7 +85,12 @@ enum Act {
         id: OutboxId,
         result: Result<MessageRef>,
     },
+    /// One turn of the voice bridge's own exchange with the call.
+    #[cfg(all(unix, feature = "voice"))]
+    Voice(MessageRef, Vec<rtk_calls::audio::PcmFrame>, Recordings),
 }
+/// Who records a call, each with its disclosure-ledger entry.
+pub(crate) type Recordings = BTreeMap<DeviceId, rtk_proto::LedgerId>;
 /// What the actor made of a step.
 enum Turn {
     Done(Value),
@@ -94,6 +99,8 @@ enum Turn {
         id: OutboxId,
         then: Then,
     },
+    #[cfg(all(unix, feature = "voice"))]
+    Voice(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>),
 }
 /// How an operation goes on once the sequencer has answered.
 enum Then {
@@ -195,7 +202,36 @@ impl CallDriver {
                     let result = self.settle(id, deadline).await;
                     act = Act::Settled { then, id, result };
                 }
+                #[cfg(all(unix, feature = "voice"))]
+                Turn::Voice(..) => return Err(Error::malformed("call operation mismatch")),
             }
+        }
+    }
+    /// Send `frames`, when this device is heard, and take what the others said since the last
+    /// time: `call.audio_write` and `call.audio_read` in one step. The person on the telephone was
+    /// `told` of these recordings: under any other nothing they say goes into the call.
+    #[cfg(all(unix, feature = "voice"))]
+    pub(crate) async fn voice(
+        &self,
+        announcement: MessageRef,
+        frames: Vec<rtk_calls::audio::PcmFrame>,
+        told: Recordings,
+    ) -> Result<(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>)> {
+        let (response, turn) = oneshot::channel();
+        self.sender
+            .send(Envelope {
+                op: OperationId::CallAudioRead,
+                act: Act::Voice(announcement, frames, told),
+                response,
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))?;
+        match turn
+            .await
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))??
+        {
+            Turn::Voice(voice, frames) => Ok((voice, frames)),
+            _ => Err(Error::malformed("call operation mismatch")),
         }
     }
     /// Wait for the sequencer to accept a queued control, so a denial is reported here.
@@ -231,6 +267,17 @@ struct Media {
     connected: bool,
     /// Since when the process has had no connection to the forwarder.
     lost: Option<Timestamp>,
+    /// The recordings that the person on this device's telephone was told of, where it carries one.
+    told: Option<Recordings>,
+}
+impl Media {
+    /// Whether the call is recorded and the person on this device's telephone was not told so.
+    fn withheld(&self, state: &CallSession) -> bool {
+        self.told.as_ref().is_some_and(|told| {
+            let mut recordings = state.recordings.iter();
+            recordings.any(|(device, ledger)| told.get(device) != Some(ledger))
+        })
+    }
 }
 
 /// Something this daemon keeps telling the others until the call shows it.
@@ -450,6 +497,38 @@ impl Worker {
             }
             Act::Begin(request) => self.begin(op, *request).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
+            #[cfg(all(unix, feature = "voice"))]
+            Act::Voice(announcement, frames, told) => {
+                rtk_env::failpoint!("calls.voice").map_err(domain)?;
+                let state = self.session(announcement).await?;
+                let (media, voice) = self.media(announcement).await?;
+                // Without a connection nothing is heard, and what waits for one is stale by then.
+                if !media.connected {
+                    return Err(unreachable());
+                }
+                media.told = Some(told);
+                let quiet = voice != dto::CallVoice::Sending || media.withheld(&state);
+                silence(media, quiet).await?;
+                if !quiet {
+                    for frame in frames {
+                        match media.component.request(Command::Audio(frame)).await {
+                            // A full queue takes none of the rest either.
+                            Err(error) if error.outcome() == Outcome::Overloaded => break,
+                            Err(error) => return Err(domain(error)),
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                let Response::Audio(frames) = media
+                    .component
+                    .control(Control::ReadAudio)
+                    .await
+                    .map_err(domain)?
+                else {
+                    return Err(Error::malformed("media playback"));
+                };
+                Ok(Turn::Voice(voice, frames))
+            }
         }
     }
 
@@ -950,6 +1029,7 @@ impl Worker {
                     recording: None,
                     connected: false,
                     lost: None,
+                    told: None,
                 },
                 id,
             )),
@@ -1090,6 +1170,15 @@ impl Worker {
             participants: state.call.participants().keys().copied().collect(),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),
+            phones: state
+                .phones
+                .iter()
+                .map(|(device, phone)| dto::CallPhone {
+                    device: *device,
+                    caller: phone.caller.clone(),
+                    heard_by: phone.heard_by.clone(),
+                })
+                .collect(),
             active: state.call.is_active(),
             hidden_speaking: state.call.mode() == SpeakingMode::Hidden,
             assurance: state.assurance(),
@@ -1130,7 +1219,10 @@ impl Worker {
         }
         let voice = voice(&standing, live.quiet);
         let media = live.media.as_mut().ok_or_else(absent)?;
-        silence(media, voice != dto::CallVoice::Sending).await?;
+        // Whether a telephone's voice may go on is decided with each turn of its own exchange.
+        if voice != dto::CallVoice::Sending || media.told.is_none() {
+            silence(media, voice != dto::CallVoice::Sending).await?;
+        }
         Ok((media, voice))
     }
 
@@ -1369,6 +1461,7 @@ impl Worker {
         let quiet = voice(&standing, live.quiet) != dto::CallVoice::Sending;
         if let Some(media) = joined_media(live)
             && let Err(error) = async {
+                let quiet = quiet || media.withheld(state);
                 silence(media, quiet).await?;
                 match keys {
                     Some(keys) => install_epoch(state, media, keys?).await,
@@ -1552,6 +1645,7 @@ impl Worker {
         if !media.answered
             && let Some(sdp) = state.answers.get(&own)
         {
+            rtk_env::failpoint!("calls.answer").map_err(domain)?;
             media
                 .component
                 .control(Control::AcceptAnswer {

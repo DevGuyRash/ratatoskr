@@ -34,6 +34,7 @@ zeroize.workspace = true
 
 [features]
 default = ["broker", "egress-proxy", "notify", "acme", "ohttp", "opaque", "openpgp", "cell-hypervisor", "remote-custodian", "calls", "lan"]
+voice = ["rtkd-core/voice"]
 calls = ["rtkd-core/calls"]
 openpgp = ["rtkd-core/openpgp"]
 opaque = ["rtkd-core/opaque"]

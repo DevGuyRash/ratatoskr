@@ -205,6 +205,19 @@ impl Installation {
         self.works().await;
     }
 
+    /// Time goes on until `day`, which a clock that ran ahead already put into the journals, and two
+    /// weeks beyond. Both principals are renewed throughout.
+    async fn goes_on_beyond(&self, day: Timestamp) {
+        while self.clock.now() < day.saturating_add(days(14)) {
+            self.clock.advance(days(8));
+            self.round().await;
+            self.works().await;
+            for principal in [self.founder.principal(), self.agent.principal()] {
+                assert!(self.expiry_of(principal).await > self.clock.now().saturating_add(days(7)));
+            }
+        }
+    }
+
     async fn expiry_of(&self, principal: PrincipalId) -> Timestamp {
         let facts = self
             .founder
@@ -294,7 +307,9 @@ async fn a_revoked_principal_is_left_to_lapse() {
     let revoked = home.agent.principal();
     let before = home.expiry_of(revoked).await;
     let client = home.agent.sequencer().await.unwrap();
-    let _: rtk_broker::wire::AuthorityAck = client
+    // It ends the session it is asked for in, and the answer may be lost with that. What follows
+    // shows that the revocation holds.
+    let answer: rtk_sdk::Result<rtk_broker::wire::AuthorityAck> = client
         .request(
             &rtk_broker::wire::RevokeSubmit {
                 id: rtk_proto::RevocationId::from_bytes([7; 16]),
@@ -304,8 +319,10 @@ async fn a_revoked_principal_is_left_to_lapse() {
             },
             WAIT,
         )
-        .await
-        .unwrap();
+        .await;
+    if let Err(error) = answer {
+        assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+    }
     home.clock.advance(days(21));
     until("the founder's round", async || {
         maintain(&home.founder, &home.founder).await.is_ok()
@@ -339,18 +356,39 @@ async fn a_clock_that_ran_ahead_leaves_nothing_certified_for_years() {
     home.close().await;
 }
 
+/// A clock that ran more than a month ahead for a while had the credentials renewed, which the
+/// identity journals hold with that date. They go on once it is right, and when that day comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewals_go_on_when_the_day_comes_that_a_clock_had_run_ahead_to() {
+    let home = Installation::new().await;
+    home.round().await;
+    let now = home.clock.now();
+    let ahead = now.saturating_add(days(40));
+    home.clock.set(ahead);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.round().await;
+    home.works().await;
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.corrected().await;
+    home.goes_on_beyond(ahead).await;
+    home.close().await;
+}
+
 /// An installation founded, and an agent enrolled, while the clock was more than a month ahead:
-/// both work once it is right, and not only when that day comes.
+/// both work once it is right, before that day comes and after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_right() {
     let now = SystemClock.now();
-    let home = Installation::founded_at(now.saturating_add(days(40))).await;
+    let ahead = now.saturating_add(days(40));
+    let home = Installation::founded_at(ahead).await;
     // `rtk up` has the founder's device bind its recovery signer at once.
     home.founder
         .endpoint()
         .prepare_recovery_handoff()
         .await
         .unwrap();
+    home.round().await;
     home.clock.set(now);
     let home = home.off(DurationMs::from_mins(1)).await;
     home.corrected().await;
@@ -364,6 +402,20 @@ async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_righ
         .create_space(template, rtk_sdk::SpaceKind::Solo)
         .await;
     assert!(space.is_ok(), "{space:?}");
+    // What the agent states of itself is in its journal already, and is not put there every round.
+    let stated = async || {
+        home.agent
+            .endpoint()
+            .identity_notices()
+            .await
+            .unwrap()
+            .len()
+    };
+    home.round().await;
+    let before = stated().await;
+    home.round().await;
+    assert_eq!(stated().await, before);
+    home.goes_on_beyond(ahead).await;
     home.close().await;
 }
 

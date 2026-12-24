@@ -117,7 +117,7 @@ pub(crate) async fn confirm_in_shell(
     }
     let (rendered, expected) = shown(runtime, proposal).await?;
     if let rtk_sdk::TypedDecision::RecoverySetup(_) =
-        rtk_codec::from_slice(&rendered.proposal.decision).map_err(crate::ops::domain)?
+        rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?
     {
         return Err(crate::Error::refused(
             Outcome::SeparationRequired,

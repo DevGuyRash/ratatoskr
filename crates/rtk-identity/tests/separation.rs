@@ -2,10 +2,13 @@
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::{
     ControllerHolding, CustodyBasis, CustodyRecords, DeviceStanding, HostMark,
-    OrgControllerCustody, OrgHolder, controller_custody, controller_set_class,
+    IdentityAuthorityKeyCertificate, NamedDevice, OrgControllerCustody, OrgHolder, OrgRoot,
+    controller_custody, controller_set_class,
 };
 use rtk_proto::{ControllerSet, KeyMaterial, Signed};
-use rtk_types::{ControllerSeparation, DeviceId, PrincipalId, Timestamp};
+use rtk_types::{
+    ControllerSeparation, DeviceId, DurationMs, OrgId, Outcome, PrincipalId, Timestamp,
+};
 use std::collections::BTreeSet;
 
 const PRINCIPAL: PrincipalId = PrincipalId::from_bytes([1; 16]);
@@ -274,4 +277,62 @@ fn a_person_had_a_separate_device_once_one_was_ever_on_another_machine() {
     assert!(!records(vec![agent.clone(), near]).had_separate_device());
     let far = standing(PHONE, host("phone", "boot-2"), false, &[]);
     assert!(records(vec![agent, far]).had_separate_device());
+}
+
+/// §7.11, §17.5: whose key it is counts on the word of an authority the pinned root certifies now,
+/// for a week at most, whatever dates the authority writes.
+#[test]
+fn a_name_counts_while_its_authority_does_and_for_a_week() {
+    let new = |seed, class| SigningKey::generate(&mut SeededRng::from_u64(seed), class);
+    let root = new(20, KeyClass::OrgRoot);
+    let authority = new(21, KeyClass::IdentityAuthority);
+    let device = new(22, KeyClass::Device);
+    let org = OrgId::from_bytes([8; 16]);
+    let day = |n| Timestamp::from_millis(DurationMs::from_days(n).as_millis());
+    let certificate = IdentityAuthorityKeyCertificate::sign(
+        org,
+        authority.verifying_key(),
+        day(10),
+        day(20),
+        &root,
+    )
+    .unwrap();
+    let outcome = |pinned: &SigningKey, (at, expires), now| {
+        let named = NamedDevice {
+            principal: PRINCIPAL,
+            device: PHONE,
+            key: device.verifying_key(),
+            controllers: vec![],
+            custodian: None,
+            at: day(at),
+            expires: day(expires),
+        };
+        NamedDevice::verify(
+            &Signed::sign(named, &authority).unwrap(),
+            &certificate,
+            &OrgRoot::new(org, pinned.verifying_key()),
+            day(now),
+        )
+        .map(|_| ())
+        .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+    };
+    assert_eq!(outcome(&root, (11, 18), 12), Ok(()));
+    assert_eq!(
+        outcome(&root, (11, 18), 18),
+        Err(Outcome::PolicyInputStale),
+        "it ended"
+    );
+    assert_eq!(
+        outcome(&root, (13, 18), 12),
+        Err(Outcome::PolicyInputStale),
+        "it has not begun"
+    );
+    assert_eq!(
+        outcome(&root, (11, 19), 12),
+        Err(Outcome::PolicyDenied),
+        "longer than a week"
+    );
+    // A key that lapsed dates a name back into its own time.
+    assert!(outcome(&root, (19, 26), 21).is_err());
+    assert!(outcome(&new(23, KeyClass::OrgRoot), (11, 18), 12).is_err());
 }

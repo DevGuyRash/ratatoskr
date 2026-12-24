@@ -682,6 +682,7 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
     };
     let response = ops::CallJoin::response(Reply::Completed {
         result: CallView {
+            phones: vec![],
             assurance: rtk_types::EvidenceStatus::Unreviewed,
             announcement,
             thread: rtk_types::ThreadId::from_bytes([4; 16]),

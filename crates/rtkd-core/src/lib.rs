@@ -61,10 +61,18 @@ pub mod operator_files;
 #[cfg(any(unix, windows))]
 pub mod ops;
 pub mod org_root;
+#[cfg(any(unix, windows))]
+pub mod partners;
+#[cfg(all(unix, feature = "voice"))]
+mod phone;
 pub mod platform;
 pub mod process;
 #[cfg(any(unix, windows))]
+pub(crate) mod reconciler;
+#[cfg(any(unix, windows))]
 pub mod recovery;
+#[cfg(any(unix, windows))]
+pub mod recovery_key;
 #[cfg(any(unix, windows))]
 pub mod release;
 pub mod release_desk;
@@ -88,7 +96,7 @@ pub(crate) mod secret_register;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
-pub mod secret_sharing;
+mod secret_sharing;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 #[cfg(all(any(unix, windows), feature = "notify"))]

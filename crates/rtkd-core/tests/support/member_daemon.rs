@@ -50,8 +50,20 @@ impl Daemon {
         member: &sdk::Member,
         client: Arc<rtk_sdk::BrokerClient>,
     ) -> Self {
+        Self::configured(base, member, client, "").await
+    }
+    /// The same, with `config` as its `daemon.toml`.
+    pub async fn configured(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        config: &str,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().to_owned();
+        if !config.is_empty() {
+            std::fs::write(state.join("daemon.toml"), config).unwrap();
+        }
         let mut daemon = Self::start_in(base, member, client, state, false, None).await;
         daemon._directory = Some(directory);
         daemon
@@ -134,7 +146,7 @@ impl Daemon {
         }
         #[cfg(target_os = "linux")]
         if let Some(CustodianPeer::Service(peer)) = &custodian {
-            runtime = runtime.with_installed_custodian(peer.clone());
+            runtime = runtime.with_custodian(rtkd_core::custody::Separated::Service(peer.clone()));
         }
         let mut running = vec![DaemonRole::Endpoint];
         if separated || installed {
@@ -142,12 +154,15 @@ impl Daemon {
         }
         let context = Arc::new(DispatchContext {
             endpoint: Some(Arc::new(runtime)),
-            config: rtkd_core::config::ConfigStore::open(
-                state.join("daemon.toml"),
-                Default::default(),
-                pki.pool.clone(),
-            )
-            .unwrap(),
+            config: {
+                let path = state.join("daemon.toml");
+                let active = if path.exists() {
+                    rtkd_core::config::DaemonConfig::load(&path).unwrap()
+                } else {
+                    Default::default()
+                };
+                rtkd_core::config::ConfigStore::open(path, active, pki.pool.clone()).unwrap()
+            },
             // An installed custodian's class is read afresh from its construction
             // (`DispatchContext::current_classes`); the daemon's own paths are mediated, as in
             // `rtkd run`.

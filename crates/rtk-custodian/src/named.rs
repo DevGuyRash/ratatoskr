@@ -1,0 +1,247 @@
+//! Whose key it is, checked here (PRD §7.6, §7.11 zero-trust table, §17.5). A custodian that stands
+//! apart from its endpoint lets a value out only to a key it can verify itself: that endpoint's
+//! breach must not open a value.
+//!
+//! Root pins two things beside the installation: the org's root and the key-transparency log
+//! ([`KeyPins`]). The endpoint then brings evidence for each key it names ([`KeyEvidence`]), and
+//! both have to agree:
+//!
+//! - the org's identity authority says whose key the device's key is, and which controller keys the
+//!   device holds apart from the agents ([`NamedDevice`]). Neither a lying endpoint nor the log's
+//!   broker can sign that;
+//! - the principal's current entry in the log lists the device with that key, the custodian
+//!   certificate and those controllers, so the authority cannot say it to this custodian alone, and
+//!   what was replaced since does not count.
+//!
+//! The newest log head accepted is kept with the custodian's state, and an older one or another
+//! one of the same size is refused. That the log only grows is what its witnesses cosign; this
+//! custodian asks nobody for a consistency proof. A head is fresh for `kt-max-staleness`.
+use crate::custodian::Custodian;
+use crate::error::{Error, Result};
+use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot};
+use rtk_proto::{CustodianRecipient, Signed};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, defaults};
+use serde::{Deserialize, Serialize};
+
+/// What root pinned for this custodian.
+#[derive(Clone, Debug)]
+pub struct KeyPins {
+    /// The org whose authority names keys.
+    pub root: OrgRoot,
+    /// The log's C2SP origin.
+    pub origin: String,
+    /// The log's signing key.
+    pub log_key: rtk_kt::TransparencyPublicKey,
+    /// Its lookup key.
+    pub vrf: rtk_kt::VrfPublicKey,
+    /// Who has to have cosigned its head.
+    pub witnesses: rtk_kt::WitnessPolicy,
+}
+
+/// The evidence for the key of one device, as the endpoint brings it. Nothing in it is taken on
+/// the endpoint's word.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEvidence {
+    /// The identity authority that named the device, certified by the org's root.
+    pub authority: IdentityAuthorityKeyCertificate,
+    /// Whose key it is.
+    pub named: Signed<NamedDevice>,
+    /// The log's head.
+    pub checkpoint: rtk_kt::CheckpointNote,
+    /// The principal's entry at that head.
+    pub lookup: rtk_kt::LookupResponse,
+}
+
+fn kt(error: rtk_kt::KtError) -> Error {
+    Error::new(error.outcome(), "key-transparency evidence of a named key")
+}
+
+impl Custodian {
+    /// Check the keys this custodian's endpoint names against `pins` from now on.
+    pub fn pin_keys(&self, pins: KeyPins) {
+        *self
+            .inner
+            .pins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pins);
+    }
+
+    fn pins(&self) -> Option<KeyPins> {
+        self.inner
+            .pins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Refuse to take in what would go to a named key where no evidence for one could be checked.
+    pub(crate) fn can_check_named_keys(&self) -> Result<()> {
+        if self.takes_named_keys() || self.pins().is_some() {
+            return Ok(());
+        }
+        self.releases_to_named_keys()
+    }
+
+    /// The device `evidence` names for `principal`, checked against what root pinned.
+    async fn named_device(
+        &self,
+        principal: PrincipalId,
+        evidence: &KeyEvidence,
+    ) -> Result<NamedDevice> {
+        let Some(pins) = self.pins() else {
+            // Without pins this is the refusal of a custodian that can check nothing.
+            self.releases_to_named_keys()?;
+            return Err(Error::failed("a named key without pins"));
+        };
+        let now = self.now();
+        let named = NamedDevice::verify(&evidence.named, &evidence.authority, &pins.root, now)
+            .map_err(|error| {
+                Error::new(error.outcome(), "the identity authority's named device")
+            })?;
+        if named.principal != principal {
+            return Err(Error::policy("the named device is another principal's"));
+        }
+        let freshness = rtk_kt::evaluate_freshness(
+            &evidence.checkpoint,
+            None,
+            &[],
+            &pins.witnesses,
+            now,
+            defaults::KT_MAX_STALENESS,
+            &pins.origin,
+            &pins.log_key,
+        )
+        .map_err(kt)?;
+        let entry = rtk_kt::principal_entry_at_fresh_head(
+            &freshness,
+            &evidence.lookup,
+            pins.vrf,
+            principal,
+            now,
+        )
+        .map_err(kt)?;
+        let listed = entry
+            .devices
+            .iter()
+            .any(|listed| listed.device == named.device && listed.device_key == named.key);
+        // The authority may have named a key or a custodian that the log does not list yet.
+        let unlisted = |reason| Err(Error::new(Outcome::PolicyInputStale, reason));
+        if !listed {
+            return unlisted("the log does not list the named device's key");
+        }
+        if let Some(custodian) = &named.custodian
+            && !entry.custodian_keys.contains(&custodian.statement)
+        {
+            return Err(Error::policy("the log does not list the named custodian"));
+        }
+        // The name outlives a change of the controllers; the log's entry does not.
+        let in_force = |key: &rtk_proto::KeyMaterial| {
+            entry
+                .controller_set
+                .as_ref()
+                .is_some_and(|set| set.keys().contains(key))
+        };
+        if !named.controllers.iter().all(in_force) {
+            return unlisted("the named device holds controllers that are not in force");
+        }
+        self.accept_head(evidence.checkpoint.head()).await?;
+        Ok(named.clone())
+    }
+
+    /// Keep `head` as the newest one accepted, or refuse it as older than that one or another of
+    /// its size.
+    async fn accept_head(&self, head: &rtk_kt::LogHead) -> Result<()> {
+        let accepted = (head.size, head.root);
+        let behind = |held: &Option<(u64, [u8; 32])>| {
+            held.is_some_and(|held| head.size < held.0 || head.size == held.0 && accepted != held)
+        };
+        let refused = || {
+            Error::new(
+                Outcome::PolicyInputStale,
+                "an older or another log head than the newest one accepted",
+            )
+        };
+        let held = self.read(|state, _| Ok(state.meta.log_head)).await?;
+        if behind(&held) {
+            return Err(refused());
+        }
+        if held == Some(accepted) {
+            return Ok(());
+        }
+        self.transact(|txn, _| {
+            let meta = txn.meta_mut();
+            if behind(&meta.log_head) {
+                return Err(refused());
+            }
+            meta.log_head = Some(accepted);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Check that `key` is the one `principal`'s person decides with: the key of `device`, which
+    /// holds a controller in force where no agent reaches it, and which is not this custodian's own
+    /// device.
+    pub(crate) async fn deciding_device(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+        key: &rtk_crypto::VerifyingKey,
+        evidence: Option<&KeyEvidence>,
+    ) -> Result<NamedDevice> {
+        self.can_check_named_keys()?;
+        let evidence = evidence.ok_or_else(|| {
+            Error::new(
+                Outcome::PolicyInputStale,
+                "no evidence for the confirming device's key",
+            )
+        })?;
+        let named = self.named_device(principal, evidence).await?;
+        if named.device != device || named.key != *key {
+            return Err(Error::policy("the evidence is for another key"));
+        }
+        let own = self.inner.keys.custodian_key();
+        if named.controllers.is_empty()
+            || evidence
+                .lookup
+                .entry
+                .custodian_keys
+                .iter()
+                .any(|certificate| {
+                    certificate.custodian_key == own && certificate.device == named.device
+                })
+        {
+            return Err(Error::new(
+                Outcome::SeparationRequired,
+                "the confirming device holds no controller apart from the agents",
+            ));
+        }
+        Ok(named)
+    }
+
+    /// Check that `recipient` is what its principal's device certifies as its custodian now.
+    pub(crate) async fn named_recipient(
+        &self,
+        recipient: &CustodianRecipient,
+        evidence: &[KeyEvidence],
+    ) -> Result<()> {
+        let evidence = evidence
+            .iter()
+            .find(|evidence| {
+                let named = &evidence.named.statement;
+                named.principal == recipient.principal
+                    && named.device == recipient.device
+                    && named.custodian.as_ref().is_some_and(|custodian| {
+                        custodian.statement.custodian_key == recipient.custodian_key
+                    })
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "no evidence for a recipient custodian's key",
+                )
+            })?;
+        self.named_device(recipient.principal, evidence).await?;
+        Ok(())
+    }
+}

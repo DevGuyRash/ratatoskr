@@ -1106,10 +1106,10 @@ async fn an_approval_is_taken_back_through_the_local_api() {
     f.close().await;
 }
 
-/// The approver first has to compare a short code with the requester (§13.9, §21.2), which this
-/// build cannot do for a join request. Declining needs no comparison.
+/// Into a host-confidential space `join.approve` first asks the approver to compare a short code
+/// with the requester (§13.9 step 4, §21.2). Confirming that approves the request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comparison() {
+async fn a_request_into_a_host_confidential_space_is_approved_by_comparing_codes() {
     let f = Fixture::new().await;
     f.publish_card().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
@@ -1129,23 +1129,63 @@ async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comp
         requests.unwrap().iter().any(|r| r.request == request)
     };
     until(&waiting).await;
-    let decide = |approve| JoinDecisionRequest {
+    let approve = JoinDecisionRequest {
         space: None,
         request,
-        approve,
+        approve: true,
         proposal: None,
     };
     reported(
-        a.call::<ops::JoinApprove>(&decide(true)).await,
-        Outcome::CapabilityAbsent,
+        a.call::<ops::JoinApprove>(&approve).await,
+        Outcome::CeremonyRequired,
     );
-    assert!(waiting().await, "the request still waits for a decision");
-    let members = f.members[0].endpoint().space_info(f.space).await.unwrap();
-    assert!(!members.members.contains(&f.members[2].principal()));
+    let get = JoinGetRequest { request };
+    let asked = api::completed(a.call::<ops::JoinGet>(&get).await);
+    let own = api::completed(c.call::<ops::JoinGet>(&get).await);
+    assert_eq!(asked.comparison_code, own.comparison_code);
+    let member = |index: usize| f.members[index].endpoint();
+    let members = member(0).space_info(f.space).await.unwrap().members;
+    assert!(!members.contains(&f.members[2].principal()));
+
+    let proposal = asked.proposal.expect("a ceremony waits");
+    let shown = member(0).proposal(proposal).await.unwrap();
+    assert!(
+        shown
+            .text
+            .contains(&own.comparison_code.expect("a code to compare"))
+    );
+    let confirmation = rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: shown.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: shown.digest,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: f.members[0].device(),
+            confirmed_at: member(0).now(),
+        },
+        &f.devices[0],
+    )
+    .unwrap();
     reported(
-        a.call::<ops::JoinApprove>(&decide(false)).await,
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            proposal,
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+            secret_grants: vec![],
+        })
+        .await,
         Outcome::DurablyQueued,
     );
+    // Every member checks the confirmation that came with the Add.
+    for index in 0..3 {
+        until(async || {
+            member(index)
+                .space_info(f.space)
+                .await
+                .is_ok_and(|info| info.members.contains(&f.members[2].principal()))
+        })
+        .await;
+    }
     a.close().await;
     c.close().await;
     f.close().await;

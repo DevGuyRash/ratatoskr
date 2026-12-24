@@ -55,6 +55,11 @@ pub struct ScopeArgs {
     /// A right it gets there, such as read, send or claim. Repeat for more.
     #[arg(long, required = true)]
     allow: Vec<String>,
+    /// A secret of that space it may have used, by its handle. It is not given the value, but where
+    /// the secret's policy lets a tool hold it (a header, a variable, a file), it can get the value
+    /// out. Repeat for more.
+    #[arg(long)]
+    secret: Vec<rtk_types::SecretHandleId>,
     /// How long it lasts: a number with s, m, h or d, at most 24 hours.
     #[arg(long, default_value = "1h", value_parser = duration)]
     expires: DurationMs,
@@ -134,7 +139,7 @@ impl ScopeArgs {
                     serde_json::from_value(right.into()).map_err(|_| SurfaceError::Malformed)
                 })
                 .collect::<Result<_, _>>()?,
-            secrets: Vec::new(),
+            secrets: self.secret,
             expiry: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(self.expires),
             program: (!command.is_empty()).then_some(DelegateProgram { command, workspace }),
             services: Vec::new(),

@@ -175,7 +175,9 @@ pub(crate) async fn unanswered(
         let ended = tokio::time::timeout(Duration::from_secs(1), lease.ended()).await;
         return ended.map_or(error, |()| SurfaceError::DaemonDied);
     }
-    if let Ok((socket, _)) = client.socket()
+    // Where nobody took the request, nothing of it was carried out.
+    if matches!(error, SurfaceError::OutcomeUnknown)
+        && let Ok((socket, _)) = client.socket()
         && rtk_ipc::connect_stream(socket).await.is_err()
     {
         return SurfaceError::DaemonStopped;
@@ -190,7 +192,7 @@ pub(crate) enum Decision {
         proposal: rtk_types::ProposalId,
         answer: rtkd_core::ceremony::ShellDecision,
     },
-    /// About what the principal accepts (`rtk consent review`, `rtk consent block`).
+    /// About what the principal accepts (`rtk consent review`, `block`, `widen`).
     Consent(rtkd_core::consent::Request),
 }
 

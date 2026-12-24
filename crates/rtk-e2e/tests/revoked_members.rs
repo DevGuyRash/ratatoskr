@@ -28,7 +28,9 @@ async fn team(owner: &Daemon) -> SpaceId {
     policy.discoverability = rtk_types::Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
-    // Nobody can let a requester into a space that is confidential from its host in this version.
+    // A person would confirm each growth of the space before they write there again.
+    policy.expansion_hold = false;
+    // A host-confidential space takes a request only once both sides compared a code.
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     let space = json!({
         "name": "team", "template": "template.team", "confidentiality": policy.confidentiality,
@@ -123,8 +125,9 @@ async fn a_device_its_owner_revokes_from_outside_the_space_is_removed_from_it() 
     a_stranger_joins(&alice, &alice, space).await;
 }
 
-/// The daemon that removes a device is killed once the broker took the revocation, before the other
-/// members have the signed removal. Its next start finishes that by itself.
+/// The daemon that removes a device is killed once the broker took the revocation. The signed removal
+/// went with it, so the others put the device out all the same, and the next start of the daemon
+/// finishes what is left there by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
     let alice = Daemon::start().await;
@@ -165,19 +168,35 @@ async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
         assert!(tokio::time::Instant::now() < deadline, "{said}");
         attach(&bob, &endpoint).await;
     }
-    // Alice reads Bob's journal every minute, and nothing in it takes the laptop out yet.
-    tokio::time::sleep(Duration::from_secs(70)).await;
-    assert!(roster(&alice, space).await.1.contains(&device));
+    assert_eq!(removed(&alice, space, device).await, before + 1);
 
     bob.restart().await;
-    assert_eq!(removed(&alice, space, device).await, before + 1);
+    let own = attach(&bob, &endpoint).await.principal;
+    let list = json!({"principal": own, "cursor": null, "limit": 10}).to_string();
+    eventually(
+        "Bob's own daemon took the laptop off its list",
+        async || {
+            let listed = done(&bob, &["device", "list", "--args", &list]).await;
+            match listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["device"] == json!(device))
+            {
+                false => Ok(()),
+                true => Err(listed),
+            }
+        },
+    )
+    .await;
+    assert_eq!(roster(&alice, space).await.0, before + 1);
 }
 
 /// The daemon that expels a member is killed once the broker shut it out, before the other members
 /// have the organization's word. Its next start finishes that by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expulsion_that_was_cut_off_is_finished_by_the_next_start() {
-    let mut alice = Daemon::start().await;
+    let mut alice = Daemon::start_person().await;
     done(&alice, &["up"]).await;
     let (carol, _, carol_up) = enrolled(&alice).await;
     let space = team(&alice).await;
@@ -239,7 +258,7 @@ async fn the_only_administrator_leaves_a_space_to_the_others() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expelled_member_is_removed_once_where_two_may_do_it() {
-    let alice = Daemon::start().await;
+    let alice = Daemon::start_person().await;
     done(&alice, &["up"]).await;
     let (bob, _, bob_up) = enrolled(&alice).await;
     let (carol, _, carol_up) = enrolled(&alice).await;
@@ -288,7 +307,7 @@ async fn an_expelled_member_is_removed_once_where_two_may_do_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_member_stays_and_is_named_until_somebody_who_may_remove_it_is_back() {
     // Alice runs the organization and its broker and is not in the space.
-    let alice = Daemon::start().await;
+    let alice = Daemon::start_person().await;
     done(&alice, &["up"]).await;
     let (mut bob, endpoint, _) = enrolled(&alice).await;
     let (carol, _, carol_up) = enrolled(&alice).await;

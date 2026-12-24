@@ -7,7 +7,8 @@ use crate::{DelegatedEndpoint, Result, SdkError};
 use rtk_links::{machine::Declaration, serving::GatewayRead};
 use rtk_policy::{GatewayDeclaration, OperationRequest};
 use rtk_proto::{
-    DisclosedObject, DisclosureIntent, DisclosurePath, LedgerId, Payload, RecipientClass, Signed,
+    DerivativeValue, DisclosedObject, DisclosureIntent, DisclosurePath, LedgerId, Payload,
+    RecipientClass, Signed,
 };
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,60 @@ impl DelegatedEndpoint {
             .await?
             .map_err(SdkError::from)
     }
+    /// Whether nothing keeps `message` from [`Self::prepare_read`] but the age of its author's `allow`.
+    /// The author's daemon renews that when it is back, so the message is to be waited for (§12.9).
+    /// Nobody renews the decision of an author who left the space.
+    pub async fn awaits_author(&self, message: MessageRef) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| {
+                let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    .filter(|held| held.reference() == message)
+                else {
+                    return Ok(false);
+                };
+                // Any other fault is for the read itself to report.
+                if !opened(ctx, &held)
+                    .is_err_and(|error| error.outcome() == Outcome::PolicyStaleSyncRequired)
+                {
+                    return Ok(false);
+                }
+                let body = crate::receive::held_body(ctx.tx, &held)?;
+                let author = crate::reshare::decides(&body, held.sender)?;
+                let decided: Option<rtk_policy::ConsentProjection> = ctx.tx.get(
+                    crate::derivation::CONSENT,
+                    &rtk_codec::to_vec(&(message.space, author))?,
+                )?;
+                Ok(body.derivative_policy.snapshot == DerivativeValue::Allow
+                    && decided.is_some_and(|decided| decided.value == DerivativeValue::Allow)
+                    && crate::space::roster(ctx, message.space)?
+                        .iter()
+                        .any(|member| member.principal == author))
+            })
+            .await
+    }
+    /// [`Self::request_info`] for a delegate at a gateway, before it takes the request or answers it:
+    /// a request that [`Self::prepare_read`] would keep from it is refused with the same outcome. What
+    /// this gateway asked itself, for a delegate, is no other author's to open.
+    pub async fn open_request_info(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<crate::DelegateRequestInfo> {
+        self.endpoint
+            .run_changed(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                let info = crate::delegate::request_info(ctx, &held)?;
+                if held.requester == ctx.principal()? {
+                    return Ok(Ok(info));
+                }
+                let message = held.message();
+                let message = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    .ok_or(Outcome::NotFound)?;
+                Ok(opened(ctx, &message)?.map(|_| info))
+            })
+            .await?
+            .map_err(SdkError::from)
+    }
 }
 /// What a gateway does for the L3 links it serves (§13.5). A link's reader is no delegate: it holds
 /// the link's own credential, which GatewayStore checks.
@@ -147,8 +202,8 @@ impl crate::Endpoint {
         declaration: Declaration,
     ) -> Result<rtk_links::machine::ActionFacts> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let marks = crate::facts::marks(ctx.tx)?;
+            crate::facts::require_fresh_in(ctx, declaration.space)?;
+            let marks = crate::facts::marks_in(ctx, declaration.space)?;
             let active = crate::receive::verdict(crate::facts::device_key(
                 ctx.tx,
                 ctx.now,
@@ -182,8 +237,8 @@ impl crate::Endpoint {
         self.run_changed(move |ctx| {
             recipients.validate()?;
             let principal = ctx.principal()?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let marks = crate::facts::marks(ctx.tx)?;
+            crate::facts::require_fresh_in(ctx, declaration.space)?;
+            let marks = crate::facts::marks_in(ctx, declaration.space)?;
             if declaration
                 .creator_revocation_ids
                 .iter()
@@ -475,7 +530,7 @@ fn record(
 /// makes on its own authority: a link's reader holds a credential of the link and no right.
 fn require_own_read(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
     let record = crate::space::load(ctx.tx, operation.space.ok_or(Outcome::PolicyDenied)?)?;
     crate::space::require_sendable(&record)?;
     if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
@@ -510,6 +565,14 @@ fn content(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    opened(ctx, &held)
+}
+/// The body of `held`, if it is still there and its author lets it out through a gateway.
+fn opened(
+    ctx: &Ctx<'_>,
+    held: &crate::receive::MessageRecord,
+) -> Result<std::result::Result<rtk_proto::SealedBody, Outcome>> {
+    let message = held.reference();
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
         return Ok(Err(outcome));
     }
@@ -531,7 +594,7 @@ fn content(
     if held.header.statement.burn_class.is_per_principal() {
         return Ok(Err(Outcome::NotVisible));
     }
-    let body = crate::receive::held_body(ctx.tx, &held)?;
+    let body = crate::receive::held_body(ctx.tx, held)?;
     if withheld_from_delegates(&body.payload) {
         return Ok(Err(Outcome::NotVisible));
     }
@@ -654,7 +717,7 @@ impl crate::BrokerClient {
         let current: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&frame.body)?;
         self.endpoint
             .run(move |ctx| {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, creation.statement.record.declaration().space)?;
                 let d = creation.statement.record.declaration();
                 if current.declaration() != d {
                     return Err(Outcome::PolicyDenied.into());
@@ -687,7 +750,7 @@ impl crate::BrokerClient {
                 )?;
                 crate::links::bind_import(ctx.tx, d)?;
                 let (ledger, _) = crate::label_state::ledger(ctx.tx, d.space)?;
-                let (link, _) = rtk_links::wire::CreateRequest::verify(
+                let (link, _) = rtk_links::wire::CreateRequest::verify_created(
                     creation,
                     &certificate,
                     &ledger,

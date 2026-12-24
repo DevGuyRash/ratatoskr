@@ -140,9 +140,10 @@ pub(crate) async fn serve(
                         let stream = match tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await { Ok(Ok(stream)) => stream, _ => return };
                         let mut builder = hyper::server::conn::http1::Builder::new();
                         builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).max_buf_size(32 * 1024);
-                        let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(router)).await;
+                        let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(router)).with_upgrades().await;
                     };
-                    // HTTP state is discarded on cancellation/deadline, never resumed in place.
+                    // HTTP state is discarded on cancellation/deadline, never resumed in place. A
+                    // connection its handler upgraded is the handler's from then on.
                     tokio::select! { _ = cancel.cancelled() => {}, _ = tokio::time::timeout(Duration::from_secs(30), connection) => {} }
                 });
             },

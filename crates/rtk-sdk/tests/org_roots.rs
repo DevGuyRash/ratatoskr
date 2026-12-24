@@ -202,6 +202,8 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
             member.endpoint.identity().await.unwrap().authority,
             pki.authority_cert
         );
+        broker.replay_evidence(&member.endpoint, space).await;
+        member.endpoint.complete_resync().await.unwrap();
         // The new root's declaration follows the one the member holds from the old root.
         let posture = pki
             .posture(&member.endpoint, 2, rtk_types::EnforcementClass::X0)
