@@ -113,19 +113,18 @@ fn undecided(projection: &rtk_policy::ConsentProjection) -> bool {
 /// What a message of this endpoint's principal to `space` says about derivatives where its author
 /// says nothing about that one message (§8.8): what they decided for the space. An author who
 /// published `allow` allows every kind but bridges, which each need an opt-in of their own
-/// (§12.9). For everybody else it is the default, within the space.
+/// (§12.9). Who published `deny` says so in each message, because the message keeps it when they
+/// widen their decision later. For everybody else it is the default, within the space.
 pub(crate) fn standing_policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<DerivativePolicy> {
     let decided = latest_own_projection(ctx, space, ctx.principal()?)?;
-    Ok(match decided.map(|decided| decided.value) {
-        Some(DerivativeValue::Allow) => DerivativePolicy {
-            quote: DerivativeValue::Allow,
-            cross_post: DerivativeValue::Allow,
-            snapshot: DerivativeValue::Allow,
-            webhook: DerivativeValue::Allow,
-            project: DerivativeValue::Allow,
-            bridge_platforms: BTreeSet::new(),
-        },
-        _ => DerivativePolicy::default(),
+    let value = decided.map_or_else(DerivativeValue::default, |decided| decided.value);
+    Ok(DerivativePolicy {
+        quote: value,
+        cross_post: value,
+        snapshot: value,
+        webhook: value,
+        project: value,
+        bridge_platforms: BTreeSet::new(),
     })
 }
 

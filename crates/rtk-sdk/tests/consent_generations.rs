@@ -712,6 +712,90 @@ async fn a_narrowed_consent_is_widened_by_a_new_decision_and_by_nothing_else() {
     }
 }
 
+/// What Bob wrote while he let nobody quote him stays unquotable after he widened his decision: a
+/// loosening is about what comes after it, and a message keeps what its author sealed in it (§8.8,
+/// §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
+    use rtk_types::HasOutcome;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 491, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 492, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let words = |said: &str| {
+        let text = rtk_proto::TextPayload {
+            text: said.into(),
+            supersedes: None,
+        };
+        rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Text(text))
+    };
+    // As the daemon sends what somebody writes without a word about derivatives.
+    let says = async |said: &str| {
+        let mut compose = words(said);
+        let policy = bob.endpoint.default_derivative_policy(space).await;
+        compose.derivative_policy = policy.unwrap();
+        let id = bob.endpoint.send(compose).await.unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+        let message = bob.endpoint.sent_ref(id).await.unwrap();
+        eventually(&alice.endpoint, || async {
+            let read = alice.endpoint.history_entry(message).await;
+            read.unwrap().is_some()
+        })
+        .await;
+        message
+    };
+    let quotes = async |message, excerpt: &str| {
+        let excerpt = rtk_proto::Excerpt::Text(excerpt.into());
+        let mut compose = words("as you said");
+        compose.reply_to = Some(message);
+        compose.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let sent = alice.endpoint.send(compose).await;
+        sent.map(drop).map_err(|error| error.outcome())
+    };
+    let closed = bob
+        .endpoint
+        .publish_derivative_consent(space, DerivativeValue::Deny)
+        .await;
+    b.wait_accepted(closed.unwrap(), WAIT).await.unwrap();
+    let before = says("said in confidence").await;
+
+    for value in [DerivativeValue::WithinSpace, DerivativeValue::Allow] {
+        let body = bob.endpoint.derivative_widening(space, value).await;
+        let statement = rtk_proto::ControllerStatement {
+            principal: bob.principal,
+            body: body.unwrap(),
+            signed_at: bob.endpoint.now(),
+        };
+        let keys = common::controller_keys(bob.principal);
+        let keys: Vec<_> = keys.iter().collect();
+        let decision = rtk_proto::SignedControllerStatement::sign_ed25519(statement, &keys);
+        let widened = bob
+            .endpoint
+            .widen_derivative_consent(decision.unwrap())
+            .await;
+        b.wait_accepted(widened.unwrap(), WAIT).await.unwrap();
+        // Alice reads this after the widening, so she holds that too.
+        let after = says("said to everybody").await;
+        assert_eq!(quotes(after, "to everybody").await, Ok(()));
+        assert_eq!(
+            quotes(before, "in confidence").await,
+            Err(rtk_types::Outcome::QuoteDeniedByAuthor)
+        );
+    }
+    a.close().await;
+    b.close().await;
+}
+
 /// The member confirms `proposal` in a ceremony on a separated device.
 async fn confirm(member: &Member, space: rtk_types::SpaceId, proposal: rtk_types::ProposalId) {
     let rendered = member.endpoint.proposal(proposal).await.unwrap();

@@ -720,6 +720,13 @@ impl Endpoint {
             .into_iter()
             .map(|candidate| candidate.platform)
             .collect();
+        // A message that forbids cross-posts outright crosses no bridge, and their opt-in to this
+        // one is a decision of its own (§12.9).
+        if !policy.bridge_platforms.is_empty()
+            && policy.cross_post == rtk_proto::DerivativeValue::Deny
+        {
+            policy.cross_post = rtk_proto::DerivativeValue::WithinSpace;
+        }
         Ok(policy)
     }
 }
