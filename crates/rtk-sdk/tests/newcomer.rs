@@ -3455,8 +3455,87 @@ async fn what_an_admitter_missed_is_no_lie_of_its() {
             assert_eq!(reasons, ["missing-control"]);
         }
         assert_eq!(t.state(&t.alice).await, SpaceState::Active);
+        if !damaged {
+            // Nobody has to wait for a way back, or finds one: the space can be given up.
+            assert!(t.bob.endpoint.awaits_return(t.space).await.unwrap());
+            t.bob.endpoint.abandon_rejoin(t.space).await.unwrap();
+            assert_eq!(t.state(&t.bob).await, SpaceState::Removed);
+            assert!(!t.bob.endpoint.awaits_return(t.space).await.unwrap());
+        }
         t.close(vec![d]).await;
     }
+}
+
+/// The host damages a role of Alice's for Bob and Carol alike while she is away. They hold the same and
+/// take it for a control that opens for nobody. When she says what the state is, both stop, and
+/// nothing is held against her.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_host_damaged_for_two_is_found_out_by_the_one_who_has_it() {
+    let clock = clock_at(0);
+    let mut t = team_on(Pki::new(clock.clone()), 10_541).await;
+    let (carol, c) = carol_of(&t, 10_543).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    c.close().await;
+    t.away().await;
+    let unheard = write("unheard", 0, &["send"], &[t.alice.principal]);
+    t.role(RoleMutation::Create, unheard, &[&t.alice]).await;
+    let damaged = t.info_cursor(&t.alice).await;
+    let spare = t.alice_away(10_546).await;
+    for member in [&t.bob, &carol] {
+        deliver_altered(&t, member, &[damaged], damage).await;
+    }
+    t.back().await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    for member in [&t.bob, &carol] {
+        let sure = async || t.is_confirmed(member).await;
+        t.works_it_out(&clock, &[&t.bob, &carol], sure).await;
+    }
+    t.alice_back(spare).await;
+    let (dave, d) = person(&t, 10_544, &[&t.alice, &t.bob, &carol]).await;
+    let feeds = [&t.alice, &t.bob, &carol, &dave];
+    t.heard_the_feeds(&feeds).await;
+    t.admit(&dave).await;
+    // Alice admitted him, so she says it when somebody asks or lacks something.
+    let stopped = async || {
+        let bob = t.state(&t.bob).await;
+        bob == SpaceState::Contradicted && t.state(&carol).await == bob
+    };
+    t.works_it_out(&clock, &[&t.bob, &carol, &dave], stopped)
+        .await;
+    for member in [&t.bob, &carol] {
+        let reasons = member.endpoint.contradictions(t.space).await.unwrap();
+        assert_eq!(reasons, ["missing-control"]);
+    }
+    assert_eq!(t.state(&t.alice).await, SpaceState::Active);
+    t.close(vec![c, d]).await;
+}
+
+/// Bob sent something that opened for nobody and is gone. Alice is the only one left: there is nobody
+/// she could be behind, so she is sure of her state, and the space does not stop after a week.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_is_left_alone_lacks_nothing() {
+    let clock = clock_at(0);
+    let mut t = team_on(Pki::new(clock.clone()), 10_551).await;
+    let spare = t.alice_away(10_556).await;
+    let garbage = aside(&t, &t.bob).await;
+    deliver_altered(&t, &t.alice, &[garbage], damage).await;
+    t.alice_back(spare).await;
+    assert!(!t.is_confirmed(&t.alice).await);
+    let removal = t.alice.endpoint.remove_device(t.space, t.bob.device);
+    t.a.wait_accepted(removal.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    let asked = t.alice.endpoint.request_state_confirmations().await;
+    assert!(asked.unwrap().is_empty());
+    assert!(t.is_confirmed(&t.alice).await);
+    clock.advance(DurationMs::from_days(8));
+    let asked = t.alice.endpoint.request_state_confirmations().await;
+    assert!(asked.unwrap().is_empty());
+    assert_eq!(t.state(&t.alice).await, SpaceState::Active);
+    t.close(vec![]).await;
 }
 
 /// Carol never got a role that the host kept from her, and stops when the members hold something else.
@@ -4019,18 +4098,30 @@ impl Team {
     /// `member` does what is due about what it missed, as its daemon has it do, until the space is in
     /// `state` there. Time passes while nobody answers.
     async fn finds_out(&self, clock: &ManualClock, member: &Member, state: SpaceState) {
+        let done = async || self.state(member).await == state;
+        self.works_it_out(clock, &[member], done).await;
+    }
+    /// The same for several members, until `done`.
+    async fn works_it_out(
+        &self,
+        clock: &ManualClock,
+        members: &[&Member],
+        done: impl AsyncFn() -> bool,
+    ) {
         for round in 1..=400 {
-            if self.state(member).await == state {
+            if done().await {
                 return;
             }
-            let asked = member.endpoint.request_state_confirmations().await;
-            asked.unwrap();
+            for member in members {
+                let asked = member.endpoint.request_state_confirmations().await;
+                asked.unwrap();
+            }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             if round % 40 == 0 {
                 clock.advance(DurationMs::from_mins(6));
             }
         }
-        panic!("still {:?}", self.state(member).await);
+        panic!("the members did not work it out");
     }
     /// Each asks the others whether it is behind, if it has reason to.
     async fn ask(&self, members: &[(&Member, &BrokerClient)]) {

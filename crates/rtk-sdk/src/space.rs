@@ -3252,6 +3252,15 @@ pub(crate) fn returns(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
     Ok(record.state == SpaceState::Rejoining || crate::contradiction::only_behind(tx, record)?)
 }
 
+/// The stay of this device in `space` that stopped because it missed a control is over. Nothing is
+/// opened or sent with its state again. What was sequenced since is not read: the leaf of a new stay
+/// opens what follows its own admission.
+pub(crate) fn end_stay(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    with_mls(ctx, |p, _| Ok(Group::from_space(space).retire(p)?))?;
+    ctx.tx.delete_prefix(kind::AHEAD, space.as_bytes())?;
+    crate::contradiction::returned(ctx.tx, space)
+}
+
 /// Whether this returning device knew `principal` as a member of `record`'s space, or it is this
 /// device's own (§4.6 step 4). Everything else it learns of the space now, it learns from the
 /// broker, or from somebody the broker chose. So it returns only through a member of its own
@@ -4723,11 +4732,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let expected = statement.group.clone();
     let space = statement.space;
     if behind.is_some() {
-        // Nothing is opened or sent with the state it stopped with again, and what waited behind it
-        // comes anew to the leaf that can read it.
-        with_mls(ctx, |p, _| Ok(Group::from_space(space).retire(p)?))?;
-        ctx.tx.delete_prefix(kind::AHEAD, space.as_bytes())?;
-        crate::contradiction::returned(ctx.tx, space)?;
+        end_stay(ctx, space)?;
     }
     let joined = with_mls(ctx, |p, v| {
         let v = &rtk_mls::Validation {

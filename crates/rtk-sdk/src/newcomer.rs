@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 
 use crate::andon::{Andon, AndonScope};
 use crate::endpoint::{Ctx, with_mls, with_mls_read};
-use crate::missed;
+use crate::missed::{self, Difference};
 use crate::outbox::{self, EntryState};
 use crate::space::{self, PolicyStatement, SpacePolicy, SpaceRecord, SpaceState};
 use crate::store::Tx;
@@ -642,13 +642,18 @@ pub(crate) fn receive_anchor(
     // Two complete statements that differ are conflicting evidence whoever signed them.
     let vouches = !open.contains_key(&device);
     if agrees == Some(false) {
-        let conflicts = if vouches {
+        let difference = if vouches {
             missed::differs(ctx, space, sender, anchor.epoch, &anchor.missed)?
+        } else if complete && missed::stated(ctx.tx, space, anchor.epoch)?.is_empty() {
+            Difference::Conflict
         } else {
-            complete && missed::stated(ctx.tx, space, anchor.epoch)?.is_empty()
+            Difference::Open
         };
-        if conflicts {
-            return conflict(ctx, space, sender, anchor.epoch);
+        match difference {
+            Difference::Conflict => return conflict(ctx, space, sender, anchor.epoch),
+            // It may be behind, or say so to pass for one that agrees with somebody who is.
+            Difference::Theirs => answer_gap(ctx, space, device, missed::ASKED_FIRST)?,
+            Difference::Open => {}
         }
     }
     if !vouches {
@@ -657,7 +662,10 @@ pub(crate) fn receive_anchor(
     if agrees == Some(false) && complete {
         return Ok(());
     }
-    if agrees == Some(true) && sender != ctx.principal()? {
+    if agrees == Some(true)
+        && device != ctx.inner.device
+        && (sender != ctx.principal()? || !others(ctx, space)?)
+    {
         missed::agrees(ctx, space, anchor.epoch, &anchor.missed)?;
     }
     if !complete {
@@ -721,7 +729,24 @@ fn is_open(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
     }))
 }
 
-/// A sequenced request for an anchor from `device`. Its `body` says whether it may lack a control.
+/// Whether a principal other than this device's holds the state of `space`. Without one, this
+/// principal's own devices are all there is to compare it with.
+fn others(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let me = ctx.principal()?;
+    let holders = holders(ctx, space)?;
+    Ok(holders.iter().any(|member| member.principal != me))
+}
+/// The devices in `space` whose word about its state counts.
+fn holders(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+    let policy = space::load(ctx.tx, space)?.policy;
+    Ok(crate::join_link::holders(
+        &policy,
+        &space::roster(ctx, space)?,
+    ))
+}
+
+/// A sequenced request for an anchor from `device`. Its `body` says how many principals are to answer
+/// because it may lack a control: none if it only waits for its admission to be confirmed.
 pub(crate) fn receive_request(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -729,10 +754,11 @@ pub(crate) fn receive_request(
     body: &[u8],
 ) -> Result<()> {
     let at = ctx.now;
+    let circle: u32 = rtk_codec::from_slice(body)?;
     let Some(mut of) = admission(ctx.tx, space, device)? else {
         // Its own admission is settled, and it asks whether it misses a control. That is between
         // it and whoever answers: nothing members agree on depends on it.
-        return answer_gap(ctx, space, device);
+        return answer_gap(ctx, space, device, circle);
     };
     if of
         .asked_at
@@ -745,15 +771,13 @@ pub(crate) fn receive_request(
     ctx.tx.put(ADMISSION, &key(space, device), &of)?;
     ctx.tx.put(DUE, space.as_bytes(), &())?;
     // Whoever admitted it confirms nothing, and can say all the same what it lacks.
-    if rtk_codec::from_slice(body).unwrap_or(false) {
-        answer_gap(ctx, space, device)?;
-    }
-    Ok(())
+    answer_gap(ctx, space, device, circle)
 }
 
 /// Anchor the latest cut for `device`, which may miss a control, if this device is among those
-/// that answer it and has not anchored that cut yet. One that misses controls itself answers too.
-fn answer_gap(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
+/// first `circle` that answer it and has not anchored that cut yet. One that misses controls itself
+/// answers too. Another device of the asker's principal does where nobody else is left.
+fn answer_gap(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId, circle: u32) -> Result<()> {
     let view = view(ctx.tx, space)?;
     let Some((&latest, _)) = view.starts.last_key_value() else {
         return Ok(());
@@ -767,9 +791,17 @@ fn answer_gap(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()>
     }
     let open = admissions(ctx.tx, space)?;
     let roster = space::roster(ctx, space)?;
+    let holders = holders(ctx, space)?;
     let Some(asker) = roster.iter().find(|member| member.device == device) else {
         return Ok(());
     };
+    // Nobody counts what a guest says.
+    if !holders
+        .iter()
+        .any(|member| member.device == ctx.inner.device)
+    {
+        return Ok(());
+    }
     let (me, asker) = (ctx.principal()?, asker.principal);
     let rank = |principal: PrincipalId| {
         rtk_proto::tagged_digest(
@@ -779,7 +811,8 @@ fn answer_gap(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()>
     };
     let own = rank(me)?;
     let mut before = 0;
-    for other in roster
+    let alone = holders.iter().all(|member| member.principal == asker);
+    for other in holders
         .iter()
         .filter(|member| !open.contains_key(&member.device))
         .map(|member| member.principal)
@@ -789,7 +822,7 @@ fn answer_gap(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()>
             before += 1;
         }
     }
-    if me != asker && before < ANSWERING {
+    if (me != asker || alone) && before < circle {
         queue_anchor(ctx, space, latest)?;
     }
     Ok(())
@@ -991,14 +1024,19 @@ impl Endpoint {
                 }
                 let starts = view(ctx.tx, record.space)?.starts;
                 let latest = starts.last_key_value().map(|(epoch, _)| *epoch);
-                let behind = missed::due(ctx, &record, latest)?;
+                let me = ctx.inner.device;
+                let holders = holders(ctx, record.space)?;
+                let alone = holders.iter().all(|member| member.device == me);
+                let circle = missed::due(ctx, &record, latest, alone)?;
                 let admitted = admission(ctx.tx, record.space, ctx.inner.device)?;
                 let unconfirmed = admitted.is_some_and(|of| {
                     let since = of.asked_at.unwrap_or(record.opened_at);
                     ctx.now >= since.saturating_add(PATIENCE)
                 });
-                if behind || unconfirmed && space::load(ctx.tx, record.space)?.is_operational() {
-                    let body = rtk_codec::to_vec(&behind)?;
+                if circle.is_some()
+                    || unconfirmed && space::load(ctx.tx, record.space)?.is_operational()
+                {
+                    let body = rtk_codec::to_vec(&circle.unwrap_or(0))?;
                     queued.push(queue_control(ctx, record.space, REQUEST_CONTROL, body)?);
                 }
             }

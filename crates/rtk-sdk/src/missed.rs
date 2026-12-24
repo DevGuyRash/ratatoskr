@@ -8,8 +8,9 @@
 //! * **Nothing is made up for later.** The device never applies such a control afterwards. Either
 //!   its state turns out to be the members' all the same, or it takes theirs whole, by a
 //!   readmission with a fresh leaf ([`crate::rejoin`]).
-//! * **Only somebody who had the content settles it.** Two that both never got it can hold the same
-//!   outdated state, and their agreement shows nothing.
+//! * **Only somebody who had the content settles it,** and once a member says that it read it, only
+//!   somebody who read it too. Two that both lack it can hold the same outdated state, and their
+//!   agreement shows nothing.
 //! * **Nobody's word deletes it.** What was settled stays listed, so that a later difference is
 //!   taken for what this device may lack and not for somebody's lie.
 //! * **It ends.** After [`UNTIL`] without anybody who had the content, the space stops here, and
@@ -45,6 +46,9 @@ const PATIENCE: DurationMs = DurationMs::from_mins(5);
 /// How long a device goes on without an answer from anybody who had the content.
 const UNTIL: DurationMs = DurationMs::from_days(7);
 
+/// How many principals a device asks first. Each further question asks four times as many.
+pub(crate) const ASKED_FIRST: u32 = 3;
+
 /// A device whose questions stay unanswered asks less and less often: those who know may be gone.
 fn patience(asked: u32) -> DurationMs {
     DurationMs::from_millis(PATIENCE.as_millis() << asked.saturating_sub(1).min(8))
@@ -63,6 +67,8 @@ struct Gap {
     since: Timestamp,
     /// Whether another principal whom the content reached was seen to hold the same state since.
     settled: bool,
+    /// Whether a member that read it stated another state.
+    contested: bool,
 }
 type Gaps = BTreeMap<Seq, Gap>;
 
@@ -224,6 +230,7 @@ pub(crate) fn note(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq, received: bool) 
         received,
         since: ctx.now,
         settled: false,
+        contested: false,
     };
     put(ctx.tx, space, seq, &gap)?;
     // Something new to ask about.
@@ -237,8 +244,9 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Stated> 
     Stated::of(&gaps(tx, space)?, epoch)
 }
 
-/// Another principal holds the same state as this device at the start of `epoch`. What its content
-/// reached has changed nothing, or the two states would differ.
+/// Another holder has the same state as this device at the start of `epoch`. What it read has changed
+/// nothing, or the two states would differ. What came to both and opened for neither opened for no
+/// other member either, unless the host damaged it for both: then somebody read it, and says so.
 pub(crate) fn agrees(ctx: &Ctx<'_>, space: SpaceId, epoch: u64, stated: &Stated) -> Result<()> {
     let mut gaps = gaps(ctx.tx, space)?;
     if gaps.is_empty() {
@@ -246,10 +254,13 @@ pub(crate) fn agrees(ctx: &Ctx<'_>, space: SpaceId, epoch: u64, stated: &Stated)
     }
     let compared = compare(&gaps, epoch, stated)?;
     for seq in compared.read.iter().chain(&compared.received) {
+        let read = compared.read.contains(seq);
         if let Some(gap) = gaps.get_mut(seq)
             && !gap.settled
+            && (read || !gap.contested)
         {
             gap.settled = true;
+            gap.contested = false;
             put(ctx.tx, space, *seq, gap)?;
         }
     }
@@ -259,44 +270,53 @@ pub(crate) fn agrees(ctx: &Ctx<'_>, space: SpaceId, epoch: u64, stated: &Stated)
     Ok(())
 }
 
-/// `sender` holds another state than this device at the start of `epoch`. Returns whether that is
-/// a conflict of the two: neither went on without anything that the other read.
+/// What it means that another member holds another state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Difference {
+    /// Neither went on without anything that the other read: the two statements conflict.
+    Conflict,
+    /// The other one is behind, or says so. This device lacks nothing it read.
+    Theirs,
+    /// This device is behind, or nobody can tell yet. Nobody is accused.
+    Open,
+}
+/// `sender` holds another state than this device at the start of `epoch`.
 ///
-/// Otherwise whoever went on without something is behind, and nobody is accused. If that is this
-/// device alone, it stops, at once where the content never reached it. Where it came and did not
-/// open, the sender may have made it so and lie about it now, so the others are asked first.
+/// If this device alone went on without something, it stops, at once where the content never reached
+/// it. Where it came and did not open, the sender may have made it so and lie about it now, so the
+/// others are asked first.
 pub(crate) fn differs(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
     epoch: u64,
     stated: &Stated,
-) -> Result<bool> {
+) -> Result<Difference> {
     let mut gaps = gaps(ctx.tx, space)?;
-    let mut compared = compare(&gaps, epoch, stated)?;
-    // What came to two principals and opened for neither is nothing of the state, whoever claims
-    // to have read it.
-    compared
-        .read
-        .retain(|seq| !(gaps[seq].received && gaps[seq].settled));
+    let compared = compare(&gaps, epoch, stated)?;
     if compared.unclear {
-        return Ok(false);
+        return Ok(Difference::Open);
     }
     if compared.read.is_empty() {
-        return Ok(!compared.lacks);
+        return Ok(if compared.lacks {
+            Difference::Theirs
+        } else {
+            Difference::Conflict
+        });
     }
     for seq in &compared.read {
         if let Some(gap) = gaps.get_mut(seq) {
             gap.settled = false;
+            gap.contested = true;
             put(ctx.tx, space, *seq, gap)?;
         }
     }
     if compared.lacks {
-        return Ok(false);
+        return Ok(Difference::Open);
     }
     if compared.read.iter().any(|seq| !gaps[seq].received) {
         stop(ctx, space, Some(sender))?;
-        return Ok(false);
+        return Ok(Difference::Open);
     }
     let mut search = search(ctx.tx, space)?;
     if search.differs.is_none() {
@@ -308,7 +328,7 @@ pub(crate) fn differs(
         };
         ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
     }
-    Ok(false)
+    Ok(Difference::Open)
 }
 
 /// The space stops here. A person who decides whom to go on with is told who stated another state.
@@ -323,14 +343,29 @@ fn stop(ctx: &mut Ctx<'_>, space: SpaceId, other: Option<PrincipalId>) -> Result
 }
 
 /// What is due about the open gaps of `record`'s space, where `latest` is the epoch this device last
-/// saw start: stop, prepare a comparison, or ask the members. Returns whether to ask now.
-pub(crate) fn due(ctx: &mut Ctx<'_>, record: &SpaceRecord, latest: Option<u64>) -> Result<bool> {
+/// saw start and `alone` says that no other device's word counts there: stop, prepare a comparison, or
+/// ask the members. Returns how many principals to ask now.
+pub(crate) fn due(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    latest: Option<u64>,
+    alone: bool,
+) -> Result<Option<u32>> {
     let space = record.space;
     let mut open = gaps(ctx.tx, space)?;
     open.retain(|_, gap| !gap.settled);
     let Some(epoch) = open.values().map(|gap| gap.epoch).max() else {
-        return Ok(false);
+        return Ok(None);
     };
+    if alone {
+        // A sole holder defines the state: there is nothing it could be behind.
+        for (seq, gap) in &mut open {
+            gap.settled = true;
+            put(ctx.tx, space, *seq, gap)?;
+        }
+        ctx.tx.delete(SEARCH, space.as_bytes())?;
+        return Ok(None);
+    }
     let mut since = ctx.now;
     for (seq, gap) in &mut open {
         // The clock was set back. It would hold the end off by as much.
@@ -346,17 +381,17 @@ pub(crate) fn due(ctx: &mut Ctx<'_>, record: &SpaceRecord, latest: Option<u64>) 
         && asked_at.is_some_and(|at| ctx.now >= at.saturating_add(PATIENCE));
     if unanswered || ctx.now >= since.saturating_add(UNTIL) {
         stop(ctx, space, search.differs)?;
-        return Ok(false);
+        return Ok(None);
     }
     if asked_at.is_some_and(|at| ctx.now < at.saturating_add(patience(search.asked))) {
-        return Ok(false);
+        return Ok(None);
     }
     // Members compare the states epochs began with, and each states one once.
     if latest.is_none_or(|latest| latest <= epoch || search.asked_of.is_some_and(|of| latest <= of))
     {
         // In a quiet space no epoch would begin for long. Whatever opens for nobody holds up every
         // member, and one of them is enough to begin one.
-        let turn = if open.values().all(|gap| gap.received) {
+        let turn = if search.differs.is_none() && open.values().all(|gap| gap.received) {
             let turn = u64::from(ctx.inner.device.as_bytes()[15]);
             PATIENCE.saturating_add(DurationMs::from_secs(5 * turn))
         } else {
@@ -367,13 +402,18 @@ pub(crate) fn due(ctx: &mut Ctx<'_>, record: &SpaceRecord, latest: Option<u64>) 
             record.erasure_pending = true;
             space::store(ctx.tx, &record)?;
         }
-        return Ok(false);
+        return Ok(None);
     }
+    // Those asked first may be away. After a difference everybody is asked, before this device stops.
+    let circle = match search.differs {
+        Some(_) => u32::MAX,
+        None => ASKED_FIRST.saturating_mul(4u32.saturating_pow(search.asked)),
+    };
     search.asked = search.asked.saturating_add(1);
     search.asked_at = Some(ctx.now);
     search.asked_of = latest;
     ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
-    Ok(true)
+    Ok(Some(circle))
 }
 
 /// What a committer hands its newcomer of its gaps: position, whether the content came, and
@@ -403,6 +443,7 @@ pub(crate) fn replace(
             received: *received,
             since: ctx.now,
             settled: *settled,
+            contested: false,
         };
         put(ctx.tx, space, *seq, &gap)?;
     }
@@ -419,6 +460,7 @@ mod tests {
             received,
             since: Timestamp::from_millis(0),
             settled: false,
+            contested: false,
         }
     }
     fn missing(positions: impl IntoIterator<Item = u64>, received: bool) -> Gaps {
