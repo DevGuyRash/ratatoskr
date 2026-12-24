@@ -735,6 +735,38 @@ impl JournaledIdentity {
             position: self.position,
         }
     }
+
+    /// Whether this only says how something stands, and is journaled again whenever that changes:
+    /// the last one in the journal holds, and none opens, closes or decides anything that waits. So
+    /// its position alone counts. One that a wrong clock dated neither waits for that day nor puts
+    /// the other entries out of order.
+    fn states(&self) -> bool {
+        matches!(
+            self.event,
+            IdentityEvent::Record(
+                IdentityRecord::DeviceStanding(_)
+                    | IdentityRecord::Custodian(_)
+                    | IdentityRecord::Posture { .. }
+                    | IdentityRecord::Renewal(_)
+            )
+        )
+    }
+
+    /// The key that `device` had in `sequenced`, a set read against this journal, where this entry
+    /// stands, for an entry that only states something ([`Self::states`]).
+    fn stated_with(
+        &self,
+        sequenced: &DeviceSet,
+        device: DeviceId,
+    ) -> Option<rtk_crypto::VerifyingKey> {
+        sequenced.device_key_at(
+            device,
+            JournalPoint {
+                at: Timestamp::from_millis(u64::MAX),
+                position: self.position,
+            },
+        )
+    }
 }
 
 /// The authenticated inputs a replay evaluates against.
@@ -1983,20 +2015,26 @@ pub fn void_changes(
         .collect())
 }
 
-/// The entries in effect at `now` (sequenced by then), in journal-position order; a journal
-/// whose positions repeat or whose sequencing times run backwards is refused.
+/// The entries in effect at `now`, in journal-position order: what was sequenced by then, and what
+/// only states something, whatever its time ([`JournaledIdentity::states`]). A journal whose
+/// positions repeat is refused, and one in which the times of the other entries run backwards.
 fn in_effect(
     entries: &[JournaledIdentity],
     now: Timestamp,
 ) -> Result<Vec<&JournaledIdentity>, IdentityError> {
     let mut ordered: Vec<&JournaledIdentity> = entries
         .iter()
-        .filter(|entry| entry.sequenced_at <= now)
+        .filter(|entry| entry.states() || entry.sequenced_at <= now)
         .collect();
     ordered.sort_by_key(|entry| entry.position);
-    if ordered.windows(2).any(|pair| {
-        pair[0].position == pair[1].position || pair[0].sequenced_at > pair[1].sequenced_at
-    }) {
+    let repeats = ordered
+        .windows(2)
+        .any(|pair| pair[0].position == pair[1].position);
+    let in_order = ordered
+        .iter()
+        .filter(|entry| !entry.states())
+        .is_sorted_by_key(|entry| entry.sequenced_at);
+    if repeats || !in_order {
         return Err(IdentityError::Invalid("identity journal order"));
     }
     Ok(ordered)
@@ -2133,7 +2171,7 @@ pub fn replay_custody(
             }
             IdentityRecord::DeviceStanding(signed) if !objected(signed.statement.device) => {
                 let device = signed.statement.device;
-                if let Some(key) = sequenced.device_key_at(device, entry.point())
+                if let Some(key) = entry.stated_with(&sequenced, device)
                     && let Ok(standing) = DeviceStanding::verify(signed, owner, &key)
                 {
                     records.state(standing.clone());
@@ -2150,7 +2188,7 @@ pub fn replay_custody(
                 let certificate = &signed.statement.certificate;
                 let device = certificate.statement.device;
                 if signed.statement.principal == owner
-                    && let Some(key) = sequenced.device_key_at(device, entry.point())
+                    && let Some(key) = entry.stated_with(&sequenced, device)
                     && signed.verify(&key).is_ok()
                     && certificate.verify(&key).is_ok()
                 {
@@ -2217,7 +2255,8 @@ pub fn replay_recoveries(
 /// Replay a principal's identity journal at `now` (§4.5, §4.6, §12.9, F1).
 ///
 /// Entries are taken in journal-position order; entries sequenced after `now` are not yet in
-/// effect and are ignored. Entries about another principal are refused, never applied.
+/// effect and are ignored, except those that only state something. Entries about another principal
+/// are refused, never applied.
 pub fn replay_identity(
     entries: &[JournaledIdentity],
     cx: &IdentityContext<'_>,
@@ -2262,7 +2301,9 @@ pub fn replay_identity(
         open: Vec::new(),
     };
     for entry in ordered {
-        replay.mature(entry.sequenced_at)?;
+        if !entry.states() {
+            replay.mature(entry.sequenced_at)?;
+        }
         match &entry.event {
             IdentityEvent::Statement(statement) => {
                 replay.statement(statement, entry.position, entry.sequenced_at)?;
@@ -2303,7 +2344,7 @@ pub fn replay_identity(
             }
             IdentityEvent::Record(IdentityRecord::DeviceStanding(signed)) => {
                 let device = signed.statement.device;
-                if let Some(key) = cx.device_set.device_key_at(device, entry.point())
+                if let Some(key) = entry.stated_with(cx.device_set, device)
                     && let Ok(standing) = DeviceStanding::verify(signed, cx.owner, &key)
                 {
                     replay.holding.insert(device, standing.clone());
