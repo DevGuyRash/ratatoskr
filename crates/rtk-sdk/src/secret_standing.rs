@@ -465,9 +465,10 @@ impl Endpoint {
     }
 
     /// This principal ends the secret `handle` it made in `space`, or only its generations up to
-    /// `through`: from now on it does not stand on this device, and a message that would give it and still waits is not sent. Everybody else
-    /// learns it from the journal ([`crate::BrokerClient::revoke_secret`]) and from this device's
-    /// word in the space, which is on its way when this returns.
+    /// `through`: from now on it does not stand on this device, and a message that would give it and
+    /// still waits is not sent. Everybody else learns it from the journal
+    /// ([`crate::BrokerClient::revoke_secret`]) and from this device's word in the space, which is on
+    /// its way when this returns.
     pub async fn withdraw_secret(
         &self,
         space: SpaceId,
