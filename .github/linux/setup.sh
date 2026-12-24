@@ -17,7 +17,9 @@ ln -sf "$("$brew" --prefix openssl@3)/bin/openssl" "$RUNNER_TEMP/openssl/openssl
 "$RUNNER_TEMP/openssl/openssl" version
 printf '%s\n' "$RUNNER_TEMP/openssl" >> "$GITHUB_PATH"
 # Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.
-sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+# The guest boots the same kernel with this machine's /usr, so it reads the setting there and not in /etc.
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /usr/lib/sysctl.d/99-rtk-user-namespaces.conf
+sudo sysctl -p /usr/lib/sysctl.d/99-rtk-user-namespaces.conf
 # The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.
 # GitHub has machines of two clouds; a kernel without its 9p modules in the image has them in a package.
 kernel="$(uname -r)"
