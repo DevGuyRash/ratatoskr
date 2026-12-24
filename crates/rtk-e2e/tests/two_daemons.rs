@@ -195,6 +195,8 @@ impl Pair {
         };
         match who.call::<ops::MessageSend>(&message).await.reply {
             Reply::Reported { outcome, .. } => outcome,
+            // The broker took it before the daemon stopped waiting: it was queued all the same.
+            Reply::Completed { .. } => Outcome::DurablyQueued,
             reply => panic!("a message is queued: {reply:?}"),
         }
     }
