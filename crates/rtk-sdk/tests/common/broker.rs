@@ -136,6 +136,7 @@ struct Inner<P, J> {
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
+    refuse_after_acceptance: AtomicBool,
     told: StdMutex<BTreeMap<SpaceId, Told>>,
     /// How many more cursor reads of a space are refused.
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
@@ -227,6 +228,7 @@ where
                 overload_sends: AtomicU64::new(0),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
+                refuse_after_acceptance: AtomicBool::new(false),
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
@@ -385,6 +387,13 @@ where
     pub fn drop_next_acceptance(&self) {
         self.inner
             .drop_next_acceptance
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// The next acceptance is sequenced and shown to its sender, and answered with a refusal.
+    pub fn refuse_after_next_acceptance(&self) {
+        self.inner
+            .refuse_after_acceptance
             .store(true, Ordering::SeqCst);
     }
 
@@ -1140,7 +1149,26 @@ where
                     handle.spaces.insert(send.header.statement.space);
                 }
             }
+            let (header, mls) = (send.header.clone(), send.mls.clone());
             let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            if reply.is::<SendAccepted>()
+                && self
+                    .inner
+                    .refuse_after_acceptance
+                    .swap(false, Ordering::SeqCst)
+            {
+                let accepted: SendAccepted = reply.open().unwrap();
+                let shown = Deliver {
+                    annotation: accepted.annotation,
+                    header,
+                    mls,
+                };
+                let outcome = Outcome::PolicyDenied;
+                return Some(vec![
+                    Frame::wrap(0, &shown).unwrap(),
+                    Frame::wrap(frame.corr, &Refused { outcome }).unwrap(),
+                ]);
+            }
             if reply.is::<SendAccepted>()
                 && self
                     .inner

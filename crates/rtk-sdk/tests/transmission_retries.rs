@@ -825,7 +825,8 @@ async fn an_unanswered_message_goes_again_in_its_place_however_long_the_machine_
     b.close().await;
 }
 
-/// The broker had it, and only its answer was lost. It is there once.
+/// The broker had it, and only its answer was lost. It is there once. A refusal that comes after what
+/// it is about was delivered changes nothing either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn an_unanswered_message_the_broker_had_is_there_once() {
     let stopped = Stopped::new(8_981).await;
@@ -836,6 +837,7 @@ async fn an_unanswered_message_the_broker_had_is_there_once() {
     let had: SendAccepted = frame.open().unwrap();
     let behind = stopped.say("behind it").await;
     stopped.broker.overload_sends(0, false);
+    stopped.broker.refuse_after_next_acceptance();
     let a = stopped.connect(&stopped.alice);
     let b = stopped.connect(&stopped.bob);
     let first = stopped.arrives().await;
@@ -843,6 +845,11 @@ async fn an_unanswered_message_the_broker_had_is_there_once() {
     assert!(first < a.wait_accepted(behind, WAIT).await.unwrap());
     assert_eq!(stopped.sequenced().await.len(), 3);
     stopped.all_go_on(&a, &[&stopped.alice, &stopped.bob]).await;
+    // It was delivered before the broker refused it, and stays that.
+    assert!(matches!(
+        stopped.alice.endpoint.outbox_status(behind).await.unwrap(),
+        OutboxStatus::Accepted { .. }
+    ));
     a.close().await;
     b.close().await;
 }
