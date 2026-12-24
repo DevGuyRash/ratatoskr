@@ -161,6 +161,7 @@ impl Life {
                         BurnTriggerKind::OnOperationalClose,
                         BurnTriggerKind::OnDisputeClose,
                         BurnTriggerKind::OnSpaceClose,
+                        BurnTriggerKind::AfterDuration,
                     ],
                     default_burn,
                     compact_tombstones: false,
