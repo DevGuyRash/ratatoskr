@@ -5521,7 +5521,7 @@ pub(crate) fn knows_thread(tx: &Tx<'_>, record: &SpaceRecord, thread: ThreadId) 
         || crate::mention::in_use(tx, record.space, thread)?)
 }
 
-fn title(ctx: &mut Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<Option<String>> {
+fn title(ctx: &Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<Option<String>> {
     let key = thread_key(space, thread);
     let source = ctx
         .tx
