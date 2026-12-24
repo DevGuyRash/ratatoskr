@@ -259,6 +259,7 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
         .await
         .unwrap();
+    a.connected(WAIT).await.unwrap();
     alice.endpoint.publish_space(&a, other).await.unwrap();
     let elsewhere = alice.endpoint.space_info(other).await.unwrap().main_thread;
     let note = alice

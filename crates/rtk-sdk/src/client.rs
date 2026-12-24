@@ -1532,7 +1532,9 @@ async fn resume<T: FrameTransport>(
             cursors: cursors.clone(),
         },
     )?];
-    if native && !inflight.explicit_cursor_reads {
+    // Only the end of a read says that a space was caught up with, and nothing is sent there before.
+    // Resuming alone streams what is missing and never says so.
+    if !inflight.explicit_cursor_reads {
         for cursor in cursors {
             let corr = session.corr();
             inflight.reads.insert(corr, cursor.space);
