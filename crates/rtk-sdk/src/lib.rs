@@ -382,7 +382,7 @@ pub use space::{
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
     SpacePolicy, SpacePosition, SpaceState, Welcome,
 };
-pub use trust::OrgRootStatement;
+pub use trust::{OrgRootStatement, RootDifference};
 pub use verification::VerifiedWithin;
 pub use who::{Name, Who};
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

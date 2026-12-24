@@ -1196,6 +1196,24 @@ pub(crate) fn record_at(
     record_verified(tx, trust, now, &credential, held, facts)
 }
 
+/// Record `facts` with a credential the org signed again when its root was replaced (§18.6), in the
+/// place of whatever is held of the principal: a longer one under the key the org gave up counts no
+/// more. What was signed again is judged at its last moment. That it has run out since stops nobody
+/// from taking it on, and gives the principal nothing until it is renewed.
+pub(crate) fn record_reissued(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    let held = load(tx, facts.principal())?;
+    let last = last_moment(facts.credential.statement.expiry)
+        .min(crate::trust::last_valid(&facts.authority));
+    let credential =
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, last)?;
+    record_verified(tx, trust, now, &credential, held, facts)
+}
+
 /// Record the facts of somebody whose signature on a document of a space's state has to be checked
 /// and who left it since. They show whose key it was. Whether the person is still who the org said
 /// is no question then, so a credential that has run out counts as it did before that (§4.2).

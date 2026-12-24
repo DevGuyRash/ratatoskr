@@ -853,11 +853,18 @@ pub struct OrgRootRead {
     pub org: OrgId,
 }
 
-/// The statements about an org's root, oldest first; the reader checks each itself.
+/// The statements about an org's root, oldest first, and the root the broker stands on with them.
+/// The reader checks each statement itself, and tells whoever runs it where the two disagree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgRoots {
     /// The statements.
     pub statements: Vec<rtk_identity::OrgRootStatement>,
+    /// The root the broker checks everybody of the org under.
+    pub root: rtk_crypto::VerifyingKey,
+    /// Its generation.
+    pub generation: u64,
+    /// Whether the broker knows it as compromised.
+    pub compromised: bool,
 }
 
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published

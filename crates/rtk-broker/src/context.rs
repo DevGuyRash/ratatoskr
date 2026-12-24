@@ -243,6 +243,16 @@ where
         let Ok(trust) = crate::org_root::trust(self, presented.org).await else {
             return Ok(());
         };
+        if trust
+            .authorities()
+            .iter()
+            .all(|held| held.key != presented.key)
+        {
+            // Whoever replaced the root and its authority key pins them at each server by hand, and
+            // a server that was left out refuses every member who has them.
+            tracing::warn!(org = %presented.org, "a device was certified with an authority key this server does not know: if the organization replaced its root, install the new one here with `rtkd org-root install --anchor <file>` and restart");
+            return Ok(());
+        }
         let now = self.now();
         let checked = presented.clone();
         let renews = crate::space::run_compute(self, move || {

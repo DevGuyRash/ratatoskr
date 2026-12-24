@@ -117,6 +117,28 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<Via<SpaceId>>")]
     pub rejoining: Vec<SpaceId>,
+    /// Organizations whose root is another at the server than here (PRD §18.6). Absent while they
+    /// agree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_roots: Vec<OrgRootDifference>,
+}
+
+/// A server and this device that stand on different roots of an organization, because one of them was
+/// not told of a change. Whoever is behind still trusts what the organization gave up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OrgRootDifference {
+    #[schemars(with = "Via<OrgId>")]
+    pub org: OrgId,
+    /// The server.
+    pub server: String,
+    /// The root it stands on, in hexadecimal, for a person to compare.
+    pub root: String,
+    /// How often the organization had changed its root by then.
+    pub generation: u64,
+    /// Whether the server is the one behind.
+    pub server_behind: bool,
+    /// Who has to do what, in words for a person.
+    pub remedy: String,
 }
 
 /// A clock that differs from the broker's by more than members of a space allow each other (one

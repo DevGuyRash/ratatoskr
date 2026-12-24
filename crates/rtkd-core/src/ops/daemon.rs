@@ -243,6 +243,27 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             }
         }
     }
+    let mut org_roots = Vec::new();
+    if let Some(endpoint) = &context.endpoint
+        && let Ok(server) = endpoint.broker_origin().await
+    {
+        let differences = endpoint.endpoint().org_root_differences().await;
+        for other in differences.map_err(domain)? {
+            org_roots.push(rtk_api::dto::OrgRootDifference {
+                org: other.org,
+                server: server.clone(),
+                root: data_encoding::HEXLOWER.encode(&other.root.to_bytes()),
+                generation: other.generation,
+                server_behind: other.broker_behind,
+                remedy: if other.broker_behind {
+                    "whoever runs the server installs the organization's present root there with `rtkd org-root install --anchor <file>` and restarts it; a rotation, or a root declared stolen, can also be brought to it with `rtk org-root apply`"
+                } else {
+                    "ask the organization's operator for the present root and its fingerprint, and pin it here with `rtkd org-root repin`"
+                }
+                .into(),
+            });
+        }
+    }
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
@@ -257,6 +278,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             expiring,
             clock,
             rejoining,
+            org_roots,
         },
     )
 }
