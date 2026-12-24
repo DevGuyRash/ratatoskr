@@ -171,8 +171,9 @@ fn duplicate_conflicts_stale_temps_and_capacity_fail_safely() {
         FileDrop::read(&written.path).unwrap().flags,
         NotificationFlags::default()
     );
-    for n in 0..254 {
-        fs::write(dir.path().join(format!("filler-{n}")), b"").unwrap();
+    for n in 0..255 {
+        let filler = format!("{n:020}-{}.json", "d".repeat(64));
+        fs::write(dir.path().join(filler), b"").unwrap();
     }
     let other = common::text("other", WakeLevel::None);
     assert_eq!(
