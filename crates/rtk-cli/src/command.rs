@@ -5322,6 +5322,16 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    #[test]
+    fn a_delegates_scope_is_required_unless_the_whole_request_is_given() {
+        let parses =
+            |args: &[&str]| Cli::try_parse_from(["rtk", "delegate"].iter().chain(args)).is_ok();
+        assert!(parses(&["create", "--args", "{}"]));
+        assert!(!parses(&["create"]));
+        assert!(!parses(&["create", "--args", "{}", "--allow", "read"]));
+        assert!(!parses(&["run", "--allow", "read", "--", "true"]));
+    }
+
     #[cfg(feature = "rehearse")]
     #[test]
     fn failed_surface_check_names_the_scenario_seed_and_reason() {
