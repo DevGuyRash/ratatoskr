@@ -460,7 +460,11 @@ async fn settle_earlier(
         };
         tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(wait) => {}
+            // Without an operator's session there is nobody to ask, possibly for days.
+            () = async {
+                tokio::time::sleep(wait).await;
+                host.connected().await;
+            } => {}
         }
     }
 }
