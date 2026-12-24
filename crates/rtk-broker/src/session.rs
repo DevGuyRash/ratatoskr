@@ -733,7 +733,9 @@ impl Sessions {
             // Whom the authority revoked is asked from the beginning at every start: what was done
             // about it already changes nothing, and what a stop cut off goes on.
             let mut revoked = 0;
-            for round in 1u64.. {
+            let mut round = 0u64;
+            loop {
+                round += 1;
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 if round.is_multiple_of(EXPULSIONS) {
                     revoked = self.expel_revoked(&shared, service, revoked).await;
