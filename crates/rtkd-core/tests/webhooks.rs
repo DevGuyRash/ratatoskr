@@ -2081,8 +2081,10 @@ async fn severed() {
         r.sink.wait_for(messages.len() + 1, PATIENCE).await;
         r.broker.is(CLOSED);
         tokio::time::sleep(Duration::from_secs(45)).await;
-        r.base.pass_time(&r.clock, longer).await;
+        r.clock.advance(longer);
         r.broker.is(OPEN);
+        // Alice reads the broker's feeds again only now.
+        r.base.pass_time(&r.clock, DurationMs::ZERO).await;
         messages.push(message);
         r.becomes(id, message, WebhookUndeliveredState::OutcomeUnknown)
             .await;

@@ -292,3 +292,21 @@ async fn answered_with(sent: Sent) {
         assert!(!info.members.contains(&s.member.principal), "{sent:?}");
     }
 }
+
+/// Time passes for members that read the broker's own feeds meanwhile, as every running member does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_passes_beside_the_brokers_own_feeds() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let base = world::Base::build(Arc::new(clock.clone())).await;
+    for _ in 0..3 {
+        for client in [&base.a, &base.b, &base.c, &base.m] {
+            client.refresh_authority().await.unwrap();
+        }
+        base.pass_time(&clock, rtk_types::DurationMs::from_mins(35))
+            .await;
+        for member in [&base.alice, &base.bob, &base.carol, &base.member] {
+            member.endpoint.require_fresh_authority().await.unwrap();
+        }
+    }
+}

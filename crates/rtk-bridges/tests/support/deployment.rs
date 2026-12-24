@@ -34,23 +34,6 @@ fn broker_signer(seed: &[u8; 32]) -> SigningKey {
     SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker)
 }
 const SEED: [u8; 32] = [61; 32];
-/// The position of the last feeds any endpoint was served; held while they are applied, so that
-/// none goes back.
-static FEEDS: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(1);
-/// Serve fresh feed heads to `endpoints`, as a running broker does.
-#[allow(dead_code)]
-pub async fn serve_feeds(
-    endpoints: &[rtk_sdk::Endpoint],
-    clock: &dyn rtk_env::Clock,
-) -> rtk_sdk::Result<()> {
-    let mut position = FEEDS.lock().await;
-    *position += 1;
-    let feeds = sdk::Pki::feeds_at(&broker_signer(&SEED), clock.now(), *position);
-    for endpoint in endpoints {
-        endpoint.apply_feeds(feeds.clone()).await?;
-    }
-    Ok(())
-}
 impl Deployment {
     pub async fn start() -> Self {
         Self::start_on(Arc::new(rtk_env::SystemClock)).await
