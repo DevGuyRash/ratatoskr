@@ -944,11 +944,11 @@ impl Running {
         );
         self.bob_says("after the detach").await;
         tokio::time::sleep(ROUND).await;
-        assert_eq!(
-            self.fake.posts().len(),
-            before,
-            "nothing is posted after detach"
-        );
+        let since: Vec<_> = self.fake.posts()[before..]
+            .iter()
+            .map(|post| post.text.clone())
+            .collect();
+        assert!(since.is_empty(), "posted after the detach: {since:?}");
     }
     async fn close(self) {
         self.alice_worker.shutdown().await;
