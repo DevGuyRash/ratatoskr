@@ -1193,6 +1193,8 @@ impl Endpoint {
                             .await?;
                         Phase::Submit(sealed)
                     }
+                    // This person's new device has shown no card yet: it was just linked, or is off.
+                    None if self.own_device_outside(space, recipient).await? => return Ok(None),
                     // Every device it has here is in.
                     None if sent.joined => Phase::Done(IntroductionStatus::Accepted),
                     None => return Err(Outcome::PolicyInputStale.into()),
@@ -1572,14 +1574,23 @@ impl Endpoint {
                 WAIT,
             )
             .await?;
+        let outside: Vec<_> = self
+            .run(move |ctx| {
+                let members = members_of(ctx, space, recipient)?;
+                let cards = cards.cards.into_iter();
+                Ok(cards
+                    .filter(|(device, _)| !members.contains(device))
+                    .collect())
+            })
+            .await?;
+        // Nothing to learn, which wakes nobody who waits for a change.
+        if outside.is_empty() {
+            return Ok(None);
+        }
         let keys = self
             .run_changed(move |ctx| {
-                let members = members_of(ctx, space, recipient)?;
                 let mut keys = BTreeMap::new();
-                for (device, card) in cards.cards {
-                    if members.contains(&device) {
-                        continue;
-                    }
+                for (device, card) in outside {
                     let accepted = verdict(
                         rtk_codec::from_slice::<IntroductionCard>(&card)
                             .map_err(SdkError::from)
@@ -1615,6 +1626,27 @@ impl Endpoint {
                 }
             }
             Ok((!current.is_empty()).then_some(current))
+        })
+        .await
+    }
+
+    /// Whether `recipient` is this endpoint's own principal and has an active device that is not in
+    /// `space`.
+    async fn own_device_outside(&self, space: SpaceId, recipient: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            if recipient != ctx.principal()? {
+                return Ok(false);
+            }
+            let members = members_of(ctx, space, recipient)?;
+            let facts = facts::load(ctx.tx, recipient)?;
+            for entry in facts.iter().flat_map(|facts| &facts.chain) {
+                let device = entry.certificate.statement.device;
+                let key = facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device);
+                if !members.contains(&device) && verdict(key)?.is_ok() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
         .await
     }

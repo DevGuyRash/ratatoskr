@@ -210,8 +210,15 @@ impl Team {
             }
         }
     }
-    /// Give `who` another device, which takes the next place in the team's members.
+    /// Give `who` another device, which takes the next place in the team's members and shows itself
+    /// at the broker.
     async fn link(&mut self, who: usize, seed: u64) -> usize {
+        let device = self.link_unseen(who, seed).await;
+        self.pass(device).await.unwrap();
+        device
+    }
+    /// As [`Self::link`], with a device that has shown nobody its introduction card yet.
+    async fn link_unseen(&mut self, who: usize, seed: u64) -> usize {
         let device = self.members[who].link_device(&self.world.pki, seed).await;
         let identity = |member: &Member| member.endpoint.clone();
         let mut devices = Vec::new();
@@ -236,8 +243,6 @@ impl Team {
             .await
             .unwrap();
         let client = connect(&self.world, &device).await;
-        let first = device.endpoint.drive_introductions(&client, None).await;
-        first.unwrap();
         self.members.push(device);
         self.clients.push(client);
         self.members.len() - 1
@@ -1222,6 +1227,23 @@ async fn every_device_of_both_sides_comes_in() {
         assert_eq!(info.devices.len(), 4, "{who}: {info:#?}");
     }
     team.say(alices_phone, &[ALICE, BOB, bobs_phone]).await;
+    team.close().await;
+}
+
+/// Alice invites herself for a computer she has just linked, before that computer was heard of at
+/// the broker. The invitation waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ones_own_invitation_waits_for_a_device_that_was_just_linked() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7441, 2).await;
+    let laptop = team.link_unseen(ALICE, 7448).await;
+    team.consult_log().await;
+    team.invite(ALICE, ALICE).await;
+    for _ in 0..3 {
+        team.pass(ALICE).await.unwrap();
+    }
+    team.until("Alice's laptop", async || team.is_in(laptop).await)
+        .await;
     team.close().await;
 }
 
