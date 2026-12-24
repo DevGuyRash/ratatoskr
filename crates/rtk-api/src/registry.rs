@@ -351,6 +351,18 @@ impl OperationSpec {
         }
         if matches!(
             self.id,
+            SpaceUpdate
+                | SpaceRemove
+                | SpaceAutoAdmit
+                | DirectoryList
+                | DirectoryEdit
+                | DirectoryUnlist
+        ) {
+            // Another member's commit was sequenced before this one.
+            result.push(F::EpochStale);
+        }
+        if matches!(
+            self.id,
             CallStart
                 | CallJoin
                 | CallLeave

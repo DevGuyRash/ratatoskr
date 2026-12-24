@@ -223,6 +223,32 @@ async fn a_commit_that_nobody_waits_for_any_more_is_finished() {
     every_kind_of_change_is_finished(11_130, CutOff::Silent).await;
 }
 
+/// A removal that has to be repeated is meant for the membership it was decided about. Carol is out
+/// by another one meanwhile, and then somebody lets her in again: she is not removed for the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_removal_is_not_of_a_later_admission() {
+    let t = Trio::new(11_150).await;
+    let (alice, device) = (&t.alice.endpoint, t.carol.device);
+    let admit = async || {
+        let pending = t.admission().await;
+        let admitted = alice.commit_native_change(&t.a, pending.commit).await;
+        admitted.unwrap()
+    };
+    let first = Some(admit().await);
+    assert_eq!(alice.admitted_at(t.space, device).await.unwrap(), first);
+    let removal = async || alice.queue_removal_of(t.space, device, first).await;
+    let queued = removal().await.unwrap().unwrap();
+    // Asked again, it is the same one.
+    assert_eq!(removal().await.unwrap(), Some(queued));
+    alice.commit_native_change(&t.a, queued).await.unwrap();
+    assert_eq!(removal().await.unwrap(), None);
+    assert_ne!(Some(admit().await), first);
+    let refused = removal().await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CasConflict);
+    assert!(t.is_in(&t.carol).await);
+    t.close().await;
+}
+
 /// Carol was let in by a commit that was cut off, and her Welcome went nowhere. She is taken out
 /// and asked anew, and joins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

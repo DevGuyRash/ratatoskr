@@ -22,7 +22,7 @@ use support::{Fixture, WAIT, admit, until};
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// While it lives, every broker holds still for four seconds at one place, or fails there.
+/// While it lives, every broker holds still for a while at one place, or fails there.
 struct Held(&'static str);
 impl Held {
     /// Every device hears late what the broker took.
@@ -30,7 +30,10 @@ impl Held {
     /// The broker takes late a commit that a device made in a space.
     const UNTAKEN: &str = "broker.before_membership_commit";
     fn at(place: &'static str) -> Self {
-        failpoints::set(place, failpoints::Action::Sleep(4000));
+        Self::until(place, 4000)
+    }
+    fn until(place: &'static str, millis: u64) -> Self {
+        failpoints::set(place, failpoints::Action::Sleep(millis));
         Self(place)
     }
     /// The broker takes no commit that a device makes in a space.
@@ -81,6 +84,43 @@ impl Drop for Road {
     }
 }
 
+async fn let_bob_administer(f: &Fixture) {
+    let right = rtk_policy::Right::new("space:admin").unwrap();
+    let client = f.members[0].sequencer().await.unwrap();
+    let given = f.members[0]
+        .endpoint()
+        .extend_authority(&client, f.space, f.members[1].principal(), [right].into())
+        .await
+        .unwrap();
+    client.wait_accepted(given, WAIT).await.unwrap();
+}
+/// The broker takes a commit of Bob's, and Alice hears of it `late` milliseconds later: whatever
+/// she commits until then is of an epoch that is over.
+async fn overtaken_by_bob(f: &Fixture, late: u64) -> Held {
+    let (alice, bob) = (f.members[0].endpoint(), f.members[1].endpoint());
+    until(async || {
+        let at = async |who: &rtk_sdk::Endpoint| who.space_info(f.space).await.unwrap().cursor;
+        at(bob).await == at(alice).await
+    })
+    .await;
+    let unheard = Held::until(Held::UNHEARD, late);
+    let mut group = bob.managed_group_policy(f.space).await.unwrap();
+    group.required.insert("link.l2".parse().unwrap());
+    let change = rtk_sdk::space_management::PolicyChange {
+        group: Some(group),
+        ..Default::default()
+    };
+    let base = bob.space_info(f.space).await.unwrap().policy_generation;
+    let (commit, _) = bob
+        .change_space_policy(f.space, base, change)
+        .await
+        .unwrap();
+    let client = f.members[1].sequencer().await.unwrap();
+    client.flush();
+    bob.commit_native_change(&client, commit).await.unwrap();
+    unheard
+}
+
 /// Alice has two devices that are lost and one that replaces them. The first lost one is in two
 /// spaces with the device she still has, and Bob administers one of them.
 struct Lost {
@@ -100,14 +140,7 @@ impl Lost {
         let (alice, bob) = (f.members[0].endpoint(), f.members[1].endpoint());
         let principal = f.members[0].principal();
         let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
-        let right = rtk_policy::Right::new("space:admin").unwrap();
-        let client = f.members[0].sequencer().await.unwrap();
-        let bobs = f.members[1].principal();
-        let given = alice
-            .extend_authority(&client, f.space, bobs, [right].into())
-            .await
-            .unwrap();
-        client.wait_accepted(given, WAIT).await.unwrap();
+        let_bob_administer(&f).await;
 
         let (first_dir, first) = new_device(&f).await;
         let first_api = api::Api::start(first_dir.path(), first.clone()).await;
@@ -246,28 +279,13 @@ async fn every_lost_device_is_revoked_although_a_space_refuses_the_removal_of_th
     let (f, a, alice) = (&lost.f, &lost.a, lost.alice());
     let bob = f.members[1].endpoint();
     let confirm = lost.recovery().await;
-    let tip = alice.space_info(f.space).await.unwrap().cursor;
     until(async || {
         let info = bob.space_info(f.space).await.unwrap();
-        info.cursor >= tip && info.devices.contains(&lost.first.device())
+        info.devices.contains(&lost.first.device())
     })
     .await;
     // Alice's device hears of Bob's commit only once it has tried the removal.
-    let unheard = Held::at(Held::UNHEARD);
-    let mut group = bob.managed_group_policy(f.space).await.unwrap();
-    group.required.insert("link.l2".parse().unwrap());
-    let change = rtk_sdk::space_management::PolicyChange {
-        group: Some(group),
-        ..Default::default()
-    };
-    let base = bob.space_info(f.space).await.unwrap().policy_generation;
-    let (commit, _) = bob
-        .change_space_policy(f.space, base, change)
-        .await
-        .unwrap();
-    let client = f.members[1].sequencer().await.unwrap();
-    client.flush();
-    bob.commit_native_change(&client, commit).await.unwrap();
+    let unheard = overtaken_by_bob(f, 4000).await;
     // Every step of the recovery waits for that delay.
     let confirmed = a.client.call::<ops::Confirm>(&confirm, WAIT * 3);
     let announced = async {
@@ -288,6 +306,29 @@ async fn every_lost_device_is_revoked_although_a_space_refuses_the_removal_of_th
     assert!(!lost.is_in(lost.apart).await);
     lost.maintain_until_out().await;
     lost.close().await;
+}
+
+/// Alice removes Carol right after a commit of Bob's that has not reached her. The person does not
+/// have to ask twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_another_commit_overtook_is_made_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let_bob_administer(&f).await;
+    admit(&f.members[0], &f.members[2], &f.members[1], f.space).await;
+    let carol = MemberRequest {
+        space: f.space,
+        principal: f.members[2].principal(),
+    };
+    let unheard = overtaken_by_bob(&f, 1500).await;
+    let removed = api::completed(a.call::<ops::SpaceRemove>(&carol).await);
+    drop(unheard);
+    let info = f.members[0].endpoint().space_info(f.space).await.unwrap();
+    assert!(!info.members.contains(&carol.principal));
+    assert!(info.cursor >= removed.seq);
+    a.close().await;
+    f.close().await;
 }
 
 /// What stands between Alice's device and an answer about the removal it sent.

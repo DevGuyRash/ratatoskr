@@ -1232,6 +1232,33 @@ impl Endpoint {
         self.run_changed(move |ctx| queue_removal(ctx, space, device))
             .await
     }
+    /// The commit that let `device` into `space`, if this endpoint was there then. What was decided
+    /// about a member holds for that admission, not for a later one of the same device.
+    pub async fn admitted_at(&self, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
+        self.run(move |ctx| crate::acknowledgment::member_since(ctx.tx, space, device))
+            .await
+    }
+    /// [`Self::queue_native_removal`] of the device that was admitted at `since`. `None` once it is
+    /// out. One that somebody let in again meanwhile is not removed: `cas-conflict`.
+    pub async fn queue_removal_of(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+        since: Option<Seq>,
+    ) -> Result<Option<OutboxId>> {
+        self.run_changed(move |ctx| {
+            space::require_sendable(&space::load(ctx.tx, space)?)?;
+            let members = space::roster(ctx, space)?;
+            if !members.iter().any(|member| member.device == device) {
+                return Ok(None);
+            }
+            if crate::acknowledgment::member_since(ctx.tx, space, device)? != since {
+                return Err(Outcome::CasConflict.into());
+            }
+            queue_removal(ctx, space, device).map(Some)
+        })
+        .await
+    }
     /// Send a managed membership or GroupContext commit over the existing authenticated
     /// control channel. A lost acknowledgment preserves its frozen idempotency key for retry.
     pub async fn commit_native_change(

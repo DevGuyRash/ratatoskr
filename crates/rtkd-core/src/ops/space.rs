@@ -1044,21 +1044,25 @@ async fn remove(
         .policy_generation;
     let mut seq = rtk_types::Seq(0);
     for device in devices {
+        let sdk = endpoint.endpoint();
+        let since = sdk.admitted_at(space, device).await.map_err(domain)?;
         let mut tries = 0;
         seq = loop {
-            let outbox = endpoint
-                .endpoint()
-                .queue_native_removal(space, device)
-                .await
-                .map_err(domain)?;
+            let queued = sdk.queue_removal_of(space, device, since).await;
+            let Some(outbox) = queued.map_err(domain)? else {
+                // Somebody else's removal came first.
+                break sdk.space_info(space).await.map_err(domain)?.cursor;
+            };
             client.flush();
-            match endpoint
-                .endpoint()
-                .commit_native_change(&client, outbox)
-                .await
-            {
-                // The space's policy changed a moment ago, and the notice of it is on its way here.
-                Err(error) if error.outcome() == Outcome::PolicyInputStale && tries < 20 => {
+            match sdk.commit_native_change(&client, outbox).await {
+                // The space's policy or its members changed a moment ago, and the notice of it is on
+                // its way here.
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::PolicyInputStale | Outcome::EpochStale
+                    ) && tries < 20 =>
+                {
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
@@ -1143,6 +1147,11 @@ fn pending_error(operation: OperationId, error: rtk_sdk::SdkError) -> Error {
                 Outcome::OutcomeUnknown { reason: None }
             },
             "broker commit acknowledgment pending",
+        )
+    } else if error.outcome() == Outcome::EpochStale {
+        Error::refused(
+            Outcome::EpochStale,
+            "somebody else changed this space at the same moment, so this was not carried out to the end. Repeat it in a few seconds",
         )
     } else {
         domain(error)

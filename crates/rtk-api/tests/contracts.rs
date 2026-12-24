@@ -347,7 +347,17 @@ fn serialization_enforces_outcomes_and_mandatory_details() {
     ] {
         assert!(id.spec().allows(&Outcome::DurablyQueued), "{id}");
     }
-    assert!(ops::StateWrite::spec().allows(&Outcome::EpochStale));
+    for id in [
+        OperationId::StateWrite,
+        OperationId::SpaceUpdate,
+        OperationId::SpaceRemove,
+        OperationId::SpaceAutoAdmit,
+        OperationId::DirectoryList,
+        OperationId::DirectoryEdit,
+        OperationId::DirectoryUnlist,
+    ] {
+        assert!(id.spec().allows(&Outcome::EpochStale), "{id}");
+    }
 }
 
 #[test]
