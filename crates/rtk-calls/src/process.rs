@@ -175,7 +175,7 @@ impl State {
                         return Err(Error::PolicyDenied);
                     }
                     let local = local.ok_or(Error::Inactive)?;
-                    self.engine = Engine::Forwarder(Forwarder::new(&call, local, now)?);
+                    self.engine = Engine::Forwarder(Forwarder::new(call, local, now)?);
                     Response::Ready { local, offer: None }
                 }
                 Control::AcceptAnswer { sdp } => {
@@ -225,7 +225,7 @@ impl State {
                     let Engine::Forwarder(forwarder) = &mut self.engine else {
                         return Err(Error::PolicyDenied);
                     };
-                    let (answer, out) = forwarder.join(&call, device, &offer, now)?;
+                    let (answer, out) = forwarder.join(call, device, &offer, now)?;
                     packets = self.collect_forwarder(out);
                     Response::Answer(answer)
                 }
@@ -233,7 +233,7 @@ impl State {
                     let Engine::Forwarder(forwarder) = &mut self.engine else {
                         return Err(Error::PolicyDenied);
                     };
-                    forwarder.sync_call(&call)?;
+                    forwarder.sync_call(call)?;
                     Response::Ack
                 }
                 Control::Stats => {

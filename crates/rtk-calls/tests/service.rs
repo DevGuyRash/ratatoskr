@@ -247,8 +247,8 @@ fn an_operator_is_refused_what_cannot_work() {
     for args in [
         init(&[]),
         // Whoever joins a call is to read who forwards it.
-        [&["init", state], &there[..]].concat(),
-        [&["init", state, "--operator", ""], &there[..]].concat(),
+        [&["init", state][..], &there[..]].concat(),
+        [&["init", state, "--operator", ""][..], &there[..]].concat(),
         init(&["--address", "0.0.0.0", "--port", "7443"]),
         init(&["--address", "127.0.0.1", "--port", "0"]),
         init(&[&there[..], &["--bind", "::1"]].concat()),
