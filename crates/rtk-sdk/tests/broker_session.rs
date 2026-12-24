@@ -258,6 +258,23 @@ async fn a_replay_leaves_a_burn_heard_of_after_it_asked_waiting() {
     a.close().await;
 }
 
+/// PRD §5: the client of an app that embeds the library is started once, with nothing to prepare. It
+/// catches up with what its spaces hold, and what waits goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_started_for_an_app_catches_up_and_sends() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 4871).await;
+    let a = world.client(&alice).await;
+    let space = solo(&world, &alice, &a).await;
+    sent(&alice, &a, space).await;
+    close_broker_client(a).await;
+
+    let a = BrokerClient::start(alice.endpoint.clone(), world.connector());
+    a.connected(WAIT).await.unwrap();
+    sent(&alice, &a, space).await;
+    a.close().await;
+}
+
 /// Counts how often a session reads the records of its spaces.
 struct Reads;
 static READS: AtomicUsize = AtomicUsize::new(0);

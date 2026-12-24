@@ -189,6 +189,17 @@ pub enum ClientStatus {
     Closed,
 }
 
+impl ClientStatus {
+    /// Whether a session is established. One whose broker lost part of a space goes on for the
+    /// other spaces.
+    fn in_session(&self) -> bool {
+        matches!(
+            self,
+            ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. }
+        )
+    }
+}
+
 /// A step of a session that this endpoint's own storage or runtime can fail. The failures of each
 /// step are counted on their own, against the bound of [`MAX_APPLY_ATTEMPTS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -435,9 +446,7 @@ impl BrokerClient {
         tokio::time::timeout(timeout, async {
             loop {
                 match &*status.borrow_and_update() {
-                    ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. } => {
-                        return Ok(());
-                    }
+                    status if status.in_session() => return Ok(()),
                     ClientStatus::SessionHeld {
                         outcome: Outcome::DeviceDuplicate,
                         ..
@@ -533,7 +542,7 @@ impl BrokerClient {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        if !matches!(*self.status.borrow(), ClientStatus::Connected { .. }) {
+        if !self.status.borrow().in_session() {
             return Err(Outcome::TargetUnavailable.into());
         }
         let (reply, response) = oneshot::channel();
@@ -1532,7 +1541,8 @@ async fn resume<T: FrameTransport>(
             cursors: cursors.clone(),
         },
     )?];
-    if native && !inflight.explicit_cursor_reads {
+    // Only the end of a read says that a space was caught up: the stream has none.
+    if !inflight.explicit_cursor_reads {
         for cursor in cursors {
             let corr = session.corr();
             inflight.reads.insert(corr, cursor.space);
