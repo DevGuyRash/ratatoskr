@@ -338,7 +338,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 The daemon creates, lists, opens, revokes and explains handles (L0), snapshots and pastes (L1, L2), L3 links, drop boxes and shortened links.
 
-- **Joining by link was impossible until 23 December 2026,** and its repair waits for its tests (`READY` in `rtk-cli/src/invite_link.rs`).
+- **Join and enrollment links are held back** (PRD §13.5). The daemon neither makes nor redeems one and answers `capability-absent`, so `rtk invite SPACE --link` does too. Their journeys are ignored: `join_links` and `join_link_ends` in `rtk-sdk`, `join_links` in `rtk-e2e`, and the enrollment by link in `rtk-e2e` `authority`. On their first runs, on 23 December 2026, an enrollment was answered `not-admitted`, some links could not be made (`policy-denied`), and after a join a message was never accepted. *Change:* `ADMISSION_LINKS_READY` in `rtkd-core/src/ops/link.rs`, once they pass. The two entries below hold from then on.
 - **No short command makes an enrollment link** (PRD §13.5). *By hand:* `rtk link create --args`.
 - **Only its creator and the broker know when an enrollment link ends** (PRD §13.8). A creator that restores its device loses its open ones, and one that stays away for seven days after a link was used loses that enrollment.
 - **Nobody is told that somebody waits to come in** (PRD §13.8, §13.9). *By hand:* `rtk link list`, `rtk link get` and `rtk join list`.

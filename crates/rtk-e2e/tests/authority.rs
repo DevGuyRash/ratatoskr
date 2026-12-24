@@ -3776,6 +3776,7 @@ fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::V
 /// machine gets what opens the ticket, takes it to the org's enrollment service, and is the
 /// agent, admitted by the org.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_compared() {
     use serde_json::json;
     let mut org = Org::new();
