@@ -61,16 +61,17 @@ async fn only_the_providers_own_posts_say_that_a_call_came_or_ended() {
     )
     .unwrap();
     let pool = rtk_crypto::ComputePool::new(1.try_into().unwrap(), 8.try_into().unwrap()).unwrap();
-    let post = |kind: &str, direction: &str| {
+    let post_as = |kind: &str, direction: &str, status: &str| {
         serde_json::to_vec(&json!({"data": {
             "id": "event-1", "event_type": kind, "occurred_at": "1970-01-01T00:16:40Z",
             "payload": {
                 "call_control_id": "v3:leg", "from": "+12025550100", "to": "+12025550101",
-                "direction": direction,
+                "direction": direction, "status": status,
             },
         }}))
         .unwrap()
     };
+    let post = |kind: &str, direction: &str| post_as(kind, direction, "completed");
     let judge = async |headers: http::HeaderMap, body: Vec<u8>| {
         event(
             &registration,
@@ -92,6 +93,20 @@ async fn only_the_providers_own_posts_say_that_a_call_came_or_ended() {
             }),
         ),
         (post("call.hangup", "outgoing"), Event::Ended { leg: leg() }),
+        (
+            post("call.speak.ended", "outgoing"),
+            Event::Spoken {
+                leg: leg(),
+                whole: true,
+            },
+        ),
+        (
+            post_as("call.speak.ended", "outgoing", "call_hangup"),
+            Event::Spoken {
+                leg: leg(),
+                whole: false,
+            },
+        ),
         // The bridge's own calls are reported too: they are no invitation to call back.
         (post("call.initiated", "outgoing"), Event::Other),
         (

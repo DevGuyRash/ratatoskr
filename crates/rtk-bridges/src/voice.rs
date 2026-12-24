@@ -45,6 +45,11 @@ pub enum Event {
     Ended {
         leg: String,
     },
+    /// Something the bridge had said on the leg is over. `whole` unless it was cut short.
+    Spoken {
+        leg: String,
+        whole: bool,
+    },
     /// Authentic, and nothing the bridge acts on.
     Other,
 }
@@ -89,6 +94,10 @@ pub async fn event(
         }
         Some("call.hangup") => Event::Ended {
             leg: field("/data/payload/call_control_id")?,
+        },
+        Some("call.speak.ended") => Event::Spoken {
+            leg: field("/data/payload/call_control_id")?,
+            whole: text("/data/payload/status").is_none_or(|status| status == "completed"),
         },
         _ => Event::Other,
     };
@@ -239,6 +248,22 @@ pub enum Done {
     Unknown,
 }
 
+/// Put on record that somebody answered `leg`, where the answer to the ringing was lost and the
+/// record does not name it yet. The provider is told that its report was taken only after this: it
+/// does not repeat it, and nothing else would tell a bridge that comes back what to hang up.
+pub async fn answered(store: &crate::store::BridgeStore, leg: &str) -> Result<()> {
+    let placed: Option<Placed> = store.get(key(PLACED, &())?).await?;
+    match placed {
+        Some(placed) if placed.leg.is_none() => {
+            let leg = Some(leg.to_owned());
+            store.put(key(PLACED, &())?, Placed { leg, ..placed }).await
+        }
+        _ => Ok(()),
+    }
+}
+/// Where the leg last placed is on record.
+const PLACED: &str = "voice-placed";
+
 impl<T: PlatformTransport> Bridge<T> {
     /// Do `phone` as one journaled external effect of this bridge (PRD §10.6, §7.10). Ringing
     /// records, before the telephone rings, that the call `about` announced leaves the space.
@@ -295,10 +320,10 @@ impl<T: PlatformTransport> Bridge<T> {
     }
 
     pub async fn placed(&self) -> Result<Option<Placed>> {
-        self.store.get(key("voice-placed", &())?).await
+        self.store.get(key(PLACED, &())?).await
     }
     pub async fn place(&self, placed: Option<Placed>) -> Result<()> {
-        let key = key("voice-placed", &())?;
+        let key = key(PLACED, &())?;
         match placed {
             Some(placed) => self.store.put(key, placed).await,
             None => self.store.delete(key).await,

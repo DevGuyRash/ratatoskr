@@ -246,7 +246,24 @@ impl Line {
             }
         }
     }
+    /// The telephone was told `words`, and the provider reports that they were spoken to the end.
     async fn told(&self, leg: &str, words: &str) {
+        self.said(leg, words).await;
+        self.spoken(leg).await;
+    }
+    /// The provider reports that everything it was given to say on `leg` was spoken. It repeats what
+    /// it reported before, which changes nothing.
+    async fn spoken(&self, leg: &str) {
+        for index in 0..self.r.fake.leg(leg).said.len() {
+            let event = format!("spoken-{leg}-{index}");
+            let spoken = self
+                .r
+                .fake
+                .reports_leg(&event, "call.speak.ended", leg, seconds());
+            assert_eq!(self.r.delivers(&spoken).await, 200);
+        }
+    }
+    async fn said(&self, leg: &str, words: &str) {
         awaited(&format!("the telephone to be told {words:?}"), || async {
             self.r
                 .fake
@@ -458,7 +475,28 @@ async fn person() {
     .decode()
     .unwrap();
     confirm(&r.bob, &r.base.bob, proposal.id).await;
-    line.told(&leg, "being recorded").await;
+    // Their voice stays out until they have heard that to its end: what the call still plays of it
+    // was on its way.
+    line.said(&leg, "being recorded").await;
+    let time = Duration::from_secs(3);
+    hums(&r.alice, &line.call, ALICE, time).await;
+    let alice = hums(&r.alice, &line.call, ALICE, time).await;
+    assert!(alice.from(line.bridge(), PERSON) < QUIET);
+    let status = completed(r.bob.call::<ops::CallMediaStatus>(&line.call).await.reply);
+    let recorded = std::path::Path::new(&status.recording_directory.unwrap())
+        .join(format!("{}.pcm", line.bridge()));
+    let voiced = std::fs::read(recorded)
+        .unwrap()
+        .chunks_exact(8 + 2 * 960)
+        .filter(|frame| {
+            frame[8..]
+                .chunks_exact(2)
+                .any(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > 2_000)
+        })
+        .count();
+    assert!(voiced < 50, "{voiced} frames of a voice that did not know");
+    line.spoken(&leg).await;
+    line.talks(&telephone).await;
 
     // The group's keys change under the call when somebody else is admitted to the space.
     let epoch = |endpoint: rtk_sdk::Endpoint| async move {
@@ -663,8 +701,38 @@ async fn stopped() {
     line.let_go(&telephone, "hangup").await;
     line.close().await;
 
+    // The answer to the ringing is lost, somebody picks up, and the bridge dies before their audio
+    // arrives. It took the report of the answer, so it knows which leg to end when it comes back.
+    let mut line = Line::start().await;
+    let dialed = line.r.fake.dials("crashed", PHONE, seconds());
+    line.r.fake.fail_after(1, Fault::LostAnswer);
+    assert_eq!(line.r.delivers(&dialed).await, 200);
+    awaited("the telephone to ring", || async {
+        line.placed().len() == 1
+    })
+    .await;
+    let leg = line.placed()[0].id.clone();
+    let answered = line
+        .r
+        .fake
+        .reports_leg("crashed-answer", "call.answered", &leg, seconds());
+    assert_eq!(line.r.delivers(&answered).await, 200);
+    rtk_env::failpoints::set("phone.farewell", rtk_env::failpoints::Action::Error);
+    line.r.service.shutdown().await;
+    rtk_env::failpoints::remove("phone.farewell");
+    assert_eq!(line.r.fake.leg(&leg).ended, None);
+    line.r.service = BridgeServiceWorker::start(
+        line.r.bridge_daemon.context.clone(),
+        line.r.custody.gate(),
+        line.r.role.clone(),
+    )
+    .unwrap();
+    awaited("the leg to be ended after the restart", || async {
+        line.r.fake.leg(&leg).ended.as_deref() == Some("hangup")
+    })
+    .await;
+
     // The daemon stops in the middle of a call: the person is not left on a silent line.
-    let line = Line::start().await;
     let telephone = line.joins("stopping").await;
     line.talks(&telephone).await;
     let fake = &line.r.fake;

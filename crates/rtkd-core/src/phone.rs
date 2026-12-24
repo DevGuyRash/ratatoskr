@@ -46,7 +46,7 @@ use rtk_webhooks::{
     workers::Workers,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::Duration,
 };
@@ -85,6 +85,9 @@ const UNHEARD: Duration = Duration::from_secs(30);
 const WRITE: Duration = Duration::from_secs(2);
 /// How long a call may go on without a completed look at its rights, consents and recordings.
 const UNSEEN: Duration = Duration::from_secs(15);
+/// How long the provider may take to report that it finished what it was given to say: the greeting,
+/// and whatever waits behind it.
+const SPOKEN: Duration = Duration::from_secs(45);
 /// How far the audio may fall behind the clock before the rest is let go.
 const BEHIND: Duration = Duration::from_millis(200);
 /// Frames nobody can read before the stream is given up.
@@ -109,6 +112,7 @@ type Line<G> = Bridge<Arc<Transport<G>>>;
 struct Judge {
     registration: IngestRegistration,
     pool: rtk_crypto::ComputePool,
+    store: rtk_bridges::store::BridgeStore,
 }
 /// What the listener and the worker share.
 struct Desk {
@@ -169,6 +173,12 @@ async fn report(
         Ok((id, event)) => {
             if event == Event::Other || desk.repeated(&id) {
                 return StatusCode::OK;
+            }
+            if let Event::Answered { leg } = &event
+                && let Err(error) = voice::answered(&judge.store, leg).await
+            {
+                tracing::warn!(outcome = %error.0, "an answered telephone is not on record");
+                return StatusCode::SERVICE_UNAVAILABLE;
             }
             if desk.events.try_send(event).is_err() {
                 return StatusCode::SERVICE_UNAVAILABLE;
@@ -478,33 +488,36 @@ async fn attend<G: Gate + 'static>(
                 std::num::NonZeroUsize::MIN.saturating_add(31),
             )
             .map_err(refused)?,
+            store: assembled.store.clone(),
         };
         *desk.judge.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(judge));
     }
     Ok((assembled, live))
 }
 
-/// Hang up the leg a call that is over left behind.
+/// Hang up the leg a call that is over left behind. One the provider never named stays on record: if
+/// somebody answers it, the provider's report names it.
 async fn settle<G: Gate + 'static>(assembled: &Assembled<G>) -> Result<()> {
     let bridge = &assembled.bridge;
     let Some(left) = bridge.placed().await.map_err(refused)? else {
         return Ok(());
     };
-    if let Some(leg) = left.leg {
-        let registration = bridge
-            .registration(left.registration)
-            .await
-            .map_err(refused)?;
-        let done = bridge
-            .phone(&registration, left.about, Phone::Hangup { leg })
-            .await
-            .map_err(refused)?;
-        if !matches!(done, Done::Taken { .. } | Done::Over) {
-            return Err(Error::refused(
-                Outcome::OutcomeUnknown { reason: None },
-                "telephone hangup",
-            ));
-        }
+    let Some(leg) = left.leg else {
+        return Ok(());
+    };
+    let registration = bridge
+        .registration(left.registration)
+        .await
+        .map_err(refused)?;
+    let done = bridge
+        .phone(&registration, left.about, Phone::Hangup { leg })
+        .await
+        .map_err(refused)?;
+    if !matches!(done, Done::Taken { .. } | Done::Over) {
+        return Err(Error::refused(
+            Outcome::OutcomeUnknown { reason: None },
+            "telephone hangup",
+        ));
     }
     bridge.place(None).await.map_err(refused)
 }
@@ -609,6 +622,8 @@ impl<G: Gate + 'static> Serving<G> {
                     operator: spoken(&role.config.operator),
                     caller: format!("voice:{}/{}", role.config.workspace, role.config.target),
                     came: Came::Nothing,
+                    speaking: 0,
+                    cut: false,
                     events: reported,
                     stop: stop.clone(),
                 };
@@ -620,17 +635,21 @@ impl<G: Gate + 'static> Serving<G> {
             }
             // Somebody picked up a telephone this daemon rang and then forgot.
             Event::Answered { leg } => {
+                let known = matches!(bridge.placed().await, Ok(Some(held)) if held.leg.as_ref() == Some(&leg));
                 let left = Placed {
                     registration: registration.config().id,
                     about: nothing(registration.config().space),
                     leg: Some(leg),
                 };
                 // One leg is on record at a time, and an earlier one is ended first.
-                if settle(&self.assembled).await.is_ok() && bridge.place(Some(left)).await.is_ok() {
+                if settle(&self.assembled).await.is_ok()
+                    && !known
+                    && bridge.place(Some(left)).await.is_ok()
+                {
                     let _ = settle(&self.assembled).await;
                 }
             }
-            Event::Ended { .. } | Event::Other => {}
+            Event::Ended { .. } | Event::Spoken { .. } | Event::Other => {}
         }
     }
 }
@@ -674,6 +693,10 @@ struct Telephone<G> {
     operator: String,
     caller: String,
     came: Came,
+    /// How much the provider was given to say and has not reported as over, in the order given.
+    speaking: u32,
+    /// Whether some of that was cut short.
+    cut: bool,
     events: mpsc::Receiver<Event>,
     stop: CancellationToken,
 }
@@ -742,9 +765,12 @@ impl<G: Gate + 'static> Telephone<G> {
             tracing::warn!("this bridge does not hold call:join in its space");
             return Came::Nothing;
         }
-        // The last leg may still be up: its record is not given to another.
-        if let Ok(Some(left)) = self.bridge.placed().await {
-            self.hang_up(&left).await;
+        // The last leg may still be up: its record is not given to another. One without a name rang
+        // for no longer than the provider lets it.
+        match self.bridge.placed().await {
+            Ok(Some(left)) if left.leg.is_none() => self.forget().await,
+            Ok(Some(left)) => self.hang_up(&left).await,
+            Ok(None) | Err(_) => {}
         }
         if !matches!(self.bridge.placed().await, Ok(None)) {
             return Came::Nothing;
@@ -805,6 +831,9 @@ impl<G: Gate + 'static> Telephone<G> {
         let result = self.connected(&mut placed, &mut stream).await;
         // Nothing crosses from here on, whatever the provider and the space still have to be told.
         stream.close().await;
+        if rtk_env::failpoint!("phone.farewell").is_err() {
+            return result;
+        }
         let leave = async {
             if let Ok(driver) = self.driver().await {
                 let _ = driver
@@ -837,10 +866,11 @@ impl<G: Gate + 'static> Telephone<G> {
     async fn forget(&self) {
         let _ = self.bridge.place(None).await;
     }
-    /// End the leg. One the provider could not be told about stays on record and is told again.
+    /// End the leg. One the provider could not be told about stays on record and is told again, and
+    /// so does one that has no name yet ([`settle`]).
     async fn hang_up(&self, left: &Placed) {
         let Some(leg) = left.leg.clone() else {
-            return self.forget().await;
+            return;
         };
         match self
             .bridge
@@ -865,11 +895,16 @@ impl<G: Gate + 'static> Telephone<G> {
     }
     /// What the provider reports of this leg while it is served. Another leg somebody picked up was
     /// rung by an earlier life of this daemon.
-    fn ended(&self, placed: &mut Placed, event: Option<Event>) -> std::result::Result<(), End> {
+    fn ended(&mut self, placed: &mut Placed, event: Option<Event>) -> std::result::Result<(), End> {
         match event {
             Some(Event::Ended { leg }) if placed.leg.as_ref() == Some(&leg) => Err(End::Gone),
             Some(Event::Answered { leg }) if placed.leg.is_none() => {
                 placed.leg = Some(leg);
+                Ok(())
+            }
+            Some(Event::Spoken { leg, whole }) if placed.leg.as_ref() == Some(&leg) => {
+                self.speaking = self.speaking.saturating_sub(1);
+                self.cut |= !whole;
                 Ok(())
             }
             _ => Ok(()),
@@ -914,6 +949,7 @@ impl<G: Gate + 'static> Telephone<G> {
             "This is a call in a Ratatoskr space, through a bridge operated by {}. The bridge, Telnyx and the telephone carriers hear everything said in it. To join, press 1.",
             self.operator
         );
+        self.speaking += 1;
         if !self.say(placed, greeting).await {
             return Err(End::Over(Outcome::TargetUnavailable));
         }
@@ -1010,9 +1046,19 @@ impl<G: Gate + 'static> Telephone<G> {
         // the clock, one of each at a time, so that no voice waits for them.
         let mut exchange: Option<Beside<Result<Vec<rtk_calls::audio::ReceivedAudio>>>> = None;
         let mut looking: Option<Beside<std::result::Result<Seen, End>>> = None;
-        // What the person is being told, one thing at a time.
+        // What the person is being told, one thing at a time: until the provider took it, and from
+        // when until it was heard to its end.
         let mut saying: Option<(Notice, Beside<rtk_bridges::Result<Done>>)> = None;
+        let mut spoken: Option<(Notice, Instant)> = None;
         loop {
+            if self.speaking == 0
+                && let Some((notice, _)) = spoken.take()
+                && !std::mem::take(&mut self.cut)
+            {
+                watch.told(notice);
+                // Whatever they said before they knew stays out.
+                drop(from.frames(0));
+            }
             tokio::select! {
                 _ = self.stop.cancelled() => return Err(End::Over(Outcome::TargetUnavailable)),
                 event = self.events.recv() => self.ended(placed, event)?,
@@ -1021,9 +1067,11 @@ impl<G: Gate + 'static> Telephone<G> {
                         continue;
                     };
                     match (said, &notice) {
-                        (Ok(Ok(Done::Taken { .. })), _) => watch.told(notice),
+                        (Ok(Ok(Done::Taken { .. })), _) => spoken = Some((notice, Instant::now())),
                         // Nothing was said: it is still to be said.
-                        (Ok(Ok(Done::Refused) | Err(_)), _) => {}
+                        (Ok(Ok(Done::Refused) | Err(_)), _) => {
+                            self.speaking = self.speaking.saturating_sub(1);
+                        }
                         (Ok(Ok(Done::Over)), _) => return Err(End::Gone),
                         // It may have been said, so it is not said again. Whoever may not know that
                         // they are recorded does not stay in the call.
@@ -1037,6 +1085,13 @@ impl<G: Gate + 'static> Telephone<G> {
                     if seen_at.elapsed() > UNSEEN {
                         return Err(End::Over(Outcome::TimedOut));
                     }
+                    match spoken.take_if(|(_, since)| since.elapsed() > SPOKEN) {
+                        Some((Notice::Recorded(_), _)) => {
+                            return Err(End::Over(Outcome::OutcomeUnknown { reason: None }));
+                        }
+                        Some((notice, _)) => watch.told(notice),
+                        None => {}
+                    }
                     if looking.is_none() {
                         let telephone = self.view();
                         looking = Some(Beside::start(async move { telephone.look(announcement).await }));
@@ -1047,7 +1102,8 @@ impl<G: Gate + 'static> Telephone<G> {
                     watch.sees(seen.map_err(|_| End::Over(Outcome::Failed))??);
                     seen_at = Instant::now();
                     to.retain(|speaker| watch.audible.contains(speaker));
-                    if saying.is_none() && let Some(notice) = watch.untold() {
+                    if saying.is_none() && spoken.is_none() && let Some(notice) = watch.untold() {
+                        self.speaking += 1;
                         let (bridge, registration) = (self.bridge.clone(), self.registration.clone());
                         let leg = placed.leg.clone().unwrap_or_default();
                         let text = notice.text();
@@ -1084,19 +1140,17 @@ impl<G: Gate + 'static> Telephone<G> {
                         supplied = supplied.max(now);
                         let ahead = (supplied - now).as_millis() / FRAME.as_millis();
                         let room = audio::HELD.saturating_sub(ahead as usize);
-                        let mut voice: Vec<_> = from
+                        let voice: Vec<_> = from
                             .frames(room)
                             .into_iter()
                             .filter_map(|samples| rtk_calls::audio::PcmFrame::new(samples).ok())
                             .collect();
-                        // Nobody is recorded who has not been told so.
-                        if watch.recorded != watch.recorded_told {
-                            voice.clear();
-                        }
                         supplied += FRAME * voice.len() as u32;
                         let (runtime, calls) = (self.runtime.clone(), self.context.config.active_calls()?);
+                        let told = watch.recorded_told.clone();
                         exchange = Some(Beside::start(async move {
-                            let (_, frames) = runtime.calls(calls).await?.voice(announcement, voice).await?;
+                            let driver = runtime.calls(calls).await?;
+                            let (_, frames) = driver.voice(announcement, voice, told).await?;
                             Ok(frames)
                         }));
                     }
@@ -1221,7 +1275,7 @@ async fn done<T>(work: &mut Option<Beside<T>>) -> std::result::Result<T, tokio::
 struct Seen {
     audible: BTreeSet<DeviceId>,
     withheld: usize,
-    recorded: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    recorded: crate::calls::Recordings,
 }
 #[derive(Default)]
 struct Watch {
@@ -1230,11 +1284,11 @@ struct Watch {
     /// How many people in the call do not.
     withheld: usize,
     withheld_told: usize,
-    recorded: BTreeMap<DeviceId, rtk_proto::LedgerId>,
-    recorded_told: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    recorded: crate::calls::Recordings,
+    recorded_told: crate::calls::Recordings,
 }
 enum Notice {
-    Recorded(BTreeMap<DeviceId, rtk_proto::LedgerId>),
+    Recorded(crate::calls::Recordings),
     Withheld(usize),
 }
 impl Notice {

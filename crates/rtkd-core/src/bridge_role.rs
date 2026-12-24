@@ -624,7 +624,7 @@ pub(crate) struct Assembled<G> {
     pub(crate) runtime: Arc<crate::endpoint::EndpointRuntime>,
     pub(crate) bridge: Arc<Bridge<Arc<Transport<G>>>>,
     transport: Arc<Transport<G>>,
-    store: BridgeStore,
+    pub(crate) store: BridgeStore,
 }
 
 async fn round<G: Gate + 'static>(
