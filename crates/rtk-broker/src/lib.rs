@@ -126,7 +126,7 @@ pub use launch::{
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
-pub use peer_trust::PeerKt;
+pub use peer_trust::{LogSource, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
 pub use push::{

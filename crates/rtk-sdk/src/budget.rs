@@ -31,7 +31,8 @@ impl Endpoint {
         reservation: Signed<BudgetReservation>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            reservation.verify(&ctx.inner.trust.broker)?;
+            let sequencer = crate::sequencer::key(ctx, reservation.statement.space)?;
+            reservation.verify(&sequencer)?;
             let r = &reservation.statement;
             if r.maximum == 0
                 || r.ledger.is_empty()
@@ -48,7 +49,7 @@ impl Endpoint {
             }
             let key = crate::request::key(r.space, r.request);
             if let Some(old) = ctx.tx.get::<Signed<BudgetReservation>>(RESERVED, &key)? {
-                old.verify(&ctx.inner.trust.broker)
+                old.verify(&sequencer)
                     .map_err(|_| crate::store::corrupt("budget reservation"))?;
                 if old != reservation {
                     return Err(Outcome::CasConflict.into());
@@ -96,7 +97,7 @@ pub(crate) fn check(
         )?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let r = proof
-        .verify(&ctx.inner.trust.broker)
+        .verify(&crate::sequencer::key(ctx, record.space)?)
         .map_err(|_| crate::store::corrupt("budget reservation"))?;
     if r.commitment != header.content_commitment
         || r.space != record.space

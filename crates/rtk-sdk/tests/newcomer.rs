@@ -1090,28 +1090,8 @@ async fn an_unchecked_newcomer_vouches_for_nobody_and_only_incriminates_itself()
     assert!(!t.is_confirmed(&dave).await);
     assert_eq!(t.state(&t.alice).await, SpaceState::Active);
 
-    // The body of a false anchor, as the endpoint would encode it.
-    #[derive(serde::Serialize)]
-    struct Missed {
-        named: BTreeSet<Seq>,
-        more: bool,
-    }
-    #[derive(serde::Serialize)]
-    struct Anchor {
-        epoch: u64,
-        digest: [u8; 32],
-        missed: Missed,
-    }
     let epoch = carol.endpoint.space_info(t.space).await.unwrap().epoch;
-    let forged = rtk_codec::to_vec(&Anchor {
-        epoch,
-        digest: [7; 32],
-        missed: Missed {
-            named: BTreeSet::new(),
-            more: false,
-        },
-    })
-    .unwrap();
+    let forged = common::false_anchor(epoch);
     let forged = t.send_raw(&carol, ANCHOR, forged).await;
     let _ = c.wait_accepted(forged, WAIT).await;
     t.contradicted(&t.alice).await;
@@ -3286,7 +3266,8 @@ async fn a_member_without_the_admitters_posture_follows_its_admissions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_that_each_missed_a_control_settle_it_between_them() {
     for (seed, role) in [(10_171, false), (10_181, true)] {
-        let clock = clock_at(0);
+        // MLS judges a KeyPackage's lifetime by the machine's clock, so this one may not run ahead.
+        let clock = clock_at(-3 * 60 * 60 * 1000);
         let mut t = team_on(Pki::new(clock.clone()), seed).await;
         t.away().await;
         let hers = if role {

@@ -1227,7 +1227,7 @@ impl crate::ops::DispatchContext {
         }
     }
     /// Take a step of the installation's owner about the consent of its own principal or of one of
-    /// its agents (`rtk consent review`, `rtk consent block`). An agent's own token is refused: an
+    /// its agents (`rtk consent review`, `block`, `widen`). An agent's own token is refused: an
     /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
@@ -1265,6 +1265,21 @@ impl crate::ops::DispatchContext {
                         Some(
                             "approved. The allowances renew themselves for 90 days, and what waited for this decision is decided now",
                         ),
+                    ),
+                }
+            }
+            Step::Widen { space, value, code } => {
+                let operation = rtk_api::OperationId::ConsentLoosen;
+                match crate::consent::widen(&runtime, space, value, code.as_deref()).await? {
+                    Some((decision, text)) => {
+                        let outcome = Outcome::CeremonyRequired;
+                        reported(operation, outcome, Some(decision), Some(&text))
+                    }
+                    None => reported(
+                        operation,
+                        Outcome::DurablyQueued,
+                        None,
+                        Some(crate::consent::WIDENED),
                     ),
                 }
             }
@@ -1899,6 +1914,7 @@ async fn consent_step<E: ApiExecutor>(
     let operation = match &request.step {
         crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
+        crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
     };
     let taken = state.shared.executor.consent_step(caller, request).await;
     shell_response(operation, None, taken)
@@ -2085,6 +2101,19 @@ pub fn reported(
     reason: Option<&str>,
 ) -> Result<Value> {
     reported_with_retry(operation, outcome, proposal, reason, None)
+}
+
+/// The operation did what was asked, with `result`, and `reason` says what is left to do about it.
+pub(crate) fn done_but<T: serde::Serialize>(
+    operation: OperationId,
+    result: T,
+    reason: &str,
+) -> Result<Value> {
+    let mut value = reported(operation, Outcome::DurablyQueued, None, Some(reason))?;
+    value["reply"]["result"] =
+        serde_json::to_value(result).map_err(|_| Error::malformed("API result serialization"))?;
+    validate(operation, &value)?;
+    Ok(value)
 }
 
 pub(crate) fn reported_with_retry(
@@ -2581,6 +2610,32 @@ async fn authority_call<E: ApiExecutor>(
 
 #[cfg(test)]
 mod private_body_tests {
+    /// An operation that did what was asked can say what is left to do about it: the answer to a
+    /// device's removal carries both, and its client reads both.
+    #[test]
+    fn a_removal_answers_with_its_commit_and_what_it_leaves_open() {
+        let committed = rtk_api::dto::Committed {
+            generation: rtk_types::Generation(3),
+            seq: rtk_types::Seq(7),
+        };
+        let answer =
+            super::done_but(super::OperationId::DeviceRevoke, committed, "change it").unwrap();
+        let answer: rtk_api::dto::Response<rtk_api::dto::Committed> =
+            serde_json::from_slice(&serde_json::to_vec(&answer).unwrap()).unwrap();
+        let rtk_api::dto::Reply::Reported {
+            outcome,
+            result: Some(result),
+            reason: Some(reason),
+            ..
+        } = answer.reply
+        else {
+            panic!("a report with its result")
+        };
+        assert_eq!(outcome, rtk_types::Outcome::DurablyQueued);
+        assert_eq!(result.seq, rtk_types::Seq(7));
+        assert_eq!(reason, "change it");
+    }
+
     use super::*;
     use futures::stream;
 

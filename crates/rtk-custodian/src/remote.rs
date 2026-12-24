@@ -1,23 +1,60 @@
 //! SC-1 remote custodian use API (§17.5). The transport is mutually authenticated TLS 1.3
 //! using rtk-net's profile and outbound constructor, with pinned client and server SPKIs.
-//! Only gate calls cross this channel; ingest remains on the custodian's local creator socket.
-//! The client verifies the custodian's signed SC-1 conformance statement and HPKE identity
-//! against the identity selected from KT before sending any call.
+//! Only gate calls cross this channel; no ingest does. The client verifies the custodian's signed
+//! conformance statement and HPKE identity against the identity it was configured with before
+//! sending any call.
+//!
+//! SC-1 needs a different machine (§7.11). Both sides compare marks of the machines they run on at
+//! every exchange, made under a name the client draws at random, so that they tell nobody which
+//! machine it is. The custodian refuses a call that needs its class ([`GateCall::needs_class`])
+//! unless the marks prove two machines and the client has read this statement's digest in its
+//! principal's KT entry (§25 F2). It decides that for each call by itself, so that no other call
+//! changes the answer.
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
+use rtk_identity::HostMark;
 use rtk_net::tls::{ClientTls, SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
 use rtk_net::{Destination, Limits, Network, SendProgress};
 use rtk_proto::Signed;
-use rtk_types::{CustodianClass, Outcome};
+use rtk_types::{Outcome, PrincipalId};
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use tokio::task::JoinSet;
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_HELLO_BYTES: usize = 1024;
 const FRAME_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: MAX_CALL_BYTES,
     max_depth: 48,
     max_seq_len: 65536,
 };
+
+/// Asks for the marks of the custodian's machine under this name, before anything else.
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    name: PrincipalId,
+    host: HostMark,
+}
+#[derive(Serialize, Deserialize)]
+struct Greeting {
+    statement: Signed<crate::ConformanceStatement>,
+    host: HostMark,
+}
+#[derive(Serialize, Deserialize)]
+struct Call {
+    /// The digest of the statement the client read in its principal's current KT entry.
+    published: Option<[u8; 32]>,
+    call: GateCall,
+}
+
+/// What an exchange showed about the custodian, whatever it answered.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub statement: Signed<crate::ConformanceStatement>,
+    /// Whether the custodian's machine is another one: marks that cannot be compared prove
+    /// nothing.
+    pub separate: bool,
+}
 
 /// A remote gate client. This object contains only its own TLS key and the custodian's public
 /// identities. No provider credential or ingest operation exists on this interface.
@@ -26,15 +63,23 @@ pub struct RemoteClient {
     network: Network,
     endpoint: Destination,
     expected: CustodianIdentity,
+    name: PrincipalId,
+    host: HostMark,
 }
 impl RemoteClient {
+    /// `host` makes the marks of the machine this process runs on under a name.
     pub fn new(
         network: NetworkConfig,
         endpoint: &str,
         identity: &TlsIdentity,
         server_pins: SpkiPins,
         expected: CustodianIdentity,
+        host: impl FnOnce(PrincipalId) -> HostMark,
     ) -> Result<Self> {
+        let mut name = [0; 16];
+        rtk_crypto::rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut name)
+            .map_err(|_| Error::failed("client name entropy"))?;
+        let name = PrincipalId::from_bytes(name);
         let endpoint = Destination::parse(endpoint)?;
         if endpoint.protocol() != rtk_net::Protocol::Https {
             return Err(Outcome::CapabilityAbsent.into());
@@ -49,10 +94,22 @@ impl RemoteClient {
             network: Network::new(network.policy, network.dns, tls),
             endpoint,
             expected,
+            host: host(name),
+            name,
         })
     }
-    pub async fn call(&self, call: &GateCall) -> Result<GateAnswer> {
-        let bytes = rtk_codec::to_vec(call)?;
+    /// One gate call. `published` is the digest of the custodian's statement in the principal's
+    /// current KT entry, once it is there.
+    pub async fn call(
+        &self,
+        call: GateCall,
+        published: Option<[u8; 32]>,
+    ) -> Result<(GateAnswer, Seen)> {
+        let bytes = rtk_codec::to_vec(&Call { published, call })?;
+        let hello = rtk_codec::to_vec(&Hello {
+            name: self.name,
+            host: self.host,
+        })?;
         if bytes.len() > MAX_CALL_BYTES {
             return Err(Outcome::Malformed.into());
         }
@@ -63,59 +120,66 @@ impl RemoteClient {
                     self.endpoint.clone(),
                     Limits {
                         absolute: rtk_types::DurationMs::from_secs(30),
-                        request_bytes: MAX_CALL_BYTES + 4,
+                        request_bytes: MAX_CALL_BYTES + hello.len() + 8,
                         response_bytes: MAX_CALL_BYTES * 2 + 8,
                         ..Limits::default()
                     },
                     SendProgress::default(),
                 )
-                .await?;
+                .await
+                .map_err(|error| match error.kind {
+                    // Whoever answers there has not the keys this custodian is known by.
+                    rtk_net::ErrorKind::Tls => Outcome::SignatureInvalid.into(),
+                    _ => Error::from(error),
+                })?;
+            rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await?;
             let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await?;
-            let statement: Signed<crate::ConformanceStatement> =
+            let Greeting { statement, host } =
                 rtk_codec::from_slice_with_limits(&greeting, FRAME_LIMITS)?;
-            let statement = statement.verify(&self.expected.statement_key)?;
-            if statement.custodian_key != self.expected.custodian_key
-                || statement.earned_once_published != CustodianClass::Sc1
+            if statement
+                .verify(&self.expected.statement_key)?
+                .custodian_key
+                != self.expected.custodian_key
             {
-                return Err(Outcome::UnsupportedForRecipient.into());
+                return Err(Outcome::SignatureInvalid.into());
             }
+            let seen = Seen {
+                statement,
+                separate: self.host.same_machine(&host) == Some(false),
+            };
             rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES).await?;
             let answer = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES)
                 .await
                 .map_err(|_| Error::unknown("remote custodian answer missing"))?;
-            rtk_codec::from_slice_with_limits(&answer, FRAME_LIMITS)
-                .map_err(|_| Error::malformed("remote custodian answer"))
+            let answer = rtk_codec::from_slice_with_limits(&answer, FRAME_LIMITS)
+                .map_err(|_| Error::malformed("remote custodian answer"))?;
+            Ok((answer, seen))
         })
         .await
         .map_err(|_| Error::unknown("remote custodian deadline"))?
     }
-    /// Report the class only after a verified conformance exchange.
-    pub async fn conformance(&self) -> Result<Signed<crate::ConformanceStatement>> {
-        let GateAnswer::Conformance(statement) = self.call(&GateCall::Conformance).await? else {
-            return Err(Outcome::Malformed.into());
-        };
-        statement.verify(&self.expected.statement_key)?;
-        Ok(statement)
-    }
 }
 
-/// The remote driver called by `rtkd custodian`. Every client must both chain to the selected
-/// CA and match a pinned SPKI. The listener is owned by this future; every child is cancelled
-/// and joined on shutdown, including peers stalled before authentication or in a frame.
+/// The use API as `rtkd remote-custodian serve` serves it. Every client must both chain to a selected
+/// CA and match a pinned SPKI. The custodian stands apart from its endpoint from here on, whatever
+/// class it can state: no client gets a value out of it. The listener is owned by this future; every
+/// child is cancelled and joined on shutdown, including peers stalled before authentication or in a
+/// frame.
 pub async fn serve_remote(
     custodian: Custodian,
     listener: tokio::net::TcpListener,
     identity: TlsIdentity,
     client_roots: TrustRoots,
     client_pins: Vec<SpkiPin>,
+    host: impl Fn(PrincipalId) -> HostMark + Clone + Send + Sync + 'static,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    if client_pins.is_empty()
-        || client_pins.len() > 256
-        || custodian.custody().class != CustodianClass::Sc1
-    {
-        return Err(Outcome::UnsupportedForRecipient.into());
+    if client_pins.is_empty() || client_pins.len() > 256 {
+        return Err(Error::malformed("remote custodian clients"));
     }
+    custodian.stand_apart();
+    let statement = custodian.statement()?;
+    let digest = statement.statement.digest()?;
     let config =
         rtk_net::tls::server_config(&identity, Some(client_roots), custodian.inner.clock.clone())?;
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
@@ -128,16 +192,27 @@ pub async fn serve_remote(
             accepted = crate::serve::accept_tcp(&listener), if tasks.len() < crate::serve::MAX_CONNECTIONS => {
                 let (stream, _) = accepted;
                 let (acceptor, custodian, pins) = (acceptor.clone(), custodian.clone(), client_pins.clone());
+                let (host, statement) = (host.clone(), statement.clone());
                 tasks.spawn(async move {
                     let _ = tokio::time::timeout(DEADLINE, async {
                         let mut stream = acceptor.accept(stream).await.map_err(|_| Error::from(Outcome::PolicyDenied))?;
                         let cert = stream.get_ref().1.peer_certificates().and_then(|c| c.first()).ok_or_else(|| Error::from(Outcome::PolicyDenied))?;
                         if !pins.contains(&SpkiPin::from_certificate(cert)?) { return Err(Error::from(Outcome::PolicyDenied)); }
-                        let greeting = rtk_codec::to_vec(&custodian.statement()?)?;
+                        let frame = rtk_ipc::read_frame(&mut stream, MAX_HELLO_BYTES).await?;
+                        let hello: Hello = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
+                        let own = host(hello.name);
+                        let separate = own.same_machine(&hello.host) == Some(false);
+                        let greeting = rtk_codec::to_vec(&Greeting { statement, host: own })?;
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
-                        let call: GateCall = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
-                        let answer = crate::serve::answer_gate(&custodian, call).await;
+                        let Call { published, call } = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
+                        let established = separate && published == Some(digest);
+                        if established { custodian.establish_conformance(true); }
+                        let answer = if established || !call.needs_class() {
+                            crate::serve::answer_gate(&custodian, call).await
+                        } else {
+                            GateAnswer::Refused(Outcome::UnsupportedForRecipient)
+                        };
                         rtk_ipc::write_frame(&mut stream, &rtk_codec::to_vec(&answer)?, MAX_CALL_BYTES).await?;
                         Ok::<_, Error>(())
                     }).await;

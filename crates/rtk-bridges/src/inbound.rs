@@ -144,6 +144,26 @@ impl<T> Bridge<T> {
         Ok(None)
     }
 
+    /// What was said before `registration` was adopted was not said to the space it is for: the
+    /// attachment was approved for what comes, and the bridge's place on the platform is older.
+    async fn since_adoption(
+        &self,
+        registration: &Registration,
+        event: &VerifiedEvent,
+    ) -> Result<()> {
+        let Some(said) = event.said_by() else {
+            return Ok(());
+        };
+        let adopted: Option<rtk_types::Timestamp> = self
+            .store
+            .get(crate::store::key("adopted-at", &registration.config().id)?)
+            .await?;
+        if adopted.is_some_and(|adopted| said < adopted) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(())
+    }
+
     async fn ingest_ready<F: AttachmentSource, B: BlobTransport>(
         &self,
         registration: &Registration,
@@ -169,6 +189,7 @@ impl<T> Bridge<T> {
                     && let Some(operation) = &message.operation
                     && operation.name == crate::start::START
                 {
+                    self.since_adoption(registration, &event).await?;
                     return self.accept_start(registration, &event, message).await;
                 }
                 if let Some(other) = self.addressee(registration, &event).await? {
@@ -180,6 +201,7 @@ impl<T> Bridge<T> {
                     ))
                     .await;
                 }
+                self.since_adoption(registration, &event).await?;
                 let id = event.event_id().to_owned();
                 let typed = event.message().ok().and_then(|message| {
                     Some((

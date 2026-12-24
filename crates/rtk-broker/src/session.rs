@@ -91,6 +91,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::INTRODUCTIONS
                 | wire::ops::INTRODUCTION_READ
                 | wire::ops::INTRODUCTION_CONTENT
+                | wire::ops::INTRODUCTION_ACROSS
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
                 | wire::ops::SPACE_SEARCH
@@ -578,6 +579,13 @@ impl Sessions {
                 .federation
                 .as_ref()
                 .is_some_and(|federation| federation.home_of(verified.org).is_some())
+        {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        // Whoever relays a request proves nothing of the device: the credential alone says whose it
+        // is, and a peer's org says so only of its own people (§18.1).
+        if origin.is_some()
+            && crate::identity::of_another_org(shared, verified.principal_id, verified.org).await?
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
@@ -1648,20 +1656,41 @@ pub fn refusal_floor(
 /// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
 const REFUSAL_ALIGNMENT: std::time::Duration = std::time::Duration::from_millis(3);
 
+/// The threads that refusals sleep on. They are apart from the workers that verify signatures, so
+/// that nobody holds those up by asking for what does not exist.
+static REFUSAL_HOLD: std::sync::LazyLock<Option<rtk_crypto::ComputePool>> =
+    std::sync::LazyLock::new(|| {
+        let threads = std::num::NonZeroUsize::new(8)?;
+        let waiting = std::num::NonZeroUsize::new(64)?;
+        rtk_crypto::ComputePool::new(threads, waiting).ok()
+    });
+
 /// Hold a not-found answer until a fixed instant after `floor` (§13.9).
 ///
 /// A Tokio timer alone does not hide the work before it. The runtime parks for whole
 /// milliseconds counted from when it went idle, so the timer fires at the sub-millisecond phase
 /// at which the lookup ended: loading an unknown space and asking the actor of a private one
-/// stay apart. The last stretch therefore sleeps on a blocking thread, to the exact instant.
+/// stay apart. The last stretch therefore sleeps on a thread, to the exact instant. With more
+/// refusals at once than those threads take, the rest leave by the timer.
 pub async fn hold_refusal(floor: tokio::time::Instant) {
     tokio::time::sleep_until(floor).await;
     let release = floor + REFUSAL_ALIGNMENT;
-    // This fails only when the runtime is shutting down, and then no answer leaves.
-    let _ = tokio::task::spawn_blocking(move || {
-        std::thread::sleep(release.saturating_duration_since(tokio::time::Instant::now()));
-    })
-    .await;
+    // Those threads know the system's clock, not the runtime's.
+    let until =
+        std::time::Instant::now() + release.saturating_duration_since(tokio::time::Instant::now());
+    let held = REFUSAL_HOLD.as_ref().and_then(|pool| {
+        pool.submit(move || {
+            std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+        })
+        .ok()
+    });
+    let slept = match held {
+        Some(held) => held.await.is_ok(),
+        None => false,
+    };
+    if !slept {
+        tokio::time::sleep_until(release).await;
+    }
 }
 
 /// The frame refusing a request with `error`'s outcome (`overloaded` carries its retry delay).
@@ -2101,6 +2130,21 @@ where
         ) => Ok(vec![
             crate::introduction::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, wire::ops::INTRODUCTION_ACROSS) => {
+            let across: wire::IntroductionAcross = frame.open()?;
+            if session.origin.is_some() {
+                let answer =
+                    crate::introduction::from_peer(shared, &caller, across.request).await?;
+                return Ok(vec![answer]);
+            }
+            let peer = shared
+                .federation
+                .as_ref()
+                .and_then(|federation| federation.home_of(across.org))
+                .ok_or_else(BrokerError::not_found)?;
+            let nowhere = crate::introduction::NO_SPACE;
+            forward(shared, peer, nowhere, session, frame, caller.probationary).await
+        }
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             let input: wire::BridgeHandoffSubmit = frame.open()?;
             let parts = [&input.invitation, &input.offer, &input.welcome];
@@ -2175,22 +2219,11 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
-            let read = ask_session(session, retry, handle(shared, request.space), |reply| {
+            let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
                 Command::JoinCard { reply }
             })
-            .await;
-            match read {
-                Ok(accepted) => Ok(vec![Frame::wrap(0, &accepted)?]),
-                Err(error) => Err(at_a_peer(
-                    shared,
-                    session,
-                    request.space,
-                    frame,
-                    caller.probationary,
-                    error,
-                )
-                .await),
-            }
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
@@ -2880,43 +2913,6 @@ where
         .await
 }
 
-/// Why `error` answered a read of `space`'s join card. A peer may sequence the space, and show its
-/// card to whoever asks: then it is no secret that it exists, and the caller learns that this
-/// build does not join spaces across brokers (§18.1). A card the peer shows nobody stays as
-/// unknown here as one that never was (§13.9).
-async fn at_a_peer<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    session: &Session,
-    space: SpaceId,
-    frame: Frame,
-    probationary: bool,
-    error: BrokerError,
-) -> BrokerError
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    if error.outcome() != Outcome::NotFound {
-        return error;
-    }
-    let Some(peer) = remote_space(shared, session, space).await else {
-        return error;
-    };
-    let shown = forward(shared, peer, space, session, frame, probationary)
-        .await
-        .is_ok_and(|frames| {
-            frames.iter().any(|frame| {
-                frame
-                    .open::<wire::Accepted>()
-                    .is_ok_and(|card| card.data.is_some())
-            })
-        });
-    match shown {
-        true => BrokerError::refused(Outcome::CapabilityAbsent),
-        false => error,
-    }
-}
-
 /// The peer through which this broker reaches `space`'s sequencer, when this broker does not
 /// sequence it and a peer reaches it (never for a proxied session: a forwarding broker relays
 /// below sessions).
@@ -2934,6 +2930,31 @@ where
         return None;
     }
     federation.locate(space).await
+}
+
+/// The one peer that reaches the sequencer of all of `spaces`, with the first of them. A question
+/// about spaces of several sequencers goes nowhere and is refused here, as is one about none.
+async fn remote_spaces<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    spaces: &[SpaceId],
+) -> Option<(rtk_proto::BrokerId, SpaceId)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let first = *spaces.first()?;
+    let peer = remote_space(shared, session, first).await?;
+    // As many as an endpoint may have. Each is looked for once and remembered.
+    if spaces.len() > 1024 {
+        return None;
+    }
+    for space in &spaces[1..] {
+        if remote_space(shared, session, *space).await != Some(peer) {
+            return None;
+        }
+    }
+    Some((peer, first))
 }
 
 /// The peer a single-space request goes to and its space, when a peer reaches the space's
@@ -2966,6 +2987,32 @@ where
         }
         (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => {
             crate::read_claim::target(frame)?.space
+        }
+        // What an endpoint asks about its spaces it asks each sequencer about its own (§18.1).
+        (caps::SIGNATURE_BINDING, "endpoint.startup") => {
+            let query: Signed<crate::endpoint_state::StartupQuery> =
+                wire::decode(&frame.body).ok()?;
+            let epochs = &query.statement.local.statement.epochs;
+            let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
+            return remote_spaces(shared, session, &spaces).await;
+        }
+        (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
+            let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
+            return remote_spaces(shared, session, &query.statement.spaces).await;
+        }
+        (caps::SIGNATURE_BINDING, "endpoint.evidence") => {
+            let query: Signed<crate::endpoint_evidence::SyncRequest> =
+                wire::decode(&frame.body).ok()?;
+            query.statement.space
+        }
+        (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => {
+            let query: Signed<crate::endpoint_evidence::GapRequest> =
+                wire::decode(&frame.body).ok()?;
+            query.statement.space
+        }
+        (caps::SIGNATURE_BINDING, "burn.sync") => {
+            let query: Signed<crate::burn_feed::Query> = wire::decode(&frame.body).ok()?;
+            query.statement.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
             frame
@@ -3027,6 +3074,9 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_REQUEST) => {
             frame.open::<wire::JoinRequestSubmit>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
+            frame.open::<wire::JoinCardRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
             frame.open::<wire::ReadmittersRead>().ok()?.space

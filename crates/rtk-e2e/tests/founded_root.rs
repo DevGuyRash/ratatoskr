@@ -233,7 +233,7 @@ async fn hears(from: &Daemon, to: &Daemon, space: &str, words: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
-    let mut operator = Daemon::start().await;
+    let mut operator = Daemon::start_person().await;
     let rtkd = operator.executable().to_owned();
     attach_own(&operator).await;
     let mut prompt = Member::enroll(&operator).await;

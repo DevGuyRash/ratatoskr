@@ -602,7 +602,9 @@ async fn somebody_who_was_added_and_stayed_away_can_be_invited_again() {
     team.pass(ALICE).await.unwrap();
     clock.advance(away);
     for who in [ALICE, BOB] {
-        let feeds = team.world.pki.feeds(2);
+        // The size of the log they name is made up. As large as the broker's own log of these two
+        // people, it would contradict that one, and Alice could admit nobody.
+        let feeds = team.world.pki.feeds(1);
         team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
         team.restart(who).await;
     }

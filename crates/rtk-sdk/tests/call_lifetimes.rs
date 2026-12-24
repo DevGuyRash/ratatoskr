@@ -369,18 +369,12 @@ async fn a_stale_verification_holds_the_voice_and_not_the_leaving() {
 /// A contradicted space takes nothing more from this device, its voice included (§7.7).
 #[tokio::test]
 async fn a_contradicted_space_stops_the_voice() {
-    #[derive(serde::Serialize)]
-    struct Anchor {
-        epoch: u64,
-        digest: [u8; 32],
-    }
     let t = Team::new().await;
     let message = t.start().await;
     let join = t.join_command(&t.a, message).await;
     t.command(&t.a, &t.ac, join).await;
     let epoch = t.b.endpoint.space_info(t.space).await.unwrap().epoch;
-    let digest = [0; 32];
-    let body = rtk_codec::to_vec(&Anchor { epoch, digest }).unwrap();
+    let body = common::false_anchor(epoch);
     t.send_control(&t.b, "rtk-sdk.state-anchor/1", body).await;
     eventually(&t.a.endpoint, || async { t.contradicted(&t.a).await }).await;
     assert_eq!(

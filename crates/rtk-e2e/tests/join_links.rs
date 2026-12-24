@@ -40,6 +40,12 @@ async fn rtk(daemon: &Daemon, args: &[&str]) -> Value {
     reply["reply"]["result"].clone()
 }
 
+/// What `rtk link get` shows of `link`, once the daemon has its session again after a start.
+async fn link_seen(daemon: &Daemon, link: &str) -> Option<Value> {
+    let (status, reply) = daemon.cli(&["link", "get", link], None).await;
+    status.success().then(|| reply["reply"]["result"].clone())
+}
+
 fn message(space: SpaceId, thread: Option<ThreadId>, text: &str, key: u8) -> MessageSendRequest {
     MessageSendRequest {
         space,
@@ -110,7 +116,6 @@ async fn inbox_has(daemon: &Daemon, space: SpaceId, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, _broker, remote) = strangers(&env, &["", ""]).await;
@@ -161,12 +166,12 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     assert_eq!(guest_of["creator"]["principal"], json!(people[0].principal));
     guest.restart().await;
     host.restart().await;
+    // Their configuration names no broker, so neither attaches to it by itself.
+    for daemon in [&host, &guest] {
+        rtk(daemon, &["up", "--broker", &remote]).await;
+    }
     let waiting = until("the redeemer reaches the creator", async || {
-        let view = rtk(
-            &host,
-            &["link", "get", "--args", &json!({"link": link}).to_string()],
-        )
-        .await;
+        let view = link_seen(&host, &link).await?;
         view["join"]["redeemers"].get(0).cloned()
     })
     .await;
@@ -272,7 +277,6 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
 /// The way a person takes it: one short command for the link, `rtk` for every step after, and the
 /// confirmation signed for the creator's human as their other device would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, _broker, remote) = strangers(&env, &["", "", ""]).await;
@@ -334,10 +338,15 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     .await;
 
     for (daemon, text) in [(&guest, "hello from outside"), (&host, "welcome in")] {
+        // Sequenced at once or queued: what counts is that it arrives, below.
         let (_, sent) = daemon
             .cli(&["send", "--space", &id, "--text", text], None)
             .await;
-        assert_eq!(sent["reply"]["outcome"], "durably-queued", "{sent}");
+        let taken = sent["reply"]["status"] == "completed";
+        assert!(
+            taken || sent["reply"]["outcome"] == "durably-queued",
+            "{sent}"
+        );
     }
     inbox_has(&host, space, "hello from outside").await;
     inbox_has(&guest, space, "welcome in").await;
@@ -415,15 +424,14 @@ fn enrollment(space: SpaceId, principal: &str) -> Value {
     })
 }
 
-/// A machine that holds nothing but the org's public trust, with `url` in a private file: what
+/// A machine that holds nothing but what the operator hands out, the broker's address and trust and
+/// its log's, with `url` in a private file: what
 /// `rtk enroll --link` takes.
 async fn new_machine(host: &Daemon, url: &str) -> (Daemon, String) {
     let state = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        host.state.path().join("remote-broker.rce"),
-        state.path().join("remote-broker.rce"),
-    )
-    .unwrap();
+    for file in ["remote-broker.rce", "kt-trust.rce"] {
+        std::fs::copy(host.state.path().join(file), state.path().join(file)).unwrap();
+    }
     let machine = Daemon::resume(state).await;
     let file = machine.state.path().join("captures/url");
     support::private(&file, url.as_bytes());
@@ -459,7 +467,6 @@ async fn enrolled(machine: &mut Daemon, at: &str) -> rtk_proto::PrincipalCredent
 /// A machine that holds nothing but the org's public trust becomes somebody by a link: it shows a
 /// code, the link's creator compares it, and the machine takes on the identity the link made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, _broker, remote) = strangers(&env, &[""]).await;
@@ -507,7 +514,6 @@ async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
 /// authenticate with their passkey, and only then does the link's creator see them and compare
 /// the code. Without the first ceremony nothing reaches the creator, and the link stays unused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_link_gives_a_person_their_first_device() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let webauthn = format!(

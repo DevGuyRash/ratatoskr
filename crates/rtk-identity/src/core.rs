@@ -559,6 +559,19 @@ impl DeviceSet {
         })
     }
 
+    /// The change of the recovery signer in the chain that the journal holds first at `position`.
+    pub(crate) fn code_change_at(&self, position: u64) -> Option<&Signed<RecoveryKeyRotation>> {
+        let sequenced = self.sequenced.as_ref()?;
+        self.entries.iter().find_map(|entry| match &entry.kind {
+            DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. }
+                if sequenced.get(&entry.position) == Some(&position) =>
+            {
+                Some(recovery)
+            }
+            _ => None,
+        })
+    }
+
     /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
     /// once it is in force.
     pub fn recovery_key_at(&self, at: JournalPoint) -> Option<VerifyingKey> {
@@ -914,7 +927,13 @@ impl DeviceSet {
     /// the rotation is in force.
     pub(crate) fn device_key_at(&self, device: DeviceId, at: JournalPoint) -> Option<VerifyingKey> {
         let device_record = self.devices.get(&device)?;
-        if at.at < device_record.certificate.issued_at {
+        // Nothing comes before the first device. The date in its certificate is what its own clock
+        // said, and that may have run ahead.
+        let first = self.entries.first().is_some_and(|entry| {
+            matches!(&entry.kind, DeviceSetEntryKind::Certificate(held)
+                if held.statement.device == device)
+        });
+        if !first && at.at < device_record.certificate.issued_at {
             return None;
         }
         let mut key = device_record.certificate.device_key;

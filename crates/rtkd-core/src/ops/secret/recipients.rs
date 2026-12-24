@@ -1,5 +1,5 @@
 //! Whom a new secret or a relay is sealed to, decided before anything is sealed (PRD §7.11,
-//! §7.6, §12.9, §25 F2): each recipient's custodian as KT proves it, whether its class and
+//! §7.6, §12.9, §25 F2): each recipient's custodian as KT proves it and its device signed it, whether its class and
 //! enforcement meet the policy, and whether the recipient's own endpoint takes such a secret.
 use super::*;
 use rtk_sdk::SecretRecipient;
@@ -23,13 +23,30 @@ pub(super) async fn custodians(
     }
     let source = endpoint.kt_reader().await.ok();
     let mut found = Vec::with_capacity(principals.len());
+    let sdk = endpoint.endpoint();
     for principal in principals {
-        let recipient = endpoint
-            .endpoint()
+        let mut recipient = sdk
             .secret_recipient(space, *principal, source.as_ref())
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret recipient custodian"))?;
-        found.push(recipient);
+            .await;
+        // What the device signed about its custodian may not be read here yet.
+        if matches!(&recipient, Err(error) if error.outcome() == Outcome::PolicyInputStale) {
+            let client = endpoint.sequencer().await?;
+            let read = if *principal == endpoint.principal() {
+                sdk.sync_identity(&client).await.map(drop)
+            } else {
+                sdk.sync_member_identities(&client).await
+            };
+            read.map_err(domain)?;
+            recipient = sdk
+                .secret_recipient(space, *principal, source.as_ref())
+                .await;
+        }
+        found.push(recipient.map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "no custodian to seal to that the key log names and the recipient's own device signed for",
+            )
+        })?);
     }
     Ok(found)
 }
@@ -107,4 +124,97 @@ pub(super) async fn admit(
         Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
         None => Ok(()),
     }
+}
+
+/// Refuse, before anybody is asked to confirm, what `custodian` will refuse whatever they confirm: a
+/// key it is named without an authority that says whose it is.
+pub(super) async fn checkable(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    custodian: &crate::custody::CustodianPeer,
+) -> Result<()> {
+    custodian.checks_named_keys()?;
+    if custodian.stands_apart()
+        && !endpoint
+            .endpoint()
+            .deciding_device_named()
+            .await
+            .map_err(domain)?
+    {
+        return Err(Error::absent(
+            "your organization has not said which device you decide on, so this custodian cannot check whose key it is named; link one with `rtk enroll --add-device` if you have none, and otherwise read the value at its source, where it was issued",
+        ));
+    }
+    Ok(())
+}
+
+/// The evidence for whose key the key of `principal`'s `device` is, which a custodian apart from
+/// this daemon checks itself (§7.11 zero-trust table).
+pub(super) async fn evidence(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<rtk_custodian::KeyEvidence> {
+    let source = endpoint.kt_reader().await.ok();
+    let named = endpoint
+        .endpoint()
+        .named_key(principal, device, source.as_ref())
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
+    Ok(rtk_custodian::KeyEvidence {
+        authority: named.authority,
+        named: named.named,
+        checkpoint: named.proof.checkpoint,
+        lookup: named.proof.lookup,
+    })
+}
+
+/// The evidence an activation of `policy` confirmed on `device` needs before `custodian` seals the
+/// value to another one: for the confirming device and for each other custodian's device. None where
+/// the custodian takes this daemon's word or seals to itself alone.
+pub(super) async fn activation_evidence(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    custodian: &crate::custody::CustodianPeer,
+    policy: &UsePolicy,
+    device: rtk_types::DeviceId,
+) -> Result<Vec<rtk_custodian::KeyEvidence>> {
+    if !custodian.stands_apart() {
+        return Ok(Vec::new());
+    }
+    let own = custodian.describe().await?.identity;
+    let others: Vec<_> = policy
+        .recipients
+        .iter()
+        .filter(|recipient| {
+            recipient.custodian != own.custodian_key.into()
+                && !own
+                    .earlier
+                    .iter()
+                    .any(|key| recipient.custodian == (*key).into())
+        })
+        .collect();
+    if others.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = vec![evidence(endpoint, policy.creator, device).await?];
+    let source = endpoint.kt_reader().await.ok();
+    for recipient in others {
+        let entry = endpoint
+            .endpoint()
+            .proven_kt_entry(recipient.principal, source.as_ref())
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "secret recipient custodian"))?;
+        let device = entry
+            .custodian_keys
+            .iter()
+            .find(|certificate| recipient.custodian == certificate.custodian_key.into())
+            .map(|certificate| certificate.device)
+            .ok_or_else(|| {
+                Error::refused(
+                    Outcome::DecryptFailed,
+                    "the recipient's custodian has another key now: put the secret again",
+                )
+            })?;
+        found.push(evidence(endpoint, recipient.principal, device).await?);
+    }
+    Ok(found)
 }
