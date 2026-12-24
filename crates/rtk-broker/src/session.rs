@@ -1654,7 +1654,7 @@ const REFUSAL_ALIGNMENT: std::time::Duration = std::time::Duration::from_millis(
 /// milliseconds counted from when it went idle, so the timer fires at the sub-millisecond phase
 /// at which the lookup ended: loading an unknown space and asking the actor of a private one
 /// stay apart. The last stretch therefore sleeps on a blocking thread, to the exact instant.
-pub(crate) async fn hold_refusal(floor: tokio::time::Instant) {
+pub async fn hold_refusal(floor: tokio::time::Instant) {
     tokio::time::sleep_until(floor).await;
     let release = floor + REFUSAL_ALIGNMENT;
     // This fails only when the runtime is shutting down, and then no answer leaves.
