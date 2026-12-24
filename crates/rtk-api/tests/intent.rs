@@ -59,7 +59,7 @@ fn authored_intent_uses_json_objects_instead_of_rce() {
         "message.send",
         json!({"space":space,"thread":null,"text":"hello @member", "idempotency_key":request,"reply_to":message,
         "quote":{"excerpt":{"text":"hello"}}, "mentions":[{"target":{"principal":PrincipalId::from_bytes([4;16])},"start":6,"end":13}],
-        "refs":[],"attachments":[],"wake":"none","wake_targets":[],"retention":{"floor":0,"ceiling":1000},"burn":["view-once"],"derivative_policy":null}),
+        "refs":[],"attachments":[],"wake":"none","wake_targets":[],"retention":{"floor":0,"ceiling":1000},"burn":{"triggers":["view-once"],"hide_until_floor":false},"derivative_policy":null}),
     );
     assert_eq!(
         operation("state.write").unwrap().id,
