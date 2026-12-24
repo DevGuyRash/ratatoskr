@@ -1326,8 +1326,8 @@ async fn run_session<T: FrameTransport>(
             let Some((space, after)) = inflight.read_next.pop_first() else {
                 break;
             };
-            // What refused the read refused to stream the space, too.
-            if inflight.read_later.contains_key(&space) && !inflight.explicit_cursor_reads {
+            // What refused the read refused to stream the space, too, whoever asked for the reads.
+            if inflight.read_later.contains_key(&space) {
                 let cursors = vec![Cursor { space, after }];
                 reads.push(Frame::wrap(session.corr(), &SessionResume { cursors })?);
             }

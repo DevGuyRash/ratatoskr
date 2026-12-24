@@ -485,6 +485,21 @@ async fn a_space_that_cannot_be_read_keeps_nobody_from_the_others() {
         matches!(b.status().borrow().clone(), ClientStatus::Connected { session: now } if now == session),
         "one session for all of it"
     );
+    // Read again, it is heard live as well, in that same session.
+    for space in &spaces {
+        let thread = alice.endpoint.space_info(*space).await.unwrap().main_thread;
+        let id = alice
+            .endpoint
+            .send_text(*space, thread, "now that Bob is back".into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let live = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.body(live).await.is_ok()
+        })
+        .await;
+    }
     a.close().await;
     b.close().await;
 }
