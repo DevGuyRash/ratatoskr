@@ -92,7 +92,7 @@ fn installed(tx: &Tx<'_>, trust: &TrustAnchors, org: OrgId) -> Result<OrgRoot> {
 }
 
 /// Whether this endpoint pins a root for `org`.
-fn pins(tx: &Tx<'_>, trust: &TrustAnchors, org: OrgId) -> Result<bool> {
+pub(crate) fn pins(tx: &Tx<'_>, trust: &TrustAnchors, org: OrgId) -> Result<bool> {
     Ok(trust.org_roots.iter().any(|root| root.org() == org)
         || crate::partner::find(tx, org)?.is_some())
 }

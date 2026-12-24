@@ -2499,6 +2499,24 @@ fn foreign_delivery(
     if let Payload::Secret(secret) = &opened.body().payload {
         crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
     }
+    // Whoever belongs to an org that is a partner no longer is a stranger again, in a space this
+    // endpoint's own broker sequences as well (§18.1). What changes the space itself applies all the
+    // same: it has to be one space for every member, and others may trust that org still.
+    if !matches!(&opened.body().payload, Payload::Control(_))
+        && crate::state_control::of(&opened.body().payload).is_none()
+        && crate::partner::parted(ctx, sender.principal)?
+    {
+        return Ok(Processed::Done(deny(
+            ctx,
+            &annotation,
+            &header,
+            &mls,
+            sender.principal,
+            2,
+            Outcome::NotAdmitted,
+            receipts,
+        )?));
+    }
     let deadline = match &opened.body().payload {
         Payload::Request(request) => Some(request.deadline),
         _ => None,
