@@ -1270,9 +1270,11 @@ impl Endpoint {
                     }
                 }
                 match self.outbox_status(pending.commit).await? {
-                    // Another commit was sequenced first. The answer still stands, for the epoch
-                    // that commit made, once this device has it.
-                    crate::OutboxStatus::Failed(Outcome::EpochStale | Outcome::CasConflict) => {
+                    // Another commit or a change of policy was sequenced first. The answer still
+                    // stands, for what that made, once this device has it.
+                    crate::OutboxStatus::Failed(
+                        Outcome::EpochStale | Outcome::CasConflict | Outcome::PolicyInputStale,
+                    ) => {
                         self.settle_introduction(sent.at(Phase::Answer)).await?;
                         return Ok(None);
                     }

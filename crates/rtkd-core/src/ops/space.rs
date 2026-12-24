@@ -1044,17 +1044,27 @@ async fn remove(
         .policy_generation;
     let mut seq = rtk_types::Seq(0);
     for device in devices {
-        let outbox = endpoint
-            .endpoint()
-            .queue_native_removal(space, device)
-            .await
-            .map_err(domain)?;
-        client.flush();
-        seq = endpoint
-            .endpoint()
-            .commit_native_change(&client, outbox)
-            .await
-            .map_err(|error| pending_error(operation, error))?;
+        let mut tries = 0;
+        seq = loop {
+            let outbox = endpoint
+                .endpoint()
+                .queue_native_removal(space, device)
+                .await
+                .map_err(domain)?;
+            client.flush();
+            match endpoint
+                .endpoint()
+                .commit_native_change(&client, outbox)
+                .await
+            {
+                // The space's policy changed a moment ago, and the notice of it is on its way here.
+                Err(error) if error.outcome() == Outcome::PolicyInputStale && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                done => break done.map_err(|error| pending_error(operation, error))?,
+            }
+        };
     }
     let returns = endpoint
         .endpoint()

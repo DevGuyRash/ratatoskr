@@ -1358,6 +1358,7 @@ impl Endpoint {
                 if matches!(
                     outcome,
                     Outcome::PolicyDenied
+                        | Outcome::PolicyInputStale
                         | Outcome::NotFound
                         | Outcome::EpochStale
                         | Outcome::HeaderMismatch
