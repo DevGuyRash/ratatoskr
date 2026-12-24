@@ -131,6 +131,8 @@ struct Inner<P, J> {
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
     receipts: AtomicU64,
+    /// Whether receipts reach the sender of the message they are about, as a real broker has it.
+    forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
     quorum_answers:
@@ -225,6 +227,7 @@ where
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
+                forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
@@ -411,6 +414,11 @@ where
     /// Messages sequenced so far.
     pub fn accepted(&self) -> u64 {
         self.inner.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Pass each receipt on to the device that sent its message from now on (§9.2).
+    pub fn forward_receipts(&self) {
+        self.inner.forward_receipts.store(true, Ordering::SeqCst);
     }
 
     /// Receipts endpoints reported.
@@ -1305,6 +1313,27 @@ where
                 self.inner
                     .receipts
                     .fetch_add(receipts.receipts.len() as u64, Ordering::SeqCst);
+                if self.inner.forward_receipts.load(Ordering::SeqCst) {
+                    let state = self.inner.state.lock().await;
+                    for receipt in receipts.receipts {
+                        let ReceiptSubject::Message(message) = *receipt.statement.subject() else {
+                            continue;
+                        };
+                        let sender = state
+                            .spaces
+                            .get(&message.space)
+                            .and_then(|log| log.senders.get(&message.seq))
+                            .copied();
+                        let forwarded = Receipts {
+                            receipts: vec![receipt],
+                        };
+                        for handle in state.sessions.values() {
+                            if Some(handle.device) == sender {
+                                let _ = handle.outbound.try_send(Frame::wrap(0, &forwarded).ok()?);
+                            }
+                        }
+                    }
+                }
             }
             return None;
         }
