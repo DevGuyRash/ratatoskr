@@ -35,7 +35,7 @@ const DEVICES: usize = 256;
 /// [`PrincipalRecord`]: what an authority needs to build the set again.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceHistory {
-    /// The recovery signer the set began with, once the journal changed it.
+    /// The recovery signer the set began with, where the [`PrincipalRecord`] no longer says it.
     pub first_code: Option<VerifyingKey>,
     /// Removals, key rotations and changes of the recovery code, in order.
     pub changes: Vec<PlacedChange>,
@@ -85,6 +85,7 @@ pub struct JournalStanding {
 struct Walk {
     set: DeviceSet,
     devices: Vec<Signed<DeviceCertificate>>,
+    recoveries: Vec<crate::Recovery>,
     changes: Vec<PlacedChange>,
 }
 impl Walk {
@@ -132,20 +133,29 @@ impl Walk {
             });
         }
     }
-    fn recovered(&mut self, held: &crate::Recovery) -> Result<()> {
+    /// Take in a recovery this authority admitted. One by a code that the journal had replaced before
+    /// counts for no member (§4.6), and so for nothing here.
+    fn recovered(&mut self, held: &crate::Recovery) {
         let certificate = &held.certificate;
-        self.set.admit_certificate(
-            certificate.clone(),
-            &held.signer,
-            certificate.statement.issued_at,
-        )?;
-        self.set.rotate_recovery_key(
-            held.rotation.clone(),
-            held.device_signature,
-            &certificate.statement.device_key,
-        )?;
-        self.devices.push(certificate.clone());
-        Ok(())
+        let mut set = self.set.clone();
+        let admitted = set
+            .admit_certificate(
+                certificate.clone(),
+                &held.signer,
+                certificate.statement.issued_at,
+            )
+            .and_then(|_| {
+                set.rotate_recovery_key(
+                    held.rotation.clone(),
+                    held.device_signature,
+                    &certificate.statement.device_key,
+                )
+            });
+        if admitted.is_ok() {
+            self.set = set;
+            self.devices.push(certificate.clone());
+            self.recoveries.push(held.clone());
+        }
     }
 }
 
@@ -157,10 +167,11 @@ fn walk(
     entries: &[JournaledIdentity],
     void: &BTreeSet<u64>,
     others: &BTreeSet<DeviceId>,
-) -> Result<Walk> {
+) -> Walk {
     let mut walk = Walk {
         set: initial,
         devices: vec![record.enrollment.certificate.clone()],
+        recoveries: Vec::new(),
         changes: Vec::new(),
     };
     let mut linked = BTreeSet::new();
@@ -204,7 +215,7 @@ fn walk(
                 if let Some(own) = own
                     && !walk.holds(certificate.statement.device)
                 {
-                    walk.recovered(own)?;
+                    walk.recovered(own);
                 }
             }
             _ => {}
@@ -213,7 +224,7 @@ fn walk(
     // What this authority admitted and the journal does not say yet.
     for held in &record.recoveries {
         if !walk.holds(held.certificate.statement.device) {
-            walk.recovered(held)?;
+            walk.recovered(held);
         }
     }
     for certificate in &record.devices {
@@ -229,7 +240,7 @@ fn walk(
             });
         }
     }
-    Ok(walk)
+    walk
 }
 
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -267,7 +278,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         });
         let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
         let others = self.devices_of_others(principal, entries).await?;
-        let mut walked = walk(initial.clone(), &held, entries, &BTreeSet::new(), &others)?;
+        let mut walked = walk(initial.clone(), &held, entries, &BTreeSet::new(), &others);
         let void = rtk_identity::void_changes(
             entries,
             principal,
@@ -277,7 +288,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             now,
         )?;
         if !void.is_empty() {
-            walked = walk(initial, &held, entries, &void, &others)?;
+            walked = walk(initial, &held, entries, &void, &others);
         }
         let mut custody = rtk_identity::replay_custody(
             entries,
@@ -335,16 +346,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .copied()
             .collect();
         record.devices = walked.devices;
+        record.recoveries = walked.recoveries;
         let next = DeviceHistory {
-            first_code: if walked
-                .changes
-                .iter()
-                .any(|placed| matches!(placed.change, DeviceSetChange::RecoveryRotated { .. }))
-            {
-                first_code
-            } else {
-                None
-            },
+            first_code: first_code.filter(|_| record.first_recovery_key() != first_code),
             changes: walked.changes,
             removed,
         };
