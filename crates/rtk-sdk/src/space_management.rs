@@ -985,8 +985,9 @@ impl Endpoint {
     }
 }
 
-/// The change of `space` that this device made and the broker was not given, and whether this device
-/// has read it where it was sequenced. `None` as well for one that was refused: it changes nothing.
+/// The last change of `space` that this device made and after which the broker was given no policy, and
+/// whether this device has read it where it was sequenced. One that was refused changes nothing, but
+/// it may have taken the place of one that was not, so the policy is published as it stands.
 fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId, bool)>> {
     use crate::outbox::EntryState;
     let Some(change) = ctx.tx.get::<OutboxId>(UNPUBLISHED, space.as_bytes())? else {
@@ -995,7 +996,8 @@ fn unpublished(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId, bool)>
     let record = space::find(ctx.tx, space)?;
     let entry = crate::outbox::load(ctx.tx, change)?;
     Ok(match (record, entry.map(|entry| entry.state)) {
-        (None, _) | (_, None | Some(EntryState::Failed(_))) => None,
+        (None, _) => None,
+        (Some(_), None | Some(EntryState::Failed(_))) => Some((change, true)),
         (Some(record), Some(EntryState::Accepted { seq, .. })) => {
             Some((change, record.cursor >= seq))
         }

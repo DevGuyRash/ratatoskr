@@ -729,6 +729,55 @@ async fn a_change_that_is_finished_later_reaches_what_the_broker_shows() {
     f.close().await;
 }
 
+/// Alice hides her space and the broker's own policy is not told of it yet. Her next change is refused,
+/// because Bob removed Carol first: the one that stands reaches the broker all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_is_refused_does_not_hide_an_earlier_one_from_the_broker() {
+    use rtk_types::Discoverability::{Private, Unlisted};
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let_bob_administer(&f).await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    admit(&f.members[0], &f.members[2], &f.members[1], f.space).await;
+    let (alice, bob) = (f.members[0].endpoint(), f.members[1].endpoint());
+    let hers = f.members[0].sequencer().await.unwrap();
+    let his = f.members[1].sequencer().await.unwrap();
+    let generation = async || alice.space_info(f.space).await.unwrap().policy_generation;
+    let shown = listed_as(&f, generation().await, "unlisted");
+    api::completed(a.call::<ops::SpaceUpdate>(&shown).await);
+    assert!(shown_as_decided(&f, 0, Unlisted).await);
+    let before = generation().await;
+    hidden_late(&f, &a, &["link.l2"]).await;
+    until(async || {
+        alice.finish_native_changes(&hers).await.unwrap();
+        generation().await > before
+    })
+    .await;
+
+    until(async || {
+        let at = async |who: &rtk_sdk::Endpoint| who.space_info(f.space).await.unwrap().cursor;
+        at(bob).await == at(alice).await
+    })
+    .await;
+    let unheard = Held::until(Held::UNHEARD, 1500);
+    let out = bob.queue_native_removal(f.space, f.members[2].device());
+    bob.commit_native_change(&his, out.await.unwrap())
+        .await
+        .unwrap();
+    let mut next = listed_as(&f, generation().await, "private");
+    next.required_capabilities = Some(vec!["locator".parse().unwrap(), "link.l2".parse().unwrap()]);
+    reported(a.call::<ops::SpaceUpdate>(&next).await, Outcome::EpochStale);
+    drop(unheard);
+    until(async || {
+        let _ = rtkd_core::identity::maintain(&f.members[0]).await;
+        shown_as_decided(&f, 0, Private).await
+    })
+    .await;
+    assert_eq!(alice.publish_finished_changes(&hers).await.unwrap(), 0);
+    a.close().await;
+    f.close().await;
+}
+
 /// Bob decides otherwise before Alice's daemon has told the broker what she had decided: his decision
 /// stands. And when he closed the space, the broker refuses her daemon for good, which gives it up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
