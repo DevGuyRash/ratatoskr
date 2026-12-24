@@ -2362,11 +2362,17 @@ pub fn replay_identity(
                 replay.removed(removal.statement.device, signer, entry.point());
             }
             IdentityEvent::Record(IdentityRecord::DeviceSet(
-                DeviceSetChange::RecoveryRotated { rotation, .. },
+                change @ DeviceSetChange::RecoveryRotated { rotation, .. },
             )) => {
-                // A void code hands over to none that counts.
-                let mut void = replay.void_codes.iter();
-                if void.any(|code| rotation.verify(code).is_ok()) {
+                // A void code hands over to none that counts. Only a change that is in the chain says
+                // so: whoever kept a void code could otherwise name the good one in another.
+                let mut chain = cx.device_set.entries().iter();
+                if chain.any(|entry| change.journals(&entry.kind))
+                    && replay
+                        .void_codes
+                        .iter()
+                        .any(|code| rotation.verify(code).is_ok())
+                {
                     replay.void_codes.push(rotation.statement.new_key);
                 }
             }

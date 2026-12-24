@@ -1535,6 +1535,21 @@ impl Endpoint {
         self.submit_record(client, record, None).await
     }
 
+    /// Journal `record` and read this principal's journal then, so that what stands before it there
+    /// counts before it here as well. [`Self::submit_identity_record`] goes by its own entry at once.
+    pub(crate) async fn submit_in_order(
+        &self,
+        client: &BrokerClient,
+        record: IdentityRecord,
+    ) -> Result<()> {
+        let event = IdentityEvent::Record(record).to_authority()?;
+        let authority = None;
+        let _: IdentityReceipt = client
+            .request(&IdentitySubmit { event, authority }, SUBMIT_TIMEOUT)
+            .await?;
+        self.sync_identity(client).await.map(|_| ())
+    }
+
     async fn submit_record(
         &self,
         client: &BrokerClient,
