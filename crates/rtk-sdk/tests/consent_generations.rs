@@ -850,12 +850,7 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
         };
         rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Text(text))
     };
-    // As the daemon sends what somebody writes without a word about derivatives.
-    let says = async |said: &str| {
-        let mut compose = words(said);
-        let policy = bob.endpoint.default_derivative_policy(space).await;
-        compose.derivative_policy = policy.unwrap();
-        let id = bob.endpoint.send(compose).await.unwrap();
+    let sent = async |id: rtk_sdk::OutboxId| {
         b.wait_accepted(id, WAIT).await.unwrap();
         let message = bob.endpoint.sent_ref(id).await.unwrap();
         eventually(&alice.endpoint, || async {
@@ -864,6 +859,13 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
         })
         .await;
         message
+    };
+    // As the daemon sends what somebody writes without a word about derivatives.
+    let says = async |said: &str| {
+        let mut compose = words(said);
+        let policy = bob.endpoint.default_derivative_policy(space).await;
+        compose.derivative_policy = policy.unwrap();
+        sent(bob.endpoint.send(compose).await.unwrap()).await
     };
     let quotes = async |message, excerpt: &str| {
         let excerpt = rtk_proto::Excerpt::Text(excerpt.into());
@@ -876,12 +878,27 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
         let sent = alice.endpoint.send(compose).await;
         sent.map(drop).map_err(|error| error.outcome())
     };
-    let closed = bob
-        .endpoint
-        .publish_derivative_consent(space, DerivativeValue::Deny)
-        .await;
-    b.wait_accepted(closed.unwrap(), WAIT).await.unwrap();
-    let before = says("said in confidence").await;
+    // Under `allow`, to be edited later.
+    let publish = async |value| {
+        let published = bob.endpoint.publish_derivative_consent(space, value).await;
+        b.wait_accepted(published.unwrap(), WAIT).await.unwrap();
+    };
+    publish(DerivativeValue::Allow).await;
+    let open = says("said to all").await;
+    publish(DerivativeValue::Deny).await;
+    // The refusal is sealed in what the daemon sends, in plain text and replies, whose way a delegate's
+    // words take too, and in new words for a message that was open.
+    let endpoint = &bob.endpoint;
+    let excerpt = "in confidence";
+    let plain = endpoint.send_text(space, thread, "plainly in confidence".into());
+    let reply = endpoint.reply(open, thread, "a reply in confidence".into(), None);
+    let edit = endpoint.edit(open, thread, "edited in confidence".into());
+    let closed = [
+        says("said in confidence").await,
+        sent(plain.await.unwrap()).await,
+        sent(reply.await.unwrap()).await,
+        sent(edit.await.unwrap()).await,
+    ];
 
     for value in [DerivativeValue::WithinSpace, DerivativeValue::Allow] {
         let body = bob.endpoint.derivative_widening(space, value).await;
@@ -901,10 +918,12 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
         // Alice reads this after the widening, so she holds that too.
         let after = says("said to everybody").await;
         assert_eq!(quotes(after, "to everybody").await, Ok(()));
-        assert_eq!(
-            quotes(before, "in confidence").await,
-            Err(rtk_types::Outcome::QuoteDeniedByAuthor)
-        );
+        for message in closed {
+            assert_eq!(
+                quotes(message, excerpt).await,
+                Err(rtk_types::Outcome::QuoteDeniedByAuthor)
+            );
+        }
     }
     a.close().await;
     b.close().await;

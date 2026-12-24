@@ -545,6 +545,16 @@ pub(super) async fn dispatch(
                 }),
             );
             compose.derived_from.extend(input.sources);
+            // Whoever published a refusal says so here too. An `allow` of theirs is about their own
+            // words, and these are made from others'.
+            let decided = endpoint
+                .endpoint()
+                .default_derivative_policy(input.space)
+                .await
+                .map_err(domain)?;
+            if decided.quote == rtk_proto::DerivativeValue::Deny {
+                compose.derivative_policy = decided;
+            }
             let id = endpoint.endpoint().send(compose).await.map_err(domain)?;
             let seq = endpoint
                 .sequencer()
@@ -615,8 +625,10 @@ pub(super) async fn dispatch(
                         rtk_proto::DerivativeValue::Allow => {
                             "What you send in this space from now on may leave it: agents may read it through a gateway, and members may quote, cross-post and snapshot it elsewhere and pass it to webhooks. Bridges still need an opt-in of their own."
                         }
-                        rtk_proto::DerivativeValue::WithinSpace
-                        | rtk_proto::DerivativeValue::Deny => {
+                        rtk_proto::DerivativeValue::Deny => {
+                            "What you wrote and write in this space may not leave it, nor be quoted in it, so an agent behind a gateway cannot read it either. What you write from now on stays that way for good, and the space's archive does not take it in, so who joins later does not see it. The person who controls this principal opens what comes after with `rtk consent widen`."
+                        }
+                        rtk_proto::DerivativeValue::WithinSpace => {
                             "What you wrote and write in this space may not leave it, so an agent behind a gateway cannot read it either. The person who controls this principal opens it again with `rtk consent widen`."
                         }
                     }

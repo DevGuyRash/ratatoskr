@@ -185,6 +185,34 @@ pub(crate) fn standing_policy(ctx: &Ctx<'_>, space: SpaceId) -> Result<Derivativ
     })
 }
 
+/// Take from `policy`, of a message this endpoint's principal is about to send to `space`, whatever
+/// their published decision does not allow. The message keeps it when they widen that later (§8.8).
+/// It adds nothing, and leaves the platforms of the bridges the message names, which are decided apart.
+pub(crate) fn narrow_to_decision(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &mut DerivativePolicy,
+) -> Result<()> {
+    let Some(decided) = latest_own_projection(ctx, space, ctx.principal()?)? else {
+        return Ok(());
+    };
+    let bridged = !policy.bridge_platforms.is_empty() && policy.cross_post != DerivativeValue::Deny;
+    for value in [
+        &mut policy.quote,
+        &mut policy.cross_post,
+        &mut policy.snapshot,
+        &mut policy.webhook,
+        &mut policy.project,
+    ] {
+        *value = (*value).min(decided.value);
+    }
+    if bridged {
+        // One that forbids cross-posts outright crosses no bridge.
+        policy.cross_post = policy.cross_post.max(DerivativeValue::WithinSpace);
+    }
+    Ok(())
+}
+
 /// How much a derivative decision allows: a lower value is narrower (§12.9).
 fn breadth(value: DerivativeValue) -> u8 {
     match value {
