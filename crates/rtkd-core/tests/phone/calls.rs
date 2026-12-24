@@ -211,15 +211,40 @@ impl Line {
         assert_eq!(leg.number, PHONE);
         leg.id
     }
+    /// The person picks up, and the provider reports it.
+    async fn picks_up(&self, leg: &str) -> Telephone {
+        let telephone = self.r.fake.picks_up(&self.r.ca, leg, seconds()).await;
+        let event = format!("answered-{leg}");
+        let answered = self
+            .r
+            .fake
+            .reports_leg(&event, "call.answered", leg, seconds());
+        assert_eq!(self.r.delivers(&answered).await, 200);
+        telephone
+    }
     /// The person picks up, hears who listens, and presses the key.
     async fn joins(&self, event: &str) -> Telephone {
         let leg = self.calls_back(event).await;
-        let telephone = self.r.fake.picks_up(&self.r.ca, &leg, seconds()).await;
+        let telephone = self.picks_up(&leg).await;
         telephone.hums(Some(PERSON));
         self.told(&leg, "press 1").await;
         telephone.presses('1');
         self.carried(true).await;
         telephone
+    }
+    /// Whatever rings goes on ringing until the provider gives up.
+    async fn nobody_answers(&self) {
+        for leg in self.placed() {
+            if leg.ended.is_none() {
+                self.r.fake.hangs_up(&leg.id);
+                let event = format!("hangup-{}", leg.id);
+                let over = self
+                    .r
+                    .fake
+                    .reports_leg(&event, "call.hangup", &leg.id, seconds());
+                assert_eq!(self.r.delivers(&over).await, 200);
+            }
+        }
     }
     async fn told(&self, leg: &str, words: &str) {
         awaited(&format!("the telephone to be told {words:?}"), || async {
@@ -345,7 +370,7 @@ async fn person() {
     }
 
     // They pick up and are told who listens. Until they agree nothing crosses either way.
-    let telephone = r.fake.picks_up(&r.ca, &leg, seconds()).await;
+    let telephone = line.picks_up(&leg).await;
     telephone.hums(Some(PERSON));
     line.told(&leg, "Telnyx and the telephone carriers hear everything")
         .await;
@@ -453,6 +478,34 @@ async fn person() {
     line.carried(false).await;
     line.let_go(&telephone, "gone").await;
     assert_eq!(line.placed().len(), 1, "nobody is called again");
+
+    // Somebody else claims the number, and nobody ever presses the key: the telephone rings three
+    // times, and then no more, although the call goes on.
+    let mut dials = 0;
+    while line.placed().len() < 4 {
+        dials += 1;
+        assert!(
+            dials < 100,
+            "the telephone rang {} times",
+            line.placed().len()
+        );
+        let dialed = r.fake.dials(&format!("vain-{dials}"), PHONE, seconds());
+        assert_eq!(r.delivers(&dialed).await, 200);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        line.nobody_answers().await;
+    }
+    line.nobody_answers().await;
+    for again in ["again-1", "again-2"] {
+        tokio::time::sleep(ROUND).await;
+        let dialed = r.fake.dials(again, PHONE, seconds());
+        assert_eq!(r.delivers(&dialed).await, 200);
+        awaited("the caller to be turned away", || async {
+            r.fake.leg(&format!("v3:{again}")).ended.is_some()
+        })
+        .await;
+    }
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(line.placed().len(), 4, "the telephone is left alone");
     carol.close().await;
     drop(dave_client);
     line.close().await;
@@ -476,7 +529,7 @@ async fn faults() {
     })
     .await;
     let leg = line.placed()[0].id.clone();
-    let mut telephone = r.fake.picks_up(&r.ca, &leg, seconds()).await;
+    let mut telephone = line.picks_up(&leg).await;
     telephone.hums(Some(PERSON));
     line.told(&leg, "press 1").await;
     telephone.presses('1');
@@ -525,6 +578,20 @@ async fn faults() {
     }
     line.carried(false).await;
     line.let_go(&telephone, "hangup").await;
+
+    // The bridge's media never gets a connection. The person is not left in silence.
+    for daemon in [&r.alice, &r.bob] {
+        awaited("the members' own media", || async {
+            let status = daemon.call::<ops::CallMediaStatus>(&line.call).await.reply;
+            matches!(status, Reply::Completed { result } if result.connected)
+        })
+        .await;
+    }
+    rtk_env::failpoints::set("calls.answer", rtk_env::failpoints::Action::Error);
+    let telephone = line.joins("unconnected").await;
+    line.carried(false).await;
+    line.let_go(&telephone, "hangup").await;
+    rtk_env::failpoints::remove("calls.answer");
 
     // The call ends for everyone. The first hangup's answer is lost, and it is told again.
     let telephone = line.joins("ended").await;

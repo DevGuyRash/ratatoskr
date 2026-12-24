@@ -78,8 +78,9 @@ const ASKED: Duration = Duration::from_secs(45);
 /// How long the provider's stream may be silent or gone. It sends a packet every 20 ms, and
 /// reconnects within four seconds when it can.
 const LOST: Duration = Duration::from_secs(10);
-/// How long a call may go without this device's media before the telephone is let go.
-const UNHEARD: Duration = Duration::from_secs(15);
+/// How long a call may go without this device's media, at its start too, before the telephone is let
+/// go: nobody hears anybody meanwhile.
+const UNHEARD: Duration = Duration::from_secs(30);
 /// One write to the provider's stream. A peer that takes nothing for this long is lost.
 const WRITE: Duration = Duration::from_secs(2);
 /// How long a call may go on without a completed look at its rights, consents and recordings.
@@ -95,6 +96,10 @@ const FAREWELL: Duration = Duration::from_secs(5);
 /// the person who is in the call.
 const REFUSALS: usize = 2;
 const REFUSALS_A_MINUTE: usize = 20;
+/// How often in a row the telephone is called back although nobody presses the key, and how long it
+/// then stays quiet. Anybody can claim its number and so make it ring.
+const VAIN: u32 = 3;
+const QUIET: Duration = Duration::from_mins(10);
 const JOIN_KEY: char = '1';
 
 type Socket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
@@ -377,6 +382,8 @@ async fn look<G: Gate + 'static>(
                 call: None,
                 refusals: JoinSet::new(),
                 refused: VecDeque::new(),
+                vain: 0,
+                quiet: None,
             });
         }
     }
@@ -509,17 +516,46 @@ struct Serving<G> {
     refusals: JoinSet<()>,
     /// When the last ones were.
     refused: VecDeque<Instant>,
+    /// How often in a row the telephone rang and nobody joined, and until when it is left alone.
+    vain: u32,
+    quiet: Option<Instant>,
+}
+/// What came of a call from the telephone's number.
+#[derive(Clone, Copy)]
+enum Came {
+    /// It was not called back.
+    Nothing,
+    /// It rang, and nobody pressed the key.
+    InVain,
+    Joined,
 }
 struct Running {
     stop: CancellationToken,
     events: mpsc::Sender<Event>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Came>,
 }
 impl<G: Gate + 'static> Serving<G> {
     fn busy(&self) -> bool {
         self.call
             .as_ref()
             .is_some_and(|call| !call.task.is_finished())
+    }
+    /// Whether the telephone may ring now, by what came of the calls before.
+    async fn rings(&mut self) -> bool {
+        if let Some(over) = self.call.take_if(|call| call.task.is_finished()) {
+            match over.task.await {
+                Ok(Came::Joined) => self.vain = 0,
+                Ok(Came::InVain) => {
+                    self.vain += 1;
+                    if self.vain >= VAIN {
+                        tracing::warn!("the telephone rang in vain too often and is left alone");
+                        self.quiet = Some(Instant::now() + QUIET);
+                    }
+                }
+                Ok(Came::Nothing) | Err(_) => {}
+            }
+        }
+        self.quiet.is_none_or(|until| Instant::now() >= until)
     }
     async fn take(
         &mut self,
@@ -534,11 +570,12 @@ impl<G: Gate + 'static> Serving<G> {
         };
         let bridge = self.assembled.bridge.clone();
         let runtime = self.assembled.runtime.clone();
+        let free = !self.busy() && self.rings().await;
         match event {
             // One telephone, once: any other caller is turned away beside the call that runs.
-            Event::Incoming(incoming) if self.busy() || role.config.target != incoming.from => {
+            Event::Incoming(incoming) if !free || role.config.target != incoming.from => {
                 self.refused
-                    .retain(|at| at.elapsed() < Duration::from_secs(60));
+                    .retain(|at| at.elapsed() < Duration::from_mins(1));
                 if self.refusals.len() < REFUSALS && self.refused.len() < REFUSALS_A_MINUTE {
                     self.refused.push_back(Instant::now());
                     self.refusals.spawn(async move {
@@ -569,6 +606,7 @@ impl<G: Gate + 'static> Serving<G> {
                     desk: desk.clone(),
                     operator: spoken(&role.config.operator),
                     caller: format!("voice:{}/{}", role.config.workspace, role.config.target),
+                    came: Came::Nothing,
                     events: reported,
                     stop: stop.clone(),
                 };
@@ -633,6 +671,7 @@ struct Telephone<G> {
     desk: Arc<Desk>,
     operator: String,
     caller: String,
+    came: Came,
     events: mpsc::Receiver<Event>,
     stop: CancellationToken,
 }
@@ -660,7 +699,7 @@ impl<G: Gate + 'static> Telephone<G> {
     }
 
     /// Turn the ringing call away and, when the space has a call, ring its number back.
-    async fn answer(mut self, incoming: String) {
+    async fn answer(mut self, incoming: String) -> Came {
         let call = self.call().await.ok().flatten();
         let about = call
             .as_ref()
@@ -675,16 +714,16 @@ impl<G: Gate + 'static> Telephone<G> {
             Ok(Done::Taken { .. }) => {}
             Ok(done) => {
                 tracing::info!(?done, "a caller did not wait to be turned away");
-                return;
+                return Came::Nothing;
             }
             Err(error) => {
                 tracing::warn!(outcome = %error.0, "a caller was not turned away");
-                return;
+                return Came::Nothing;
             }
         }
         let Some(call) = call else {
             tracing::info!("a telephone called while its space had no call");
-            return;
+            return Came::Nothing;
         };
         // The space decides that this bridge may join its calls; a telephone does not ring for one
         // that would be refused.
@@ -699,14 +738,14 @@ impl<G: Gate + 'static> Telephone<G> {
                 .any(|right| right.as_str() == "call:join")
         }) {
             tracing::warn!("this bridge does not hold call:join in its space");
-            return;
+            return Came::Nothing;
         }
         // The last leg may still be up: its record is not given to another.
         if let Ok(Some(left)) = self.bridge.placed().await {
             self.hang_up(&left).await;
         }
         if !matches!(self.bridge.placed().await, Ok(None)) {
-            return;
+            return Came::Nothing;
         }
         let ended = self.carry(call.announcement).await;
         match ended {
@@ -714,6 +753,7 @@ impl<G: Gate + 'static> Telephone<G> {
             Err(End::Over(outcome)) => tracing::info!(%outcome, "telephone call let go"),
         }
         self.desk.expect(None);
+        self.came
     }
 
     async fn carry(&mut self, about: MessageRef) -> std::result::Result<(), End> {
@@ -758,6 +798,7 @@ impl<G: Gate + 'static> Telephone<G> {
             // leg it is.
             Done::Unknown => {}
         }
+        self.came = Came::InVain;
         let mut stream = Stream::new(sockets);
         let result = self.connected(&mut placed, &mut stream).await;
         // Nothing crosses from here on, whatever the provider and the space still have to be told.
@@ -838,26 +879,33 @@ impl<G: Gate + 'static> Telephone<G> {
         placed: &mut Placed,
         stream: &mut Stream,
     ) -> std::result::Result<(), End> {
-        // Somebody answers.
+        // Somebody answers. The provider may open the stream while it still rings, and speaks to
+        // nobody before the answer.
         let deadline = Instant::now() + RINGS;
-        loop {
+        let (mut started, mut answered) = (false, false);
+        while !(started && answered) {
             tokio::select! {
                 _ = self.stop.cancelled() => return Err(End::Over(Outcome::TargetUnavailable)),
                 _ = tokio::time::sleep_until(deadline) => return Err(End::Gone),
-                event = self.events.recv() => self.ended(placed, event)?,
+                event = self.events.recv() => {
+                    answered |= matches!(&event, Some(Event::Answered { leg })
+                        if placed.leg.as_ref().is_none_or(|held| held == leg));
+                    self.ended(placed, event)?;
+                }
                 frame = stream.next() => match frame {
                     Ok(Frame::Started { leg }) => {
                         if placed.leg.as_ref().is_some_and(|held| *held != leg) {
                             return Err(End::Over(Outcome::TargetMismatch));
                         }
                         placed.leg = Some(leg);
-                        break;
+                        started = true;
                     }
                     Ok(_) => {}
                     Err(end) => return Err(end),
                 },
             }
         }
+        stream.answered();
         self.place(placed).await?;
         // They are told what this telephone lets others hear, and choose.
         let greeting = format!(
@@ -880,6 +928,7 @@ impl<G: Gate + 'static> Telephone<G> {
                 },
             }
         }
+        self.came = Came::Joined;
         self.join(placed.about).await?;
         self.talk(placed, stream).await
     }
@@ -920,7 +969,22 @@ impl<G: Gate + 'static> Telephone<G> {
             .wait_accepted(told, Duration::from_secs(10))
             .await
             .map_err(refused)?;
-        Ok(())
+        // The space may have refused what the broker took. No voice goes in without its label.
+        let mut changes = endpoint.changes();
+        let labelled = async {
+            loop {
+                let session = endpoint.call_session(announcement).await.map_err(refused)?;
+                if session.phones.contains_key(&self.runtime.device()) {
+                    return Ok(());
+                }
+                if changes.changed().await.is_err() {
+                    return Err(End::Over(Outcome::TargetUnavailable));
+                }
+            }
+        };
+        timeout(Duration::from_secs(10), labelled)
+            .await
+            .unwrap_or(Err(End::Over(Outcome::PolicyDenied)))
     }
 
     /// Exchange audio until something ends it.
@@ -1085,6 +1149,10 @@ impl<G: Gate + 'static> View<G> {
         {
             return Err(End::Over(Outcome::TargetUnavailable));
         }
+        // Left and joined again by somebody else at this daemon: the voice has no label any more.
+        if !session.phones.contains_key(&self.runtime.device()) {
+            return Err(End::Over(Outcome::PolicyDenied));
+        }
         if let CallStanding::Stopped(outcome) | CallStanding::Out(outcome) = endpoint
             .call_standing(announcement)
             .await
@@ -1210,7 +1278,8 @@ struct Stream {
     /// When the provider last said anything.
     alive: Instant,
     malformed: u32,
-    opened: bool,
+    /// Whether somebody answered: from then on the stream carries audio all the time.
+    answered: bool,
 }
 impl Stream {
     fn new(sockets: mpsc::Receiver<Socket>) -> Self {
@@ -1219,14 +1288,18 @@ impl Stream {
             socket: None,
             alive: Instant::now(),
             malformed: 0,
-            opened: false,
+            answered: false,
         }
+    }
+    fn answered(&mut self) {
+        self.answered = true;
+        self.alive = Instant::now();
     }
     /// The next frame. Cancelling this loses none. A connection that breaks or goes silent is
     /// dropped, and the provider opens another; one that does not come in time ends the call.
     async fn next(&mut self) -> std::result::Result<Frame, End> {
         loop {
-            let limit = if self.opened {
+            let limit = if self.answered {
                 self.alive + LOST
             } else {
                 // Nobody has answered yet: the caller's own deadline runs.
@@ -1238,7 +1311,6 @@ impl Stream {
                     Some(socket) => {
                         self.socket = Some(socket);
                         self.alive = Instant::now();
-                        self.opened = true;
                     }
                     None => return Err(End::Over(Outcome::TargetUnavailable)),
                 },

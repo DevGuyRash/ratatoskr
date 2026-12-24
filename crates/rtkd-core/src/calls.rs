@@ -486,6 +486,10 @@ impl Worker {
             Act::Voice(announcement, frames) => {
                 rtk_env::failpoint!("calls.voice").map_err(domain)?;
                 let (media, voice) = self.media(announcement).await?;
+                // Without a connection nothing is heard, and what waits for one is stale by then.
+                if !media.connected {
+                    return Err(unreachable());
+                }
                 if voice == dto::CallVoice::Sending {
                     for frame in frames {
                         match media.component.request(Command::Audio(frame)).await {
@@ -1617,6 +1621,7 @@ impl Worker {
         if !media.answered
             && let Some(sdp) = state.answers.get(&own)
         {
+            rtk_env::failpoint!("calls.answer").map_err(domain)?;
             media
                 .component
                 .control(Control::AcceptAnswer {

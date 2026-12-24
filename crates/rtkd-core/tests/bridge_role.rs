@@ -64,6 +64,30 @@ fn the_operators_provisioning_names_handles_and_never_a_secret() {
     }
 }
 
+/// A telephone takes part in one space's calls, and an operator who names two is told so instead of
+/// finding one of them silent (PRD §17.6).
+#[cfg(all(unix, feature = "voice"))]
+#[test]
+fn a_voice_bridge_serves_one_space() {
+    use rtk_types::HasOutcome;
+    use rtkd_core::{bridge_role::Role, process::BridgePlatform};
+    let directory = tempfile::tempdir().unwrap();
+    let inbound = "[inbound]\nurl = \"https://bridge.example.test/telnyx\"\npublic_key = \"key\"\n[inbound.listener]\nlisten = \"127.0.0.1:0\"\ncertificate = \"bridge.pem\"\nkey = \"bridge.key\"\n";
+    let served = |text: &str| {
+        let config = BridgeConfig::load(&write(directory.path(), text)).unwrap();
+        let platform = BridgePlatform::Voice;
+        Role { platform, config }.platform()
+    };
+    let one = provisioning(inbound);
+    assert!(served(&one).is_ok());
+    let other = "space:baaaaaaaaaaaaaaaaaaaaaaaaa";
+    let two = one.replace(
+        &format!("[\"{SPACE}\"]"),
+        &format!("[\"{SPACE}\", \"{other}\"]"),
+    );
+    assert_eq!(served(&two).unwrap_err().outcome(), Outcome::Malformed);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_process_refuses_poor_provisioning_and_a_missing_token_before_it_starts() {
     let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))

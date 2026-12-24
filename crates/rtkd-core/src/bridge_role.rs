@@ -209,6 +209,11 @@ impl Role {
                 }
             }
         }
+        if platform == rtk_bridges::Platform::Voice && self.config.spaces.len() > 1 {
+            return Err(Error::malformed(
+                "a telephone takes part in the calls of one space: name one in `spaces`",
+            ));
+        }
         Ok(platform)
     }
     fn served(&self) -> Result<rtk_bridges::Platform> {
