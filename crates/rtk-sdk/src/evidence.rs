@@ -312,7 +312,14 @@ impl Endpoint {
                     return Err(gap());
                 }
                 if let Some(witnessed) = witnessed {
-                    let trust = &ctx.inner.trust.kt;
+                    // A journal is witnessed by the witnesses of its own broker's log.
+                    let log = match crate::sequencer::partner(ctx.tx, value.space)? {
+                        Some(partner) => {
+                            crate::partner::log_of(ctx.tx, &ctx.inner.trust, partner.org)?
+                        }
+                        None => crate::partner::OrgLog::own(&ctx.inner.trust),
+                    };
+                    let trust = &log.kt;
                     rtk_kt::check_journal_mirror(
                         &witnessed,
                         &value.head,
