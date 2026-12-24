@@ -57,6 +57,41 @@ pub enum Step {
         #[arg(long)]
         next: PathBuf,
     },
+    /// Sign that installations trust another log or other witnesses from now on, as a signer in
+    /// force: after a theft of the log key, or when a witness is replaced.
+    SignTrust {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The channel file that installations have now.
+        #[arg(long)]
+        current: PathBuf,
+        /// The channel file that takes its place. Read both with `show` first.
+        #[arg(long)]
+        next: PathBuf,
+        /// The signers in force, once they are no longer the ones the channel names.
+        #[arg(long)]
+        signers: Option<PathBuf>,
+    },
+    /// Log a change of trust that the signers signed, and have the witnesses it replaces confirm
+    /// it. Every later `publish` carries it to the installations.
+    ChangeTrust {
+        /// The state directory of the next log.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Where the `release-lines` of the log given up are, if not there as well.
+        #[arg(long)]
+        previous_state_dir: Option<PathBuf>,
+        /// What `sign-trust` printed; once per signer.
+        #[arg(long = "signature", required = true)]
+        signatures: Vec<PathBuf>,
+        /// A CA certificate of the witnesses that are replaced, in DER, where they use no public
+        /// one.
+        #[arg(long = "witness-ca")]
+        witness_ca: Vec<PathBuf>,
+        /// A witness's address, where it is not public.
+        #[arg(long = "witness-address", value_name = "ORIGIN=IP")]
+        witness_addresses: Vec<String>,
+    },
     /// Sign that a passing `system_install` proof is of this `rtkd`, so that it earns SC-2.
     SignConformance {
         #[arg(long)]
@@ -219,6 +254,29 @@ pub fn run(step: Step) -> Result<()> {
             &read(&current)?,
             read(&next)?,
         )?),
+        Step::SignTrust {
+            state_dir,
+            current,
+            next,
+            signers,
+        } => print(&desk::sign_trust_change(
+            &state_dir,
+            &current,
+            &next,
+            signers.as_deref().map(read).transpose()?,
+        )?),
+        Step::ChangeTrust {
+            state_dir,
+            previous_state_dir,
+            signatures,
+            witness_ca,
+            witness_addresses,
+        } => crate::runtime()?.block_on(desk::change_trust(
+            &state_dir,
+            previous_state_dir.as_deref(),
+            witness_network(&witness_ca, &witness_addresses)?,
+            read_all(&signatures)?,
+        )),
         Step::SignConformance {
             state_dir,
             program,
@@ -332,17 +390,7 @@ pub fn run(step: Step) -> Result<()> {
             witness_addresses,
             output,
         } => {
-            let network = desk::WitnessNetwork {
-                ca: files(&witness_ca)?,
-                internal_destinations: witness_addresses
-                    .iter()
-                    .map(|entry| {
-                        let (origin, address) = entry.rsplit_once('=')?;
-                        Some((origin.to_owned(), vec![address.parse().ok()?]))
-                    })
-                    .collect::<Option<_>>()
-                    .ok_or_else(|| malformed("--witness-address ORIGIN=IP"))?,
-            };
+            let network = witness_network(&witness_ca, &witness_addresses)?;
             let release = artifact
                 .map(|artifact| Ok::<_, Error>((std::fs::read(artifact)?, read_all(&signatures)?)))
                 .transpose()?;
@@ -356,6 +404,21 @@ pub fn run(step: Step) -> Result<()> {
             ))?)
         }
     }
+}
+
+/// The route to witnesses with certificates or addresses of their own.
+fn witness_network(ca: &[PathBuf], addresses: &[String]) -> Result<desk::WitnessNetwork> {
+    Ok(desk::WitnessNetwork {
+        ca: files(ca)?,
+        internal_destinations: addresses
+            .iter()
+            .map(|entry| {
+                let (origin, address) = entry.rsplit_once('=')?;
+                Some((origin.to_owned(), vec![address.parse().ok()?]))
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| malformed("--witness-address ORIGIN=IP"))?,
+    })
 }
 
 fn malformed(context: &'static str) -> Error {

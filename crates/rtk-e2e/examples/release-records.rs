@@ -10,13 +10,16 @@
 //! `--release-trust`. `release-records sign DESK VERSION RTKD PROOF OUTPUT [CELL-INIT]` writes
 //! `release.rce` and `conformance.rce`; `-` for the proof writes the release alone.
 //! `release-records downgrade DESK FROM VERSION RTKD OUTPUT` lets an installation of version FROM
-//! go back to VERSION.
+//! go back to VERSION. `release-records new-log DESK ORIGIN OUTPUT` gives the desk another log and
+//! log key, as after a theft, and writes the `release-trust.rce` that names it. Every record signed
+//! afterwards brings installations to it.
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_env::Clock;
 use rtk_kt::{
-    Cosignature, DowngradeStatement, IndependenceStatement, LogHead, MemoryStore, NoteRole,
-    RecordLog, ReleaseArtifact, ReleaseLogLeaf, ReleaseSignerSet, ReleaseTrust, ReleaseUpdate,
-    TransparencySigningKey, WitnessPolicy, WitnessRecord, sign_downgrade, sign_release,
+    CheckpointNote, Cosignature, DowngradeStatement, IndependenceStatement, LogHead, MemoryStore,
+    NoteRole, RecordLog, ReleaseArtifact, ReleaseLogLeaf, ReleaseSignerSet, ReleaseTrust,
+    ReleaseUpdate, TransparencySigningKey, TrustChange, WitnessPolicy, WitnessRecord,
+    sign_downgrade, sign_release, sign_trust_change,
 };
 use rtk_sdk::installation::{BuildConformance, ConformanceRecord, sign_conformance};
 use rtk_types::DurationMs;
@@ -79,6 +82,71 @@ impl Desk {
         )?)
     }
 
+    /// The name of the log in use, and its key.
+    fn log_key(&self) -> Result<(String, TransparencySigningKey), Failure> {
+        let origin = match std::fs::read_to_string(self.directory.join("origin")) {
+            Ok(origin) => origin,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((ORIGIN.into(), self.note(LOG, NoteRole::Log)?));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let key = self.note(&origin, NoteRole::Log)?;
+        Ok((origin, key))
+    }
+
+    /// The head of `log` as both witnesses see it.
+    fn witnessed(&self, log: &RecordLog<MemoryStore>) -> Result<CheckpointNote, Failure> {
+        let now = rtk_env::SystemClock.now();
+        let mut checkpoint = log.checkpoint(&self.log_key()?.1)?;
+        for name in ["release-w1", "release-w2"] {
+            let key = self.note(name, NoteRole::Witness)?;
+            let signature =
+                Cosignature::sign(&key, &checkpoint, now)?.to_note_signature(&key.public_key());
+            checkpoint = checkpoint.with_signature(signature)?;
+        }
+        Ok(checkpoint)
+    }
+
+    /// Every change of trust so far, which each record carries.
+    fn trust_changes(&self) -> Result<Vec<TrustChange>, Failure> {
+        match std::fs::read(self.directory.join("trust-changes.rce")) {
+            Ok(bytes) => Ok(rtk_codec::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Give up the log and its key, and go on in the new log `origin`.
+    pub fn replace_log(&self, origin: &str) -> Result<(), Failure> {
+        let previous = self.trust()?;
+        std::fs::write(self.directory.join("origin"), origin)?;
+        let next = self.trust()?;
+        let leaf = TrustChange::leaf(&previous, &next)?;
+        let leaves = vec![leaf.clone()];
+        std::fs::write(self.directory.join("log.rce"), rtk_codec::to_vec(&leaves)?)?;
+        let mut log = RecordLog::open(origin.into(), MemoryStore::new())?;
+        let log_index = log.append(leaf)?;
+        let mut changes = self.trust_changes()?;
+        changes.push(TrustChange {
+            signatures: self
+                .signers()?
+                .iter()
+                .map(|key| sign_trust_change(key, &previous, &next))
+                .collect::<Result<_, _>>()?,
+            log_index,
+            inclusion_proof: log.inclusion(log_index)?,
+            checkpoint: self.witnessed(&log)?,
+            previous,
+            next,
+        });
+        std::fs::write(
+            self.directory.join("trust-changes.rce"),
+            rtk_codec::to_vec(&changes)?,
+        )?;
+        Ok(())
+    }
+
     fn witness(&self, name: &str) -> Result<WitnessRecord, Failure> {
         let declaration = SigningKey::generate(
             &mut SeededRng::from_seed(*self.derived(&format!("{name}-declaration"))?),
@@ -99,6 +167,7 @@ impl Desk {
 
     /// What an installation pins.
     pub fn trust(&self) -> Result<ReleaseTrust, Failure> {
+        let (origin, log_key) = self.log_key()?;
         Ok(ReleaseTrust {
             signers: ReleaseSignerSet::new(
                 self.signers()?
@@ -112,8 +181,8 @@ impl Desk {
                 vec![self.witness("release-w1")?, self.witness("release-w2")?],
                 independence("release host"),
             )?,
-            origin: ORIGIN.into(),
-            log_key: self.note(LOG, NoteRole::Log)?.public_key(),
+            origin,
+            log_key: log_key.public_key(),
             max_staleness: DurationMs::from_hours(1),
         })
     }
@@ -121,13 +190,13 @@ impl Desk {
     /// The log as it stands, its leaves, and every head an installation may have seen last.
     #[allow(clippy::type_complexity)]
     fn log(&self) -> Result<(RecordLog<MemoryStore>, Vec<Vec<u8>>, Vec<LogHead>), Failure> {
-        let mut log = RecordLog::open(ORIGIN.into(), MemoryStore::new())?;
+        let (origin, key) = self.log_key()?;
+        let mut log = RecordLog::open(origin, MemoryStore::new())?;
         let leaves: Vec<Vec<u8>> = match std::fs::read(self.directory.join("log.rce")) {
             Ok(bytes) => rtk_codec::from_slice(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         };
-        let key = self.note(LOG, NoteRole::Log)?;
         let mut heads = Vec::new();
         for leaf in &leaves {
             log.append(leaf.clone())?;
@@ -153,7 +222,7 @@ impl Desk {
             digest: rtk_crypto::sha256(bytes),
         };
         let (mut log, mut leaves, heads) = self.log()?;
-        let log_key = self.note(LOG, NoteRole::Log)?;
+        let (origin, _) = self.log_key()?;
         let leaf = ReleaseLogLeaf {
             artifact: artifact.clone(),
             logged_at: now,
@@ -162,13 +231,7 @@ impl Desk {
         let index = log.append(leaf.clone())?;
         leaves.push(leaf.clone());
         std::fs::write(self.directory.join("log.rce"), rtk_codec::to_vec(&leaves)?)?;
-        let mut checkpoint = log.checkpoint(&log_key)?;
-        for name in ["release-w1", "release-w2"] {
-            let key = self.note(name, NoteRole::Witness)?;
-            let signature =
-                Cosignature::sign(&key, &checkpoint, now)?.to_note_signature(&key.public_key());
-            checkpoint = checkpoint.with_signature(signature)?;
-        }
+        let checkpoint = self.witnessed(&log)?;
         let downgrade = match from {
             None => None,
             Some(from) => {
@@ -181,7 +244,7 @@ impl Desk {
                 for key in signers {
                     statement
                         .signatures
-                        .push(sign_downgrade(key, ORIGIN, 0, from, &artifact)?);
+                        .push(sign_downgrade(key, &origin, 0, from, &artifact)?);
                 }
                 Some(statement)
             }
@@ -190,7 +253,7 @@ impl Desk {
             update: ReleaseUpdate {
                 signatures: signers
                     .iter()
-                    .map(|key| sign_release(key, ORIGIN, 0, &artifact))
+                    .map(|key| sign_release(key, &origin, 0, &artifact))
                     .collect::<Result<_, _>>()?,
                 artifact,
                 log_leaf: leaf,
@@ -201,6 +264,7 @@ impl Desk {
                 downgrade,
             },
             rotations: Vec::new(),
+            trust_changes: self.trust_changes()?,
             consistency: heads
                 .iter()
                 .map(|head| Ok((head.size, log.consistency(head)?)))
@@ -276,7 +340,13 @@ pub fn run(args: &[&str]) -> Result<String, Failure> {
             put(output, "release.rce", &record)?;
             Ok(format!("signed records are in {output}"))
         }
-        _ => Err("usage: release-records trust DESK OUTPUT | sign DESK VERSION RTKD PROOF|- OUTPUT [CELL-INIT] | downgrade DESK FROM VERSION RTKD OUTPUT".into()),
+        ["new-log", desk, origin, output] => {
+            let desk = Desk::open(desk.as_ref())?;
+            desk.replace_log(origin)?;
+            put(output, "release-trust.rce", &desk.trust()?)?;
+            Ok(format!("the new release trust is in {output}"))
+        }
+        _ => Err("usage: release-records trust DESK OUTPUT | new-log DESK ORIGIN OUTPUT | sign DESK VERSION RTKD PROOF|- OUTPUT [CELL-INIT] | downgrade DESK FROM VERSION RTKD OUTPUT".into()),
     }
 }
 

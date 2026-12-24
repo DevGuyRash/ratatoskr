@@ -352,10 +352,13 @@ fn store_log_secret(keys: &impl KeyStore, seed: &[u8; 32]) -> Result<()> {
 /// Where a log and the release it serves are kept. Everything there is public, and apart from the
 /// key, so that the operator can copy it.
 fn line(state: &Path, origin: &str) -> Result<PathBuf> {
-    let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())[..16]);
-    let directory = state.join("release-lines").join(name);
+    let directory = line_path(state, origin);
     std::fs::create_dir_all(&directory)?;
     Ok(directory)
+}
+fn line_path(state: &Path, origin: &str) -> PathBuf {
+    let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())[..16]);
+    state.join("release-lines").join(name)
 }
 
 fn log_signer(state: &Path, origin: &str) -> Result<TransparencySigningKey> {
@@ -673,8 +676,8 @@ async fn cosign(
 
 /// Log the change of trust that the signers in force signed, have the witnesses it replaces
 /// co-sign it, and keep it for every later [`publish`] (§7.8, §25 A2). `state` holds the next log.
-/// Where that is a new one, `previous_state` holds the log given up, whose directory only has to
-/// be readable: what is taken from it is public, and is checked again.
+/// Where that is a new one, `previous_state` holds the log given up, or a copy of its
+/// `release-lines`: what is taken from it is public, and is checked again.
 ///
 /// Run again it adds signatures to a change that is kept, which a change of signers can require.
 pub async fn change_trust(
@@ -700,8 +703,16 @@ pub async fn change_trust(
     let directory = line(state, &next.origin)?;
     let mut history = History::read(&directory)?;
     if history.trust_changes.is_empty() && history.rotations.is_empty() {
-        // The line goes on from the log that is given up.
-        history = History::read(&line(previous_state.unwrap_or(state), &previous.origin)?)?;
+        // The line goes on from the log that is given up. Without it, changes that installations
+        // still have to follow would be lost.
+        let before = line_path(previous_state.unwrap_or(state), &previous.origin);
+        if !before.join("log.db").is_file() {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "the log that is given up; name the state directory that holds its `release-lines`",
+            ));
+        }
+        history = History::read(&before)?;
     }
     let signers = in_force(&previous.signers, &history.rotations)?;
     let kept = history
