@@ -14,6 +14,7 @@ mod recovery_client;
 mod second_device;
 
 use moved_clock::MovedClock;
+use nix::sys::signal::Signal;
 use recovery_client::Client;
 use second_device::SecondDevice;
 use serde_json::{Value, json};
@@ -240,20 +241,27 @@ impl Machine {
     }
 
     fn stop(&mut self) {
-        let Some(mut child) = self.daemon.take() else {
+        self.end(Signal::SIGTERM);
+    }
+
+    fn end(&mut self, signal: Signal) {
+        self.signal(signal);
+        if let Some(mut child) = self.daemon.take() {
+            child.wait().unwrap();
+        }
+    }
+
+    fn signal(&self, signal: Signal) {
+        let Some(child) = &self.daemon else {
             return;
         };
         // Bubblewrap waits for the daemon it started and passes no signal on.
         let id = child.id();
         let started = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
         for daemon in started.split_whitespace() {
-            nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(daemon.parse().unwrap()),
-                nix::sys::signal::Signal::SIGTERM,
-            )
-            .unwrap();
+            let daemon = nix::unistd::Pid::from_raw(daemon.parse().unwrap());
+            nix::sys::signal::kill(daemon, signal).unwrap();
         }
-        child.wait().unwrap();
     }
 
     /// One message each way in `space`, each read by the other agent.
@@ -397,8 +405,9 @@ fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
 
 /// One member's machine is off while everything happens in a space that can: somebody is added,
 /// removed and added again, a role and the policy change, messages expire and are deleted, a file
-/// is sent, and credentials are renewed. When it is back it reads and writes there, and says of the
-/// space what the others say (PRD §4.3, §5, §6.13).
+/// is sent, and credentials are renewed. When it is back it reads and writes there, a message that was
+/// on its way when it stopped arrives, and it says of the space what the others say (PRD §4.3, §5,
+/// §6.13).
 #[test]
 fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
     let mut home = Machine::serving();
@@ -420,7 +429,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
     let member = |principal: &str| json!({"space": space, "principal": principal});
     // A member is somebody the others hear, and somebody who was removed is told and refused.
     let tried = std::cell::Cell::new(0);
-    let hears = |machine: &Machine, agent: Option<&str>, who: &str| {
+    let hears = |home: &Machine, machine: &Machine, agent: Option<&str>, who: &str| {
         tried.set(tried.get() + 1);
         let words = format!("{who} is here, {}", tried.get());
         machine.eventually(&words, || {
@@ -428,7 +437,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
         });
         home.message(&space, &words);
     };
-    let remove_carol = || {
+    let remove_carol = |home: &Machine| {
         home.change(None, &["space", "remove"], &member(carol));
         home.eventually("Carol is out", || {
             home.is_out(Some("carol"), &space).then_some(())
@@ -437,8 +446,8 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
     };
     home.done(None, &["invite", &space, bob]);
     home.done(None, &["invite", &space, mia]);
-    hears(&home, Some("bob"), "bob");
-    hears(&away, None, "mia");
+    hears(&home, &home, Some("bob"), "bob");
+    hears(&home, &away, None, "mia");
     let send = |machine: &Machine, words: &str, more: Value| {
         let mut message = json!({
             "space": space, "thread": null, "text": words, "reply_to": null, "quote": null,
@@ -456,9 +465,16 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
         .into_iter()
         .enumerate()
     {
+        // Mia writes, and both machines stop before the server took it.
+        let on_its_way = format!("on its way, round {round}");
+        home.signal(Signal::SIGSTOP);
+        send(&away, &on_its_way, json!({}));
+        std::thread::sleep(Duration::from_secs(3));
         away.stop();
+        home.end(Signal::SIGKILL);
+        home.start();
         home.done(None, &["invite", &space, carol]);
-        hears(&home, Some("carol"), "carol");
+        hears(&home, &home, Some("carol"), "carol");
         send(
             &home,
             &format!("a file, round {round}"),
@@ -487,7 +503,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
                 "message": sent, "preserve_for_report": false,
             }),
         );
-        remove_carol();
+        remove_carol(&home);
         home.change(
             None,
             &["role", "create"],
@@ -512,7 +528,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
             }),
         );
         home.done(None, &["invite", &space, carol]);
-        hears(&home, Some("carol"), "carol");
+        hears(&home, &home, Some("carol"), "carol");
         let words = format!("welcome back, round {round}");
         send(&home, &words, json!({}));
         home.clock.pass(absence / 2);
@@ -520,18 +536,22 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
         away.start();
         away.eventually(&words, || away.texts(None).contains(&words).then_some(()));
         assert!(!away.texts(None).contains(&taken_back));
+        // What she had written is there once, and does not hold back what she writes now.
         let answer = format!("thank you, round {round}");
         send(&away, &answer, json!({}));
+        home.message(&space, &on_its_way);
         for agent in [None, Some("bob"), Some("carol")] {
             home.eventually(&answer, || {
                 home.texts(agent).contains(&answer).then_some(())
             });
         }
+        let read = home.texts(None);
+        assert_eq!(read.iter().filter(|text| **text == on_its_way).count(), 1);
         let held = home.space(None, &space);
         assert_eq!(home.space(Some("bob"), &space), held);
         assert_eq!(away.space(None, &space), held);
         // Carol is out again, for the next time.
-        remove_carol();
+        remove_carol(&home);
     }
 }
 

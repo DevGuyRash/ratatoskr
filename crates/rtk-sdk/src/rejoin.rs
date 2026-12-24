@@ -267,7 +267,6 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
                     outbox::store(tx, &entry)?;
                 }
                 (outbox::EntryKind::Message, EntryState::Prepared { .. }) => {
-                    outbox::left_out(tx, &entry)?;
                     entry.state = EntryState::Queued;
                     outbox::store(tx, &entry)?;
                 }

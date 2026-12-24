@@ -2078,10 +2078,12 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 .await?;
             endpoint
                 .run_changed(move |ctx| {
-                    // An earlier copy of it may have been sequenced meanwhile.
-                    if let Some(mut entry) = outbox::load(ctx.tx, id)?
-                        && entry.waits()
-                    {
+                    if let Some(mut entry) = outbox::load(ctx.tx, id)? {
+                        if other == Outcome::PolicyInputStale
+                            && outbox::signed_before_change(ctx, &entry)?
+                        {
+                            return Ok(false);
+                        }
                         outbox::unlink_refused(ctx, &entry)?;
                         if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                             space::commit_refused(ctx, &entry)?;
@@ -2090,10 +2092,9 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                         entry.state = EntryState::Failed(other);
                         outbox::store(ctx.tx, &entry)?;
                     }
-                    Ok(())
+                    Ok(true)
                 })
-                .await?;
-            Ok(true)
+                .await
         }
     }
 }

@@ -117,8 +117,6 @@ pub enum OutboxStatus {
     },
     /// Automatic sends stopped with this typed outcome. `outcome-unknown` retains the
     /// immutable prepared entry and can still be resolved by authenticated acceptance.
-    /// `timed-out`: the broker does not have it, and its author decides whether it is sent again
-    /// ([`Endpoint::unsent`]).
     Failed(Outcome),
 }
 
@@ -248,11 +246,6 @@ pub(crate) enum EntryState {
         mls: Vec<u8>,
         generation: u64,
     },
-    /// It was tried until the retry horizon ended, and the broker does not have it (§25 C1). It
-    /// left the chain, and goes again only when its author says so.
-    Unsent {
-        since: Timestamp,
-    },
     Accepted {
         seq: Seq,
         annotation: SignedAnnotation,
@@ -281,7 +274,6 @@ impl OutboxEntry {
     pub fn status(&self) -> OutboxStatus {
         match &self.state {
             EntryState::Queued | EntryState::Prepared { .. } => OutboxStatus::Queued,
-            EntryState::Unsent { .. } => OutboxStatus::Failed(Outcome::TimedOut),
             EntryState::Accepted { seq, .. } => OutboxStatus::Accepted { seq: *seq },
             EntryState::Failed(outcome) => OutboxStatus::Failed(outcome.clone()),
         }
@@ -329,7 +321,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         entry.state,
         EntryState::Queued | EntryState::Prepared { .. }
     ) {
-        tx.put(kind::OUTBOX_OPEN, &key, &())?;
+        tx.put(kind::OUTBOX_OPEN, &key, &())
     } else {
         if matches!(entry.state, EntryState::Failed(_))
             && let Some(bytes) = body(tx, entry)?
@@ -337,12 +329,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
             crate::derivation::forget_draft(tx, &crate::store::stored_body(&bytes)?)?;
         }
         crate::transmission::clear(tx, entry.id)?;
-        tx.delete(kind::OUTBOX_OPEN, &key)?;
-    }
-    if matches!(entry.state, EntryState::Unsent { .. }) {
-        tx.put(kind::OUTBOX_UNSENT, &key, &())
-    } else {
-        tx.delete(kind::OUTBOX_UNSENT, &key)
+        tx.delete(kind::OUTBOX_OPEN, &key)
     }
 }
 
@@ -453,13 +440,9 @@ pub(crate) fn holds_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result<
 /// The open (queued or prepared) outbox entries of `space` in FIFO order, read through their
 /// index: the unsent backlog, never the accepted history.
 pub(crate) fn entries(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<OutboxEntry>> {
-    indexed(tx, kind::OUTBOX_OPEN, space.as_bytes())
-}
-
-fn indexed(tx: &Tx<'_>, index: &str, prefix: &[u8]) -> Result<Vec<OutboxEntry>> {
-    let keys: Vec<(Vec<u8>, ())> = tx.scan(index, prefix)?;
-    let mut entries = Vec::with_capacity(keys.len());
-    for (key, ()) in keys {
+    let open: Vec<(Vec<u8>, ())> = tx.scan(kind::OUTBOX_OPEN, space.as_bytes())?;
+    let mut entries = Vec::with_capacity(open.len());
+    for (key, ()) in open {
         if let Some(entry) = tx.get::<OutboxEntry>(kind::OUTBOX, &key)? {
             entries.push(entry);
         }
@@ -470,11 +453,15 @@ fn indexed(tx: &Tx<'_>, index: &str, prefix: &[u8]) -> Result<Vec<OutboxEntry>> 
 /// This device is about to be a member of `space` again after it left or was removed: what it had
 /// queued was for the members of that time, and fails instead of reaching those of now.
 pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    let undecided = indexed(ctx.tx, kind::OUTBOX_UNSENT, space.as_bytes())?;
-    for mut entry in entries(ctx.tx, space)?.into_iter().chain(undecided) {
-        entry.state = EntryState::Failed(Outcome::NotAdmitted);
-        store(ctx.tx, &entry)?;
-        forget_body(ctx.tx, entry.id.key())?;
+    for mut entry in entries(ctx.tx, space)? {
+        if matches!(
+            entry.state,
+            EntryState::Queued | EntryState::Prepared { .. }
+        ) {
+            entry.state = EntryState::Failed(Outcome::NotAdmitted);
+            store(ctx.tx, &entry)?;
+            forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
+        }
     }
     Ok(())
 }
@@ -559,6 +546,23 @@ fn hold_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The broker refused the message `entry` because the space's policy changed since it was signed,
+/// and looked before that whether it has it. It is signed anew under the policy of now. `false` where
+/// this device knows of no newer one.
+pub(crate) fn signed_before_change(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    let (EntryKind::Message, EntryState::Prepared { header, .. }) = (&entry.kind, &entry.state)
+    else {
+        return Ok(false);
+    };
+    let record = space::load(ctx.tx, entry.space)?;
+    if header.statement.policy_generation >= space::header_generation(ctx.tx, &record)? {
+        return Ok(false);
+    }
+    crate::transmission::clear(ctx.tx, entry.id)?;
+    queue_again(ctx, entry.clone())?;
+    Ok(true)
 }
 
 /// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
@@ -1791,32 +1795,18 @@ pub(crate) struct Reading {
 }
 
 /// The first message of a space was tried until its retry horizon ended, and a later session read
-/// the space to its end without finding it there: the broker does not have it, and what waits
-/// behind it can go. What maintains the space is sent again as it is. What says something to the
-/// members may surprise them so long after it was written, so it leaves the chain and waits for its
-/// author (§10.1, §25 C1). `false` while the broker may still have it.
-fn give_way(ctx: &mut Ctx<'_>, mut entry: OutboxEntry, reading: &Reading) -> Result<bool> {
-    if !reading.read.contains(&entry.space)
-        || reading.sent.contains(&entry.id)
-        || !crate::transmission::exhausted(ctx, entry.id)?
-    {
-        return Ok(false);
+/// the space to its end without it: the broker does not have it. The same signed message goes again,
+/// in its place and ahead of what was written after it, however long this device was off. Should the
+/// broker have it all the same, it is one message still, and counts once (§8.6, §10.1). `false`
+/// while the broker may still answer.
+fn missing(ctx: &Ctx<'_>, entry: &OutboxEntry, reading: &Reading) -> Result<bool> {
+    let missing = reading.read.contains(&entry.space)
+        && !reading.sent.contains(&entry.id)
+        && crate::transmission::exhausted(ctx, entry.id)?;
+    if missing {
+        crate::transmission::again(ctx, entry.id)?;
     }
-    if !content(ctx.tx, &entry)? {
-        crate::transmission::clear(ctx.tx, entry.id)?;
-        return Ok(true);
-    }
-    unlink_refused(ctx, &entry)?;
-    entry.state = match burn_refusal(ctx.tx, &entry)? {
-        Some(outcome) => EntryState::Failed(outcome),
-        None => {
-            // What is left of a burned quote's reply can go under the header it is signed with next.
-            ctx.tx.delete(kind::OUTBOX_REDACTED, &entry.id.0)?;
-            EntryState::Unsent { since: ctx.now }
-        }
-    };
-    store(ctx.tx, &entry)?;
-    Ok(true)
+    Ok(missing)
 }
 
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
@@ -1887,7 +1877,7 @@ pub(crate) fn sendable(
         erase(ctx, space.space)?;
         if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
-            && !give_way(ctx, entry, reading)?
+            && !missing(ctx, &entry, reading)?
         {
             continue;
         }
@@ -1963,15 +1953,18 @@ pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) ->
 }
 
 pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    let undecided = indexed(ctx.tx, kind::OUTBOX_UNSENT, space.as_bytes())?;
-    let open = entries(ctx.tx, space)?.into_iter().rev();
-    for mut entry in open.chain(undecided) {
-        unlink_refused(ctx, &entry)?;
-        if matches!(entry.kind, EntryKind::Commit(_)) {
-            crate::space::commit_refused(ctx, &entry)?;
+    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if matches!(
+            entry.state,
+            EntryState::Queued | EntryState::Prepared { .. }
+        ) {
+            unlink_refused(ctx, &entry)?;
+            if matches!(entry.kind, EntryKind::Commit(_)) {
+                crate::space::commit_refused(ctx, &entry)?;
+            }
+            entry.state = EntryState::Failed(Outcome::PolicyDenied);
+            store(ctx.tx, &entry)?;
         }
-        entry.state = EntryState::Failed(Outcome::PolicyDenied);
-        store(ctx.tx, &entry)?;
     }
     Ok(())
 }
@@ -1983,7 +1976,7 @@ pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Resu
         return Ok(false);
     };
     let unsent = match entry.state {
-        EntryState::Queued | EntryState::Unsent { .. } => true,
+        EntryState::Queued => true,
         EntryState::Prepared { .. } => {
             matches!(entry.kind, EntryKind::Message) && !crate::transmission::attempted(ctx, id)?
         }
@@ -2007,7 +2000,6 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
         return Ok(());
     };
     let mut record = space::load(ctx.tx, refused.space)?;
-    left_out(ctx.tx, refused)?;
     record.chain_link = header.statement.prev_link;
     record.chain_position = record.chain_position.saturating_sub(1);
     let mut later = Vec::new();
@@ -2020,7 +2012,6 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
         record.chain_position = record.chain_position.saturating_sub(1);
         match entry.kind {
             EntryKind::Message => {
-                left_out(ctx.tx, &entry)?;
                 entry.state = match burn_refusal(ctx.tx, &entry)? {
                     Some(outcome) => EntryState::Failed(outcome),
                     None => EntryState::Queued,
@@ -2036,105 +2027,6 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
         store(ctx.tx, &entry)?;
     }
     space::store(ctx.tx, &record)
-}
-
-/// The signed messages this device took out of its chain, by outbox ID and header digest, with
-/// the device generation each was sent under. The broker may put one in order all the same.
-const LEFT_OUT: &str = "outbox-left-out";
-
-fn left_out_key(id: OutboxId, header: &SignedHeader) -> Result<Vec<u8>> {
-    let mut key = id.0.to_vec();
-    key.extend_from_slice(header.digest()?.as_bytes());
-    Ok(key)
-}
-
-/// Note that the message `entry` leaves the chain.
-pub(crate) fn left_out(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
-    if let (
-        EntryKind::Message,
-        EntryState::Prepared {
-            header, generation, ..
-        },
-    ) = (&entry.kind, &entry.state)
-    {
-        tx.put(LEFT_OUT, &left_out_key(entry.id, header)?, generation)?;
-    }
-    Ok(())
-}
-
-/// What a sequenced item of this device is to the outbox entry with its idempotency key.
-pub(crate) enum Arrived {
-    /// The entry itself, as it was sent.
-    Entry(Box<OutboxEntry>),
-    /// One that was left out, sealed for an epoch that was over when the broker put it in order.
-    Outdated,
-    /// A second message of the entry, which has its place already.
-    Again,
-}
-
-/// `header` of this device was sequenced. If it had left the chain, the entry becomes what was sent,
-/// whether its author gave it up since or it was about to go again.
-pub(crate) fn arrived(
-    ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    mut entry: OutboxEntry,
-    header: &SignedHeader,
-    mls: &[u8],
-) -> Result<Arrived> {
-    let current = match &entry.state {
-        EntryState::Prepared { header: held, .. } | EntryState::Accepted { header: held, .. } => {
-            held == header
-        }
-        _ => false,
-    };
-    let generation: Option<u64> = ctx.tx.get(LEFT_OUT, &left_out_key(entry.id, header)?)?;
-    let Some(generation) = generation.filter(|_| !current) else {
-        return Ok(Arrived::Entry(Box::new(entry)));
-    };
-    if !mls.is_empty() {
-        let epoch = with_mls(ctx, |p, v| {
-            Ok(Group::from_space(entry.space).info(p, v)?.epoch)
-        })?;
-        if crate::transparent::epoch(record, &header.statement.kind, mls)? < epoch {
-            return Ok(Arrived::Outdated);
-        }
-    }
-    if matches!(entry.state, EntryState::Accepted { .. }) {
-        return Ok(Arrived::Again);
-    }
-    unlink_refused(ctx, &entry)?;
-    if matches!(entry.state, EntryState::Failed(_)) && body(ctx.tx, &entry)?.is_none() {
-        // Its text went when it was given up.
-        ctx.tx.put("derived-burn-pending", &entry.id.0, &())?;
-    }
-    entry.state = EntryState::Prepared {
-        header: header.clone(),
-        mls: mls.to_vec(),
-        generation,
-    };
-    Ok(Arrived::Entry(Box::new(entry)))
-}
-
-/// Of two messages this device signed for one place both were sequenced, `taken` last. Its chain
-/// stands at `chain` for the members now. What it signs next joins on to that, unless something
-/// signed is still on its way.
-pub(crate) fn follow_members(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    taken: &SignedHeader,
-    chain: crate::chain::ChainState,
-) -> Result<()> {
-    let signed = entries(ctx.tx, space)?.iter().any(|entry| {
-        entry.id.key() != taken.statement.idempotency_key
-            && matches!(entry.state, EntryState::Prepared { .. })
-    });
-    if !signed {
-        let mut record = space::load(ctx.tx, space)?;
-        record.chain_link = chain.link;
-        record.chain_position = chain.position;
-        space::store(ctx.tx, &record)?;
-    }
-    Ok(())
 }
 
 impl Endpoint {
@@ -2294,7 +2186,6 @@ impl Endpoint {
             match entry.state {
                 EntryState::Accepted { annotation, .. } => Ok(annotation.statement.message_ref()),
                 EntryState::Failed(outcome) => Err(SdkError::Outcome(outcome)),
-                EntryState::Unsent { .. } => Err(Outcome::TimedOut.into()),
                 _ if crate::transmission::exhausted(ctx, id)? => {
                     Err(Outcome::OutcomeUnknown { reason: None }.into())
                 }
@@ -2330,7 +2221,7 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         crate::derivation::forget_draft(ctx.tx, &crate::store::stored_body(&bytes)?)?;
     }
     forget_body(ctx.tx, id.key())?;
-    if matches!(entry.state, EntryState::Queued | EntryState::Unsent { .. }) {
+    if matches!(entry.state, EntryState::Queued) {
         entry.state = EntryState::Failed(Outcome::TargetBurned);
         store(ctx.tx, &entry)?;
     } else {
@@ -2339,35 +2230,10 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     Ok(())
 }
 
-/// Queue an unsent `entry` as a message written now, behind everything else. It keeps its
-/// idempotency key: should the broker have put the old one in order meanwhile, it takes only one.
-fn send_unsent(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
-    let text = pending_body(ctx.tx, &entry)?;
-    let left = entry_key(entry.space, entry.order);
-    entry.order = next_order(ctx.tx, entry.space)?;
-    entry.created_at = ctx.now;
-    entry.state = EntryState::Queued;
-    ctx.tx.delete(kind::OUTBOX, &left)?;
-    ctx.tx.delete(kind::OUTBOX_UNSENT, &left)?;
-    ctx.tx.put_with_secret(
-        kind::OUTBOX,
-        &entry_key(entry.space, entry.order),
-        &entry,
-        Some(text.as_slice()),
-    )?;
-    store(ctx.tx, &entry)
-}
-
 fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
-    match entry.state {
-        EntryState::Prepared { .. } => {}
-        EntryState::Unsent { since } => {
-            if ctx.now.saturating_since(since) >= rtk_types::defaults::REDRIVE_WINDOW {
-                return Err(Outcome::TimedOut.into());
-            }
-        }
-        _ => return Err(Outcome::PolicyDenied.into()),
+    if !matches!(entry.state, EntryState::Prepared { .. }) {
+        return Err(Outcome::PolicyDenied.into());
     }
     match entry_gate(ctx, &entry)? {
         SendGate::Open => {}
@@ -2382,92 +2248,34 @@ fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     {
         return Err(Outcome::TargetBurned.into());
     }
-    rtk_retention::policy::check_send(
-        &crate::space_management::thread_envelope(ctx.tx, &record, entry.meta.thread)?,
-        &entry.meta.burn_class,
-        ctx.now,
-    )?;
     if let EntryState::Prepared { header, .. } = &entry.state {
         crate::budget::check(ctx, &record, &header.statement)?;
-        return crate::transmission::redrive(ctx, entry.id);
+        rtk_retention::policy::check_send(
+            &crate::space_management::thread_envelope(ctx.tx, &record, entry.meta.thread)?,
+            &header.statement.burn_class,
+            ctx.now,
+        )?;
     }
-    send_unsent(ctx, entry)
-}
-
-/// The outbox entry of `space` that `key` names: the caller's own idempotency key, or the ID
-/// [`Endpoint::unsent`] gives.
-fn named(ctx: &Ctx<'_>, space: SpaceId, key: RequestId) -> Result<OutboxId> {
-    let submitted: Option<Submission> =
-        ctx.tx.get(SUBMISSIONS, &submission_key(ctx, space, key))?;
-    let id = submitted.map_or(OutboxId(*key.as_bytes()), |submitted| submitted.outbox);
-    let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
-    if entry.space != space {
-        return Err(Outcome::TargetMismatch.into());
-    }
-    Ok(id)
-}
-
-/// A message the broker never took and this device does not send again by itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unsent {
-    /// Names it to [`Endpoint::redrive_submission`] and [`Endpoint::drop_unsent`].
-    pub id: OutboxId,
-    /// Its space.
-    pub space: SpaceId,
-    /// When it was written.
-    pub written_at: Timestamp,
-    /// Until when it can still be sent.
-    pub until: Timestamp,
+    crate::transmission::redrive(ctx, entry.id)
 }
 
 impl Endpoint {
-    /// The messages of this device that wait for their author's decision (§10.1, §25 C1), of one
-    /// space or of all.
-    pub async fn unsent(&self, space: Option<SpaceId>) -> Result<Vec<Unsent>> {
-        self.run(move |ctx| {
-            let within = space.map_or_else(Vec::new, |space| space.as_bytes().to_vec());
-            let mut unsent = Vec::new();
-            for entry in indexed(ctx.tx, kind::OUTBOX_UNSENT, &within)? {
-                if let EntryState::Unsent { since } = entry.state {
-                    unsent.push(Unsent {
-                        id: entry.id,
-                        space: entry.space,
-                        written_at: entry.created_at,
-                        until: since.saturating_add(rtk_types::defaults::REDRIVE_WINDOW),
-                    });
-                }
-            }
-            Ok(unsent)
-        })
-        .await
-    }
-
-    /// Give an unsent message up. Its text is erased here.
-    pub async fn drop_unsent(&self, space: SpaceId, key: RequestId) -> Result<()> {
-        self.run_changed(move |ctx| {
-            let id = named(ctx, space, key)?;
-            let mut entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
-            if !matches!(entry.state, EntryState::Unsent { .. }) {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            entry.state = EntryState::Failed(Outcome::TimedOut);
-            store(ctx.tx, &entry)?;
-            forget_body(ctx.tx, entry.id.key())
-        })
-        .await
-    }
-
     /// Resolve the caller's original surface idempotency key, including ordinary prose,
-    /// before redriving the same outbox entry (PRD §10.1, §25 C1). One the broker is known not to
-    /// have goes as a message written now.
+    /// before redriving the same immutable outbox entry (PRD §10.1, §25 C1).
     pub async fn redrive_submission(
         &self,
         space: SpaceId,
         idempotency_key: RequestId,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let id = named(ctx, space, idempotency_key)?;
-            redrive_entry(ctx, id)
+            let submission: Submission = ctx
+                .tx
+                .get(SUBMISSIONS, &submission_key(ctx, space, idempotency_key))?
+                .ok_or(Outcome::NotFound)?;
+            if load(ctx.tx, submission.outbox)?.is_none_or(|entry| entry.space != space) {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            redrive_entry(ctx, submission.outbox)
         })
         .await
     }

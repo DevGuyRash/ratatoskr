@@ -4911,11 +4911,10 @@ pub(crate) fn commit_accepted(
                     crate::chain::start(ctx.tx, space, device)?;
                 }
             }
-            let stands = crate::chain::after(ctx.tx, header)?;
             let own = rtk_proto::ChainHead {
                 sender: me.device,
-                position: stands.position,
-                link: stands.link,
+                position: record.chain_position,
+                link: record.chain_link,
             };
             let checkpoint = crate::chain::checkpoint(ctx, space, seq, own)?;
             let introduced = crate::identity_card::take_held(ctx, entry.id)?;

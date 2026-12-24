@@ -745,14 +745,6 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
-        (OperationId::OutboxDrop, Request::OutboxDrop(input)) => {
-            endpoint
-                .endpoint()
-                .drop_unsent(input.space, input.idempotency_key)
-                .await
-                .map_err(domain)?;
-            crate::api::completed(operation, true)
-        }
         (OperationId::RequestRedrive, Request::RequestRedrive(input)) => {
             endpoint
                 .sequencer()
