@@ -437,7 +437,7 @@ An issuer you run, or one that offers it, can close such an exchange. Name its e
 
 Any other answer settles nothing. The issuer must answer `never-issued` only once it also refuses an exchange under this key that is still on its way. The key is random and only the issuer sees it, so no other session of the user can be meant.
 
-Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through the applications you authorized at the issuer, revoke the one in question, and settle the request with `rtk reconcile`.
+Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through the applications you authorized at the issuer, revoke the one in question, and settle the request with `rtk reconcile` as `abandoned`, also if you found none. Do not settle it as `confirmed-done`: that says that the credential exists, and until you settle the request as `abandoned` after all, which you then confirm on your other device, the secret cannot be activated or rotated.
 
 ## What is not there yet
 

@@ -208,9 +208,10 @@ async fn shortenings(
                 let shown = match shortener.recorded(&call, &permit).await? {
                     Some(shown) => shown,
                     None if !waits.may_ask(call.request) => return Ok(Pass::Open),
-                    None => match shortener.looked_up(&call, &permit).await? {
-                        Some(shown) => shown,
-                        None => return Ok(Pass::Unanswered),
+                    // An error does not say that the key was not used.
+                    None => match shortener.looked_up(&call, &permit).await {
+                        Ok(Some(shown)) => shown,
+                        Ok(None) | Err(_) => return Ok(Pass::Unanswered),
                     },
                 };
                 runner

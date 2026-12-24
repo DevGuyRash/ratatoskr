@@ -240,6 +240,36 @@ pub(crate) async fn finish_exchange(
     Ok(Pass::Settled)
 }
 
+/// Refuse to replace the waiting `record` while its exchange may have left a credential: that
+/// record alone leads to it. The caller holds the handle's lock.
+pub(super) async fn require_exchange_over(
+    record: &Record,
+    context: &DispatchContext,
+    endpoint: &crate::endpoint::EndpointRuntime,
+) -> Result<()> {
+    let Some(exchanging) = &record.exchanging else {
+        return Ok(());
+    };
+    match how_ended(record, exchanging.request, true, context, endpoint).await? {
+        Ended::Nothing => Ok(()),
+        Ended::Created(_) => Err(Error::refused(
+            Outcome::CasConflict,
+            "the rotation before this one is activated and is being finished: try again shortly",
+        )),
+        Ended::Unknown { .. } => Err(open_exchange(exchanging.request)),
+    }
+}
+
+/// What a person can do about an exchange that neither the custodian nor the issuer settles.
+fn open_exchange(request: rtk_types::RequestId) -> Error {
+    Error::Explained {
+        outcome: Outcome::OutcomeUnknown { reason: None },
+        reason: format!(
+            "the issuer may have issued a credential that nobody holds. Once you revoked it there, or found none, settle request {request} as `abandoned` with rtk reconcile"
+        ),
+    }
+}
+
 enum Ended {
     Created(Box<IngestAnswer>),
     /// It leaves no credential behind.
@@ -396,12 +426,7 @@ async fn exchange(
         match how_ended(record, earlier.request, true, context, &endpoint).await? {
             Ended::Created(answer) => return Ok(*answer),
             Ended::Nothing => {}
-            Ended::Unknown { .. } => {
-                return Err(Error::refused(
-                    Outcome::OutcomeUnknown { reason: None },
-                    "the issuer may have issued a credential that nobody holds",
-                ));
-            }
+            Ended::Unknown { .. } => return Err(open_exchange(earlier.request)),
         }
     }
     let client = endpoint.sequencer().await?;

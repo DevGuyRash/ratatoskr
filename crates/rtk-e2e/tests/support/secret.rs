@@ -583,14 +583,13 @@ impl Fixture {
     /// endpoint (§7.11 "exchange"): the CLI streams the code straight to the custodian, which
     /// holds it until the activation.
     pub async fn exchange(&self, code: &[u8]) -> (SecretHandleId, rtk_proto::Proposal) {
-        self.exchange_with(code, false).await
+        self.exchange_with(code, |_| {}).await
     }
-    /// The same at an issuer that, with `settles`, is named as one that closes an exchange nobody
-    /// knows the end of.
+    /// The same with the put's request adjusted by `adjust`.
     pub async fn exchange_with(
         &self,
         code: &[u8],
-        settles: bool,
+        adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (SecretHandleId, rtk_proto::Proposal) {
         // The issuer documents its tokens as 64 hexadecimal characters: 256 bits.
         let metadata = self.metadata(code.len(), |metadata| {
@@ -604,10 +603,7 @@ impl Fixture {
                 "redirect_uri": "https://localhost/callback"
             }
         });
-        if settles {
-            request["exchange"]["settlement_url"] =
-                format!("{}/oauth/settle", self.api.origin()).into();
-        }
+        adjust(&mut request);
         let (status, response) = self
             .daemon
             .cli(
