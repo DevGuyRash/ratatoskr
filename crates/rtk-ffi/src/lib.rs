@@ -432,9 +432,11 @@ pub unsafe extern "C" fn rtk_client_call(client: u64, data: *const u8, len: usiz
         let mut session = lock(&client.session)?;
         let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
         let slot = handles::Reservation::new()?;
-        let result = client
-            .runtime
-            .block_on(operations::execute(&session.endpoint, request));
+        let result = client.runtime.block_on(operations::execute(
+            &session.endpoint,
+            session.broker.as_ref().map(driver::Driver::client),
+            request,
+        ));
         // SDK flush is a bounded, nonblocking hint. Outbox persistence is the authority.
         if let Some(broker) = &session.broker {
             broker.flush();
