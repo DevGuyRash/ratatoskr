@@ -1230,12 +1230,7 @@ impl EffectRunner {
 
         let step = async {
             // A reconciler's resolution decides first.
-            if let Some(resolution) = log.resolutions.last().cloned()
-                && log
-                    .record
-                    .as_ref()
-                    .is_none_or(|r| r.statement.attempt_id == resolution.statement.attempt_id)
-            {
+            if let Some(resolution) = deciding(&log).cloned() {
                 match resolution.statement.resolution {
                     Resolution::ConfirmedDone => {
                         log.response.get_or_insert_with(ExternalResponse::none);
@@ -2166,6 +2161,42 @@ pub(crate) fn receive_attempt_copy(
     Ok(())
 }
 
+/// The resolution that decides what a run of `log` does. One that ended the effect ends it whichever
+/// attempt it names, also one this device never heard of: nothing is called after it. Otherwise it
+/// is the one for the current attempt, or the last one where the log has none. A later resolution of
+/// an attempt replaces the earlier one.
+fn deciding(log: &AttemptLog) -> Option<&Signed<ReconciliationRecord>> {
+    let current = log
+        .record
+        .as_ref()
+        .map(|record| record.statement.attempt_id);
+    let last_of = |attempt: AttemptId| {
+        log.resolutions
+            .iter()
+            .rfind(|resolution| resolution.statement.attempt_id == attempt)
+    };
+    let own = match current {
+        Some(attempt) => last_of(attempt),
+        None => log.resolutions.last(),
+    };
+    // What this log itself saw happen needs nobody's word.
+    let known = log
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
+    let ended = log
+        .resolutions
+        .iter()
+        .rev()
+        .filter(|resolution| resolution.statement.resolution != Resolution::ConfirmedNotDone)
+        .find(|resolution| last_of(resolution.statement.attempt_id) == Some(*resolution));
+    match own {
+        Some(own) if own.statement.resolution != Resolution::ConfirmedNotDone => Some(own),
+        _ if known => own,
+        _ => ended.or(own),
+    }
+}
+
 /// Whether the replayed journal covers what may have been attempted under this log's claim: it was
 /// read whole under that claim, and leaves out no attempt it once held.
 fn covered(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
@@ -2187,9 +2218,10 @@ fn covered(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(true)
 }
 
-/// Let `log` go on from the latest attempt of its effect if that is another one than its own and
-/// open: with no outcome in this log and no resolution that names it. Nothing here says whether its
-/// call was made, so it is treated as after a crash behind the call (§10.3). Whether it did.
+/// Let `log` go on from the latest attempt of its effect if that is another one than its own, and
+/// this log has no outcome. A resolution that names it then decides. Without one nothing here says
+/// whether its call was made, so it is treated as after a crash behind the call (§10.3). Whether it
+/// did.
 fn take_over_latest(
     ctx: &Ctx<'_>,
     log: &mut AttemptLog,
@@ -2205,11 +2237,7 @@ fn take_over_latest(
         return Ok(false);
     };
     let attempt = latest.statement.attempt_id;
-    if own.is_some_and(|own| own.statement.attempt_id == attempt)
-        || resolutions(ctx, log.space, log.request)?
-            .iter()
-            .any(|resolution| resolution.attempt_id == attempt)
-    {
+    if own.is_some_and(|own| own.statement.attempt_id == attempt) {
         return Ok(false);
     }
     log.disclosure = None;
@@ -2218,7 +2246,8 @@ fn take_over_latest(
     Ok(true)
 }
 
-/// Make `record` the current attempt of `log`, journaled and possibly called.
+/// Make `record` the current attempt of `log`: journaled, with the outcome the journal shows, and
+/// possibly called where it shows none.
 fn journaled_elsewhere(
     ctx: &Ctx<'_>,
     log: &mut AttemptLog,
@@ -2234,8 +2263,14 @@ fn journaled_elsewhere(
     // Nothing here says that the call was not made.
     log.call_started = Some(attempt);
     log.not_sent = None;
-    log.outcome = None;
-    log.outcome_acked = false;
+    log.outcome = ctx
+        .tx
+        .get::<Signed<OutcomeRecord>>(
+            crate::evidence::OUTCOME,
+            &crate::evidence::outcome_key(log.space, attempt),
+        )?
+        .filter(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
+    log.outcome_acked = log.outcome.is_some();
     log.response = None;
     if !log.attempts.contains(&attempt) {
         log.attempts.push(attempt);
@@ -2272,13 +2307,11 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
             .is_some_and(|record| record.statement.attempt_id == attempt);
         if same && log.record_acked {
             // It was journaled before the snapshot, and may have been called after it.
-            if standing(ctx, log.space, log.request)? == EffectStanding::NotDone
-                && log.not_sent != Some(attempt)
+            if standing(ctx, log.space, log.request)? != EffectStanding::NotDone
+                || log.not_sent == Some(attempt)
             {
-                log.call_started = Some(attempt);
-                persist_log(ctx, &mut log)?;
+                continue;
             }
-            continue;
         }
         if !same {
             log.disclosure = None;

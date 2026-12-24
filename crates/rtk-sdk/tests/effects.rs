@@ -4330,3 +4330,74 @@ async fn a_takeover_repeats_no_unknown_rerun() {
     t.b.close().await;
     t.c.close().await;
 }
+
+/// §10.2. A device stops before its attempt is journaled. Another takes the request over, makes the
+/// one call and stops as well, and a reconciler confirms that it was done. When the first device
+/// takes the request back, that decides, and not its own older record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_taken_back_is_not_called_again_once_it_was_confirmed_done() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4291, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, 21).await;
+    let later = async || {
+        t.clock.advance(DurationMs::from_mins(11));
+        for member in [&t.alice, &t.bob, &t.carol] {
+            member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+        }
+    };
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    failpoints::set("executor.pb1", Action::Error);
+    let stopped = bob.run(&t.b, t.space, request, &system).await;
+    failpoints::remove("executor.pb1");
+    assert!(stopped.is_err());
+
+    later().await;
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    carol
+        .claim(&t.c, t.space, request, Generation(2))
+        .await
+        .unwrap();
+    t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
+    failpoints::set("executor.pb3", Action::Error);
+    let stopped = carol.run(&t.c, t.space, request, &system).await;
+    failpoints::remove("executor.pb3");
+    assert!(stopped.is_err());
+    assert_eq!(fake.counts().requests, 1);
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    eventually(&t.alice.endpoint, || async {
+        alice.known_attempts(t.space, request).await.unwrap().len() == 1
+    })
+    .await;
+    alice
+        .reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedDone,
+            String::new(),
+        )
+        .await
+        .unwrap();
+
+    later().await;
+    bob.claim(&t.b, t.space, request, Generation(3))
+        .await
+        .unwrap();
+    t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
+    assert!(matches!(
+        bob.run(&t.b, t.space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(fake.counts().requests, 1, "the call is not made again");
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
