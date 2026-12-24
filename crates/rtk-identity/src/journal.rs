@@ -2140,7 +2140,8 @@ pub fn replay_custody(
     now: Timestamp,
 ) -> Result<CustodyRecords, IdentityError> {
     let recoveries = replay_recoveries(entries, owner, device_set, root, window, now)?;
-    // What an objection met says nothing about where the person's keys are.
+    // What an objection met says nothing about where the person's keys are, and names no custodian
+    // to seal their secrets to.
     let objected = |device: DeviceId| {
         device_set.recovered_through(device).is_some_and(|through| {
             recoveries.iter().any(|record| {
@@ -2188,6 +2189,7 @@ pub fn replay_custody(
                 let certificate = &signed.statement.certificate;
                 let device = certificate.statement.device;
                 if signed.statement.principal == owner
+                    && !objected(device)
                     && let Some(key) = entry.stated_with(&sequenced, device)
                     && signed.verify(&key).is_ok()
                     && certificate.verify(&key).is_ok()
