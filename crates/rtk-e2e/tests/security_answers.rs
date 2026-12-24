@@ -48,7 +48,11 @@ async fn send(daemon: &Daemon, space: SpaceId, key: u8, text: &str) -> rtk_types
             wake_targets: Vec::new(),
             retention: None,
             burn: None,
-            derivative_policy: None,
+            // Its author lets a snapshot of it leave the space (PRD §8.8).
+            derivative_policy: Some(rtk_proto::DerivativePolicy {
+                snapshot: rtk_proto::DerivativeValue::Allow,
+                ..Default::default()
+            }),
         })
         .await;
     assert!(
@@ -97,6 +101,15 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let space_id = space.to_string();
     let kept = send(&daemon, space, 1, "stays here").await;
     let shared = send(&daemon, space, 2, "leaves by a link").await;
+    // PRD §12.9: nothing leaves a space before its author's decision about that is published there.
+    completed(
+        daemon
+            .call::<ops::DerivativeConsentPublish>(&DerivativeConsentRequest {
+                space,
+                value: rtk_proto::DerivativeValue::Allow,
+            })
+            .await,
+    );
     let link = completed(
         daemon
             .call::<ops::LinkCreate>(&LinkCreateRequest {
