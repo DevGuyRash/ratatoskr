@@ -324,7 +324,7 @@ rtkd server resume --dir /srv/ratatoskr/server --original-is-gone
 rtkd server run --dir /srv/ratatoskr/server
 ```
 
-`resume` first reads the journals from the store. If they do not show that nothing is missing, it says what is wrong, for example that the store gave back an older object, and the directory stays a copy that members can read from. Repeat it when you have a later copy of the heads or the store is whole again. The address in the connection file has to lead to the new machine.
+`resume` first reads the journals from the store. If they do not show that nothing is missing, it says what is wrong, for example that the store gave back an older object, and the directory stays a copy. Repeat it when you have a later copy of the heads or the store is whole again. Until then `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml` lets members read. **Do not run that to try a backup out while the server lives:** a copy whose journals turn out to be complete takes the server's place. `rtkd server run` refuses a copy for this reason. The address in the connection file has to lead to the new machine.
 
 Afterwards:
 

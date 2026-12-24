@@ -68,11 +68,11 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         Standing::Copy(why) => (
             State::Broken,
             format!(
-                "This is a copy of a server: {why}. It may miss what happened since, such as revocations. Members can read here and write nothing, and the operator's daemon stays off. {}",
+                "This is a copy of a server: {why}. It may miss what happened since, such as revocations. {}",
                 if config.journal.object_store.is_some() {
-                    super::GOES_ON
+                    format!("It does not run. {}", super::GOES_ON)
                 } else {
-                    super::WAY_BACK
+                    format!("Members can read here and write nothing, and the operator's daemon stays off. {}", super::WAY_BACK)
                 }
             ),
         ),
