@@ -175,7 +175,9 @@ pub(crate) async fn unanswered(
         let ended = tokio::time::timeout(Duration::from_secs(1), lease.ended()).await;
         return ended.map_or(error, |()| SurfaceError::DaemonDied);
     }
-    if let Ok((socket, _)) = client.socket()
+    // Where nobody took the request, nothing of it was carried out.
+    if matches!(error, SurfaceError::OutcomeUnknown)
+        && let Ok((socket, _)) = client.socket()
         && rtk_ipc::connect_stream(socket).await.is_err()
     {
         return SurfaceError::DaemonStopped;

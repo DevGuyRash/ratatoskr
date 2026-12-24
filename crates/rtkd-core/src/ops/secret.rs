@@ -819,6 +819,12 @@ async fn plan_record(
             ))
         })
         .unzip();
+    if *local
+        && !metadata.policy.veiled_uses.is_empty()
+        && let Some(reason) = info.veiled_unavailable()
+    {
+        tracing::warn!(target: "rtk_service", %reason, "refused a secret with a veiled use");
+    }
     let mut policy = policy_from_input(
         metadata,
         principal,

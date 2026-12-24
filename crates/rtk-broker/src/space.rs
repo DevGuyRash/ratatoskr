@@ -4009,13 +4009,18 @@ where
             if caller.probationary {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            if !shared.limiter.allow_identity(
-                "card-creation",
-                &caller,
-                shared.rates.card_creation,
-                &shared.rates,
-                now,
-            ) {
+            // What a published card says follows the space's policy and its label. Only a card
+            // that is new, or shown to others than before, counts as created (§13.3).
+            let created = current.card.is_none() || current.visibility != policy.visibility;
+            if created
+                && !shared.limiter.allow_identity(
+                    "card-creation",
+                    &caller,
+                    shared.rates.card_creation,
+                    &shared.rates,
+                    now,
+                )
+            {
                 return Err(BrokerError::Overloaded {
                     retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
                 });

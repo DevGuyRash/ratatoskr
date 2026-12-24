@@ -3232,7 +3232,14 @@ async fn provisioned_verifier_keeps_a_single_receipt_across_restart_and_fences_o
         bootstrap: true,
         trusted_clock: true,
     };
+    // The daemon answers before its authority does, which has a second key store to open here.
+    let serving = async |daemon: &Daemon| {
+        wait_for(|| async { daemon.call(AuthorityRequest::Status).await.ok() })
+            .await
+            .0
+    };
     let daemon = Daemon::start(org.state.path()).await;
+    serving(&daemon).await;
     let (device, _) = org.enroll_human(&daemon, 2).await;
     let A::Epoch(beacon) = call(&daemon, Q::Configure(Box::new(org.command(config.clone())))).await
     else {
@@ -3282,7 +3289,7 @@ async fn provisioned_verifier_keeps_a_single_receipt_across_restart_and_fences_o
     assert!(first.statement.bootstrap);
     daemon.stop().await;
     let daemon = Daemon::start(org.state.path()).await;
-    let before = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
+    let before = head(serving(&daemon).await);
     let A::Receipt(retry) = call(&daemon, redeem()).await else {
         panic!("retained receipt")
     };
