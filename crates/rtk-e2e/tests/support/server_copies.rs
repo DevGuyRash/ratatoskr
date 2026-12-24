@@ -371,6 +371,12 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
     interrupted(machine, "backup", old, &away, "server.backup.moved");
     assert!(!last.exists());
     refuses(machine, rtkd(), &["server", "run", "--dir", text(old)]);
+    // Restored now, it would be used up, and the command that made it would go on from it.
+    let unfinished = path("last.partial");
+    let early = path("early");
+    let from = ["--from", text(&unfinished)];
+    let (done, said) = step(machine, "restore", &early, &from);
+    assert!(!done && said.contains("is not finished"), "{said}");
     // Now the unfinished directory is the server. Nothing else clears it away.
     let other = Server::set_up(rtk_testkit::free_port());
     let (done, said) = step(
@@ -380,9 +386,14 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
         &["--to", text(&last)],
     );
     assert!(!done && said.contains("finish what began it"), "{said}");
+    interrupted(machine, "backup", old, &away, "server.backup.published");
+    let from = ["--from", text(&last)];
+    let (done, said) = step(machine, "restore", &early, &from);
+    assert!(!done && said.contains("is not finished"), "{said}");
     succeeds(machine, "backup", old, &away);
     let (again, said) = step(machine, "backup", old, &away);
     assert!(!again && said.contains("moved"), "{said}");
+    assert!(!early.exists());
 
     let back = ["--from", text(&last)];
     interrupted(machine, "restore", &new, &back, "server.restore.ready");
@@ -404,6 +415,9 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
     ada_daemon.stop();
     running.stop();
 
+    // A used backup is not made whole again, whatever is repeated.
+    let (again, _) = step(machine, "backup", old, &away);
+    assert!(!again);
     let said = succeeds(machine, "restore", &path("second"), &back);
     assert!(said.contains("may miss"), "{said}");
 }
@@ -508,6 +522,12 @@ fn a_backup_and_a_restore_delete_nothing_they_did_not_make() {
     let theirs = path("copy.partial");
     std::fs::create_dir(&theirs).unwrap();
     std::fs::write(theirs.join("letter"), "mine").unwrap();
+    let (done, said) = step(&machine, "backup", &server, &["--to", text(&path("copy"))]);
+    assert!(!done && said.contains("did not make it"), "{said}");
+    // Names that look like ours are no proof either.
+    for name in ["unfinished.lock", ".tmp-of-theirs"] {
+        std::fs::write(theirs.join(name), "").unwrap();
+    }
     let (done, said) = step(&machine, "backup", &server, &["--to", text(&path("copy"))]);
     assert!(!done && said.contains("did not make it"), "{said}");
     assert_eq!(std::fs::read(theirs.join("letter")).unwrap(), b"mine");
