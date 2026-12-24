@@ -874,7 +874,7 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     stop(runtime).await;
 
     broker.stop().await;
-    let (end, item): (u64, Vec<u8>) = rusqlite::Connection::open(
+    let (end, item): (i64, Vec<u8>) = rusqlite::Connection::open(
         broker.directory.join("primary.db"),
     )
     .unwrap()
@@ -884,7 +884,11 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .unwrap();
-    assert_eq!(last.0, end, "Bob read all there was");
+    assert_eq!(
+        i64::try_from(last.0).unwrap(),
+        end,
+        "Bob read all there was"
+    );
     assert!(
         item.windows(10).any(|word| word == b"burn_proof"),
         "and the notice of his burn was the last of it"

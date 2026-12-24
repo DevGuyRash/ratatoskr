@@ -3378,7 +3378,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             }
             SpaceCommand::Leave(args) => match &args.space.space {
                 Some(space) => plain::<ops::SpaceLeave>(&SpaceLeaveRequest {
-                    space: parse_id(space)?,
+                    space: parse_id(space).map_err(|error| (operation, error))?,
                     leave_unadministered: args.unadministered,
                 }),
                 None => space_invocation(operation, &args.space),
