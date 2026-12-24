@@ -644,6 +644,14 @@ async fn part(name: &str, report: &mut Report) {
         }
         "removal" => Box::pin(removal(&world, report)).await,
         "veiled" => {
+            // A cell that fails answers one fixed symbol. The custodian logs why, which an installed
+            // service leaves out. It logs nothing when the run budget ended or the program failed.
+            systemctl(&[
+                "set-environment",
+                "RUST_LOG=off,rtk_service=warn,rtk_custodian=warn",
+            ]);
+            systemctl(&["restart", "rtkd-custodian.service"]);
+            earns_sc2("endpoint");
             veiled(&world.api, &world.value);
             // Only now: whoever signs for this build names the cell init from here (§7.11).
             report.cell_init = Some(hex(&rtk_crypto::sha256(
