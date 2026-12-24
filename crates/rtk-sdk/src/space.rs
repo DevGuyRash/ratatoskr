@@ -3103,7 +3103,8 @@ pub(crate) fn invite_planned(
         policy_statement: planned.statement.clone(),
         revoked_grants: Vec::new(),
         sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
-        broker_generation: None,
+        // The space is published with this policy, and its sequencer counts on from there itself.
+        broker_generation: Some(planned.policy.generation),
         join_intent: None,
         link: None,
     };

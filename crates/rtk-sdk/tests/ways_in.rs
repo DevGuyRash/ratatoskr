@@ -911,6 +911,23 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
             [world.alice.principal, carol.principal].into()
         );
     }
+    // Its terms change without a word from the broker, and Carol still writes there.
+    let changed = alice
+        .publish_authority(destination, world.alice.principal, Default::default())
+        .await
+        .unwrap();
+    world.client.wait_accepted(changed, WAIT).await.unwrap();
+    let terms = alice.space_info(destination).await.unwrap();
+    eventually(endpoint, || async {
+        let held = endpoint.space_info(destination).await.unwrap();
+        held.policy_generation == terms.policy_generation
+    })
+    .await;
+    let written = endpoint
+        .send_text(destination, terms.main_thread, "still here".into())
+        .await
+        .unwrap();
+    carol_client.wait_accepted(written, WAIT).await.unwrap();
     for client in [bob_client, carol_client] {
         client.stop().await.ok();
     }
