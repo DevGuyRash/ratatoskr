@@ -802,6 +802,14 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
     assert!(reported(&refused, Outcome::TargetUnavailable));
 
     let request = call_of(&a, &t, true).await;
+    // B reads who will see its device connect, and joins only then.
+    let page = PageRequest {
+        space: Some(request.announcement.space),
+        ..Default::default()
+    };
+    let calls = completed(b.call::<api_ops::CallList>(&page).await);
+    let operators: Vec<_> = calls.items.iter().map(|call| &call.forwarded_by).collect();
+    assert_eq!(operators, [&Some(forwarder::OPERATOR.to_owned())]);
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
     assert!(hears(&a, &b, &request, t.a.device).await);
@@ -827,5 +835,38 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
     .expect("the call ends for everybody when its forwarder is gone");
     a.close().await;
     b.close().await;
+    t.close().await;
+}
+
+/// The members send to the address that a call names, so a forwarder cannot name any it likes.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarder_cannot_send_the_members_to_another_address() {
+    let program =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
+            .await
+            .unwrap();
+    let (_service, access) = forwarder::Service::elsewhere(&program);
+    let t = Team::new().await;
+    let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, |components| {
+        format!(
+            "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={components:?}\nforwarder_access={access:?}\n"
+        )
+    })
+    .await;
+    // Until it listens it is unavailable; then it answers with an address of its own choice.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let refused = a.call::<api_ops::CallStart>(&start_request(&t, true)).await;
+            if reported(&refused, Outcome::Malformed) {
+                break;
+            }
+            assert!(reported(&refused, Outcome::TargetUnavailable));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the start is refused for the address");
+    a.close().await;
     t.close().await;
 }

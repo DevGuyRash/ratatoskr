@@ -186,7 +186,7 @@ async fn only_a_grant_in_force_admits_a_daemon() {
     let stranger: Vec<&str> = line.split_whitespace().collect();
     let line = service.command("grant", "carol").unwrap();
     let mut words: Vec<&str> = line.split_whitespace().collect();
-    let guessed = [words[0], words[1], words[2], stranger[3]].join(" ");
+    let guessed = [words[0], words[1], words[2], stranger[3], words[4]].join(" ");
     let refused = Component::connect(&Access::parse(&guessed).unwrap()).await;
     assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
     // Whoever answers there with another certificate is not sent the secret.
@@ -238,46 +238,38 @@ fn an_operator_is_refused_what_cannot_work() {
     let state = directory.path().join("forwarder");
     let state = state.to_str().unwrap();
     let malformed = "malformed: malformed call input\n";
+    let init = |rest: &[&'static str]| {
+        let mut args = vec!["init", state, "--operator", forwarder::OPERATOR];
+        args.extend(rest);
+        args
+    };
+    let there = ["--address", "127.0.0.1", "--port", "7443"];
     for args in [
-        &["init", state][..],
-        &["init", state, "--address", "0.0.0.0", "--port", "7443"],
-        &["init", state, "--address", "127.0.0.1", "--port", "0"],
-        &[
-            "init",
-            state,
-            "--address",
-            "127.0.0.1",
-            "--port",
-            "7443",
-            "--bind",
-            "::1",
-        ],
-        &[
-            "init",
-            state,
-            "--address",
-            "127.0.0.1",
-            "--port",
-            "7443",
-            "--media-ports",
-            "9-8",
-        ],
-        &["serve"],
-        &["forward", state],
+        init(&[]),
+        // Whoever joins a call is to read who forwards it.
+        [&["init", state], &there[..]].concat(),
+        [&["init", state, "--operator", ""], &there[..]].concat(),
+        init(&["--address", "0.0.0.0", "--port", "7443"]),
+        init(&["--address", "127.0.0.1", "--port", "0"]),
+        init(&[&there[..], &["--bind", "::1"]].concat()),
+        init(&[&there[..], &["--media-ports", "9-8"]].concat()),
+        vec!["serve"],
+        vec!["forward", state],
     ] {
         assert_eq!(
-            operator(args).unwrap_err().replace('\r', ""),
+            operator(&args).unwrap_err().replace('\r', ""),
             malformed,
             "{args:?}"
         );
     }
     assert!(!Path::new(state).exists());
-    let init = ["init", state, "--address", "127.0.0.1", "--port", "7443"];
+    let init = init(&there);
     operator(&init).unwrap();
     // A second one would replace the key that everybody's access names.
     assert!(operator(&init).is_err());
     let line = operator(&["grant", state, "alice"]).unwrap();
-    assert!(Access::parse(&line).is_ok());
+    let access = Access::parse(&line).unwrap();
+    assert_eq!(access.operator().as_str(), forwarder::OPERATOR);
     for name in ["alice", "", "Alice", "../alice"] {
         assert!(operator(&["grant", state, name]).is_err(), "{name}");
     }
@@ -290,6 +282,8 @@ fn an_operator_is_refused_what_cannot_work() {
         "",
         "rtk-forwarder1",
         &line.replacen('1', "2", 1),
+        // Without the operator's name.
+        line.trim_end().rsplit_once(' ').unwrap().0,
         &format!("{line} more"),
     ] {
         assert!(Access::parse(text).is_err(), "{text}");

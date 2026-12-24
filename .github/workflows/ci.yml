@@ -24,7 +24,7 @@
           "default": ""
         },
         "windows": {
-          "description": "Instead of the whole check: the first use on Windows",
+          "description": "Instead of the whole check: the first use on Windows, or the tests named above on Windows",
           "type": "boolean",
           "default": false
         },
@@ -192,7 +192,7 @@
     },
     "chosen": {
       "name": "${{ matrix.tests }}",
-      "if": "${{ (inputs.tests || '[]') != '[]' }}",
+      "if": "${{ (inputs.tests || '[]') != '[]' && !inputs.windows }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 240,
       "strategy": {
@@ -258,7 +258,7 @@
           "env": {
             "TESTS": "${{ matrix.tests }}"
           },
-          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nif [[ \"${words[0]:-}\" == ci ]]; then\n  cargo xtask \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\"\n  exit\nfi\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\" || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' \"$RUNNER_TEMP/output.log\")\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/run-tests.sh\""
         },
         {
           "name": "Keep the output",
@@ -284,9 +284,83 @@
         }
       ]
     },
+    "windows-tests": {
+      "name": "Windows: ${{ matrix.tests }}",
+      "if": "${{ inputs.windows && (inputs.tests || '[]') != '[]' }}",
+      "runs-on": "windows-2025",
+      "timeout-minutes": 240,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "tests": "${{ fromJSON(inputs.tests || '[]') }}"
+        }
+      },
+      "steps": [
+        {
+          "name": "Keep line endings and long paths",
+          "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
+        },
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare the machine",
+          "shell": "pwsh",
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Build what the tests start",
+          "if": "${{ inputs.build }}",
+          "env": {
+            "BUILD": "${{ inputs.build }}"
+          },
+          "run": "set -euo pipefail\nread -ra arguments <<< \"$BUILD\"\ncargo build --locked \"${arguments[@]}\"\n"
+        },
+        {
+          "name": "Run the named tests",
+          "env": {
+            "TESTS": "${{ matrix.tests }}"
+          },
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/run-tests.sh\""
+        },
+        {
+          "name": "Keep the output",
+          "if": "always()",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "output-${{ strategy.job-index }}",
+            "path": "${{ runner.temp }}/output.log",
+            "if-no-files-found": "warn",
+            "retention-days": 7
+          }
+        }
+      ]
+    },
     "windows-walk": {
       "name": "Windows: first use (${{ matrix.profile }})",
-      "if": "${{ inputs.windows }}",
+      "if": "${{ inputs.windows && (inputs.tests || '[]') == '[]' }}",
       "runs-on": "windows-2025",
       "timeout-minutes": 120,
       "strategy": {

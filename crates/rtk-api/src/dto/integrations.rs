@@ -1184,9 +1184,12 @@ pub struct CallView {
     pub announcement: MessageRef,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
-    /// The device that started the call; its daemon runs the forwarder.
+    /// The device that started the call. Its daemon runs the forwarder, or names who does.
     #[schemars(with = "Via<DeviceId>")]
     pub starter: DeviceId,
+    /// Who runs the forwarder if the starter's daemon does not, by the starter's word. They see
+    /// which devices join, their network addresses and when they send, and hear nothing.
+    pub forwarded_by: Option<String>,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
     /// Participants that muted themselves or were muted.

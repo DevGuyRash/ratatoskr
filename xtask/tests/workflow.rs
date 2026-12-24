@@ -94,6 +94,20 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
         scripts_parse(steps.iter().filter(|step| step["shell"] != "pwsh"));
     }
 
+    // Chosen tests run the same way on both systems.
+    let script = xtask::workspace::root().join(".github/run-tests.sh");
+    let script = serde_json::json!({ "run": std::fs::read_to_string(script).unwrap() });
+    scripts_parse([&script]);
+    for job in ["chosen", "windows-tests"] {
+        let steps = workflow["jobs"][job]["steps"].as_array().unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step["run"] == "\"$RUNNER_TEMP/ci-setup/.github/run-tests.sh\""),
+            "{job}"
+        );
+    }
+
     let part = &workflow["jobs"]["part"];
     let parts: Vec<String> = xtask::ci::shared()
         .iter()

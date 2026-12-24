@@ -6,6 +6,9 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
+/// Whom the members of a call read as the one who forwards it.
+pub const OPERATOR: &str = "Forwarding Friends";
+
 /// Run a command of `program` and return what it printed, or what it complained of.
 pub fn operator(program: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new(program).args(args).output().unwrap();
@@ -15,6 +18,22 @@ pub fn operator(program: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         Err(text(output.stderr))
     }
+}
+
+/// A port that is free at this moment, and nobody else asks for a certain one.
+fn free_port() -> String {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port()
+        .to_string()
+}
+fn keep(directory: &Path, name: &str, line: &str) -> PathBuf {
+    use std::io::Write;
+    let path = directory.join(format!("{name}.access"));
+    let mut file = rtk_crypto::private_fs::create(&path).unwrap();
+    file.write_all(line.as_bytes()).unwrap();
+    path
 }
 
 pub struct Service {
@@ -27,17 +46,33 @@ impl Service {
         let directory = rtk_testkit::private_tempdir().unwrap();
         let state = directory.path().join("forwarder");
         let state = state.to_str().unwrap();
-        // Free at this moment, and nobody else asks for a certain one.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap()
-            .port()
-            .to_string();
-        let mut init = vec!["init", state, "--address", "127.0.0.1", "--port", &port];
+        let port = free_port();
+        let mut init = vec!["init", state, "--operator", OPERATOR];
+        init.extend(["--address", "127.0.0.1", "--port", &port]);
         init.extend(media_ports.into_iter().flat_map(|p| ["--media-ports", p]));
         operator(program, &init).unwrap();
+        Self::serve(program, directory)
+    }
+    /// One that names another address for its calls than the one it gave access to, and that
+    /// access.
+    pub fn elsewhere(program: &Path) -> (Self, PathBuf) {
+        let directory = rtk_testkit::private_tempdir().unwrap();
+        let port = free_port();
+        let [state, other] = ["forwarder", "other"].map(|name| directory.path().join(name));
+        for (state, address) in [(&state, "127.0.0.2"), (&other, "127.0.0.1")] {
+            let mut init = vec!["init", state.to_str().unwrap(), "--operator", OPERATOR];
+            init.extend(["--address", address, "--bind", "0.0.0.0", "--port", &port]);
+            operator(program, &init).unwrap();
+        }
+        let line = operator(program, &["grant", state.to_str().unwrap(), "alice"]).unwrap();
+        let access = keep(directory.path(), "alice", &line);
+        std::fs::rename(other.join("forwarder.rce"), state.join("forwarder.rce")).unwrap();
+        (Self::serve(program, directory), access)
+    }
+    fn serve(program: &Path, directory: tempfile::TempDir) -> Self {
         let process = Command::new(program)
-            .args(["serve", state])
+            .arg("serve")
+            .arg(directory.path().join("forwarder"))
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -54,12 +89,8 @@ impl Service {
     }
     /// The file in which the person called `name` keeps the access they were given.
     pub fn grant(&self, name: &str) -> PathBuf {
-        use std::io::Write;
         let line = self.command("grant", name).unwrap();
-        let path = self.directory.path().join(format!("{name}.access"));
-        let mut file = rtk_crypto::private_fs::create(&path).unwrap();
-        file.write_all(line.as_bytes()).unwrap();
-        path
+        keep(self.directory.path(), name, &line)
     }
     /// Its operator ends it.
     pub fn end(&mut self) {
