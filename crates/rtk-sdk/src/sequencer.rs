@@ -101,6 +101,12 @@ pub(crate) fn waiting(ctx: &Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
     Ok(spaces)
 }
 
+/// Every space that a partner sequences, whatever became of it here.
+pub(crate) fn all_elsewhere(ctx: &mut Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
+    let spaces = elsewhere(ctx)?;
+    Ok(spaces.into_iter().map(|record| record.space).collect())
+}
+
 /// The spaces of this endpoint that a partner sequences.
 fn elsewhere(ctx: &Ctx<'_>) -> Result<Vec<crate::space::SpaceRecord>> {
     if ctx.tx.scan::<Partner>(ELSEWHERE, &[])?.is_empty() {
@@ -128,6 +134,19 @@ pub(crate) fn partners(ctx: &Ctx<'_>) -> Result<Vec<Partner>> {
         }
     }
     Ok(partners)
+}
+
+/// The spaces that `partner` sequences and this endpoint still reads.
+pub(crate) fn spaces_of(ctx: &Ctx<'_>, of: &Partner) -> Result<Vec<SpaceId>> {
+    let mut spaces = Vec::new();
+    for record in elsewhere(ctx)? {
+        if partner(ctx.tx, record.space)?.as_ref() == Some(of)
+            && crate::rejoin::reads_feeds(ctx, &record)?
+        {
+            spaces.push(record.space);
+        }
+    }
+    Ok(spaces)
 }
 
 /// This process has compared its state with `partner`'s record of this device, or began with that
@@ -185,4 +204,27 @@ pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, partner: Option<Partner>) ->
         }
         None => ctx.tx.delete(ELSEWHERE, space.as_bytes()),
     }
+}
+
+/// `partner`'s broker answered, and refused its feeds or not.
+pub(crate) fn set_unfed(ctx: &Ctx<'_>, partner: &Partner, refused: bool) {
+    let mut unfed = ctx
+        .inner
+        .partners_unfed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = BrokerId::from_key(&partner.key);
+    if refused {
+        unfed.insert(id);
+    } else {
+        unfed.remove(&id);
+    }
+}
+
+pub(crate) fn is_unfed(ctx: &Ctx<'_>, partner: &Partner) -> bool {
+    ctx.inner
+        .partners_unfed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&BrokerId::from_key(&partner.key))
 }

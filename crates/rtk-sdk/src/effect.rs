@@ -962,7 +962,7 @@ impl EffectRunner {
                 // pause-dispatch is checked when starting claims or dispatch (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
                     || crate::andon::on_own_work(ctx, message.space)?.stop_execution;
-                let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
+                let resync = crate::rejoin::resync_held(ctx.tx, message.space)?;
                 let request = crate::request::load(ctx.tx, message.space, request_id)?
                     .ok_or_else(|| crate::store::missing("request record"))?;
                 let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
@@ -1304,7 +1304,7 @@ impl EffectRunner {
                 }
                 // Journaled with no outcome: the machine decides (§10.3 recovery).
                 let evidence_complete =
-                    !log.evidence_gap && !self.endpoint.resync_pending().await?;
+                    !log.evidence_gap && !self.endpoint.resync_held(space).await?;
                 let args = self.args(space, request).await?;
                 let signer = self.binding(record.statement.executor, &record).await?;
                 let action = machine.recover(
@@ -2029,7 +2029,7 @@ fn needs_person(
         return Ok(true);
     };
     // A device that is catching up after a restore does not know what it did since its snapshot.
-    if crate::rejoin::rejoin_state(ctx.tx)?.resync_pending {
+    if crate::rejoin::resync_held(ctx.tx, space)? {
         return Ok(true);
     }
     // A sealed copy is not the journal, nor is what an earlier replay showed: an attempt that the
@@ -2292,8 +2292,12 @@ fn journaled_elsewhere(
 /// called since, so an attempt the journal holds is never called again as if it had not been, and
 /// a later one takes the place of what the log ends with. What becomes of it is then decided as
 /// after a crash behind the call (§10.3).
-pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
+/// `only` one space, or every space the home broker sequences.
+pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>, only: Option<SpaceId>) -> Result<()> {
     for (_, mut log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
+        if !concerns(ctx, log.space, only)? {
+            continue;
+        }
         if log
             .outcome
             .as_ref()
@@ -2333,10 +2337,19 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Whether what a resynchronization settles is about `space`: a partner's space is settled by itself,
+/// once its broker's journal was replayed (§18.1).
+fn concerns(ctx: &Ctx<'_>, space: SpaceId, only: Option<SpaceId>) -> Result<bool> {
+    match only {
+        Some(only) => Ok(space == only),
+        None => Ok(crate::sequencer::partner(ctx.tx, space)?.is_none()),
+    }
+}
+
 /// After a restore (§4.6 rules 97–98): every effect this endpoint touched with no recorded
 /// outcome is an evidence gap, unless the replayed journal covers it. E2 effects are looked up by
 /// key; E3 effects stay `outcome-unknown: evidence-gap` until a reconciler resolves them.
-pub(crate) fn mark_evidence_gaps(ctx: &Ctx<'_>) -> Result<usize> {
+pub(crate) fn mark_evidence_gaps(ctx: &Ctx<'_>, only: Option<SpaceId>) -> Result<usize> {
     let logs: Vec<(Vec<u8>, AttemptLog)> = ctx.tx.scan(kind::ATTEMPT, &[])?;
     let mut marked = 0;
     for (_, mut log) in logs {
@@ -2346,7 +2359,8 @@ pub(crate) fn mark_evidence_gaps(ctx: &Ctx<'_>) -> Result<usize> {
             .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown);
         // The rule a run applies: a journal replayed whole under the claim this device holds leaves
         // no gap. What it attempted is in there, and what is not was never called (§10.3).
-        if !finished && !log.evidence_gap && !covered(ctx, &log)? {
+        if concerns(ctx, log.space, only)? && !finished && !log.evidence_gap && !covered(ctx, &log)?
+        {
             log.evidence_gap = true;
             persist_log(ctx, &mut log)?;
             marked += 1;
@@ -2860,7 +2874,8 @@ impl<S: ExternalSystem> Run<'_, S> {
             .clone()
             .ok_or(SdkError::Invalid("unknown outcome without an attempt"))?;
         let args = self.runner.args(log.space, log.request).await?;
-        let evidence_complete = !log.evidence_gap && !self.endpoint().resync_pending().await?;
+        let evidence_complete =
+            !log.evidence_gap && !self.endpoint().resync_held(log.space).await?;
         let signer = self
             .runner
             .binding(record.statement.executor, &record)
@@ -2989,7 +3004,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             }
             LookupAnswer::NotFound => {
                 let evidence_complete =
-                    !log.evidence_gap && !self.endpoint().resync_pending().await?;
+                    !log.evidence_gap && !self.endpoint().resync_held(log.space).await?;
                 if machine.lookup_result(LookupResult::NotFound, evidence_complete, now)?
                     == AttemptState::RetryReady
                 {

@@ -16,6 +16,7 @@ use crate::endpoint::{Endpoint, IDENTITY, Identity, LOCAL, LocalDevice, TrustAnc
 use crate::error::{Result, SdkError};
 use crate::facts;
 use crate::outbox::{self, EntryState};
+use crate::sequencer::Partner;
 use crate::space::{self, PendingAdmission, SpaceState};
 use crate::store::{Tx, kind};
 
@@ -93,8 +94,54 @@ fn awaited(ctx: &crate::endpoint::Ctx<'_>) -> Result<Vec<SpaceId>> {
     }
     Ok(spaces)
 }
+/// Whether a space the own broker sequences still waits. One of a partner's holds up only itself
+/// ([`PARTNER_HELD`]).
 pub(crate) fn rejoining(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
-    Ok(!awaited(ctx)?.is_empty())
+    for space in awaited(ctx)? {
+        if crate::sequencer::partner(ctx.tx, space)?.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The spaces of partners' brokers whose resynchronization is not done, each with whether an older
+/// copy of the state came back there. What a resynchronization is for a space of the own broker
+/// ends with [`Endpoint::complete_resync`] for all of them at once. A partner's broker may be away
+/// or hostile, so each of its spaces waits by itself (§18.1), and nothing at home for any of them.
+const PARTNER_HELD: &str = "partner-space-resync";
+
+/// Whether effects in `space` wait for a resynchronization (§4.6 step 5).
+pub(crate) fn resync_held(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(rejoin_state(tx)?.resync_pending || tx.exists(PARTNER_HELD, space.as_bytes())?)
+}
+
+/// The spaces that `partner` sequences which are held, or to which this device has to be admitted
+/// again.
+pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Result<Vec<SpaceId>> {
+    let mut held = Vec::new();
+    for record in space::all(ctx.tx)? {
+        if record.state != SpaceState::Removed
+            && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())?
+                || space::returns(ctx.tx, &record)?)
+            && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == Some(partner)
+        {
+            held.push(record.space);
+        }
+    }
+    Ok(held)
+}
+
+/// Hold every space of a partner's broker until its resynchronization, after a start or a restore.
+fn hold_partners(tx: &Tx<'_>, restored: bool) -> Result<()> {
+    for record in space::all(tx)? {
+        let space = record.space.as_bytes();
+        if crate::sequencer::partner(tx, record.space)?.is_some() {
+            let before = tx.get::<bool>(PARTNER_HELD, space)?.unwrap_or(false);
+            tx.put(PARTNER_HELD, space, &(restored || before))?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether this endpoint reads `record`'s authority feeds: a space it is a member of, closed or not, or
@@ -106,14 +153,18 @@ pub(crate) fn reads_feeds(
     Ok(record.is_followed() || stranded(ctx, record)?)
 }
 
-/// The spaces whose execution evidence a resynchronization needs: all this device still belongs
-/// to. A space it was removed from, or gave up rejoining, answers it nothing.
+/// The spaces of the own broker whose execution evidence a resynchronization needs: all this device
+/// still belongs to. A space it was removed from, or gave up rejoining, answers it nothing.
 pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
-    Ok(space::all(tx)?
-        .into_iter()
-        .filter(|record| record.state != SpaceState::Removed)
-        .map(|record| record.space)
-        .collect())
+    let mut spaces = Vec::new();
+    for record in space::all(tx)? {
+        if record.state != SpaceState::Removed
+            && crate::sequencer::partner(tx, record.space)?.is_none()
+        {
+            spaces.push(record.space);
+        }
+    }
+    Ok(spaces)
 }
 
 /// Whether the hold on E2/E3 work may end now: it is held, and no space still waits for its
@@ -167,6 +218,7 @@ pub(crate) fn startup(
             crate::dispatch::recover_claims(tx)?;
             facts::resume_burn_feeds(tx)?;
             crate::evidence::resume(tx)?;
+            hold_partners(tx, false)?;
             let mut state = rejoin_state(tx)?;
             state.resync_pending = true;
             tx.put(kind::SINGLETON, REJOIN, &state)?;
@@ -205,7 +257,6 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
         return Ok(());
     }
     discard_restored_state(ctx.tx)?;
-    facts::forget_partner_marks(ctx.tx)?;
     let mut local: LocalDevice = ctx.tx.require(kind::SINGLETON, LOCAL, "device record")?;
     local.generation = local
         .generation
@@ -224,17 +275,6 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
     Ok(())
 }
 
-/// Go on above `seen`, the highest generation another broker saw of this restored device: what it
-/// does from now on is not taken for the state that was lost.
-pub(crate) fn go_on_above(ctx: &mut crate::endpoint::Ctx<'_>, seen: u64) -> Result<()> {
-    let mut local: LocalDevice = ctx.tx.require(kind::SINGLETON, LOCAL, "device record")?;
-    if local.generation <= seen {
-        local.generation = seen.saturating_add(1);
-        ctx.tx.put(kind::SINGLETON, LOCAL, &local)?;
-    }
-    Ok(())
-}
-
 /// Zeroize restored MLS state (never decrypt with, send from, or merge it), mark every space
 /// rejoining, and return prepared outbox entries to the queue so nothing sealed under the old
 /// ratchet is ever sent.
@@ -242,10 +282,59 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     crate::evidence::resume(tx)?;
     tx.delete(kind::SINGLETON, LOGS_RESTORED)?;
     tx.discard_mls_state()?;
-    // A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
-    // viewed after the snapshot: none of them is ever dispatched again (§8.4).
+    views_unknown(tx, None)?;
+    // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
+    facts::put_marks(tx, &facts::Marks::default())?;
+    for org in crate::partner::orgs(tx)? {
+        facts::forget_partner_marks(tx, org)?;
+    }
+    hold_partners(tx, true)?;
+    tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
+    facts::resume_burn_feeds(tx)?;
+    // A request from before the snapshot names a KeyPackage whose key was just erased.
+    tx.delete_prefix(FLOW, &[])?;
+    tx.delete_prefix(READMITTERS, &[])?;
+    // What this device permitted may have ended since.
+    crate::permission::forget(tx)?;
+    for record in space::all(tx)? {
+        rejoin_anew(tx, record)?;
+    }
+    Ok(())
+}
+
+/// The broker of `partner` saw a later state of this device than the one it has: the database is an
+/// older copy. That is the word of one partner. So it ends this device's part in the spaces that
+/// partner sequences, where a readmission brings it back, and in no other (§4.6, §18.1). A space
+/// already given up since the start is not given up again.
+pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner) -> Result<()> {
+    for record in space::all(ctx.tx)? {
+        let space = record.space;
+        if record.state != SpaceState::Active
+            || crate::sequencer::partner(ctx.tx, space)?.as_ref() != Some(partner)
+            || ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true)
+        {
+            continue;
+        }
+        tracing::warn!(target: "rtk_sdk", %space, org = %partner.org, "a partner's server saw a later state of this device; rejoining");
+        crate::endpoint::with_mls(ctx, |p, _| Ok(rtk_mls::Group::from_space(space).retire(p)?))?;
+        crate::evidence::resume_in(ctx.tx, space)?;
+        views_unknown(ctx.tx, Some(space))?;
+        ctx.tx.delete(FLOW, space.as_bytes())?;
+        ctx.tx.delete(READMITTERS, space.as_bytes())?;
+        ctx.tx.put(PARTNER_HELD, space.as_bytes(), &true)?;
+        rejoin_anew(ctx.tx, record)?;
+    }
+    facts::forget_partner_marks(ctx.tx, partner.org)
+}
+
+/// A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
+/// viewed after the snapshot: none of them is ever dispatched again (§8.4).
+fn views_unknown(tx: &Tx<'_>, only: Option<SpaceId>) -> Result<()> {
     let entries: Vec<(Vec<u8>, crate::dispatch::InboxEntry)> = tx.scan(kind::INBOX, &[])?;
     for (key, mut entry) in entries {
+        if only.is_some_and(|only| only != entry.message.space) {
+            continue;
+        }
         let per_principal = crate::receive::message(tx, entry.message.space, entry.message.seq)?
             .is_some_and(|held| held.header.statement.burn_class.is_per_principal());
         if per_principal
@@ -259,33 +348,27 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
             tx.clear_secret(kind::MESSAGE, &key)?;
         }
     }
-    // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
-    facts::put_marks(tx, &facts::Marks::default())?;
-    tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
-    facts::resume_burn_feeds(tx)?;
-    // A request from before the snapshot names a KeyPackage whose key was just erased.
-    tx.delete_prefix(FLOW, &[])?;
-    tx.delete_prefix(READMITTERS, &[])?;
-    // What this device permitted may have ended since.
-    crate::permission::forget(tx)?;
-    for mut record in space::all(tx)? {
-        if record.state == SpaceState::Active {
-            record.state = SpaceState::Rejoining;
-        }
-        record.pending_commit = None;
-        space::store(tx, &record)?;
-        for mut entry in outbox::entries(tx, record.space)? {
-            match (&entry.kind, &entry.state) {
-                (outbox::EntryKind::Commit(_), EntryState::Prepared { .. }) => {
-                    entry.state = EntryState::Failed(Outcome::EpochStale);
-                    outbox::store(tx, &entry)?;
-                }
-                (outbox::EntryKind::Message, EntryState::Prepared { .. }) => {
-                    entry.state = EntryState::Queued;
-                    outbox::store(tx, &entry)?;
-                }
-                _ => {}
+    Ok(())
+}
+
+/// The space waits for a fresh leaf, and nothing sealed under the old state is sent.
+fn rejoin_anew(tx: &Tx<'_>, mut record: space::SpaceRecord) -> Result<()> {
+    if record.state == SpaceState::Active {
+        record.state = SpaceState::Rejoining;
+    }
+    record.pending_commit = None;
+    space::store(tx, &record)?;
+    for mut entry in outbox::entries(tx, record.space)? {
+        match (&entry.kind, &entry.state) {
+            (outbox::EntryKind::Commit(_), EntryState::Prepared { .. }) => {
+                entry.state = EntryState::Failed(Outcome::EpochStale);
+                outbox::store(tx, &entry)?;
             }
+            (outbox::EntryKind::Message, EntryState::Prepared { .. }) => {
+                entry.state = EntryState::Queued;
+                outbox::store(tx, &entry)?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -343,8 +426,9 @@ impl Endpoint {
             .await
     }
 
-    /// The spaces this restored device has not been readmitted to yet. While there is one, E2/E3 work
-    /// and secret use stay held in every space (§4.6 step 5). Nobody may be left to readmit it: it
+    /// The spaces this restored device has not been readmitted to yet. While there is one that the own
+    /// broker sequences, E2/E3 work and secret use stay held in every space (§4.6 step 5); one of a
+    /// partner's holds up only itself. Nobody may be left to readmit it: it
     /// was removed there since its snapshot, or only members it never knew remain. Then
     /// [`abandon_rejoin`](Self::abandon_rejoin) gives that space up and ends its part of the hold.
     pub async fn awaited_readmissions(&self) -> Result<Vec<SpaceId>> {
@@ -387,14 +471,9 @@ impl Endpoint {
             {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
-            // A partner's marks were forgotten with the restore, so those there are read since.
-            for partner in crate::sequencer::partners(ctx)? {
-                if facts::partner_due(ctx.tx, ctx.now, &partner)? {
-                    return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-                }
-            }
             for space in space::all(ctx.tx)? {
-                if reads_feeds(ctx, &space)?
+                if crate::sequencer::partner(ctx.tx, space.space)?.is_none()
+                    && reads_feeds(ctx, &space)?
                     && ctx.tx.exists("burn-sync-error", space.space.as_bytes())?
                 {
                     return Err(SdkError::Outcome(Outcome::PolicyInputStale));
@@ -410,7 +489,7 @@ impl Endpoint {
             // Every start synchronizes. Only a restore rolls the attempt logs back, so they take
             // over what the journal shows once for each restore and not after a mere crash.
             if state.detected_at.is_some() && !ctx.tx.exists(kind::SINGLETON, LOGS_RESTORED)? {
-                crate::effect::adopt_journaled_attempts(ctx)?;
+                crate::effect::adopt_journaled_attempts(ctx, None)?;
                 ctx.tx.put(kind::SINGLETON, LOGS_RESTORED, &())?;
             }
             // Every effect this endpoint touched without a recorded outcome is an evidence gap,
@@ -418,7 +497,7 @@ impl Endpoint {
             // E3 effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
             // resolved by lookup only. Effects it never logged are gaps too when claimed again (a
             // claim above the first generation without evidence is never re-executed).
-            crate::effect::mark_evidence_gaps(ctx)?;
+            crate::effect::mark_evidence_gaps(ctx, None)?;
             state.resync_pending = false;
             ctx.tx.put(kind::SINGLETON, REJOIN, &state)
         })
@@ -691,6 +770,12 @@ impl Endpoint {
                 Ok(spaces)
             })
             .await?;
+        // Those a partner's broker sequences go with the rest of what it is asked for.
+        let elsewhere = self.run(crate::sequencer::all_elsewhere).await?;
+        let rejoining: Vec<_> = rejoining
+            .into_iter()
+            .filter(|space| !elsewhere.contains(space))
+            .collect();
         let mut failure = None;
         for space in &rejoining {
             if let Err(error) = self.rejoin_space(client, *space).await {
@@ -710,6 +795,50 @@ impl Endpoint {
     pub async fn awaits_return(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| space::returns(ctx.tx, &space::load(ctx.tx, space)?))
             .await
+    }
+
+    /// Whether effects in `space` wait for a resynchronization.
+    pub(crate) async fn resync_held(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| resync_held(ctx.tx, space)).await
+    }
+
+    /// What [`drive_rejoin`](Self::drive_rejoin) and
+    /// [`complete_resync`](Self::complete_resync) do for home, for the spaces that `partner`
+    /// sequences, each by itself: a fresh leaf where the old state was given up, then the replay of
+    /// the journal, which ends the hold on effects there.
+    pub(crate) async fn return_to_partner(
+        &self,
+        client: &crate::BrokerClient,
+        partner: Partner,
+    ) -> Result<()> {
+        let mut failure = None;
+        for space in self.run(move |ctx| held_with(ctx, &partner)).await? {
+            if let Err(error) = self.return_to_space(client, space).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn return_to_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
+        let away = self
+            .run(move |ctx| space::returns(ctx.tx, &space::load(ctx.tx, space)?))
+            .await?;
+        if away {
+            return self.rejoin_space(client, space).await;
+        }
+        client.synchronize_evidence(space).await?;
+        self.run(move |ctx| {
+            if ctx.tx.exists("burn-sync-error", space.as_bytes())? {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {
+                crate::effect::adopt_journaled_attempts(ctx, Some(space))?;
+            }
+            crate::effect::mark_evidence_gaps(ctx, Some(space))?;
+            ctx.tx.delete(PARTNER_HELD, space.as_bytes())
+        })
+        .await
     }
 
     /// Leave a space that still waits for its readmission (§12.4): this device has no leaf it could

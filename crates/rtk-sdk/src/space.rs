@@ -2960,6 +2960,9 @@ fn invite_by(
     let me = ctx.principal()?;
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    if !matches!(way, Way::Return) {
+        crate::partner::require_two_orgs(ctx, space, invitee)?;
+    }
     let exchange = match &way {
         Way::Person { .. } | Way::Return => None,
         Way::Request(asked) => Some(permission::Exchange {
@@ -4256,6 +4259,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     }
     let requested = offer.invitation.statement.join_intent.as_ref();
     let candidate = &offer.certificate.statement;
+    crate::partner::require_two_orgs(ctx, space, candidate.principal)?;
     let admission_right = if readmission {
         readmission_right(ctx, &record, candidate.principal)?
     } else {

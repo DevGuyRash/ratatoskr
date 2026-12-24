@@ -163,6 +163,12 @@ pub(crate) fn resume(tx: &crate::store::Tx<'_>) -> Result<()> {
     tx.delete_prefix(NONCE, &[])?;
     tx.delete_prefix(PENDING, &[])
 }
+/// The same for one space.
+pub(crate) fn resume_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete(COMPLETE, space.as_bytes())?;
+    tx.delete(NONCE, space.as_bytes())?;
+    tx.delete_prefix(PENDING, space.as_bytes())
+}
 pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| head.at >= since && head.at <= ctx.now))

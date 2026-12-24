@@ -139,6 +139,8 @@ pub(crate) struct Inner {
         Mutex<BTreeMap<rtk_types::OrgId, (crate::provision::Connection, crate::KtSource)>>,
     /// The partners' brokers this process compared its state with (`crate::sequencer`).
     pub partners_compared: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
+    /// Those that answered and refused their feeds, when they were last asked.
+    pub partners_unfed: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
     /// Timers due before this instant were missed during downtime (§6.10).
     pub opened_at: Timestamp,
 }
@@ -615,6 +617,7 @@ impl Endpoint {
                 webauthn: std::sync::OnceLock::new(),
                 partner_sources: Default::default(),
                 partners_compared: Default::default(),
+                partners_unfed: Default::default(),
                 opened_at,
             }),
         }

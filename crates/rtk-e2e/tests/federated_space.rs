@@ -313,9 +313,10 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     talk(&alice, &bob, space).await;
     // What the sequencer says of revocations and burns there is as current as at home.
     bob.client.refresh_authority().await.unwrap();
+    bob.client.follow_partners().await.unwrap();
     let endpoint = &bob.member.endpoint;
     endpoint.require_fresh_authority().await.unwrap();
-    assert!(!endpoint.authority_due().await.unwrap());
+    assert!(!endpoint.partners_due().await.unwrap());
     world.close([alice, bob]).await;
 }
 
@@ -346,10 +347,10 @@ async fn a_member_across_brokers_restarts_and_is_removed() {
         .wait_accepted(early, std::time::Duration::from_secs(1))
         .await;
     assert_eq!(waits.unwrap_err().outcome(), Outcome::TargetUnavailable);
-    assert!(endpoint.authority_due().await.unwrap());
+    assert!(endpoint.partners_due().await.unwrap());
     assert_eq!(texts(&bob.member, space).await.len(), 2);
 
-    bob.client.refresh_authority().await.unwrap();
+    bob.client.follow_partners().await.unwrap();
     bob.client.wait_accepted(early, sdk::WAIT).await.unwrap();
     let all = [
         "from one org",
@@ -418,7 +419,7 @@ async fn a_partner_taken_off_the_list_is_followed_no_longer() {
 
     let [_, list] = world.partners();
     endpoint.trust_partners(Some(list)).await.unwrap();
-    bob.client.refresh_authority().await.unwrap();
+    bob.client.follow_partners().await.unwrap();
     bob.client.wait_accepted(held, sdk::WAIT).await.unwrap();
     let all = ["from one org", "from the other", "to nobody", "unheard"];
     for seat in [&alice, &bob] {
@@ -474,5 +475,134 @@ async fn without_a_list_the_invitation_is_refused_before_any_consent() {
     assert_eq!(refused.outcome(), Outcome::NotAdmitted);
     assert!(endpoint.airlock().await.unwrap().is_empty());
     assert!(endpoint.spaces().await.unwrap().is_empty());
+    world.close([alice, bob]).await;
+}
+
+/// A space of Bob's own at his org's broker, with something said in it.
+async fn own_space(world: &World, bob: &Seat) -> SpaceId {
+    let template = world.b_pki.template(rtk_policy::SpaceTemplate::Team);
+    let endpoint = &bob.member.endpoint;
+    let space = endpoint
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    endpoint.publish_space(&bob.client, space).await.unwrap();
+    bob.client.flush();
+    say(&bob.member, &bob.client, space, "at home").await;
+    space
+}
+
+/// A's broker says that it saw a later state of Bob's device than he has. That may be so, or made up:
+/// here it holds a number nobody sent honestly. He starts anew in the space it sequences, and in no
+/// other, and his own count goes on where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
+    use rtk_crypto::KeyStore;
+    const MADE_UP: u64 = u64::MAX / 2;
+    logged();
+    let world = World::peered().await;
+    let (alice, mut bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    let epoch = alice.member.endpoint.space_info(space).await.unwrap().epoch;
+    bob.client.close().await;
+
+    let identity = bob.member.endpoint.identity().await.unwrap();
+    let device = common::Identity {
+        principal: bob.member.principal,
+        device: bob.member.device,
+        key: bob
+            .member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+        certificate: identity.certificate,
+        credential: identity.credential,
+    };
+    let mut raw = common::Client::connect(world.bobs().addr, &world.env.ca, &device).await;
+    let mut sent = common::message(&device, space, epoch, &common::Spec::text(), b"unreadable");
+    sent.device_generation = MADE_UP;
+    let accepted = raw.call(&sent).await;
+    common::open_or_refusal::<rtk_proto::SendAccepted>(&accepted).unwrap();
+    raw.close().await;
+
+    bob.member.reopen(&world.b_pki).await;
+    bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
+    bob.client.connected(sdk::WAIT).await.unwrap();
+    bob.client.follow_partners().await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    let state = async |space| endpoint.space_info(space).await.unwrap().state;
+    assert_eq!(state(space).await, rtk_sdk::SpaceState::Rejoining);
+    assert_eq!(state(home).await, rtk_sdk::SpaceState::Active);
+    let own = endpoint.device_state().await.unwrap().statement.generation;
+    assert!(own < MADE_UP);
+    say(&bob.member, &bob.client, home, "still at home").await;
+    world.close([alice, bob]).await;
+}
+
+/// A's server is gone when Bob's device starts. Everything at home is ready all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_server_that_is_away_holds_up_nothing_at_home() {
+    logged();
+    let world = World::peered().await;
+    let (alice, mut bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    alice.client.close().await;
+    bob.client.close().await;
+    let World {
+        env, b_pki, a, b, ..
+    } = world;
+    a.stop().await;
+    let b = b.unwrap();
+
+    bob.member.reopen(&b_pki).await;
+    bob.client = client(&env, &b_pki, &bob.member, b.addr);
+    bob.client.connected(sdk::WAIT).await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        bob.client.refresh_authority().await.unwrap();
+        endpoint.require_fresh_authority().await.unwrap();
+        assert!(!endpoint.resync_pending().await.unwrap());
+        say(&bob.member, &bob.client, home, "still at home").await;
+    })
+    .await
+    .expect("nothing at home waits for the partner");
+    bob.client.follow_partners().await.unwrap();
+    assert!(endpoint.partners_due().await.unwrap());
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let waiting = endpoint
+        .send_text(space, thread, "later".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint.outbox_status(waiting).await.unwrap(),
+        rtk_sdk::OutboxStatus::Held(Outcome::TargetUnavailable)
+    );
+    bob.client.close().await;
+    b.stop().await;
+}
+
+/// Alice's org lists two partners. Neither may know the other, so a space has people of one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_has_people_of_two_orgs_at_most() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let third = world.a_pki.separate_org(11);
+    let carol = sdk::Member::enroll(&third, 9103, rtk_proto::PrincipalKind::Human).await;
+    let ca = world.env.ca.cert_der().to_vec();
+    let list = world.a_pki.partners(vec![
+        world.b_pki.connection(world.bobs().addr, ca.clone()),
+        third.connection("127.0.0.1:9443".parse().unwrap(), ca),
+    ]);
+    let endpoint = &alice.member.endpoint;
+    endpoint.trust_partners(Some(list)).await.unwrap();
+    endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
+    let refused = endpoint.invite(space, carol.principal).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
+    talk(&alice, &bob, space).await;
     world.close([alice, bob]).await;
 }

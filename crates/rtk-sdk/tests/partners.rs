@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Member, Pki, introduce, system_pki};
-use rtk_proto::PrincipalKind;
+use rtk_proto::{PrincipalKind, Signed};
 use rtk_types::{HasOutcome, Outcome};
 
 /// A connection file of `org`. Nothing here dials it.
@@ -62,7 +62,7 @@ async fn a_list_that_is_not_the_own_orgs_counts_for_nothing() {
 
     let mut resigned = good();
     resigned.statement.partners = vec![file(&stranger)];
-    let forged = rtk_proto::Signed::sign(good().statement, &stranger.root).unwrap();
+    let forged = Signed::sign(good().statement, &stranger.root).unwrap();
     for (list, expected) in [
         (resigned, Outcome::SignatureInvalid),
         (forged, Outcome::SignatureInvalid),
@@ -110,4 +110,83 @@ async fn a_partners_forked_log_stops_only_that_partner() {
     let carol = Member::enroll(&home, 4, PrincipalKind::Human).await;
     introduce(&alice, &carol).await;
     alice.endpoint.require_fresh_authority().await.unwrap();
+}
+
+/// What `org` would have to say to take over the person `member` is: their public certificates under
+/// a credential of its own, later than theirs, in its own log.
+async fn claimed_by(org: &Pki, member: &Member) -> rtk_sdk::PrincipalFacts {
+    let mut facts = member.facts.clone();
+    let mut credential = facts.credential.statement.clone();
+    credential.org = org.org;
+    credential.handle = None;
+    credential.issued_at = org.now();
+    facts.credential = Signed::sign(credential, &org.authority).unwrap();
+    facts.authority = org.authority_cert.clone();
+    let identity = member.endpoint.identity().await.unwrap();
+    facts.kt = vec![org.kt(identity.certificate.statement)];
+    facts
+}
+
+/// §4.1: a principal has one org for good. A first device that certified itself names none, so any
+/// authority could vouch for its person.
+#[tokio::test]
+async fn a_partner_cannot_claim_a_person_of_another_org() {
+    let home = system_pki();
+    let partner = home.separate_org(9);
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let carol = Member::enroll(&home, 4, PrincipalKind::Human).await;
+    let dave = Member::enroll(&home, 5, PrincipalKind::Human).await;
+    let forged = claimed_by(&partner, &carol).await;
+    let list = || Some(home.partners(vec![file(&partner)]));
+    for member in [&alice, &dave] {
+        member.endpoint.trust_partners(list()).await.unwrap();
+    }
+    introduce(&alice, &carol).await;
+    let refused = alice.endpoint.record_principal(forged.clone()).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    // An endpoint does not lose itself either.
+    let own = claimed_by(&partner, &alice).await;
+    let refused = alice.endpoint.record_principal(own).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+
+    // Dave never met her and cannot know better, until his own org's log names her.
+    let taken = dave.endpoint.record_principal(forged.clone()).await;
+    taken.unwrap();
+    assert_eq!(outcome_of(&dave, &carol).await, None);
+    let refused = dave.endpoint.record_principal(forged).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+}
+
+/// A name leads to one org: no partner has the domain of the own one, or of another partner.
+#[tokio::test]
+async fn a_domain_belongs_to_one_org() {
+    let home = system_pki();
+    let (partner, other) = (home.separate_org(9), home.separate_org(11));
+    let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
+    let named = |org: &Pki, domain: &str| {
+        let mut file = file(org);
+        let namespace = rtk_identity::OrgNamespace {
+            org: org.org,
+            domain: domain.into(),
+            root_generation: 0,
+        };
+        file.broker.anchor.namespace = Some(Signed::sign(namespace, &org.root).unwrap());
+        file
+    };
+    for (partners, trusted) in [
+        (vec![named(&partner, common::HANDLE_DOMAIN)], false),
+        (
+            vec![named(&partner, "one.example"), named(&other, "one.example")],
+            false,
+        ),
+        (
+            vec![named(&partner, "one.example"), named(&other, "two.example")],
+            true,
+        ),
+    ] {
+        let list = home.partners(partners);
+        let taken = alice.endpoint.trust_partners(Some(list)).await;
+        let expected = (!trusted).then_some(Outcome::Malformed);
+        assert_eq!(taken.err().map(|error| error.outcome()), expected);
+    }
 }
