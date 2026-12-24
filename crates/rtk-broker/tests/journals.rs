@@ -14,7 +14,6 @@ use rtk_broker::wire::{
     KtPublish, KtPublished, KtRead, MemberRevoke, PolicyChange, RemovalGround, RevokeSubmit,
     SpaceCreate,
 };
-use rtk_env::Clock;
 use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarget, Scope};
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
 
