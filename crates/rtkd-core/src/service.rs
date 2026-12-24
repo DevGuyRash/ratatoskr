@@ -23,11 +23,11 @@ mod installation;
 #[cfg(target_os = "linux")]
 pub use install::{SystemInstaller, uninstall};
 #[cfg(target_os = "linux")]
-pub(crate) use installation::{backup_key, key_pins};
-#[cfg(target_os = "linux")]
 pub use installation::{
     Access, Installation, administered, adopt, credential, notify_ready, own_installer,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use installation::{backup_key, key_pins};
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::{cell_init, veiled_programs};
 

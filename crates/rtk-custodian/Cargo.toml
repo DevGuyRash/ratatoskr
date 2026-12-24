@@ -63,7 +63,6 @@ rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-proto.workspace = true
-rtk-identity.workspace = true
 rtk-policy.workspace = true
 rtk-secrets.workspace = true
 rtk-delivery.workspace = true

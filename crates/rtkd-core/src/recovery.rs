@@ -33,9 +33,9 @@ use crate::{
 };
 use rtk_crypto::{HpkeEnvelope, OsRng, VerifyingKey, X25519Public, X25519Secret};
 use rtk_identity::{
-    BackupKeyBinding, CodeChangeRequest, ControllerRecovery, DeviceSetRecoveryRemoval, LinkApproval,
-    RecoveredControllers, RecoveryAdmission, RecoveryCode, RecoveryKeyRotation, RecoveryProof,
-    RecoveryRequest, RecoveryState, SettlementProof, SettlementRequest,
+    BackupKeyBinding, CodeChangeRequest, ControllerRecovery, DeviceSetRecoveryRemoval,
+    LinkApproval, RecoveredControllers, RecoveryAdmission, RecoveryCode, RecoveryKeyRotation,
+    RecoveryProof, RecoveryRequest, RecoveryState, SettlementProof, SettlementRequest,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
