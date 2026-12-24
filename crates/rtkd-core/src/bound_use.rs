@@ -183,6 +183,10 @@ impl BoundUses {
             .iter()
             .find(|clause| clause.name == name)
             .ok_or_else(|| Error::denied("credential has no such use"))?;
+        secret_state::require_bound(
+            runtime.enrolls_as(),
+            matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),
+        )?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
         self.hold(gate, handle, &record).await?;
         // Once: the lock it takes may be held while something waits for the broker.

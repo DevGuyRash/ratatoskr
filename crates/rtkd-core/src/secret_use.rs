@@ -142,6 +142,7 @@ impl Asked {
             adapter, operation, ..
         } = &clause.form
         else {
+            crate::secret_state::require_bound(context.endpoint()?.enrolls_as(), false)?;
             return Err(Error::absent(
                 "a contained or veiled use runs a tool: use rtk run",
             ));
