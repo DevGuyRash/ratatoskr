@@ -5333,7 +5333,7 @@ mod tests {
         let delegate = rtk_types::PrincipalId::from_bytes([2; 16]);
         let message = |on_behalf_of| rtk_links::snapshot::SnapshotMessage {
             message: rtk_types::MessageRef {
-                space: SpaceId::from_bytes([3; 16]),
+                space: rtk_types::SpaceId::from_bytes([3; 16]),
                 seq: rtk_types::Seq(1),
                 header_digest: rtk_types::HeaderDigest::from_bytes([4; 32]),
             },
