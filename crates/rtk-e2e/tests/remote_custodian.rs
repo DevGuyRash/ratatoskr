@@ -46,6 +46,14 @@ async fn reports(device: &Daemon, class: CustodianClass) -> ClassReport {
     })
     .await
 }
+/// The metadata the guide tells a person to write for a key that signs JWTs.
+fn documented_key() -> Value {
+    let guide = include_str!("../../rtkd-core/README.md");
+    let (_, example) = guide.split_once("write this to `key.json`").unwrap();
+    let (_, example) = example.split_once("```json").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    serde_json::from_str(example).unwrap()
+}
 /// The laptop's own `rtk secret use` of the signing key `handle`.
 async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleId) -> Value {
     let mut request = [0; 16];
@@ -58,7 +66,7 @@ async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleI
         "handle": handle,
         "use_name": "bound:jwt:sign_jwt",
         "args": {"parameters": {
-            "iss": "https://issuer.test", "aud": "api.test", "kid": "k1", "sub": "laptop",
+            "iss": "https://issuer.example", "aud": "api.example", "kid": "k1", "sub": "laptop",
             "scope": "read", "lifetime_s": 60,
         }},
         "deadline": deadline,
@@ -126,26 +134,12 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     let seed = zeroize::Zeroizing::new(data_encoding::HEXLOWER.encode(&random).into_bytes());
     let key = ed25519_dalek::SigningKey::from_bytes(seed.as_slice().try_into().unwrap());
     let (handle, proposal) = puts_on_the_laptop(&desk, &laptop, &seed, |metadata| {
-        metadata["kind"] = "signing-key".into();
-        metadata["policy"]["contained_uses"] = json!([]);
-        metadata["policy"]["bound_uses"] = json!([{
-            "adapter": "jwt",
-            "operation": "sign_jwt",
-            "parameters": {
-                "iss": {"kind": "enumeration", "values": ["https://issuer.test"]},
-                "aud": {"kind": "enumeration", "values": ["api.test"]},
-                "kid": {"kind": "enumeration", "values": ["k1"]},
-                "sub": {"kind": "text", "max_bytes": 256},
-                "scope": {"kind": "text", "max_bytes": 512},
-                "lifetime_s": {"kind": "integer", "min": 1, "max": 600},
-            },
-            "charged": false,
-            "twin": null,
-            "destination": {
-                "kind": "executable", "digest": "05".repeat(32), "arguments": [],
-            },
-            "rate": {"uses": 10, "per": 60_000},
-        }]);
+        let mut documented = documented_key();
+        for own in ["space", "recipients", "value_len"] {
+            documented[own] = metadata[own].take();
+        }
+        documented["policy"]["expiry"] = metadata["policy"]["expiry"].take();
+        *metadata = documented;
     })
     .await;
     let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();

@@ -3,7 +3,7 @@
 //!
 //! The guest is QEMU/KVM on the host's own kernel image and its own read-only `/usr`, shared
 //! over 9p: nothing is downloaded, installed or changed on the host. Everything the guest writes
-//! goes to its memory and is gone when it stops; it has no network. Accounts start from `root`
+//! goes to its memory and is gone when it stops; it has no network unless a test gives it one. Accounts start from `root`
 //! and what the distribution's own sysusers files make, so an account the installer adds is the
 //! guest's alone. The host shares one directory the program is started from and reports into.
 use std::{
