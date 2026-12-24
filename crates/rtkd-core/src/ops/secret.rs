@@ -1677,6 +1677,7 @@ pub fn render_activation(
             data_encoding::HEXLOWER.encode(&recipient.custodian.0)
         ));
     }
+    text.push_str("If it is for another of your devices, compare the key with what `rtk custodian get` shows there.\n");
     text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
     use std::fmt::Write;
     for clause in &policy.uses {
