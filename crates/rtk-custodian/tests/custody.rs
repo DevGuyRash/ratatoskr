@@ -647,6 +647,7 @@ async fn a_pass_through_policy_activates_only_with_the_whole_policy_confirmed() 
 async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact() {
     let (creator_env, carrier_env, final_env) = (Env::new(), Env::new(), Env::new());
     let creating = creator_env.open().await;
+    creating.vouch_for_recipients();
     let carrier = carrier_env.open().await;
     let receiver = final_env.open().await;
     let creator = Creator::new(1);
@@ -721,6 +722,7 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
 async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_its_lineage() {
     let (device_env, agent_env) = (Env::new(), Env::new());
     let device_custodian = device_env.open().await;
+    device_custodian.vouch_for_recipients();
     let agent = agent_env.open().await;
     let creator = Creator::new(1);
     let target = agent.identity().custodian_key;
@@ -1099,6 +1101,7 @@ async fn generation_refuses_a_declared_kind_that_contradicts_the_generator() {
 async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
     let source_env = Env::new();
     let source = source_env.open().await;
+    source.vouch_for_recipients();
     let receiver_env = Env::new();
     let mut config = receiver_env.config();
     config.conformance.facts.claimed = CustodianClass::Sc2;
