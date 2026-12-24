@@ -3463,8 +3463,8 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
 
 /// [`consider`] an invitation to a space that the operator of this service named as one it serves.
 ///
-/// Whoever finds it again on every round until it is answered asks the controller once: the
-/// question goes on waiting, and what the controller accepted is the answer.
+/// Whoever finds it again on every round until it is answered gets the same answer: one consent over
+/// one KeyPackage while it stands, or one question that goes on waiting for the controller.
 pub(crate) fn consider_named(
     ctx: &mut Ctx<'_>,
     invitation: Signed<Invitation>,
@@ -3472,16 +3472,16 @@ pub(crate) fn consider_named(
     verify_invitation(ctx, &invitation)?;
     let now = ctx.now;
     let (decision, _) = admission_consent_at(ctx, &invitation.statement, now, Asked::ForNamed)?;
+    let digest = invitation_digest(&invitation)?;
+    let consented = latest_join(ctx, &digest)?.is_some_and(|pending| match decision {
+        rtk_proto::ConsentDecision::Allow => true,
+        rtk_proto::ConsentDecision::Ask => pending.accepted_in_ceremony,
+        rtk_proto::ConsentDecision::Deny => false,
+    });
+    if consented && let Some(offer) = standing_offer(ctx, &digest)? {
+        return Ok(JoinDecision::Offer(Box::new(offer)));
+    }
     if decision == rtk_proto::ConsentDecision::Ask {
-        let accepted = accepted_join(ctx.tx, invitation.statement.space)?.filter(|accepted| {
-            accepted.invitation.as_ref() == Some(&invitation)
-                && accepted.consent.statement.expiry > now
-        });
-        if let Some(accepted) = accepted
-            && let Some(offer) = offer_of(ctx, accepted)?
-        {
-            return Ok(JoinDecision::Offer(Box::new(offer)));
-        }
         burn_lapsed_airlock(ctx)?;
         let key = airlock_key(&invitation.statement);
         if let Some(held) = ctx.tx.get::<AirlockEntry>(kind::AIRLOCK, &key)?

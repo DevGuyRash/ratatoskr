@@ -256,7 +256,7 @@ async fn answered_with(sent: Sent) {
     declares_operator(&s, space).await;
     let offer = match bridge.consider_handoff(None, space, handoff).await.unwrap() {
         rtk_sdk::JoinDecision::Offer(offer) => *offer,
-        _ => sdk::accept_from_airlock(&s.member, space).await,
+        _ => panic!("the operator named the space"),
     };
     let whose = match sent {
         Sent::CardOfSomebodyElse => &s.bob.endpoint,
@@ -390,6 +390,66 @@ async fn a_rule_for_the_bridge_stands_above_the_spaces_its_operator_named() {
         assert_eq!(admitted.unwrap(), [s.id]);
         assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
     }
+}
+
+/// An attachment that was detached before the bridge answered it, and one that was detached between
+/// its answer and its Welcome, hold up nothing for the attachment that stands beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detached_attachment_holds_up_no_other() {
+    use rtk_bridges::attach;
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let alice = &s.alice.endpoint;
+    // IDs before and after the one that stands: the broker lists them in that order.
+    let mut others = Vec::new();
+    let milestones = world::milestones();
+    for id in [1, 200] {
+        let plan = s.plan(rtk_types::RegistrationId::from_bytes([id; 16]), 1);
+        s.approve_attachment(&plan, &[&s.bob]).await;
+        let (store, now) = (s.attacher_store.clone(), s.world.pki.now());
+        let begun = attach::begin(alice, &s.a, store, &milestones, &plan, None, now);
+        others.push(begun.await.unwrap());
+    }
+    let invited = async |attachment| {
+        let invited = attach::invite(alice, &s.a, None, attachment).await;
+        invited.unwrap();
+    };
+    let detached = async |attachment| {
+        attach::detach(alice, &s.a, attachment).await.unwrap();
+    };
+    invited(&others[0]).await;
+    detached(&others[0]).await;
+    // Detaching ended every invitation of the bridge, so the one that stands is made anew.
+    invited(&s.attacher).await;
+    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    assert_eq!(served.answered, [s.id]);
+    let admitted = attach::admit_offers(alice, &s.a, None, &s.attacher_store, s.space).await;
+    assert_eq!(admitted.unwrap(), [s.id]);
+    invited(&others[1]).await;
+    detached(&others[1]).await;
+    let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+    assert!(served.joined && served.answered.is_empty(), "{served:?}");
+}
+
+/// An answer that did not reach the broker is given again: the same consent over the same
+/// KeyPackage, however many rounds it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_found_again_gets_the_same_consent() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
+    let left: rtk_broker::wire::BridgeHandoffs = s.m.request(&read, sdk::WAIT).await.unwrap();
+    declares_operator(&s, s.space).await;
+    let mut offers = Vec::new();
+    for _ in 0..2 {
+        let handoff = rtk_codec::from_slice(&left.invitations[0].1).unwrap();
+        let considered = s.member.endpoint.consider_handoff(None, s.space, handoff);
+        match considered.await.unwrap() {
+            rtk_sdk::JoinDecision::Offer(offer) => offers.push((offer.consent, offer.key_package)),
+            _ => panic!("the operator named the space"),
+        }
+    }
+    assert!(offers[0] == offers[1]);
 }
 
 /// Time passes for members that read the broker's own feeds meanwhile, as every running member does.
