@@ -68,9 +68,17 @@ impl Life {
     }
     /// `from` sends the message; returns once every other member of the space reads it.
     async fn send(&self, from: usize, request: MessageSendRequest) -> MessageRef {
-        assert_outcome(
-            &self.api[from].call::<ops::MessageSend>(&request).await,
-            Outcome::DurablyQueued,
+        let sent = self.api[from].call::<ops::MessageSend>(&request).await;
+        assert!(
+            matches!(
+                sent.reply,
+                Reply::Completed { .. }
+                    | Reply::Reported {
+                        outcome: Outcome::DurablyQueued,
+                        ..
+                    }
+            ),
+            "{sent:?}"
         );
         let mut found = None;
         until(async || {

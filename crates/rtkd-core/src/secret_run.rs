@@ -471,12 +471,12 @@ mod implementation {
         }
     }
     /// What the journal, and with it every member of the space, gets of the custodian's answer: how
-    /// the use ended, and the digest of what it returned. That itself goes to the tool alone
-    /// (§7.11 steps 7-8).
+    /// the use ended. What it returned goes to the tool alone (§7.11 steps 7-8), and nothing
+    /// derived from it here.
     fn receipt(answer: &UseAnswer) -> Vec<u8> {
         let mut receipt = answer.clone();
         if let UseResult::Done { output, .. } = &mut receipt.result {
-            *output = rtk_crypto::sha256(output).to_vec();
+            output.clear();
         }
         rtk_codec::to_vec(&receipt).unwrap_or_default()
     }

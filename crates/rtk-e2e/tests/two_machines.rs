@@ -562,6 +562,12 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     hears(&bob, "hello from the first machine");
     say(&bob, &space, "hello back from the second machine");
     hears(&ada, "hello back from the second machine");
+    // A server that runs answers before the command does; a very busy one may take longer once.
+    let answered = (0..5).any(|time| {
+        let text = format!("is this one out {time}");
+        ada.rtk(&["send", "--space", &space, "--text", &text])["reply"]["status"] == "completed"
+    });
+    assert!(answered, "what a running server took is not called saved");
 
     // Ada's machine cannot certify a further agent, so it says whom to ask and makes nothing.
     let refused = ada.rtk(&["--agent", "carol", "up"]);

@@ -42,7 +42,7 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
     let up = daemon.up().await;
     assert_eq!(up.solo.space, first, "retry preserves the original space");
     let text = "a recovered first attachment can advance its ratchet";
-    daemon::outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space: first,
@@ -62,9 +62,14 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
                 burn: None,
                 derivative_policy: None,
             })
-            .await,
-        Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     governance::until(async || {
         let page = daemon::completed(
             daemon

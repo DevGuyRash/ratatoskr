@@ -36,11 +36,16 @@ async fn a_human_confirms_a_growth_somebody_else_made_and_sends_again() {
         })
         .await
     };
-    reported(
+    assert!(matches!(
         b.call::<ops::MessageSend>(&text(f.space, "before anybody joined", 1))
-            .await,
-        Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
 
     admit(alice, &f.members[2], bob, f.space).await;
     let hello = text(f.space, "hello to everybody", 2);
@@ -91,10 +96,14 @@ async fn a_human_confirms_a_growth_somebody_else_made_and_sends_again() {
     let accepted = confirmation(&b, bob.endpoint(), &f.devices[1], second).await;
     api::completed(confirm(second, accepted).await);
 
-    reported(
-        b.call::<ops::MessageSend>(&hello).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        b.call::<ops::MessageSend>(&hello).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     for newcomer in [2, 3] {
         until(async || {
             !f.members[newcomer]

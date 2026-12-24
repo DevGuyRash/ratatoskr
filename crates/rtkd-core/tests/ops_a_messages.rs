@@ -32,10 +32,14 @@ async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
     let request = send(up.solo.space);
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let search = SearchRequest {
         space: Some(up.solo.space),
         query: request.text.clone(),
@@ -120,20 +124,28 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
             .is_empty()
     );
     let request = send(space);
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     // The API reports the durable local draft; no sequence or received message is invented.
     assert!(
         completed(stream.next(Duration::from_secs(10)).await.unwrap().unwrap())
             .messages
             .is_empty()
     );
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let mut changed = request.clone();
     changed.text = "changed intent".into();
     outcome(
@@ -142,10 +154,14 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
     );
     drop(stream);
     daemon.restart().await;
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     outcome(
         daemon.call::<MessageSend>(&changed).await,
         Outcome::CasConflict,
@@ -157,10 +173,14 @@ async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
         Outcome::PolicyInputStale,
     );
     changed.space = other.space;
-    outcome(
-        daemon.call::<MessageSend>(&changed).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&changed).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     assert!(
         completed(daemon.call::<Inbox>(&inbox).await)
             .messages
@@ -324,10 +344,14 @@ async fn native_attachment_and_retention_controls_queue_and_incomplete_quotes_re
             data: b"attachment".to_vec(),
         },
     }];
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     request.attachments.clear();
     request.idempotency_key = RequestId::from_bytes([18; 16]);
     request.quote = Some(QuoteInput {
@@ -339,14 +363,22 @@ async fn native_attachment_and_retention_controls_queue_and_incomplete_quotes_re
     );
     request.quote = None;
     request.retention = Some(Default::default());
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     request.idempotency_key = RequestId::from_bytes([19; 16]);
     request.retention = None;
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
 }

@@ -411,8 +411,10 @@ fn confined() -> bool {
 fn run_limit() -> DurationMs {
     DurationMs::from_mins(30)
 }
+/// A broker gives a wake within two seconds of another none of its own, because it joins the
+/// first one's briefing (PRD §11.5). The run waits a little longer, so that it does.
 fn wake_window() -> DurationMs {
-    DurationMs::from_secs(2)
+    DurationMs::from_secs(3)
 }
 mod duration_text {
     use super::*;

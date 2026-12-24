@@ -20,8 +20,18 @@ impl ApiExecutor for PlanExecutor {
         _caller: ApiCaller,
         request: Request,
     ) -> rtkd_core::Result<serde_json::Value> {
-        let Request::SecretPut(input) = request else {
-            panic!("metadata-only secret put")
+        let input = match request {
+            Request::SecretPut(input) => input,
+            // Asked before every command, for what the person has to be warned of.
+            Request::DaemonStatus(_) => {
+                return rtkd_core::api::reported(
+                    OperationId::DaemonStatus,
+                    Outcome::TargetUnavailable,
+                    None,
+                    None,
+                );
+            }
+            _ => panic!("metadata-only secret put"),
         };
         assert_eq!(input.metadata.value_len, self.value_len);
         rtkd_core::api::completed(OperationId::SecretPut, self.plan.clone())

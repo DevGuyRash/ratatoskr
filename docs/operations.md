@@ -152,6 +152,36 @@ In the last test run a member could not look a name up. If that happens to you, 
 
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
+### A second computer for the same person
+
+A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). It works, but the steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
+
+1. **New:** `rtk connect connection.toml --fingerprint '…'`, with the file and fingerprint of the same server.
+2. **First:** ask for an invitation, and carry the `invitation` from the answer to the new computer.
+
+   ```sh
+   rtk enroll --args '{"new_device":false,"display_name":"","link":{"step":"invite"}}'
+   ```
+
+3. **New:** answer it. Write this to `offer.json` and run `rtk --start-daemon enroll --args @offer.json`. Carry the `offer` back, and note the `code`.
+
+   ```json
+   {"new_device": false, "display_name": "", "link": {"step": "offer", "invitation": "INVITATION"}}
+   ```
+
+4. **First:** write this to `approve.json` and run `rtk enroll --args @approve.json`. It answers `ceremony-required` with a proposal. That is no error: the person has to decide.
+
+   ```json
+   {"new_device": false, "display_name": "", "link": {"step": "approve", "invitation": "INVITATION", "offer": "OFFER"}}
+   ```
+
+5. **Phone:** give what `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'` prints on the first computer to `rtkd device confirm --state-dir DIR`. **Confirm only if it shows the code from step 3.** Carry its answer back into a file and run `rtk confirm --args @FILE` on the first computer.
+6. **First:** run the command of step 4 again. Now it prints the `approval`.
+7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
+8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Messages from before do not come along.
+
+If a step says that a proposal has expired or is not valid yet, compare the clocks of the devices.
+
 ### Talk
 
 ```sh
@@ -191,7 +221,7 @@ An agent has no recovery code to type. When its machine is lost, expel it and in
 rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
 ```
 
-This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to agree. Then run the first command again: it finishes and says that the member is expelled. **Until you have read that, they may still have access.** If anything interrupts it, run it once more, because nothing resumes it for you. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
+This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to agree. Then run the first command again: it finishes and says that the member is expelled. **Until you have read that, they may still have access.** If it is interrupted, your daemon goes on by itself within minutes of its next start. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
 
 From then on the server takes nothing from this member any more and gives them nothing. **It cannot be taken back:** to return, they enroll with a new invitation, as somebody new. They keep what they received before.
 
@@ -248,6 +278,12 @@ rtkd server run --dir /srv/ratatoskr/restored
 | An image or a snapshot of the disk the server is on, put into another machine with a system of its own | The same |
 | An image or a snapshot of that disk or its file system, put back into the same machine. Or one that holds the whole system, wherever it runs | **Nothing can tell it from the original.** After you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
 | Files copied over the ones that are there | The same danger. Do not do it. |
+
+**After you put back an older copy of a server whose journals were kept elsewhere,** three things are left to do. Nobody has carried out such a restore from start to end yet.
+
+- Compare the members and devices you removed in the last minutes before the loss with your own list, and repeat what is missing.
+- A space in which somebody wrote after that copy was made stops. Its members start a new one with `rtk space recover`.
+- A space that was made after it comes back without its members and messages.
 
 ### Move to another machine or another disk
 
