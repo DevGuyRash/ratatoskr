@@ -1656,20 +1656,41 @@ pub fn refusal_floor(
 /// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
 const REFUSAL_ALIGNMENT: std::time::Duration = std::time::Duration::from_millis(3);
 
+/// The threads that refusals sleep on. They are apart from the workers that verify signatures, so
+/// that nobody holds those up by asking for what does not exist.
+static REFUSAL_HOLD: std::sync::LazyLock<Option<rtk_crypto::ComputePool>> =
+    std::sync::LazyLock::new(|| {
+        let threads = std::num::NonZeroUsize::new(8)?;
+        let waiting = std::num::NonZeroUsize::new(64)?;
+        rtk_crypto::ComputePool::new(threads, waiting).ok()
+    });
+
 /// Hold a not-found answer until a fixed instant after `floor` (§13.9).
 ///
 /// A Tokio timer alone does not hide the work before it. The runtime parks for whole
 /// milliseconds counted from when it went idle, so the timer fires at the sub-millisecond phase
 /// at which the lookup ended: loading an unknown space and asking the actor of a private one
-/// stay apart. The last stretch therefore sleeps on a blocking thread, to the exact instant.
+/// stay apart. The last stretch therefore sleeps on a thread, to the exact instant. With more
+/// refusals at once than those threads take, the rest leave by the timer.
 pub async fn hold_refusal(floor: tokio::time::Instant) {
     tokio::time::sleep_until(floor).await;
     let release = floor + REFUSAL_ALIGNMENT;
-    // This fails only when the runtime is shutting down, and then no answer leaves.
-    let _ = tokio::task::spawn_blocking(move || {
-        std::thread::sleep(release.saturating_duration_since(tokio::time::Instant::now()));
-    })
-    .await;
+    // Those threads know the system's clock, not the runtime's.
+    let until =
+        std::time::Instant::now() + release.saturating_duration_since(tokio::time::Instant::now());
+    let held = REFUSAL_HOLD.as_ref().and_then(|pool| {
+        pool.submit(move || {
+            std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+        })
+        .ok()
+    });
+    let slept = match held {
+        Some(held) => held.await.is_ok(),
+        None => false,
+    };
+    if !slept {
+        tokio::time::sleep_until(release).await;
+    }
 }
 
 /// The frame refusing a request with `error`'s outcome (`overloaded` carries its retry delay).
