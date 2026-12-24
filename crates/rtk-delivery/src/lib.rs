@@ -60,7 +60,7 @@ pub use derived::{
 pub use effect::{
     AttemptState, CallPermit, EffectChecks, EffectClassification, EffectDeclaration, EffectMachine,
     EpochResolution, ExternalResult, JournalResult, LookupResult, ReconcilerDecision,
-    RecoveredOutcome, RecoveryAction, SignerBinding, classify_operation,
+    RecoveredOutcome, RecoveryAction, SignerBinding, classify_operation, definite_refusal,
 };
 pub use error::{DeliveryError, Result};
 pub use federation::{

@@ -250,10 +250,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn definite_refusal(status: u16) -> bool {
-    matches!(status, 400 | 401 | 403 | 404 | 410 | 413 | 422)
-}
-
 impl ExternalSystem for HttpSystem {
     fn declaration(&self) -> ExternalDeclaration {
         self.target.declaration
@@ -291,7 +287,7 @@ impl ExternalSystem for HttpSystem {
                 };
                 if response.status.is_success() {
                     CallResult::Done(observed)
-                } else if definite_refusal(response.status.as_u16()) {
+                } else if rtk_delivery::definite_refusal(response.status.as_u16()) {
                     CallResult::Refused(observed)
                 } else {
                     CallResult::Ambiguous(observed)

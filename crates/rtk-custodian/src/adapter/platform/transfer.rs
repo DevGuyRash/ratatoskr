@@ -293,10 +293,20 @@ impl Custodian {
             response_bytes: MAX_DOCUMENT,
             ..Default::default()
         };
+        // Reading changes nothing at the platform.
+        let earlier = (request.method != http::Method::GET).then(|| received.sending());
+        let unchanged = || {
+            if let Some(earlier) = earlier {
+                received.untaken(earlier);
+            }
+        };
         let response = network
             .send(request, limits, SendProgress::default())
             .await
             .map_err(|e| {
+                if e.is_pre_send() {
+                    unchanged();
+                }
                 if matches!(
                     plan.request,
                     Request::Download { .. } | Request::TelegramFile { .. }
@@ -312,6 +322,13 @@ impl Custodian {
         // Kept as it arrived, before any reading of it decides anything (§7.11 Tier L).
         received.keep_reply(&response.headers, &response.body);
         let status = response.status.as_u16();
+        if rtk_delivery::definite_refusal(status)
+            || plan.platform == "slack"
+                && (200..300).contains(&status)
+                && slack_response(&response.body).is_err_and(|e| e.outcome == Outcome::Failed)
+        {
+            unchanged();
+        }
         if plan.platform == "github" && github_rate_limited(status, &response.headers) {
             return Ok((429, response.body));
         }
@@ -462,6 +479,8 @@ impl Custodian {
             if !(200..300).contains(&status) {
                 return Ok((status, reply));
             }
+            // An opened conversation says nothing yet.
+            received.untaken(false);
             let conversation = field(&object(status, &reply)?, "/id")?;
             let mut opened = plan.clone();
             match &mut opened.request {
@@ -861,6 +880,7 @@ impl Custodian {
         target: &str,
         post: &str,
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let earlier = received.taken();
         let (mut unfinished, mut refused) = (None, None);
         for (index, part) in post.split(' ').enumerate() {
             let answer = self
@@ -880,6 +900,10 @@ impl Custodian {
                 }
                 Err(_) => unfinished = Some(answer),
             }
+        }
+        if unfinished.is_none() && refused.is_some() {
+            // The part that stays was refused. That others are gone does not put this in doubt.
+            received.untaken(earlier);
         }
         unfinished
             .or(refused)
