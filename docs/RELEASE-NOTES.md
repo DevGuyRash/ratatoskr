@@ -68,10 +68,6 @@ No run through the shipped programs had passed for these when this was written. 
 - **Webhooks** and **extensions.** Parts of them passed their tests, and the journeys from start to end have not all passed.
 - **The speed targets.** They have not been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
 
-### Known fault
-
-- **Messages cannot be edited or quoted in some spaces.** The program answers `policy-denied`. It happens only where an administrator set how messages may end (`rtk space policy-set-envelope`) and left out "at a time". The administrator can set it again with `at-time` in `allowed_triggers`. Until then, write a new message ([details](FOLLOWUPS.md#messages-burning-and-retention)).
-
 ### What is missing
 
 - **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes on your own server, are not affected. A drop box served by a gateway does not work yet.
