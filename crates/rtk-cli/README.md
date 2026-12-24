@@ -56,7 +56,8 @@ command = ["/usr/bin/claude", "-p"]  # program and arguments; no shell reads the
 workspace = "/home/me/agent"         # where it works
 confined = false                     # see below; the default is true
 run_limit = "30m"
-wake_window = "2s"                   # wakes that arrive within it share one run
+wake_window = "3s"                   # wakes that arrive within it share one run; keep it
+                                     # above your broker's own window, which is 2 seconds
 pass_environment = ["CODEX_HOME"]    # further variables of the daemon's environment
 file_drop = "/var/lib/agent/inbox"   # also write messages as files (tier F)
 

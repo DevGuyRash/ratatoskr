@@ -34,6 +34,12 @@ async fn until(mut check: impl AsyncFnMut() -> bool) {
     .expect("the state is reached");
 }
 
+/// Wait until the next wake is one of its own: the broker joins a wake to one that it granted
+/// within the last two seconds (§11.5).
+async fn next_wake_window() {
+    tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+}
+
 /// A sender in this process and a real daemon whose agent it wakes.
 struct World {
     sender: Arc<EndpointRuntime>,
@@ -766,6 +772,7 @@ async fn installed_hooks_brief_a_running_agent_at_its_turn_boundaries() {
         );
 
         // A wake does, once: a stop hook that is already continuing is given nothing.
+        next_wake_window().await;
         let wake = w.send("your turn", WakeLevel::Normal).await;
         until(async || !w.not_arrived(wake).await).await;
         assert_eq!(
@@ -880,6 +887,7 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
     // A wake that may be read once is named and not opened, however long it is: the agent reads
     // all of it, and is not woken for it a second time (PRD §8.4).
     let long = format!("once {}", "and more ".repeat(2_000));
+    next_wake_window().await;
     let once = w.send_burning(&long, WakeLevel::Normal, true).await;
     until(async || !w.not_arrived_entry(once).await).await;
     let (status, output) = agent.fire("Stop", json!({}));
@@ -903,6 +911,7 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
     assert_eq!(read["reply"]["result"]["text"], json!(long));
 
     // However many lines a text has, the agent is shown its beginning and goes on once for it.
+    next_wake_window().await;
     let lines = w.send(&"x\n".repeat(3_000), WakeLevel::Normal).await;
     until(async || !w.not_arrived(lines).await).await;
     let (_, output) = agent.fire("Stop", json!({}));
@@ -1072,7 +1081,14 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     client.set_token(credential.authorization);
     completed(
         client
-            .call::<ops::Up>(&up, std::time::Duration::from_secs(60))
+            .call::<ops::Up>(
+                // The installation chose the broker for all of its agents.
+                &UpRequest {
+                    broker: None,
+                    display_name: None,
+                },
+                std::time::Duration::from_secs(60),
+            )
             .await
             .unwrap(),
     );
