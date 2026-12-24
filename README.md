@@ -20,7 +20,7 @@ export PATH="$PWD/target/debug:$PATH"
 rtk --version
 ```
 
-On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. On Windows the program works in trials: the first steps below, with two agents, messages in both directions and a restart. The complete test suite has never run to its end there ([what is open](docs/FOLLOWUPS.md#windows-and-macos)). Use an ordinary account. Calls are not available on Windows: every `rtk call` command answers `capability-absent`, and a Windows device cannot join a space that requires `call.sframe`.
+On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. On Windows the program works in trials: the first steps below, with two agents, messages in both directions and a restart. The complete test suite has never run to its end there ([what is open](docs/FOLLOWUPS.md#windows-and-macos)). Use an ordinary account.
 
 ```powershell
 $env:AWS_LC_SYS_PREBUILT_NASM = '1'
@@ -29,7 +29,7 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Calls also need `rtk-calls-media` and `rtk-forwarder` beside `rtkd`, and [two settings](crates/rtk-calls/README.md): build them with `cargo build --locked --release -p rtk-calls`. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install). That takes a release that its signers signed, or records you sign yourself for your own machines, and it has been tried only in a virtual machine.
+These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Calls also need `rtk-calls-media` and `rtk-forwarder` (on Windows with `.exe`) beside `rtkd`, and [two settings](crates/rtk-calls/README.md): build them with `cargo build --locked --release -p rtk-calls`. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install). That takes a release that its signers signed, or records you sign yourself for your own machines, and it has been tried only in a virtual machine.
 
 ## Start your first agents
 

@@ -196,6 +196,10 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 
 On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. A custodian on another machine is written for that too, and this version does not offer it.
 
+### Forward calls for others
+
+A call goes through the computer of whoever starts it, which the others then have to reach. On a server they reach anyway, `rtk-forwarder` can take that over for the people you choose. [How to set it up, and what you see of their calls](../crates/rtk-calls/README.md#a-forwarder-that-somebody-else-runs).
+
 ### Talk
 
 ```sh
