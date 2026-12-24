@@ -805,6 +805,14 @@ pub(crate) fn direct_peer(record: &SpaceRecord, me: PrincipalId) -> Option<Princ
 }
 
 impl SpaceRecord {
+    /// The name its members gave it, or what kind of space it is.
+    pub fn shown_name(&self) -> String {
+        match self.policy.name.as_str() {
+            "" => self.policy.template.id().to_owned(),
+            name => name.to_owned(),
+        }
+    }
+
     pub fn is_operational(&self) -> bool {
         self.state == SpaceState::Active
     }
@@ -1491,6 +1499,8 @@ pub struct SpaceInfo {
     pub size_buckets: Vec<u32>,
     /// Who closed the space and when (§8.4).
     pub closed: Option<crate::SpaceClosure>,
+    /// How this device was taken out of the space, or that its broker says so.
+    pub removal: Option<crate::Removal>,
 }
 
 /// A thread's sealed title, announced to members inside the group.
@@ -2712,11 +2722,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
     let size_buckets = record.policy.padding().to_vec();
     Ok(SpaceInfo {
-        name: if record.policy.name.is_empty() {
-            record.policy.template.id().to_owned()
-        } else {
-            record.policy.name.clone()
-        },
+        name: record.shown_name(),
         space,
         kind: record.policy.kind,
         template: record.policy.template,
@@ -2745,6 +2751,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         content_held,
         size_buckets,
         closed: crate::space_close::view(ctx.tx, space)?,
+        removal: crate::removal::of(ctx.tx, &record)?,
     })
 }
 
@@ -4662,6 +4669,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
         if returns {
+            crate::removal::forget(ctx.tx, statement.space)?;
             outbox::abandon(ctx, statement.space)?;
             crate::links::abandon_deposits(ctx, statement.space)?;
         }
@@ -5029,6 +5037,15 @@ pub(crate) fn commit_accepted(
                 false
             };
             if *device == me.device || leaving_direct {
+                let removal = crate::removal::SignedRemoval {
+                    by: me.principal,
+                    cause: match *device == me.device {
+                        true => crate::removal::RemovalCause::Left,
+                        false => crate::removal::RemovalCause::Ended,
+                    },
+                    at,
+                };
+                crate::removal::note(ctx.tx, space, removal)?;
                 record.state = SpaceState::Removed;
                 crate::links::left(ctx, space)?;
             }
@@ -5269,7 +5286,18 @@ pub(crate) fn record_commit(
             }
         }
     }
-    if summary.self_removed || summary.removes.iter().any(|r| r.device == me) || leaving_direct {
+    let removed = summary.self_removed || summary.removes.iter().any(|r| r.device == me);
+    if removed || leaving_direct {
+        let removal = crate::removal::SignedRemoval {
+            by: summary.committer.principal,
+            cause: match (record.state, removed) {
+                (SpaceState::Leaving, _) => crate::removal::RemovalCause::Left,
+                (_, true) => crate::removal::RemovalCause::Removed,
+                (_, false) => crate::removal::RemovalCause::Ended,
+            },
+            at: admitted_at,
+        };
+        crate::removal::note(ctx.tx, space, removal)?;
         record.state = SpaceState::Removed;
         crate::links::left(ctx, space)?;
     }
