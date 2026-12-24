@@ -6,14 +6,15 @@ mod common;
 
 use common::broker::JournalPage;
 use common::{Member, Pki, SqliteBroker, WAIT, eventually, introduce, join};
+use rtk_crypto::{SeededRng, X25519Secret};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     ControlPayload, ControllerStatement, ControllerStatementBody, Payload, PrincipalKind,
     SignedControllerStatement,
 };
-use rtk_sdk::{BrokerClient, ControllerWrite, JoinDecision, SpaceKind};
-use rtk_types::{DeviceId, PrincipalId, SpaceId};
+use rtk_sdk::{BackupPlan, BrokerClient, ControllerWrite, JoinDecision, SpaceKind};
+use rtk_types::{DeviceId, DurationMs, PrincipalId, SpaceId};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -312,4 +313,55 @@ async fn what_one_device_blocks_outlasts_what_is_lifted_on_another_meanwhile() {
     }
     common::close_broker_client(d).await;
     common::close_broker_client(p).await;
+}
+
+/// A backup from before the controllers lifted a block refuses that person again on the device it is
+/// restored on (§7.9), until that device hears in the note-to-self that the block was lifted. It does not
+/// block them on the others again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_backup_does_not_bring_back_a_block_that_was_lifted() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(JournalPage::Kept);
+    let mut desk = Member::enroll(&pki, 8_231, PrincipalKind::Human).await;
+    let phone = desk.link_device(&pki, 8_232).await;
+    introduce(&desk, &phone).await;
+    let (d, p) = (online(&broker, &desk).await, online(&broker, &phone).await);
+    let notes = note_to_self(&pki, &desk, &d, &phone).await;
+    let [bob, carol] = [41, 42].map(|id| PrincipalId::from_bytes([id; 16]));
+    blocks(&desk, bob).await;
+    comes_to_refuse(&phone, bob).await;
+    let recovery = || X25519Secret::generate(&mut SeededRng::from_u64(8_233));
+    let plan = BackupPlan {
+        space: notes,
+        history: Vec::new(),
+        recovery: Some(recovery().public_key()),
+        expires: pki.now().saturating_add(DurationMs::from_days(20)),
+    };
+    let backup = desk.endpoint.create_backup(plan, None).await.unwrap();
+    let signed = lifting(&desk, bob).await;
+    submits(&desk, &d, signed).await;
+    for device in [&desk, &phone] {
+        no_longer_refuses(device, bob).await;
+    }
+
+    let tablet = desk.link_device(&pki, 8_234).await;
+    introduce(&desk, &tablet).await;
+    introduce(&phone, &tablet).await;
+    let t = online(&broker, &tablet).await;
+    let opened = tablet.endpoint.open_backup(backup.envelope, recovery());
+    let restored = tablet.endpoint.restore_backup(opened.await.unwrap()).await;
+    assert!(restored.unwrap().consent);
+    assert!(refuses(&tablet, bob).await, "it knows of no lift yet");
+    join(&pki, &desk, &d, &tablet, notes).await;
+    no_longer_refuses(&tablet, bob).await;
+    // Once they have heard of a later block from the tablet, they have read what it said before.
+    blocks(&tablet, carol).await;
+    for device in [&desk, &phone] {
+        comes_to_refuse(device, carol).await;
+        assert!(!refuses(device, bob).await, "the lift stands");
+    }
+    for client in [d, p, t] {
+        common::close_broker_client(client).await;
+    }
 }
