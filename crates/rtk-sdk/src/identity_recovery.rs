@@ -154,13 +154,26 @@ fn checked(
 /// the code that does not check is left out, and the other with it.
 pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
     let Ok(Some(rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
+        announcement,
         certificate: Some(certificate),
+        controllers,
         code: Some(code),
         ..
     }))) = rtk_identity::IdentityEvent::from_authority(event)
     else {
         return Ok(());
     };
+    // One that announces something else opens no window, so it lets nobody in either.
+    if code.check(&certificate).is_err()
+        || RecoveryAnnouncement::of_recovered(
+            &announcement,
+            &certificate.statement,
+            controllers.as_ref(),
+        )
+        .is_err()
+    {
+        return Ok(());
+    }
     let principal = certificate.statement.principal;
     let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(());
