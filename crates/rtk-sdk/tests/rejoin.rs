@@ -963,6 +963,14 @@ async fn a_rejoin_snapshot_cannot_retract_observed_host_parties() {
 /// later than the device's own clock says it came back (PRD §4.6 step 5, §3.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn news_from_before_a_readmission_ends_no_hold_though_the_servers_clock_is_ahead() {
+    for (seed, feeds_last) in [(191, false), (193, true)] {
+        read_before_the_second_return(seed, feeds_last).await;
+    }
+}
+
+/// Two spaces come back one after the other. Before the second one does, the device reads the feeds
+/// and the first one's journal, the feeds first or last.
+async fn read_before_the_second_return(seed: u64, feeds_last: bool) {
     let mut pki = common::system_pki();
     let ahead = std::sync::Arc::new(common::OffClock::new(50_000));
     let right = std::mem::replace(&mut pki.clock, ahead);
@@ -972,8 +980,8 @@ async fn news_from_before_a_readmission_ends_no_hold_though_the_servers_clock_is
         common::Pki::feeds_at(&pki.broker, at, position)
     };
     pki.clock = right;
-    let alice = Member::enroll(&pki, 191, PrincipalKind::Human).await;
-    let mut bob = Member::enroll(&pki, 192, PrincipalKind::Human).await;
+    let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -1008,9 +1016,13 @@ async fn news_from_before_a_readmission_ends_no_hold_though_the_servers_clock_is
         a.wait_accepted(pending.commit, WAIT).await.unwrap();
         let welcome = alice.endpoint.welcome(pending).await.unwrap();
         if *space == spaces[1] {
-            // The first space is back. Everything is read, and then the second one comes back.
+            if feeds_last {
+                broker.replay_evidence(&bob.endpoint, spaces[0]).await;
+            }
             bob.endpoint.apply_feeds(served(&pki, 2)).await.unwrap();
-            broker.replay_evidence(&bob.endpoint, spaces[0]).await;
+            if !feeds_last {
+                broker.replay_evidence(&bob.endpoint, spaces[0]).await;
+            }
         }
         bob.endpoint.accept_welcome(welcome).await.unwrap();
     }

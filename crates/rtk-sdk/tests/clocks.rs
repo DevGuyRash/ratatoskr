@@ -21,6 +21,8 @@ const SIX: DurationMs = DurationMs::from_mins(6);
 struct Room {
     pki: Pki,
     broker: SqliteBroker,
+    /// What everybody else's machine and the broker's take the time to be.
+    theirs: OffClock,
     /// What Bob's machine takes the time to be.
     his: OffClock,
     alice: Member,
@@ -32,7 +34,8 @@ struct Room {
 
 impl Room {
     async fn open(seed: u64) -> Self {
-        let mut pki = common::system_pki();
+        let theirs = OffClock::default();
+        let mut pki = Pki::new(Arc::new(theirs.clone()));
         let broker = pki.sqlite_broker();
         let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
         let carol = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
@@ -58,6 +61,7 @@ impl Room {
         let room = Self {
             pki,
             broker,
+            theirs,
             his,
             alice,
             bob,
@@ -410,18 +414,19 @@ async fn work_begins_at_the_first_try_though_the_clock_is_behind() {
         let given = bob.next_dispatch().await.unwrap().expect("work to do");
         assert_eq!(given.message, message);
     }
-    // Further behind than a minute, his clock is wrong.
-    room.his.set(-120_000);
+    // Three minutes later his clock is two minutes behind. That is wrong, and he goes by it.
+    room.theirs.set(180_000);
+    room.his.set(60_000);
     let (message, request) = room.asks().await;
     let early = bob.authorize_tool(message, "send".into(), Vec::new()).await;
-    assert_ne!(early.map_err(|error| error.outcome()), Ok(()));
+    assert_eq!(early.unwrap_err().outcome(), Outcome::PolicyDenied);
     let early = bob.begin_handling(room.space, request).await.unwrap_err();
     assert_eq!(early.outcome(), Outcome::PolicyDenied);
     // By a clock that is right again he can begin it, until the token ends.
-    room.his.set(61_000);
+    room.his.set(180_000 + 61_000);
     let late = bob.begin_handling(room.space, request).await.unwrap_err();
     assert_eq!(late.outcome(), Outcome::PolicyDenied);
-    room.his.set(0);
+    room.his.set(180_000);
     bob.begin_handling(room.space, request).await.unwrap();
     room.close().await;
 }
