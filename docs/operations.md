@@ -380,6 +380,20 @@ A person can keep a second device that confirms their decisions, and can lose it
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
+## When an exchange ends without an answer
+
+An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows.
+
+An issuer you run, or one that offers it, can close such an exchange. Name its endpoint as `settlement_url` beside `token_url` in the metadata of `rtk secret put`; it must be HTTPS at the same origin. The person who activates the secret sees it. Then:
+
+1. The exchange carries the header `Idempotency-Key` with 64 hexadecimal characters.
+2. If nobody learns how the exchange ended, the custodian posts the form `idempotency_key=KEY&client_id=CLIENT` to `settlement_url`. It may do so several times.
+3. The issuer revokes whatever it issued under that key, refuses to issue anything under it from then on, and answers 200 with `{"idempotency_key": "KEY", "credential": "revoked"}`, or `"never-issued"` if there was nothing.
+
+Any other answer settles nothing. The issuer must answer `never-issued` only once it also refuses an exchange under this key that is still on its way. The key is random and only the issuer sees it, so no other session of the user can be meant.
+
+Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through the applications you authorized at the issuer, revoke the one in question, and settle the request with `rtk reconcile`.
+
 ## What is not there yet
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.

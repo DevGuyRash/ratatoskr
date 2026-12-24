@@ -330,7 +330,7 @@ impl Daemon {
         let (status, bytes) = self.run_cli(false, args, None).await;
         (status, String::from_utf8(bytes).expect("CLI wrote text"))
     }
-    async fn run_cli(
+    pub async fn run_cli(
         &self,
         json: bool,
         args: &[&str],

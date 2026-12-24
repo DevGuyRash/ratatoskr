@@ -27,6 +27,10 @@ const FIRST_WAIT: Duration = Duration::from_secs(30);
 /// a shortener spends a use of its key, and an answer that late rarely changes.
 const MOST_QUESTIONS: u32 = 8;
 
+/// The operation every use of a secret with an effect is journaled as, of the local API and of
+/// `rtk run`.
+const SECRET_USE: &str = "secret.use";
+
 /// The calls that were asked about without an answer: how often, and when again.
 #[derive(Default)]
 struct Waits(BTreeMap<RequestId, (u32, Instant)>);
@@ -103,7 +107,7 @@ async fn secret_uses(
         .await
         .map_err(domain)?;
     for effect in inbox.effects {
-        if effect.operation != crate::secret_use::OPERATION
+        if effect.operation != SECRET_USE
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
             || !effect.may_reconcile
