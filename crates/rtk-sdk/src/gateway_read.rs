@@ -7,7 +7,8 @@ use crate::{DelegatedEndpoint, Result, SdkError};
 use rtk_links::{machine::Declaration, serving::GatewayRead};
 use rtk_policy::{GatewayDeclaration, OperationRequest};
 use rtk_proto::{
-    DisclosedObject, DisclosureIntent, DisclosurePath, LedgerId, Payload, RecipientClass, Signed,
+    DerivativeValue, DisclosedObject, DisclosureIntent, DisclosurePath, LedgerId, Payload,
+    RecipientClass, Signed,
 };
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,37 @@ impl DelegatedEndpoint {
             })
             .await?
             .map_err(SdkError::from)
+    }
+    /// Whether nothing keeps `message` from [`Self::prepare_read`] but the age of its author's `allow`.
+    /// The author's daemon renews that when it is back, so the message is to be waited for (§12.9).
+    /// Nobody renews the decision of an author who left the space.
+    pub async fn awaits_author(&self, message: MessageRef) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| {
+                let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    .filter(|held| held.reference() == message)
+                else {
+                    return Ok(false);
+                };
+                // Any other fault is for the read itself to report.
+                if !opened(ctx, &held)
+                    .is_err_and(|error| error.outcome() == Outcome::PolicyStaleSyncRequired)
+                {
+                    return Ok(false);
+                }
+                let body = crate::receive::held_body(ctx.tx, &held)?;
+                let author = crate::reshare::decides(&body, held.sender)?;
+                let decided: Option<rtk_policy::ConsentProjection> = ctx.tx.get(
+                    crate::derivation::CONSENT,
+                    &rtk_codec::to_vec(&(message.space, author))?,
+                )?;
+                Ok(body.derivative_policy.snapshot == DerivativeValue::Allow
+                    && decided.is_some_and(|decided| decided.value == DerivativeValue::Allow)
+                    && crate::space::roster(ctx, message.space)?
+                        .iter()
+                        .any(|member| member.principal == author))
+            })
+            .await
     }
 }
 /// What a gateway does for the L3 links it serves (§13.5). A link's reader is no delegate: it holds
@@ -510,6 +542,14 @@ fn content(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    opened(ctx, &held)
+}
+/// The body of `held`, if it is still there and its author lets it out through a gateway.
+fn opened(
+    ctx: &Ctx<'_>,
+    held: &crate::receive::MessageRecord,
+) -> Result<std::result::Result<rtk_proto::SealedBody, Outcome>> {
+    let message = held.reference();
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
         return Ok(Err(outcome));
     }
@@ -531,7 +571,7 @@ fn content(
     if held.header.statement.burn_class.is_per_principal() {
         return Ok(Err(Outcome::NotVisible));
     }
-    let body = crate::receive::held_body(ctx.tx, &held)?;
+    let body = crate::receive::held_body(ctx.tx, held)?;
     if withheld_from_delegates(&body.payload) {
         return Ok(Err(Outcome::NotVisible));
     }
