@@ -135,7 +135,7 @@
     },
     "verdict": {
       "needs": "part",
-      "if": "${{ always() && (inputs.tests || '[]') == '[]' && !inputs.windows }}",
+      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
       "steps": [

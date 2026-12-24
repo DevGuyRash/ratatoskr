@@ -126,7 +126,10 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
 
     let verdict = &workflow["jobs"]["verdict"];
     assert_eq!(verdict["needs"], "part");
-    assert!(verdict["if"].as_str().unwrap().contains("always()"));
+    assert!(
+        verdict["if"].as_str().unwrap().contains("!cancelled()"),
+        "also after a failed part"
+    );
     assert!(
         verdict["steps"]
             .as_array()
