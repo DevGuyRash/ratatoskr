@@ -267,18 +267,21 @@ fn a_batch_leaves_the_result_and_output_of_each_program_it_ran() {
 fn the_runner_ends_as_the_program_ended_and_says_how() {
     let run = |script: &str, minutes: Option<&str>| {
         let directory = tempfile::tempdir().unwrap();
+        let names = tempfile::tempdir().unwrap();
+        let shell = program("p", "test", "shell", Features::Workspace);
+        write(&names.path().join("sh"), &shell);
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"));
         command
-            .args(["run-program", directory.path().to_str().unwrap()])
+            .args(["run-program", names.path().to_str().unwrap()])
+            .arg(directory.path())
             .args(["/bin/sh", "-c", script]);
         match minutes {
             Some(minutes) => command.env("RTK_CI_PROGRAM_MINUTES", minutes),
             None => command.env_remove("RTK_CI_PROGRAM_MINUTES"),
         };
         let output = command.output().unwrap();
-        let record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.path().join("sh.json")).unwrap())
-                .unwrap();
+        let record = std::fs::read(directory.path().join("p.test.shell.json")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
         (
             output.status.code(),
             record["outcome"].as_str().unwrap().to_owned(),
