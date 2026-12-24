@@ -268,7 +268,7 @@ pub(crate) fn backup_key_name(key: &X25519Public) -> String {
 }
 
 /// What [`backup_key`] printed, in a file.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
     printed(text, "recovery_key", "backup key")
 }

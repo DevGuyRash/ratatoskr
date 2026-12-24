@@ -112,7 +112,7 @@ pub(super) async fn dispatch(
             if input.system {
                 // Service identities need the administrator's consent, which a running daemon,
                 // under the user's own account, cannot give (§17.5).
-                return Err(if cfg!(target_os = "linux") {
+                return Err(if cfg!(any(target_os = "linux", target_os = "macos")) {
                     Error::denied(
                         "a system install needs root: run `rtk install --system` with the released `rtkd` as root",
                     )
@@ -152,7 +152,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
     }
     // An installed custodian is its own service: it runs if it answers its client.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
         if peer.describe().await.is_ok() {

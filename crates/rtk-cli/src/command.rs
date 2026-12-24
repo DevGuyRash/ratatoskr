@@ -2758,9 +2758,9 @@ fn refused_install(error: &rtkd_core::Error) -> Value {
 }
 
 /// How this account operates a service of the Linux system install (§17.5).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rtkd_core::service::Access;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 struct Access {
     socket: PathBuf,
     server_uid: u32,
@@ -2768,11 +2768,11 @@ struct Access {
     authorization: Zeroizing<String>,
 }
 fn installed_service(name: &str) -> rtkd_core::Result<Access> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         Access::load(rtkd_core::service::Service::parse(name)?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = name;
         Err(rtkd_core::Error::refused(
@@ -2784,7 +2784,7 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
 
 /// The first `rtk install --system` is the native installer in `rtkd`, run here by the same user
 /// with the same options: root installs, anyone else is refused before anything changes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
     // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
     // an executable of its own, root runs that one.
@@ -4621,7 +4621,7 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Command::Install(args) = &cli.command
         && args.system
         && args.args.is_none()

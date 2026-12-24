@@ -112,6 +112,10 @@ pub enum Host {
     /// In the operator's session, started there for the installed service (§17.5).
     #[cfg(target_os = "linux")]
     Session(Arc<starter::Starter>),
+    /// Nowhere: this is an installed service, and nothing on this system starts them in the
+    /// operator's session (§17.5).
+    #[cfg(target_os = "macos")]
+    Nowhere,
 }
 
 /// A run's record: its state, and whether there is a record at all.
@@ -137,6 +141,8 @@ impl Host {
     async fn find(&self, state_dir: &Path, run: ActivationId) -> Result<Found> {
         match self {
             Self::Here => Found::of(&directory(state_dir, run)),
+            #[cfg(target_os = "macos")]
+            Self::Nowhere => Found::of(&directory(state_dir, run)),
             #[cfg(target_os = "linux")]
             Self::Session(starter) => starter.find(run).await,
         }
@@ -152,6 +158,8 @@ impl Host {
     async fn discard(&self, state_dir: &Path, run: ActivationId) {
         match self {
             Self::Here => discard(&directory(state_dir, run)),
+            #[cfg(target_os = "macos")]
+            Self::Nowhere => discard(&directory(state_dir, run)),
             #[cfg(target_os = "linux")]
             Self::Session(starter) => {
                 if let Err(error) = starter.discard(run).await {
@@ -181,6 +189,8 @@ impl Agent {
                 let _ = adapters;
                 true
             }
+            #[cfg(target_os = "macos")]
+            Host::Nowhere => false,
             #[cfg(target_os = "linux")]
             Host::Session(starter) => {
                 let connected = *starter.connected().borrow();
@@ -263,7 +273,13 @@ impl AgentWorker {
                 host: host.clone(),
                 name,
             };
-            let obstacle = if !host.is_here() {
+            #[cfg(target_os = "macos")]
+            let nowhere = matches!(host, Host::Nowhere);
+            #[cfg(not(target_os = "macos"))]
+            let nowhere = false;
+            let obstacle = if nowhere {
+                Some("the system install starts no agent under its service account".to_owned())
+            } else if !host.is_here() {
                 // This file can be written through the service's API, and by the service.
                 agent.config.command.is_some().then(|| {
                     "on a system install its `command` and `workspace` belong in the operator's own agents.toml, and not in the service's configuration".to_owned()
@@ -795,6 +811,13 @@ async fn prepare(
             ),
             keeper(&std::env::current_exe()?),
         ))),
+        #[cfg(target_os = "macos")]
+        Host::Nowhere => {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "starting an agent of a system install on macOS",
+            ));
+        }
         #[cfg(target_os = "linux")]
         Host::Session(starter) => {
             // Once the run counts as started, a session that is gone counts against its wakes.

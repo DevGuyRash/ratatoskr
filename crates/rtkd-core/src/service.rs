@@ -1,7 +1,8 @@
-//! The Linux system install (PRD §17.5, §20.1): one signed `rtkd` run by systemd under separate
-//! service identities, so that a custodian earns SC-2.
+//! The system install (PRD §17.5, §20.1): one signed `rtkd` run by systemd on Linux or launchd on
+//! macOS under separate service identities, so that a custodian earns SC-2.
 //!
-//! This module owns the names and the unit text and stages them without privileges. `install`
+//! This module owns the names and the unit text and stages them without privileges. `systemd` and
+//! `macos` hold what each system does its own way, under the same names. `install`
 //! applies, upgrades and removes an installation as root; [`Installation`] is what a running
 //! service reads back and verifies. Installed artifacts do not earn a class: a class needs the
 //! live construction, verified by [`crate::custody`]'s service peer.
@@ -16,20 +17,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod launchd;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "linux")]
+mod systemd;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod installation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use install::{SystemInstaller, uninstall};
-#[cfg(target_os = "linux")]
-pub use installation::{
-    Access, Installation, administered, adopt, credential, notify_ready, own_installer,
-};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use installation::{backup_key, key_pins};
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::{cell_init, veiled_programs};
+#[cfg(target_os = "macos")]
+pub use macos::{await_custodian, notify_ready};
+#[cfg(target_os = "linux")]
+pub use systemd::notify_ready;
 
 /// Where the installed executable lives: root-owned, so that no service or agent identity can
 /// replace what runs.
@@ -42,7 +51,18 @@ pub const STARTER_UNIT: &str = "rtkd-starter.service";
 /// The dedicated system user of every custodian (§17.5).
 pub const CUSTODIAN_USER: &str = "rtk-custodian";
 /// The §17.5 row a system install's custodian constructs, as `rtk_labels::platform` names it.
-pub const CONSTRUCTION: &str = "linux-system-service-identity";
+pub const CONSTRUCTION: &str = if cfg!(target_os = "macos") {
+    rtk_labels::platform::MACOS_SERVICE_IDENTITY
+} else {
+    rtk_labels::platform::LINUX_SERVICE_IDENTITY
+};
+/// Where the services' sockets are. macOS has no `/run` and empties `/var/run` at every start,
+/// where a service without privileges could not make its directory again.
+const RUNTIME: &str = if cfg!(target_os = "macos") {
+    "/var/lib/rtk-run"
+} else {
+    "/run"
+};
 
 /// A service that runs an endpoint, and so has a custodian of its own: the member's endpoint, or
 /// a bridge, which is its own principal (§17.6). Each custodian admits one of these users.
@@ -93,7 +113,7 @@ impl Service {
     }
     /// The local API socket its operator reaches it by.
     pub fn api_socket(self) -> PathBuf {
-        Path::new("/run").join(self.user()).join("rtkd.sock")
+        Path::new(RUNTIME).join(self.user()).join("rtkd.sock")
     }
     /// The socket on which it takes in the starter its operator runs ([`crate::agent::starter`]).
     pub fn starter_socket(self) -> PathBuf {
@@ -105,13 +125,13 @@ impl Service {
     }
     /// The one socket that custodian takes its client's calls on.
     pub fn custodian_socket(self) -> PathBuf {
-        Path::new("/run")
+        Path::new(RUNTIME)
             .join(CUSTODIAN_USER)
             .join(self.name())
             .join("control.sock")
     }
     /// The service whose private state `directory` is.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
         use BridgePlatform::*;
         [Email, Slack, Github, Discord, Sms, Teams, Voice]
@@ -147,7 +167,8 @@ pub struct InstallFile {
     pub relative_path: PathBuf,
     pub text: String,
 }
-/// The generated unit, account and directory text, relative to `/etc`.
+/// The generated text: units, accounts and directories relative to `/etc`, or launchd's
+/// definitions relative to `/Library/LaunchDaemons`.
 #[derive(Clone, Debug)]
 pub struct SystemInstall {
     pub files: Vec<InstallFile>,
@@ -203,36 +224,59 @@ fn credential_line(name: &str, service: Service) -> String {
     )
 }
 
+/// The executable's path, once `request` is one that can be installed.
+fn checked(request: &SystemInstallRequest) -> Result<&str> {
+    let executable = request
+        .executable
+        .to_str()
+        .ok_or_else(|| Error::malformed("service executable"))?;
+    // The generated unit always names a Unix executable, even when staged on Windows.
+    if !executable.starts_with('/')
+        || executable.len() > 4096
+        || !executable
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
+        || executable.split('/').any(|part| part == "..")
+    {
+        return Err(Error::malformed(
+            "service executable must be an absolute literal path",
+        ));
+    }
+    if !request.services.contains(&Service::Endpoint) {
+        return Err(Error::malformed("a system install includes the endpoint"));
+    }
+    if !cfg!(feature = "voice")
+        && request
+            .services
+            .contains(&Service::Bridge(BridgePlatform::Voice))
+    {
+        return Err(Error::absent(
+            "the voice bridge is not built into this daemon",
+        ));
+    }
+    Ok(executable)
+}
+
 impl SystemInstall {
-    pub fn generate(request: &SystemInstallRequest) -> Result<Self> {
-        let executable = request
-            .executable
-            .to_str()
-            .ok_or_else(|| Error::malformed("service executable"))?;
-        // The generated unit always names a Unix executable, even when staged on Windows.
-        if !executable.starts_with('/')
-            || executable.len() > 4096
-            || !executable
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
-            || executable.split('/').any(|part| part == "..")
-        {
-            return Err(Error::malformed(
-                "service executable must be an absolute literal path",
-            ));
+    /// What this platform's service manager reads.
+    pub fn native(request: &SystemInstallRequest) -> Result<Self> {
+        if cfg!(target_os = "macos") {
+            Self::launchd(request)
+        } else {
+            Self::systemd(request)
         }
-        if !request.services.contains(&Service::Endpoint) {
-            return Err(Error::malformed("a system install includes the endpoint"));
+    }
+    pub fn launchd(request: &SystemInstallRequest) -> Result<Self> {
+        let executable = checked(request)?;
+        if request.cells {
+            return Err(Error::absent("a veiled cell needs Linux"));
         }
-        if !cfg!(feature = "voice")
-            && request
-                .services
-                .contains(&Service::Bridge(BridgePlatform::Voice))
-        {
-            return Err(Error::absent(
-                "the voice bridge is not built into this daemon",
-            ));
-        }
+        Ok(Self {
+            files: launchd::definitions(executable, &request.services),
+        })
+    }
+    pub fn systemd(request: &SystemInstallRequest) -> Result<Self> {
+        let executable = checked(request)?;
         let mut files = Vec::new();
         let custodian_hardening = [
             CUSTODIAN_HARDENING,

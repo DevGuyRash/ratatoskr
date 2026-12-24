@@ -1,4 +1,5 @@
-//! Both ends of a system install's custodian (PRD §17.5 "Linux, system install", §7.11, §25 F2).
+//! Both ends of a system install's custodian (PRD §17.5 "Linux, system install" and "macOS, system
+//! install", §7.11, §25 F2).
 //!
 //! The custodian runs as a service of its own under the dedicated `rtk-custodian` user and
 //! admits exactly one client, the endpoint or bridge it was installed for, by `SO_PEERCRED` and
@@ -67,7 +68,7 @@ fn whole(installation: &Installation) -> Result<()> {
 /// conformance record says the construction was proved with, and the programs the administrator
 /// put beside them.
 fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
-    #[cfg(feature = "cell-hypervisor")]
+    #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
     {
         let named = installation
             .conformance()
@@ -84,7 +85,7 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
             ),
         }
     }
-    #[cfg(not(feature = "cell-hypervisor"))]
+    #[cfg(not(all(target_os = "linux", feature = "cell-hypervisor")))]
     {
         let _ = installation;
         rtk_custodian::CellBackend::Unavailable
@@ -461,7 +462,7 @@ impl ServicePeer {
             ClassContext, Custody, HostProbe, InstallType, Platform, class_report, classify,
         };
         let separation = self.separation().await;
-        let mut host = HostProbe::unsupported(Platform::Linux);
+        let mut host = HostProbe::unsupported(Platform::current());
         host.container_detected = self.container;
         let mut report = class_report(
             &classify(
@@ -478,7 +479,19 @@ impl ServicePeer {
             veiled_unavailable,
         )?;
         if let Err(error) = separation {
-            report.s2_guidance = Some(format!("SC-2 is not in force: {error}"));
+            report.s2_guidance = Some(format!(
+                "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // `rtk run` confines no program on macOS.
+            let contained = "secret.s2.contained"
+                .parse()
+                .map_err(|_| Error::malformed("unavailable capability"))?;
+            if !report.unavailable.contains(&contained) {
+                report.unavailable.push(contained);
+            }
         }
         Ok(report)
     }
