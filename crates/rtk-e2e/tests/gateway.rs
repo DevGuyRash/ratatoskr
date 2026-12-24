@@ -473,6 +473,9 @@ async fn exercise(
             authorization,
             &json!({"space": space, "request": request, "generation": null, "lease": 60_000}),
         );
+        if claim["status"] != "completed" {
+            eprintln!("not claimed yet: {claim}");
+        }
         claim["status"] == "completed"
     })
     .await;

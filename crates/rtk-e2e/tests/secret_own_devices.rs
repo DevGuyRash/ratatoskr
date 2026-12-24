@@ -399,23 +399,23 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     })
     .await;
 
-    let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
-    for root in [
-        world.dir.path(),
-        homes[0].path(),
-        homes[1].path(),
-        desk.state.path(),
-        laptop.state.path(),
-        desk.member.dir.path(),
-        laptop.member.dir.path(),
-        agent.member.dir.path(),
-    ] {
-        let leaks = scanner.scan_dir(root).unwrap();
-        assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
-    }
+    // What a running device holds open, its socket among it, is no stored file to read.
+    let mut stored = Vec::new();
     for party in [desk, laptop, agent] {
-        party.stop().await;
+        stored.push(party.stop().await);
     }
     first_supervisor.shutdown().await.unwrap();
     second_supervisor.shutdown().await.unwrap();
+    let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
+    for root in [world.dir.path(), homes[0].path(), homes[1].path()]
+        .into_iter()
+        .chain(
+            stored
+                .iter()
+                .flat_map(|(member, state)| [member.dir.path(), state.path()]),
+        )
+    {
+        let leaks = scanner.scan_dir(root).unwrap();
+        assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
+    }
 }
