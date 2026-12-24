@@ -482,6 +482,112 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
     shutdown(world).await;
 }
 
+/// What the box behind an enrollment link's URL holds, as whoever finds the URL reads it.
+#[derive(serde::Deserialize)]
+enum TicketBox {
+    Enroll {
+        #[serde(rename = "creator")]
+        _creator: rtk_sdk::IdentityCard,
+        #[serde(rename = "declaration")]
+        _declaration: rtk_links::machine::Declaration,
+        ticket: rtk_identity::EnrollmentTicket,
+        token: Option<serde_bytes::ByteBuf>,
+        claim_key: Option<rtk_crypto::X25519Public>,
+    },
+}
+
+/// The code cannot be gone around (§13.5): the ticket in the box opens nothing when it is carried to
+/// the creator as one handed over by hand, whoever does that. The link still enrolls the device whose
+/// code was compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let authority = &world.pki.authority;
+    let (link, url) = create(&world, enrollment(&world, space)).await;
+
+    let thief = new_device(&world, 471).await;
+    let boxed = world.fetch(&url, true).await.unwrap();
+    let fragment = rtk_links::urls::OpenUrl::parse(&url).unwrap().fragment;
+    let certificate = alice.identity().await.unwrap().certificate.statement;
+    let opened = rtk_links::ticket::open_box(&boxed, &fragment, None, &certificate, link).unwrap();
+    let TicketBox::Enroll {
+        ticket,
+        token,
+        claim_key,
+        ..
+    } = rtk_codec::from_slice(&opened.content).unwrap();
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let public = rtk_codec::to_vec(&(&ticket, claim_key.unwrap())).unwrap();
+    let by_hand = format!("{}#{}", hex(&public), hex(&token.unwrap()));
+    let handoff = rtk_sdk::TicketHandoff::parse(&by_hand).unwrap();
+    let controllers = common::controllers(ticket.principal.unwrap());
+    let presented = thief
+        .present_enrollment_ticket(handoff.ticket, controllers, None, None, None)
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let claim = handoff.bearer.claim(*presentation).unwrap();
+    let stolen = alice.redeem_enrollment_ticket(claim, authority.clone());
+    assert_eq!(refused(stolen.await), Outcome::NotAdmitted);
+
+    let device = new_device(&world, 472).await;
+    let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
+    let network = world.holder();
+    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    assert!(answer.is_none());
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
+    let proposal = waiting.proposal.unwrap();
+    confirm(&world, proposal, &seen.code, CeremonyDecision::Confirm).await;
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    let made = alice.enroll_redeemer(&taken[0], authority.clone());
+    let made = made.await.unwrap().credential.statement;
+    assert_eq!(made.principal_id, principal);
+    shutdown(world).await;
+}
+
+/// A guest that was removed does not come back by itself through a link that still admits others
+/// without asking (§13.8), and is not told that it is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_guest_does_not_come_back_by_the_same_link() {
+    let world = world().await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
+    let (carol, carol_client) = stranger(&world, 481).await;
+    let alice = &world.alice.endpoint;
+    let mut input = request(&world, space, &[thread], false);
+    input.mode = rtk_links::RetrievalMode::Repeatable;
+    input.join.as_mut().unwrap().uses = 3;
+    let (link, url) = create(&world, input).await;
+    admit(&world, link, &url, &carol, &carol_client).await;
+    let removed = alice.remove_device(space, carol.device).await.unwrap();
+    world.client.wait_accepted(removed, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        let info = carol.endpoint.space_info(space).await;
+        info.is_ok_and(|info| info.state == rtk_sdk::SpaceState::Removed)
+    })
+    .await;
+
+    let again = redeem(&world, &carol, &url).await.unwrap();
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "a removed guest is refused", || async {
+        status(&carol.endpoint, &again).await == JoinStatus::NotAdmitted
+    })
+    .await;
+    // The link is still good for somebody else.
+    let (dave, dave_client) = stranger(&world, 482).await;
+    admit(&world, link, &url, &dave, &dave_client).await;
+    let members = bob.endpoint.space_info(space).await.unwrap().members;
+    assert!(!members.contains(&carol.principal), "{members:?}");
+    for client in [bob_client, carol_client, dave_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// A guest whose client was changed to forget what it is gets no further: the broker takes
 /// nothing of it outside the named threads, and what the broker cannot see, the members void. A
 /// false statement about the space's state would halt the space if a member made it.

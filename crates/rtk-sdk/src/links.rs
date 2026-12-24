@@ -259,6 +259,12 @@ pub(crate) fn note_declared(ctx: &Ctx<'_>, d: &Declaration) -> Result<()> {
     Ok(())
 }
 
+/// Who created `link`, as far as this device was told of it.
+pub(crate) fn creator_of(ctx: &Ctx<'_>, link: LinkId) -> Result<Option<PrincipalId>> {
+    let declared = ctx.tx.get::<Declared>(DECLARED, link.as_bytes())?;
+    Ok(declared.map(|declared| declared.creator))
+}
+
 /// Record that a link ended: the creator's record forgets its holder factor, and the room's
 /// indicator and label stop counting it.
 fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy) -> Result<()> {
