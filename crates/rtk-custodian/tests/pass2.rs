@@ -3468,19 +3468,8 @@ fn client_identity() -> (
     (identity, certificate.der().clone())
 }
 
-/// DMN-17.5-REMOTE-CUSTODIAN: real mutually authenticated TLS and a verified SC-1
-/// statement precede each call. Only public key material and a typed JWT reach the client.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
-    use rtk_custodian::remote::{RemoteClient, serve_remote};
-    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
-    let env = Env::new();
-    let mut config = env.config();
-    config
-        .reviewed_adapters
-        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
-    let custodian = Custodian::open(config).await.unwrap();
-    let creator = Creator::new(1);
+/// The one use of a signing key held on another machine.
+fn remote_signing() -> UseClause {
     let mut clause = bound(
         "jwt",
         "sign_jwt",
@@ -3500,6 +3489,23 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
             ParameterRule::Integer { min: 1, max: 60 },
         ),
     ]);
+    clause
+}
+
+/// DMN-17.5-REMOTE-CUSTODIAN: real mutually authenticated TLS and a verified SC-1
+/// statement precede each call. Only public key material and a typed JWT reach the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
+    use rtk_custodian::remote::{RemoteClient, serve_remote};
+    use rtk_net::tls::{SpkiPin, SpkiPins, TlsIdentity, TrustRoots};
+    let env = Env::new();
+    let mut config = env.config();
+    config
+        .reviewed_adapters
+        .extend([reviewed("jwt"), reviewed("webhook-verify")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let clause = remote_signing();
     let p = policy(
         &creator,
         custodian.identity().custodian_key,
@@ -3743,28 +3749,22 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
 /// but itself on its client's word, also one without a conformance record, which states SC-3.
 #[tokio::test]
 async fn a_custodian_served_to_another_machine_lets_no_value_out() {
+    use rtk_custodian::protocol::IngestAnswer;
     use rtk_net::tls::{SpkiPin, TrustRoots};
     let (env, other) = (Env::new(), Env::new());
     let mut config = env.config();
+    config.reviewed_adapters.insert(reviewed("jwt"));
     config.conformance.facts.claimed = rtk_types::CustodianClass::Sc3;
     let custodian = Custodian::open(config).await.unwrap();
     let other = Custodian::open(other.config()).await.unwrap();
     let creator = Creator::new(1);
     let named = other.identity().custodian_key;
     let generated = async || {
-        let clause = bound(
-            "jwt",
-            "sign_jwt",
-            "jwt",
-            executable(),
-            MraClass::Mra1,
-            EffectClass::E1,
-        );
         let policy = policy(
             &creator,
             named,
             SecretKind::SigningKey,
-            vec![clause],
+            vec![remote_signing()],
             None,
             env.now(),
         );
@@ -3773,7 +3773,6 @@ async fn a_custodian_served_to_another_machine_lets_no_value_out() {
         let spec = rtk_custodian::protocol::GenerateSpec::Ed25519SigningKey;
         custodian.generate(&creator.context(), request, spec).await
     };
-    use rtk_custodian::protocol::IngestAnswer;
     let before = generated().await;
     assert!(matches!(before, IngestAnswer::Sealed { .. }), "{before:?}");
     let (identity, certificate) = client_identity();
