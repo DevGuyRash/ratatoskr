@@ -207,10 +207,11 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
         ControllerStatementBody::MentionPull {
             space,
             sender,
+            device,
             base: _,
             expiry,
         } => format!(
-            "Let mentions by principal {sender} reach this principal also in threads of space {space} that it does not follow, until {}. What else is decided about mentions and wakes still holds.\n",
+            "Let mentions by principal {sender} reach this principal, at its device {device}, also in threads of space {space} that it does not follow, until {}. What else is decided about mentions and wakes still holds.\n",
             expiry.rfc3339()
         ),
         ControllerStatementBody::BridgeOptIn {

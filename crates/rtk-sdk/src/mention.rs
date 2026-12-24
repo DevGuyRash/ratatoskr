@@ -443,6 +443,7 @@ impl Endpoint {
             Ok(ControllerStatementBody::MentionPull {
                 space,
                 sender,
+                device: ctx.inner.device,
                 base: ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0),
                 expiry: ctx.now.saturating_add(PULL_LIFETIME),
             })
@@ -458,6 +459,7 @@ impl Endpoint {
             let ControllerStatementBody::MentionPull {
                 space,
                 sender,
+                device,
                 base,
                 expiry,
             } = decision.statement.body
@@ -465,6 +467,7 @@ impl Endpoint {
                 return Err(Outcome::Malformed.into());
             };
             if decision.statement.principal != ctx.principal()?
+                || device != ctx.inner.device
                 || ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human
             {
                 return Err(Outcome::PolicyDenied.into());

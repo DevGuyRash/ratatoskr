@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey};
 use rtk_types::{
-    MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId, SecretHandleId, SpaceId, ThreadId,
-    Timestamp, WakeLevel,
+    DeviceId, MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId, SecretHandleId, SpaceId,
+    ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -426,7 +426,10 @@ pub enum ControllerStatementBody {
         space: SpaceId,
         /// Whose mentions.
         sender: PrincipalId,
-        /// How often this was decided before for that member there: the decision this one replaces.
+        /// The device of this principal it holds at. Each device keeps these by itself, so one that
+        /// was stopped here is not good at another either.
+        device: DeviceId,
+        /// How often that device decided this before for that member: the decision this one replaces.
         base: u64,
         /// When it lapses.
         expiry: Timestamp,

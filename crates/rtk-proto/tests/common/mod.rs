@@ -755,6 +755,7 @@ pub fn controller_bodies() -> Vec<(&'static str, ControllerStatementBody)> {
             ControllerStatementBody::MentionPull {
                 space: space(),
                 sender: principal(),
+                device: device(),
                 base: 2,
                 expiry: at(86_400_000),
             },

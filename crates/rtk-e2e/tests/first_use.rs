@@ -695,6 +695,68 @@ fn a_person_opens_their_messages_again_after_they_kept_them_in_the_space() {
     machine.stop_daemon();
 }
 
+/// A person lets their own mentions pull their agent into a thread it does not follow, and stops that
+/// again (§6.8). The agent cannot allow it itself, and the code does not bring back what was stopped.
+#[test]
+fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    let agent = machine.done(Some("bob"), &["up"]);
+    let agent = text(&agent, "principal");
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", agent]);
+    let space = text(&space, "space");
+    machine.done(None, &["send", "--space", space, "--text", "hello"]);
+    let thread = machine.receives(Some("bob"), "hello")["thread"].clone();
+    let leave = json!({"space": space, "thread": thread}).to_string();
+    machine.done(Some("bob"), &["thread", "unfollow", "--args", &leave]);
+
+    // The person writes, the agent reads it, and is flagged or not.
+    let flagged = |said: &str| {
+        let mention = json!({"target": {"principal": agent}, "start": 0, "end": 3}).to_string();
+        let send = ["send", "--space", space, "--text", said, "--mention"];
+        machine.done(None, &[&send[..], &[mention.as_str()]].concat());
+        let page = json!({"space": null, "cursor": null, "limit": 100});
+        // A thread it does not follow is not in its inbox, so it looks for the message itself.
+        let query = json!({"page": page, "query": said, "space": space}).to_string();
+        machine.eventually("the message reaches the agent", || {
+            let found = machine.done(Some("bob"), &["message", "search", "--args", &query]);
+            (!found["items"].as_array().unwrap().is_empty()).then_some(())
+        });
+        let ask = json!({"page": page, "wait": 0, "mentioned": true, "replied_to": false});
+        let inbox = machine.done(Some("bob"), &["inbox", "--args", &ask.to_string()]);
+        let messages = inbox["messages"].as_array().unwrap();
+        messages.iter().any(|message| message["text"] == said)
+    };
+    assert!(!flagged("bob, before"));
+
+    let pull =
+        |allow: bool| json!({"space": space, "principal": person, "allow": allow}).to_string();
+    let (start, stop) = (pull(true), pull(false));
+    let itself = ["mention", "pull", "--args", &start];
+    assert_eq!(machine.refused(Some("bob"), &itself), "separation-required");
+    let allow = ["consent", "allow-pull", space, person];
+    let shown = machine.rtk(Some("bob"), &allow);
+    assert_eq!(shown["outcome"], "ceremony-required", "{shown}");
+    let said = text(&shown, "reason");
+    assert!(said.contains(space) && said.contains(person), "{said}");
+    let code = said.rsplit_once("Code: ").unwrap().1;
+    let with = |code| [&allow[..], &["--code", code]].concat();
+    let wrong = with("aaaaaaaa");
+    assert_eq!(machine.refused(Some("bob"), &wrong), "policy-denied");
+    assert!(!flagged("bob, meanwhile"));
+    let confirmed = with(code);
+    assert_eq!(machine.refused(Some("bob"), &confirmed), "durably-queued");
+    assert!(flagged("bob, please"));
+
+    machine.done(Some("bob"), &["mention", "pull", "--args", &stop]);
+    assert!(!flagged("bob, never mind"));
+    assert_eq!(machine.refused(Some("bob"), &confirmed), "policy-denied");
+    assert!(!flagged("bob, still not"));
+    machine.stop_daemon();
+}
+
 #[test]
 fn a_person_reaches_their_agent_without_waiting_for_it() {
     let mut machine = Installation::new();
