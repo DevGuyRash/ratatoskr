@@ -175,8 +175,8 @@ async fn nothing_leaves_before_the_last_page_was_read() {
     let waiting = bob.endpoint.send_text(space, thread, "too late".into());
     let waiting = waiting.await.unwrap();
 
-    // One read brings 256 items at most.
-    for _ in 0..300 {
+    // The broker answers a read with 128 items at most.
+    for _ in 0..150 {
         sent(&alice, &a, space).await;
     }
     let rules = rtk_sdk::AuthorityRules {
@@ -191,10 +191,15 @@ async fn nothing_leaves_before_the_last_page_was_read() {
 
     let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
     b.connected(WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().cursor >= taken
-    })
-    .await;
+    // An unoptimized build takes its time for so many.
+    let read = async {
+        while bob.endpoint.space_info(space).await.unwrap().cursor < taken {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(WAIT * 6, read)
+        .await
+        .expect("Bob reads to the end");
     tokio::time::sleep(Duration::from_secs(2)).await;
     let status = bob.endpoint.outbox_status(waiting).await.unwrap();
     assert!(
@@ -274,6 +279,8 @@ async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
 async fn commands_at_the_same_time_all_find_current_authority() {
     let world = Deployment::start().await;
     let alice = member(&world, 7371).await;
+    // A log of one entry would be as long as the one the fixture's first feeds invent.
+    member(&world, 7372).await;
     let a = world.client(&alice).await;
     solo(&world, &alice, &a).await;
     for round in 0..25 {
@@ -292,6 +299,8 @@ async fn commands_at_the_same_time_all_find_current_authority() {
 async fn a_log_that_cannot_be_checked_leaves_nobody_waiting_for_the_next_regular_read() {
     let world = Deployment::start().await;
     let alice = member(&world, 7351).await;
+    // A log of one entry would be as long as the one the fixture's first feeds invent.
+    member(&world, 7352).await;
     let a = world.client(&alice).await;
     solo(&world, &alice, &a).await;
     a.refresh_authority().await.unwrap();
