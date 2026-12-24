@@ -332,9 +332,21 @@ where
         assert!(matches!(error, SdkError::Store(_)), "{what}: {error:?}");
         damage.lift();
     }
-    let EffectOutcome::Done { response, .. } =
-        runner.run(&a, space, request, &system).await.unwrap()
-    else {
+    // Alice's session may have met the damage as well and be connecting again. Without one the
+    // attempt can't be journaled, so none was made, and it is asked for again.
+    let outcome = tokio::time::timeout(WAIT, async {
+        loop {
+            match runner.run(&a, space, request, &system).await {
+                Err(error) if error.outcome() == Outcome::JournalUnavailable => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                outcome => break outcome.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("the session comes back");
+    let EffectOutcome::Done { response, .. } = outcome else {
         panic!("preservation should complete")
     };
     let packet: EncryptedReport = rtk_codec::from_slice(&response.body).unwrap();

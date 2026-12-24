@@ -755,14 +755,6 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
-        (OperationId::OutboxDrop, Request::OutboxDrop(input)) => {
-            endpoint
-                .endpoint()
-                .drop_unsent(input.space, input.idempotency_key)
-                .await
-                .map_err(domain)?;
-            crate::api::completed(operation, true)
-        }
         (OperationId::RequestRedrive, Request::RequestRedrive(input)) => {
             endpoint
                 .sequencer()
@@ -886,6 +878,10 @@ pub(super) async fn dispatch(
                     Some(proposal),
                     Some(GAP_DECISION),
                 ),
+                Err(error) if error.outcome() == Outcome::CapabilityAbsent => Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "this request has no effect outside the space, so there is nothing to reconcile",
+                )),
                 Err(error) => Err(domain(error)),
             }
         }

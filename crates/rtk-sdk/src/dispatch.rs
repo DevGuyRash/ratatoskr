@@ -1307,7 +1307,7 @@ pub(crate) fn component(
     if agent
         && let Some(record) = space::find(ctx.tx, message.space)?
         && (automation_paused(ctx.tx, ctx.now, &record)?
-            || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.engaged())
+            || crate::andon::on_own_work(ctx, record.space)?.engaged())
     {
         return Ok(Err(Outcome::PolicyDenied));
     }
@@ -1431,7 +1431,7 @@ impl Endpoint {
             // A warning pauses automation; a stop-execution andon interrupts running work at its
             // next tool call (§20, §14.5).
             if automation_paused(ctx.tx, ctx.now, &record)?
-                || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.stop_execution
+                || crate::andon::on_own_work(ctx, record.space)?.stop_execution
             {
                 return Ok(Err(Outcome::PolicyDenied));
             }
@@ -1604,11 +1604,14 @@ pub(crate) fn views_limited(held: &receive::MessageRecord) -> bool {
 }
 
 /// Whether this device knows of a permitted view that is still to be taken, and none that waits
-/// for its acknowledgment (§8.4).
+/// for its acknowledgment (§8.4). There is none of content it gave up, because a restored copy
+/// cannot know what was viewed since.
 pub(crate) fn view_available(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
-    let claims: Option<ReadClaims> = ctx
-        .tx
-        .get(kind::CLAIM, &seq_key(message.space, message.seq))?;
+    let key = seq_key(message.space, message.seq);
+    if ctx.tx.get_secret(kind::MESSAGE, &key)?.is_none() {
+        return Ok(false);
+    }
+    let claims: Option<ReadClaims> = ctx.tx.get(kind::CLAIM, &key)?;
     Ok(claims.is_none_or(|claims| claims.available()))
 }
 

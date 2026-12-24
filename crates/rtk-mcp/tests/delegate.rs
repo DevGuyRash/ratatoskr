@@ -93,7 +93,8 @@ async fn a_subagents_own_tools_keep_to_the_scope_its_parent_gave() {
                     "derivative_policy": null}),
             )
             .await;
-        messages.push((thread, sent["result"]["message"].clone()));
+        assert_eq!(sent["outcome"], "durably-queued", "{sent}");
+        messages.push((thread, json!(daemon.sequenced(space, title).await)));
     }
     let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
         .saturating_add(rtk_types::DurationMs::from_mins(10));

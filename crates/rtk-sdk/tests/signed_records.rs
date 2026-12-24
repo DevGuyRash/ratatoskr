@@ -60,17 +60,24 @@ async fn repeat(
     name: &str,
     bytes: Vec<u8>,
 ) -> rtk_proto::Deliver {
+    let control = Payload::Control(ControlPayload::Domain {
+        name: name.into(),
+        body: bytes,
+    });
+    sequenced(member, broker, space, control).await
+}
+
+/// What `member` sends to `space`, as the broker sequenced it.
+async fn sequenced(
+    member: &Member,
+    broker: &SqliteBroker,
+    space: SpaceId,
+    payload: Payload,
+) -> rtk_proto::Deliver {
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let id = member
         .endpoint
-        .send(Compose::new(
-            space,
-            thread,
-            Payload::Control(ControlPayload::Domain {
-                name: name.into(),
-                body: bytes,
-            }),
-        ))
+        .send(Compose::new(space, thread, payload))
         .await
         .unwrap();
     let (_, send) = member
@@ -246,7 +253,8 @@ async fn attribution(
 ) -> (Vec<u8>, Vec<u8>, rtk_proto::Deliver) {
     let signed = Signed::sign(
         rtk_sdk::DelegateAttribution {
-            principal: member.principal,
+            // A delegate, which is no member.
+            principal: rtk_types::PrincipalId::from_bytes([88; 16]),
             gateway: member.principal,
             device: member.device,
             space,
@@ -384,7 +392,7 @@ fn alter_notice(bytes: &mut Vec<u8>, signature: bool) {
     } else {
         match &mut notice.notice {
             rtk_broker::wire::Notice::BudgetSettled { ledger, .. } => ledger.push('!'),
-            rtk_broker::wire::Notice::JoinRequest { sealed, .. } => sealed.push(0),
+            rtk_broker::wire::Notice::Burn(burn) => burn.authorization_ref[0] ^= 1,
             _ => panic!("notice fixture"),
         }
     }
@@ -438,49 +446,65 @@ async fn a_repeated_broker_notice_is_compared_with_the_signed_annotation_kept() 
     );
 }
 
-async fn pending_notice(
+/// The burns of `count` messages, asked for by a device nobody here knows: each waits for facts about
+/// it once its notice came.
+async fn waiting_burns(
     pki: &Pki,
+    broker: &SqliteBroker,
     member: &Member,
     space: SpaceId,
-    requester: &Member,
-    byte: u8,
-) -> rtk_broker::wire::NoticeDeliver {
-    let request = rtk_types::RequestId::from_bytes([byte; 16]);
-    let sealed = requester
-        .endpoint
-        .prepare_join_request_with_key(
-            space,
-            request,
-            member.endpoint.admission_public_key(space).await.unwrap(),
-            "pending admission".into(),
-        )
-        .await
-        .unwrap();
-    let cursor = member.endpoint.space_info(space).await.unwrap().cursor;
-    notice(
-        pki,
-        space,
-        rtk_types::Seq(cursor.0 + 1),
-        rtk_broker::wire::Notice::JoinRequest {
-            requester: requester.principal,
-            request,
-            sealed,
-        },
-    )
+    count: u64,
+) -> Vec<rtk_broker::wire::NoticeDeliver> {
+    let stranger = Member::enroll(pki, 8113, PrincipalKind::Human).await;
+    let key = stranger.keystore.signing_key(rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let mut burned = Vec::new();
+    for number in 0..count {
+        let text = Payload::Text(rtk_proto::TextPayload {
+            text: format!("message {number}"),
+            supersedes: None,
+        });
+        let delivery = sequenced(member, broker, space, text).await;
+        applies(member, delivery.clone()).await;
+        burned.push(delivery);
+    }
+    let last = member.endpoint.space_info(space).await.unwrap().cursor.0;
+    let mut notices = Vec::new();
+    for (number, delivery) in burned.into_iter().enumerate() {
+        let target = delivery.annotation.statement.message_ref();
+        let request = rtk_proto::BurnRequest {
+            target,
+            requester: stranger.device,
+            requested_at: pki.now(),
+        };
+        let request = Signed::sign(request, &key).unwrap();
+        let tombstone = rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: delivery.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+            time: pki.now(),
+        };
+        let tombstone = Signed::sign(tombstone, &pki.broker).unwrap();
+        let burn = rtk_broker::wire::Notice::Burn(tombstone.statement.notice().unwrap());
+        let seq = rtk_types::Seq(last + 1 + number as u64);
+        let mut noticed = notice(pki, space, seq, burn);
+        noticed.burn_proof = Some(Box::new((tombstone, delivery.annotation)));
+        notices.push(noticed);
+    }
+    notices
 }
 
 #[tokio::test]
 async fn pending_notice_comparison_checks_the_stored_signature() {
     for signature in [true, false] {
-        let (pki, _broker, member, space) = holder(8112).await;
-        let requester = Member::enroll(&pki, 8113, PrincipalKind::Human).await;
-        let first = pending_notice(&pki, &member, space, &requester, 1).await;
+        let (pki, broker, member, space) = holder(8112).await;
+        let mut burns = waiting_burns(&pki, &broker, &member, space, 2).await;
+        let (next, first) = (burns.remove(1), burns.remove(0));
         member
             .endpoint
             .apply_initial_broker_notice(first.clone())
             .await
             .unwrap();
-        let next = pending_notice(&pki, &member, space, &requester, 2).await;
         let key = damage::DamagedBody::message_key(first.annotation.statement.message_ref());
         let damage = DamagedBody::record_changed(&member, "native-broker-notice", key, |b| {
             alter_notice(b, signature)
@@ -504,9 +528,9 @@ async fn pending_notice_comparison_checks_the_stored_signature() {
 #[tokio::test]
 async fn pending_notice_retry_checks_the_stored_signature() {
     for signature in [true, false] {
-        let (pki, _broker, member, space) = holder(8114).await;
-        let requester = Member::enroll(&pki, 8115, PrincipalKind::Human).await;
-        let pending = pending_notice(&pki, &member, space, &requester, 1).await;
+        let (pki, broker, member, space) = holder(8114).await;
+        let mut burns = waiting_burns(&pki, &broker, &member, space, 1).await;
+        let pending = burns.remove(0);
         member
             .endpoint
             .apply_initial_broker_notice(pending.clone())

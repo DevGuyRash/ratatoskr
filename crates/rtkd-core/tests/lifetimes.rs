@@ -352,13 +352,14 @@ async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_righ
     home.clock.set(now);
     let home = home.off(DurationMs::from_mins(1)).await;
     home.corrected().await;
+    let template = home
+        .agent
+        .release_template(rtk_policy::SpaceTemplate::Solo)
+        .unwrap();
     let space = home
         .agent
         .endpoint()
-        .create_space(
-            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
-            rtk_sdk::SpaceKind::Solo,
-        )
+        .create_space(template, rtk_sdk::SpaceKind::Solo)
         .await;
     assert!(space.is_ok(), "{space:?}");
     home.close().await;
@@ -410,7 +411,7 @@ fn key_of(state: &Path, name: &str) -> SigningKey {
         state.join("endpoint"),
         rtk_testkit::private_tempdir().unwrap(),
     );
-    for file in ["machine.key", "keys.rce"] {
+    for file in ["machine.key", "keys.rce", "keys.rce.params"] {
         std::fs::copy(from.join(file), copy.path().join(file)).unwrap();
     }
     let machine = rtk_crypto::MachineId::detect().unwrap();

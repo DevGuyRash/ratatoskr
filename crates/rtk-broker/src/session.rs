@@ -2145,7 +2145,11 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::LEAVE) => {
             let request: wire::SpaceLeave = frame.open()?;
             let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
-                Command::Leave { caller, reply }
+                Command::Leave {
+                    caller,
+                    read: request.read,
+                    reply,
+                }
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
@@ -2666,13 +2670,16 @@ where
                 .await?;
                 return Ok(vec![Frame::wrap(0, &ack)?]);
             }
-            let ack = crate::authority::revoke(shared, sessions, &caller, revoke, None).await?;
+            let removal = wire::DecidedRemoval {
+                revocation: revoke,
+                ground: None,
+                removal: None,
+            };
+            let ack = crate::authority::revoke(shared, sessions, &caller, removal).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::REMOVE_DECIDED) => {
-            let wire::DecidedRemoval { revocation, ground } = frame.open()?;
-            let ack = crate::authority::revoke(shared, sessions, &caller, revocation, Some(ground))
-                .await?;
+            let ack = crate::authority::revoke(shared, sessions, &caller, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {

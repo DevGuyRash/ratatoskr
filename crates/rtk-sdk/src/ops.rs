@@ -2407,7 +2407,7 @@ impl Endpoint {
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
-            let andon = crate::andon::in_force(ctx.tx, space, ctx.principal()?)?;
+            let andon = crate::andon::on_own_work(ctx, space)?;
             if change.lease().is_some_and(|lease| {
                 lease == rtk_types::DurationMs::ZERO || ctx.now.checked_add(lease).is_none()
             }) {
@@ -2869,9 +2869,7 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     // The notice of a burn takes a position, too.
-    if crate::contradiction::lost(ctx.tx, message.space)? {
-        return Err(Outcome::BrokerRecordRegressed.into());
-    }
+    crate::contradiction::require_whole(ctx.tx, message.space)?;
     let mut envelope = record.policy.envelope()?;
     let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
     envelope.retention = held.header.statement.retention_class;

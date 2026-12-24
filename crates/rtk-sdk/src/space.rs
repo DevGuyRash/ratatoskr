@@ -1449,6 +1449,8 @@ pub struct SpaceInfo {
     pub auditor: Option<PrincipalId>,
     /// How sure this endpoint is that it holds the space's state as its members do (§7.7).
     pub confirmation: crate::StateConfirmation,
+    /// Its agents start nothing here, because this device may have missed a stop or a changed right.
+    pub agents_held: bool,
     /// Where the comparison with other members stands (§7.7).
     pub verification: rtk_kt::VerificationState,
     /// How recently this device must have verified the space to send content there, if at all, and
@@ -1705,17 +1707,35 @@ impl Endpoint {
 
     /// The pair's most recent active direct space with `peer`, if one exists (`rtk dm` reuses
     /// it, §6.11), whichever of the two opened it. A re-issued principal is a different
-    /// principal, so its old space is never found.
+    /// principal, so its old space is never found. Nor is one that no device of `peer` reads any
+    /// more: they lost every device in it and came back with another (§4.6).
     pub async fn direct_space(&self, peer: PrincipalId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
-            Ok(all(ctx.tx)?
+            let mut open: Vec<_> = all(ctx.tx)?
                 .into_iter()
                 .filter(|record| {
                     record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
                 })
-                .max_by_key(|record| (record.opened_at, record.space))
-                .map(|record| record.space))
+                .collect();
+            open.sort_by_key(|record| (record.opened_at, record.space));
+            let Some(facts) = facts::load(ctx.tx, peer)? else {
+                return Ok(open.pop().map(|record| record.space));
+            };
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            while let Some(record) = open.pop() {
+                let mut theirs = roster(ctx, record.space)?
+                    .into_iter()
+                    .filter(|member| member.principal == peer)
+                    .peekable();
+                // While they have not joined yet, nobody is missing.
+                if theirs.peek().is_none()
+                    || theirs.any(|member| set.active_devices().any(|id| id == member.device))
+                {
+                    return Ok(Some(record.space));
+                }
+            }
+            Ok(None)
         })
         .await
     }
@@ -2677,6 +2697,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text,
         auditor: record.policy.auditor,
         confirmation: crate::newcomer::confirmation(ctx, space)?,
+        agents_held: crate::newcomer::may_be_behind(ctx.tx, space)?,
         verification: if epoch == 0 && roster.is_empty() {
             rtk_kt::VerificationState::Unchecked
         } else {
@@ -3783,14 +3804,10 @@ fn accept_from_airlock(
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let proposal = crate::ceremony::pending(ctx.tx, entry.proposal)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let me = ctx.principal()?;
     // The inviter's policy says what the space asks of its members. It takes nothing from an
     // invitee that has a separated device to decide on (§20.1).
-    let separation = if crate::declaration::has_separate_device(ctx, me)? {
-        crate::ceremony::Separation::Required
-    } else {
-        separation_for(&entry.invitation.statement.policy)
-    };
+    let asked = separation_for(&entry.invitation.statement.policy);
+    let separation = crate::ceremony::own_separation(ctx, asked)?;
     crate::ceremony::complete_own(ctx, &proposal, &confirmation, separation)?;
     verify_invitation(ctx, &entry.invitation)?;
     burn(ctx, &key, &entry)?;
@@ -4890,11 +4907,10 @@ pub(crate) fn commit_accepted(
                     crate::chain::start(ctx.tx, space, device)?;
                 }
             }
-            let stands = crate::chain::after(ctx.tx, header)?;
             let own = rtk_proto::ChainHead {
                 sender: me.device,
-                position: stands.position,
-                link: stands.link,
+                position: record.chain_position,
+                link: record.chain_link,
             };
             let checkpoint = crate::chain::checkpoint(ctx, space, seq, own)?;
             let introduced = crate::identity_card::take_held(ctx, entry.id)?;

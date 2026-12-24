@@ -645,7 +645,7 @@ fn has_authority_veto(
     {
         return false;
     }
-    if certificate.verify(root, veto_at).is_err() {
+    if root.vouched(certificate, veto_at).is_err() {
         return false;
     }
     signed.verify(&certificate.key).is_ok()
@@ -698,11 +698,9 @@ pub(crate) fn has_objection(
             && device_set
                 .members_before(announced)
                 .filter(|device| device_set.recovered_through(*device) != Some(recovered))
-                // With the key it had then, or one it rotated to since.
-                .flat_map(|device| {
-                    [announced, *veto_at].map(|at| device_set.device_key_at(device, at))
-                })
-                .flatten()
+                // With the key it had then, or one it rotated to until the journal held this. The
+                // broker takes an objection by the same rule (`rtk-broker` `identity.rs`).
+                .flat_map(|device| device_set.device_keys_between(device, announced, *veto_at))
                 .any(|key| signed.verify(&key).is_ok())
     })
 }

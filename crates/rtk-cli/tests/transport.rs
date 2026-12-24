@@ -51,6 +51,23 @@ async fn answer(stream: &mut rtk_ipc::LocalStream, value: &Value) {
     stream.write_all(&body).await.unwrap();
 }
 
+/// The connection of the command itself, and its request. Before it, on a connection of its own, a
+/// command asks the daemon what was not renewed in time, to tell whoever runs it (PRD §4.7).
+async fn asked(listener: &rtk_ipc::PeerListener) -> (rtk_ipc::LocalStream, Vec<u8>) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let bytes = request(&mut stream).await;
+    let status = rtk_api::OperationId::DaemonStatus;
+    assert!(
+        String::from_utf8_lossy(&bytes)
+            .starts_with(&format!("POST {} HTTP/1.1\r\n", status.spec().path()))
+    );
+    let nothing = rtk_cli::reported(status, rtk_types::Outcome::TargetUnavailable, None);
+    answer(&mut stream, &nothing).await;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let bytes = request(&mut stream).await;
+    (stream, bytes)
+}
+
 fn rtk(socket: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
     command
@@ -87,8 +104,7 @@ async fn native_and_web_locators_reach_the_local_resolver() {
     let expected = locator.clone();
     let server = tokio::spawn(async move {
         for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let bytes = request(&mut stream).await;
+            let (mut stream, bytes) = asked(&listener).await;
             let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let headers = String::from_utf8_lossy(&bytes[..end]);
             assert!(headers.starts_with(&format!(
@@ -139,8 +155,7 @@ async fn real_watch_emits_a_response_while_the_stream_remains_open() {
     );
     let (end, finish) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let bytes = request(&mut stream).await;
+        let (mut stream, bytes) = asked(&listener).await;
         assert!(String::from_utf8_lossy(&bytes).contains("accept: text/event-stream"));
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
@@ -188,13 +203,17 @@ async fn daemon_uid_mismatch_sends_no_http_bytes_for_unary_or_watch() {
             .await
             .unwrap();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut byte = [0_u8; 1];
-            assert_eq!(
-                stream.read(&mut byte).await.unwrap(),
-                0,
-                "no bearer or arguments reach an unexpected peer"
-            );
+            // `daemon status` itself is not preceded by the question of what was not renewed.
+            let connections = if streaming { 2 } else { 1 };
+            for _ in 0..connections {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut byte = [0_u8; 1];
+                assert_eq!(
+                    stream.read(&mut byte).await.unwrap(),
+                    0,
+                    "no bearer or arguments reach an unexpected peer"
+                );
+            }
         });
         let mut command = rtk(&path);
         command.args(["--json"]).env(
@@ -229,8 +248,7 @@ async fn generated_send_key_can_be_reused_after_an_unknown_outcome() {
     let server = tokio::spawn(async move {
         let mut seen = Vec::new();
         for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let bytes = request(&mut stream).await;
+            let (mut stream, bytes) = asked(&listener).await;
             let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let body: Value = serde_json::from_slice(&bytes[end..]).unwrap();
             seen.push(body["idempotency_key"].clone());
@@ -339,8 +357,7 @@ async fn real_secret_put_preserves_refusal_and_rejects_untrusted_handoffs() {
             custody.clone()
         };
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let bytes = request(&mut stream).await;
+            let (mut stream, bytes) = asked(&listener).await;
             assert!(!bytes.windows(16).any(|part| part == b"value-from-stdin"));
             let start = bytes.windows(4).position(|x| x == b"\r\n\r\n").unwrap() + 4;
             let plan_args: Value = serde_json::from_slice(&bytes[start..]).unwrap();

@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 pub(crate) const NOT_SENT: &str = "request not sent";
 
 /// How a failed call ended, in the effect machine's terms (`rtk_delivery::ExternalResult`):
-/// before any byte was sent, possibly at the destination, or definitely there.
+/// before any byte was sent, possibly with an effect at the destination, or without one.
 pub(crate) fn external_result(error: &Error) -> rtk_delivery::ExternalResult {
     match error.outcome {
         Outcome::OutcomeUnknown { .. } => rtk_delivery::ExternalResult::Ambiguous,
@@ -60,7 +60,9 @@ impl Custodian {
 
     /// Send one adapter-built request to the policy's pinned origin, placing the credential.
     /// A failure before the first byte is a definite failure; after it, `outcome-unknown`.
-    /// The reply, headers and all, is kept in `received` as it arrives (§7.11 Tier L).
+    /// `received` notes whether the request may have taken effect: it did not if it never left or
+    /// was answered with a refusal ([`rtk_delivery::definite_refusal`]). The reply, headers and
+    /// all, is kept there as it arrives (§7.11 Tier L).
     pub(crate) async fn send_http(
         &self,
         manifest: &AdapterManifest,
@@ -105,17 +107,26 @@ impl Custodian {
             ..Limits::default()
         };
         let progress = SendProgress::default();
-        match network.send(request, limits, progress.clone()).await {
+        let earlier = received.sending();
+        let sent = network.send(request, limits, progress.clone()).await;
+        let status = match &sent {
+            Ok(response) => Some(response.status.as_u16()),
+            Err(e) => e.response_status,
+        };
+        if status.is_some_and(rtk_delivery::definite_refusal) {
+            received.untaken(earlier);
+        }
+        match sent {
             Ok(response) => {
                 received.keep_reply(&response.headers, &response.body);
                 Ok((response.status.as_u16(), response.body))
             }
             Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
+                received.untaken(earlier);
                 Err(Error::new(e.outcome(), NOT_SENT))
             }
             // The destination answered with a status other than success (a redirect, which is
-            // never followed, included): that answer is definite, and it is the adapter's one
-            // fixed typed error.
+            // never followed, included): the adapter's one fixed typed error.
             Err(e) if e.response_status.is_some_and(|s| !(200..300).contains(&s)) => {
                 Err(crate::adapter::schema::fixed_error())
             }

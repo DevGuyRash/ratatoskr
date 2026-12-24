@@ -385,9 +385,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         && crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| match entry.state {
             crate::outbox::EntryState::Queued | crate::outbox::EntryState::Prepared { .. } => true,
             crate::outbox::EntryState::Accepted { seq, .. } => record.cursor < seq,
-            crate::outbox::EntryState::Unsent { .. } | crate::outbox::EntryState::Failed(_) => {
-                false
-            }
+            crate::outbox::EntryState::Failed(_) => false,
         })
     {
         return Ok(Step::Idle);

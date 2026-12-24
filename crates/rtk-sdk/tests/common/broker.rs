@@ -136,13 +136,14 @@ struct Inner<P, J> {
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
+    refuse_after_acceptance: AtomicBool,
     told: StdMutex<BTreeMap<SpaceId, Told>>,
     /// How many more cursor reads of a space are refused.
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
-    /// Whether a commit that says whom it removes is refused, and how many were.
-    refuse_removals: AtomicBool,
+    /// The devices no commit may say it removes, and how many such commits were refused.
+    kept: StdMutex<BTreeSet<DeviceId>>,
     refused_removals: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
@@ -227,11 +228,12 @@ where
                 overload_sends: AtomicU64::new(0),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
+                refuse_after_acceptance: AtomicBool::new(false),
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
-                refuse_removals: AtomicBool::new(false),
+                kept: StdMutex::default(),
                 refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
@@ -388,6 +390,13 @@ where
             .store(true, Ordering::SeqCst);
     }
 
+    /// The next acceptance is sequenced and shown to its sender, and answered with a refusal.
+    pub fn refuse_after_next_acceptance(&self) {
+        self.inner
+            .refuse_after_acceptance
+            .store(true, Ordering::SeqCst);
+    }
+
     /// Take evidence appends and never acknowledge them (a stalled or hostile journal).
     pub fn withhold_evidence_acks(&self) {
         self.inner.withhold_evidence.store(true, Ordering::SeqCst);
@@ -428,10 +437,10 @@ where
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
     }
 
-    /// Refuse every commit that says whom it removes, as the broker does where its sender has no
-    /// right to remove them, until told otherwise.
-    pub fn refuse_removals(&self, refuse: bool) {
-        self.inner.refuse_removals.store(refuse, Ordering::SeqCst);
+    /// Refuse every commit that says it removes one of `devices`, as the broker does where its
+    /// sender has no right to and they did not ask for it, until told otherwise.
+    pub fn keep(&self, devices: &[DeviceId]) {
+        *self.inner.kept.lock().unwrap() = devices.iter().copied().collect();
     }
 
     pub fn refused_removals(&self) -> u64 {
@@ -1079,7 +1088,8 @@ where
         // the members decide, and the real broker's checks have their own tests.
         let frame = if frame.is::<rtk_broker::wire::MembershipCommit>() {
             let commit: rtk_broker::wire::MembershipCommit = frame.open().ok()?;
-            if !commit.removes.is_empty() && self.inner.refuse_removals.load(Ordering::SeqCst) {
+            let kept = self.inner.kept.lock().unwrap().clone();
+            if commit.removes.iter().any(|device| kept.contains(device)) {
                 self.inner.refused_removals.fetch_add(1, Ordering::SeqCst);
                 let outcome = Outcome::PolicyDenied;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
@@ -1139,7 +1149,26 @@ where
                     handle.spaces.insert(send.header.statement.space);
                 }
             }
+            let (header, mls) = (send.header.clone(), send.mls.clone());
             let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            if reply.is::<SendAccepted>()
+                && self
+                    .inner
+                    .refuse_after_acceptance
+                    .swap(false, Ordering::SeqCst)
+            {
+                let accepted: SendAccepted = reply.open().unwrap();
+                let shown = Deliver {
+                    annotation: accepted.annotation,
+                    header,
+                    mls,
+                };
+                let outcome = Outcome::PolicyDenied;
+                return Some(vec![
+                    Frame::wrap(0, &shown).unwrap(),
+                    Frame::wrap(frame.corr, &Refused { outcome }).unwrap(),
+                ]);
+            }
             if reply.is::<SendAccepted>()
                 && self
                     .inner

@@ -256,6 +256,13 @@ pub(crate) fn misses_any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.all().next().is_some())
 }
 
+/// Whether this device missed a control of `space` and nobody has been seen to hold the same state
+/// since. Any member can cause that by one control that opens for nobody. It ends when the members
+/// compare after the next membership change, the removal of that member among them.
+pub(crate) fn may_be_behind(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(gaps(tx, space)?.open().is_some())
+}
+
 /// This device's own bookkeeping, which no digest covers.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct View {
@@ -476,7 +483,7 @@ pub(crate) fn epoch_started(
     crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
     crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
-    crate::space_management::drop_left(ctx.tx, space, &group.members)?;
+    crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);

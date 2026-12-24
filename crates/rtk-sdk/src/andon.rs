@@ -152,7 +152,9 @@ pub(crate) fn apply(
     }
 }
 
-/// The andon in force for `principal`'s work in `space`: the space's and its own, combined.
+/// The andon in force for `principal`'s work in `space`: the space's and its own, combined. Only
+/// what was sequenced enters, so every member judges what the space's record carries alike. What
+/// this device starts or carries out itself asks [`on_own_work`].
 pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> Result<Andon> {
     let mut combined = Andon::default();
     for scope in [AndonScope::Space, AndonScope::Principal(principal)] {
@@ -162,6 +164,21 @@ pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> R
         }
     }
     Ok(combined)
+}
+
+/// The andon on what this device itself starts or carries out in `space`: the one in force for its
+/// principal, and both controls while the device may be behind. What it never read may have been a
+/// stop, or have taken a right. Until another member was seen to hold the same state, its agents
+/// start nothing there. It says nothing about anybody else's work, and no shared event is judged
+/// by it.
+pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
+    if crate::newcomer::may_be_behind(ctx.tx, space)? {
+        return Ok(Andon {
+            pause_dispatch: true,
+            stop_execution: true,
+        });
+    }
+    in_force(ctx.tx, space, ctx.principal()?)
 }
 
 impl Endpoint {

@@ -12,8 +12,9 @@ async fn a_later_move_copies_the_source_gate_without_router_traversal() {
         failures: vec![(JournalKind::Authority, RestoreFailure::HashChainGap)],
         evidence_gaps: vec![],
     };
+    // Only the execution evidence is in doubt, so messages flow (§19 step 4).
     let local = RestoreDecision::FailClosed {
-        failures: vec![(JournalKind::Authority, RestoreFailure::LocalOnly)],
+        failures: vec![(JournalKind::Evidence, RestoreFailure::LocalOnly)],
         evidence_gaps: vec![],
     };
     for (source_gate, destination_gate, ordinary_allowed) in [

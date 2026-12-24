@@ -697,15 +697,9 @@ async fn post_scenario(env: Env) {
     };
     let ask = client.corr_frame(standing.clone());
     assert_eq!(post(&client.call_frame(ask).await), PostAnswer::Waiting);
-    // The receiver takes the deposit over a session of its own, like any other in the queue.
-    let mut receiver = Client::connect_offering(
-        broker.addr,
-        &env.ca,
-        &identity,
-        &["link.l3".parse().unwrap()],
-    )
-    .await;
-    let take = async {
+    // The receiver takes the deposit like any other in the queue. Here it is the gateway's own
+    // device, which has one session.
+    {
         let op = |op: &str, body: Vec<u8>| Frame {
             cap: "link.l3".parse().unwrap(),
             op: op.into(),
@@ -714,8 +708,8 @@ async fn post_scenario(env: Env) {
         };
         let head = loop {
             let poll = Signed::sign(DepositPoll { space }, &identity.key).unwrap();
-            let frame = receiver.corr_frame(op(deposits::POLL, rtk_codec::to_vec(&poll).unwrap()));
-            let answer = receiver.call_frame(frame).await;
+            let frame = client.corr_frame(op(deposits::POLL, rtk_codec::to_vec(&poll).unwrap()));
+            let answer = client.call_frame(frame).await;
             let heads: Vec<DepositHead> = rtk_codec::from_slice(&answer.body).unwrap();
             if let Some(head) = heads.first() {
                 break *head;
@@ -730,16 +724,14 @@ async fn post_scenario(env: Env) {
             acceptance: accepted,
         };
         let accept = Signed::sign(accept, &identity.key).unwrap();
-        let frame = receiver.corr_frame(op(deposits::ACCEPT, rtk_codec::to_vec(&accept).unwrap()));
-        let answer = receiver.call_frame(frame).await;
+        let frame = client.corr_frame(op(deposits::ACCEPT, rtk_codec::to_vec(&accept).unwrap()));
+        let answer = client.call_frame(frame).await;
         let result: DepositResult = rtk_codec::from_slice(&answer.body).unwrap();
         assert!(matches!(
             result,
             DepositResult::Redeemed { redemption: 1, .. }
         ));
-        receiver.close().await;
-    };
-    take.await;
+    }
     let ask = client.corr_frame(standing);
     let PostAnswer::Redeemed(permit) = post(&client.call_frame(ask).await) else {
         panic!("the receiver took it")

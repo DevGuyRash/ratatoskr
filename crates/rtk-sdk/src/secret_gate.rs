@@ -56,7 +56,7 @@ pub(crate) fn gate_state(
     // A closed space starts nothing, a use of its secrets included (§8.4).
     let authority_allowed = record.state != crate::SpaceState::Closed
         && record.policy.holds_at(principal, right, ctx.now);
-    let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
+    let andon_clear = !crate::andon::on_own_work(ctx, space)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
     let (_, revocation_as_of) = marks
@@ -95,22 +95,23 @@ impl Endpoint {
     }
 
     /// Activation accepts only an active, separately enrolled device of this principal, which its
-    /// org declares out of its agents' reach (§12.9, §20.1): one on the agent's own machine is
-    /// `separation-required`. Its current key comes from the authenticated device-set chain already held by the SDK.
+    /// org declares out of its agents' reach (§12.9, §20.1): one that is not enrolled is
+    /// `not-admitted`, and one on the agent's own machine `separation-required`. Its current key comes from the authenticated device-set chain already held by the SDK.
     pub async fn secret_confirming_device(&self, device: DeviceId) -> Result<VerifyingKey> {
         self.run(move |ctx| {
             if device == ctx.inner.device {
                 return Err(Outcome::SeparationRequired.into());
             }
-            crate::ceremony::separated_device(ctx, ctx.principal()?, device)?;
             let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            let device = devices
+            let key = devices
                 .device(device)
                 .filter(|device| device.is_active())
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            Ok(device.current_key())
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                .current_key();
+            crate::ceremony::separated_device(ctx, ctx.principal()?, device)?;
+            Ok(key)
         })
         .await
     }

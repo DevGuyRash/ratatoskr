@@ -3776,6 +3776,7 @@ fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::V
 /// machine gets what opens the ticket, takes it to the org's enrollment service, and is the
 /// agent, admitted by the org.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_compared() {
     use serde_json::json;
     let mut org = Org::new();
@@ -3833,12 +3834,15 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     let at = |args: &[&str]| ask(&host, creator.path(), args);
     let connected = at(&["up", "--broker", &provision.endpoint]);
     assert_eq!(connected["status"], "completed", "{connected}");
-    let space = json!({
-        "name": "operators", "template": "template.team", "confidentiality": "sealed",
-        "discoverability": "private", "required_capabilities": [], "retention": null,
-        "policy": null, "witnesses": null, "kt_max_staleness": null,
-    });
-    let space = at(&["space", "create", "--args", &space.to_string()]);
+    // The creator's agents could reach its only device, and the space says so.
+    let create = [
+        "space",
+        "create",
+        "--name",
+        "operators",
+        "--without-separation",
+    ];
+    let space = at(&create);
     assert_eq!(space["status"], "completed", "{space}");
     let secret = creator.path().join("bearer");
     std::fs::write(&secret, bearer.as_bytes()).unwrap();

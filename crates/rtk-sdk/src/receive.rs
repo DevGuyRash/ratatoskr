@@ -829,7 +829,13 @@ pub(crate) fn operation_authority_constraints(
     }
     let token = CapabilityToken::from_bytes(capability.0.clone())?;
     let marks = facts::marks(ctx.tx)?;
-    let (_, revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
+    let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
+    // What is known up to a later moment covers an earlier one: a device that was away has read the
+    // feeds up to now before it reads what was sent meanwhile. A mark ahead of this device's own
+    // clock says nothing.
+    if revocation_as_of <= ctx.clock {
+        revocation_as_of = revocation_as_of.min(ctx.now);
+    }
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
     // Grants are issued to a principal but remain holder-bound. A principal may have more than
@@ -1690,13 +1696,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             if ctx.unjudged.take() {
                 crate::newcomer::missed(ctx, message.space, message.seq)?;
             }
-            let outdated = report
-                .denial
-                .as_ref()
-                .is_some_and(|denial| denial.outcome == Outcome::EpochStale);
             queue_report(ctx, &report)?;
             reports.push(report);
-            follow_chain(ctx, &annotation, &header, before, outdated)?;
+            follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
             let device = header.statement.sender_device;
             if (header.statement.claimed_state_change.is_some()
@@ -1774,14 +1776,12 @@ fn unread(ctx: &mut Ctx<'_>, header: &SignedHeader) -> Result<()> {
 }
 
 /// Follow the sender chain of another device across an item whose header is authentic: signed
-/// by its sender's certified device key, whatever became of its content (§8.6). `outdated`: it was
-/// refused as sealed for an epoch that was over.
+/// by its sender's certified device key, whatever became of its content (§8.6).
 fn follow_chain(
     ctx: &mut Ctx<'_>,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
     before: Option<rtk_crypto::VerifyingKey>,
-    outdated: bool,
 ) -> Result<()> {
     let sender = header.statement.sender_device;
     if sender == ctx.inner.device {
@@ -1799,7 +1799,7 @@ fn follow_chain(
         // Not the sender's header: nothing of its chain is learned from it.
         return Ok(());
     }
-    crate::chain::append(ctx, annotation.statement.seq, header, outdated)
+    crate::chain::append(ctx, annotation.statement.seq, header)
 }
 
 impl crate::dispatch::InboxState {
@@ -1851,7 +1851,7 @@ fn process_delivery(ctx: &mut Ctx<'_>, deliver: Deliver, history_only: bool) -> 
         denial: None,
     };
     if header.statement.sender_device == ctx.inner.device {
-        own_delivery(ctx, &record, &annotation, &header, &deliver.mls)?;
+        own_delivery(ctx, &record, &annotation, &header)?;
         return Ok(Processed::Done(quiet));
     }
     if matches!(record.state, SpaceState::Leaving | SpaceState::Removed)
@@ -1957,14 +1957,12 @@ fn header_only(
 /// know proves this endpoint's state is older than what it already sent (restored from a
 /// snapshot, or copied): it takes the safe-rejoin path (§4.6). Either way this device's own
 /// chain follows its own authenticated headers, so after a restore it continues from the last
-/// one the space saw. A message this device had left out of its chain, and the broker put in order
-/// after all, was sent then, whatever its author decided about it since.
+/// one the space saw.
 fn own_delivery(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     annotation: &SignedAnnotation,
     header: &SignedHeader,
-    mls: &[u8],
 ) -> Result<()> {
     // Signed with this device's key then, which a rotation may have replaced since (§4.5).
     if !crate::device_rotation::own_keys(ctx)?
@@ -1976,17 +1974,7 @@ fn own_delivery(
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
     match outbox::load(ctx.tx, id)? {
         Some(entry) if record.state != SpaceState::Rejoining => {
-            match outbox::arrived(ctx, record, entry, header, mls)? {
-                outbox::Arrived::Entry(entry) => settle_own(ctx, *entry, annotation.clone())?,
-                // The broker had to refuse it, and nobody can read it.
-                outbox::Arrived::Outdated => {
-                    keep_denied(ctx, annotation, header, mls.to_vec(), Outcome::EpochStale)?;
-                    crate::chain::append(ctx, annotation.statement.seq, header, true)?;
-                }
-                outbox::Arrived::Again => {
-                    crate::chain::append(ctx, annotation.statement.seq, header, false)?;
-                }
-            }
+            settle_own(ctx, entry, annotation.clone())?;
         }
         Some(_) => {}
         None if record.state != SpaceState::Rejoining => {
@@ -2051,7 +2039,28 @@ fn settle_own(
                 return Err(SdkError::Outcome(outcome));
             };
             tracing::warn!(target: "rtk_sdk", %outcome, "a sequenced entry of this device was refused here");
-            keep_denied(ctx, &sequenced, &header, mls, outcome.clone())?;
+            // The history keeps the position as every other member's does: a denied row, so
+            // nothing else can later be accepted there.
+            let message = sequenced.statement.message_ref();
+            let key = seq_key(message.space, message.seq);
+            if ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?.is_none() {
+                let identity = ctx.identity()?;
+                ctx.tx.put(
+                    kind::MESSAGE,
+                    &key,
+                    &MessageRecord {
+                        annotation: sequenced,
+                        header: header.clone(),
+                        mls,
+                        sender: identity.certificate.statement.principal,
+                        sender_certificate: Some(identity.certificate.statement),
+                        status: MessageStatus::Denied(outcome.clone()),
+                        received_at: ctx.now,
+                        superseded_by: None,
+                        refused_at: None,
+                    },
+                )?;
+            }
             refuse_own(ctx, refused, seq, &header, outcome)
         }
         Ok(Err(outcome)) => {
@@ -2069,38 +2078,6 @@ fn settle_own(
     }
 }
 
-/// The history keeps the position of a refused item of this device as every other member's does: a
-/// denied row, so nothing else can later be accepted there.
-fn keep_denied(
-    ctx: &mut Ctx<'_>,
-    annotation: &SignedAnnotation,
-    header: &SignedHeader,
-    mls: Vec<u8>,
-    outcome: Outcome,
-) -> Result<()> {
-    let message = annotation.statement.message_ref();
-    let key = seq_key(message.space, message.seq);
-    if ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?.is_some() {
-        return Ok(());
-    }
-    let identity = ctx.identity()?;
-    ctx.tx.put(
-        kind::MESSAGE,
-        &key,
-        &MessageRecord {
-            annotation: annotation.clone(),
-            header: header.clone(),
-            mls,
-            sender: identity.certificate.statement.principal,
-            sender_certificate: Some(identity.certificate.statement),
-            status: MessageStatus::Denied(outcome),
-            received_at: ctx.now,
-            superseded_by: None,
-            refused_at: None,
-        },
-    )
-}
-
 /// This device's own entry was sequenced, and its local effect is refused here as at every other
 /// member. Every member took the item, so it stays in this device's sender chain (§8.6, §9.1):
 /// the chain is appended, never stepped back, the entry fails with the refusal, and the cursor
@@ -2112,7 +2089,7 @@ fn refuse_own(
     header: &SignedHeader,
     outcome: Outcome,
 ) -> Result<()> {
-    crate::chain::append(ctx, seq, header, false)?;
+    crate::chain::append(ctx, seq, header)?;
     entry.state = EntryState::Failed(outcome);
     outbox::store(ctx.tx, &entry)?;
     let mut record = space::load(ctx.tx, entry.space)?;
@@ -2133,7 +2110,7 @@ pub(crate) fn accept_entry(
             header, generation, ..
         } => (header.clone(), *generation),
         EntryState::Accepted { .. } => return Ok(()),
-        EntryState::Queued | EntryState::Unsent { .. } | EntryState::Failed(_) => {
+        EntryState::Queued | EntryState::Failed(_) => {
             return Err(SdkError::Outcome(Outcome::HeaderMismatch));
         }
     };
@@ -2221,7 +2198,7 @@ pub(crate) fn accept_entry(
             }
         }
     }
-    crate::chain::append(ctx, statement.seq, &header, false)?;
+    crate::chain::append(ctx, statement.seq, &header)?;
     if let EntryKind::Commit(purpose) = &entry.kind
         && let space::CommitPurpose::Add { consent, .. } = &**purpose
     {

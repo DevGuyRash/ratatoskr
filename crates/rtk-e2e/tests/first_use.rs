@@ -1069,6 +1069,9 @@ fn a_conversation_right_after_the_start_opens() {
         machine.done(Some("bob"), &["up"]);
         machine.run_daemon();
         machine.done(None, &["dm", "bob"]);
+        // And to one that was added this moment: it has not said yet that it can be written to.
+        machine.done(Some("carol"), &["up"]);
+        machine.done(None, &["dm", "carol"]);
         machine.stop_daemon();
     }
 }

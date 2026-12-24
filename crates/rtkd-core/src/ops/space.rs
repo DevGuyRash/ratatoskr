@@ -243,6 +243,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::SpaceInvite, Request::SpaceInvite(input)) => {
             let principal = super::handle::target(&context, &endpoint, input.target).await?;
+            context.introducible(principal).await;
             endpoint
                 .endpoint()
                 .invite_member(input.space, principal, input.note)
@@ -310,6 +311,7 @@ pub(super) async fn dispatch(
                 }
                 DmRequest::Direct { target, new, note } => {
                     let peer = super::handle::target(&context, &endpoint, target).await?;
+                    context.introducible(peer).await;
                     let sdk = endpoint.endpoint();
                     if !new && sdk.direct_space(peer).await.map_err(domain)?.is_none() {
                         // They started it: this side joins theirs instead of opening another.
@@ -943,7 +945,7 @@ async fn remove(
                     Outcome::LeavePending,
                     None,
                     Some(&format!(
-                        "This device gave the space up. It was restored from a backup, so its old place there stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                        "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
                     )),
                 );
             }

@@ -825,7 +825,8 @@ async fn a_backup_with_an_unsent_message_ends_no_space() {
     assert_eq!(signed.len(), 1, "signed, and never given to the broker");
     let snapshot = bob.snapshot();
     say(&bob, "lost with the disk").await;
-    bob.endpoint.outbox_batch(16).await.unwrap();
+    // Only what he seals after the backup tells his key store that the backup is older.
+    assert_eq!(common::exported_messages(&bob, space).await.len(), 2);
 
     let b = put_back(&pki, &broker, (&alice, &a), (&mut bob, &snapshot), space).await;
     reads(&alice, space, "unsent").await;
@@ -869,9 +870,9 @@ async fn a_readmission_agrees_to_no_larger_audience() {
     let draft_id = bob.endpoint.send_text(space, thread, draft.into()).await;
     let draft_id = draft_id.unwrap();
     let snapshot = bob.snapshot();
-    let later = "lost with the disk";
-    let lost = bob.endpoint.send_text(space, thread, later.into()).await;
-    lost.unwrap();
+    // He still seals it before his disk is lost, which tells his key store that the backup is older.
+    let sealed = bob.endpoint.outbox_batch(16).await.unwrap();
+    assert!(sealed.iter().any(|(id, _)| *id == draft_id));
     common::join(&pki, &alice, &a, &carol, space).await;
 
     let b = put_back(&pki, &broker, (&alice, &a), (&mut bob, &snapshot), space).await;

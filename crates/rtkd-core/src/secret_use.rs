@@ -17,6 +17,7 @@ use rtk_api::{
     OperationId,
     dto::{SecretUseRequest, SecretUseResult},
 };
+use rtk_proto::OutcomeStatus;
 use rtk_sdk::{
     CallResult, EffectOutcome, EffectPermit, EffectRunner, EffectStanding, ExternalDeclaration,
     ExternalResponse, ExternalSystem, LookupAnswer, RequestSpec,
@@ -57,6 +58,43 @@ fn outside(context: &'static str) -> Error {
     )
 }
 
+/// What a call names, whatever the secret's policy says of it now.
+struct Named {
+    wanted: BoundUse,
+    document: bool,
+    /// The journaled arguments: the handle, the use and its parameters, a document by digest.
+    arguments: Vec<u8>,
+    /// Which call this is: another one may not take its request.
+    intent: [u8; 32],
+}
+impl Named {
+    fn read(input: &SecretUseRequest) -> Result<Self> {
+        let arguments = Arguments::deserialize(&input.args)
+            .map_err(|_| Error::malformed("secret use parameters"))?;
+        let parameters =
+            rtk_custodian::adapter::typed_parameters(arguments.parameters).map_err(domain)?;
+        let content = arguments
+            .content_base64
+            .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
+            .transpose()
+            .map_err(|_| Error::malformed("secret use content"))?;
+        let document = content.is_some();
+        let wanted = BoundUse::typed(input.use_name.clone(), parameters, content);
+        let arguments = rtk_codec::to_vec(&(input.handle, wanted.name(), wanted.parameters()))
+            .map_err(domain)?;
+        Ok(Self {
+            intent: rtk_proto::tagged_digest(
+                "ratatoskr.daemon.secret-use/1",
+                &(input.space, &arguments),
+            )
+            .map_err(domain)?,
+            wanted,
+            document,
+            arguments,
+        })
+    }
+}
+
 /// What a caller asks for, by the secret's own record.
 struct Asked {
     record: crate::secret_state::Usable,
@@ -69,11 +107,14 @@ struct Asked {
 struct Call {
     arguments: Vec<u8>,
     target: String,
-    /// Which call this is: another one may not take its request.
     intent: [u8; 32],
 }
 impl Asked {
-    fn read(input: SecretUseRequest, context: &DispatchContext) -> Result<Self> {
+    fn read(
+        input: &SecretUseRequest,
+        named: Result<Named>,
+        context: &DispatchContext,
+    ) -> Result<Self> {
         let record = crate::bound_use::usable(context, input.handle)?;
         if record.space != input.space {
             return Err(Error::refused(
@@ -100,33 +141,23 @@ impl Asked {
             .ok_or_else(|| Error::absent("the bound-use adapter is not built"))?
             .operation(operation)
             .map_err(domain)?;
-        let arguments: Arguments = serde_json::from_value(input.args)
-            .map_err(|_| Error::malformed("secret use parameters"))?;
-        let parameters =
-            rtk_custodian::adapter::typed_parameters(arguments.parameters).map_err(domain)?;
-        let content = arguments
-            .content_base64
-            .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
-            .transpose()
-            .map_err(|_| Error::malformed("secret use content"))?;
-        if content.is_some() != manifest.content_max.is_some() {
+        let Named {
+            wanted,
+            document,
+            arguments,
+            intent,
+        } = named?;
+        if document != manifest.content_max.is_some() {
             return Err(outside("the operation's document"));
         }
-        let wanted = BoundUse::typed(clause.name.clone(), parameters, content);
         let journaled = if clause.effect == EffectClass::E1 {
             None
         } else {
             let Destination::Origin { origin, .. } = &clause.destination else {
                 return Err(outside("the use's destination"));
             };
-            let arguments = rtk_codec::to_vec(&(input.handle, wanted.name(), wanted.parameters()))
-                .map_err(domain)?;
             Some(Call {
-                intent: rtk_proto::tagged_digest(
-                    "ratatoskr.daemon.secret-use/1",
-                    &(record.space, &arguments),
-                )
-                .map_err(domain)?,
+                intent,
                 arguments,
                 target: origin.clone(),
             })
@@ -168,14 +199,35 @@ pub(crate) async fn use_secret(
         )
     };
     let request = input.request;
-    let requested_deadline = input.deadline;
+    let runner = EffectRunner::new(endpoint.endpoint().clone());
+    // The same call, once it may have reached the destination, reads how that ended: nothing that
+    // changed since, the secret's policy and the call's deadline included, can make it one that
+    // did not happen. Only this endpoint's own records can show that it did not.
+    let named = Named::read(&input);
+    let earlier = match &named {
+        Ok(named) => endpoint
+            .endpoint()
+            .request_submission(input.space, request, named.intent)
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?,
+        Err(_) => None,
+    };
+    let begun = earlier.is_some()
+        && !matches!(
+            runner.standing(input.space, request).await,
+            Ok(EffectStanding::NotDone)
+        );
+    let asked = Asked::read(&input, named, &context);
+    if begun && !matches!(&asked, Ok(asked) if asked.journaled.is_some()) {
+        return Err(recorded(&runner, input.space, request).await);
+    }
     let Asked {
         record,
         clause,
         manifest,
         wanted,
         journaled,
-    } = match Asked::read(input, &context) {
+    } = match asked {
         Err(_) if !separate => return Err(unsupported()),
         asked => asked?,
     };
@@ -203,34 +255,17 @@ pub(crate) async fn use_secret(
         Arc::new(custodian),
         context.lifecycle.bound_uses.clone(),
     );
-    let runner = EffectRunner::new(endpoint.endpoint().clone());
-    let mut earlier = None;
-    if let Some(call) = &journaled {
-        earlier = endpoint
-            .endpoint()
-            .request_submission(record.space, request, call.intent)
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
-        // The same call, once it may have reached the destination, reads how that ended: nothing
-        // that changed since, its deadline included, can make it one that did not happen. Only
-        // this endpoint's own records can show that it did not.
-        if earlier.is_some()
-            && !matches!(
-                runner.standing(record.space, request).await,
-                Ok(EffectStanding::NotDone)
-            )
-        {
-            let use_ = Journaled::new(&custody, handle, wanted, call);
-            let client = endpoint.sequencer().await.map_err(|_| {
-                unknown("the use began, and no broker is attached to read how it ended")
-            })?;
-            let output = outcome(&runner, &client, record.space, request, &use_, true).await?;
-            let attempts = runner.attempts(record.space, request).await;
-            return answer(
-                output,
-                attempts.ok().and_then(|attempts| attempts.last().copied()),
-            );
-        }
+    if begun && let Some(call) = &journaled {
+        let use_ = Journaled::new(&custody, handle, wanted, call);
+        let client = endpoint.sequencer().await.map_err(|_| {
+            unknown("the use began, and no broker is attached to read how it ended")
+        })?;
+        let output = outcome(&runner, &client, record.space, request, &use_, true).await?;
+        let attempts = runner.attempts(record.space, request).await;
+        return answer(
+            output,
+            attempts.ok().and_then(|attempts| attempts.last().copied()),
+        );
     }
     if !separate {
         return Err(unsupported());
@@ -256,7 +291,7 @@ pub(crate) async fn use_secret(
         ));
     }
     let now = endpoint.endpoint().now();
-    let deadline = requested_deadline.min(record.policy.expires);
+    let deadline = input.deadline.min(record.policy.expires);
     if deadline <= now {
         return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
     }
@@ -340,6 +375,39 @@ fn unknown(context: &'static str) -> Error {
     Error::refused(Outcome::OutcomeUnknown { reason: None }, context)
 }
 
+/// How a use that began ended, by its record alone: the secret's policy no longer covers it, so
+/// nothing is asked of the custodian again and nothing the use returned is released.
+async fn recorded(
+    runner: &EffectRunner,
+    space: rtk_types::SpaceId,
+    request: rtk_types::RequestId,
+) -> Error {
+    let last = runner
+        .attempts(space, request)
+        .await
+        .ok()
+        .and_then(|attempts| attempts.last().copied());
+    let status = runner
+        .outcome_records(space, request)
+        .await
+        .ok()
+        .and_then(|records| {
+            records
+                .into_iter()
+                .find(|record| Some(record.statement.attempt_id) == last)
+        })
+        .map(|record| record.statement.status);
+    match status {
+        Some(OutcomeStatus::FailedDefinite) => {
+            Error::refused(Outcome::Failed, "the use was refused at its destination")
+        }
+        Some(OutcomeStatus::Done) => {
+            unknown("the use was performed, and the secret's policy no longer releases its output")
+        }
+        _ => unknown("the use began, and the secret's policy no longer covers it"),
+    }
+}
+
 /// Perform the claimed use, or read how its attempt ended. Once an attempt has `begun`, here or in
 /// an earlier call, whatever fails leaves its effect in doubt (§10.2, §10.3).
 async fn outcome(
@@ -390,7 +458,6 @@ struct Journaled<'a> {
     custody: &'a SecretUse<crate::custody::CustodianPeer>,
     handle: rtk_types::SecretHandleId,
     wanted: BoundUse,
-    /// The journaled arguments: the handle, the use and its parameters, a document by digest.
     arguments: Vec<u8>,
     target: String,
     attempt: Mutex<Option<AttemptId>>,

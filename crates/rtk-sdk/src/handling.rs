@@ -499,7 +499,7 @@ impl Endpoint {
     /// Claim the local handling slot only after every current delivery guard succeeds.
     pub async fn begin_handling(&self, space: SpaceId, request: RequestId) -> Result<()> {
         self.run_changed(move |ctx| {
-            if crate::andon::in_force(ctx.tx, space, ctx.principal()?)?.engaged() {
+            if crate::andon::on_own_work(ctx, space)?.engaged() {
                 return Err(Outcome::PolicyDenied.into());
             }
             let held = crate::request::require(ctx.tx, space, request)?;

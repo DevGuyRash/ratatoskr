@@ -413,6 +413,12 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
             if source == away.f.members[1].principal() && since <= changed),
         "{missed:?}"
     );
+    // Its person reads in `rtk space get` why its agents start nothing there.
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let shown = api::completed(member.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let why = shown.agents_held.expect("its agents are held");
+    assert!(why.contains("never read something"), "{why}");
+    member.close().await;
     // The other member's daemon is gone: asking changes nothing, and nothing is assumed.
     owner_client.stop().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -553,6 +559,27 @@ async fn a_burn_after_the_senders_key_rotation_contradicts_nothing() {
     away.f.close().await;
 }
 
+/// PRD §8.5: a role that somebody was given changes nothing about burning what is said afterwards,
+/// for members that are there and for one that was away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_sent_after_a_role_change_still_burns() {
+    let away = Away::of_three().await;
+    let space = away.f.space;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    moderate(&owner, &[], space, away.f.members[2].principal(), None).await;
+    until(async || away.endpoint(1).role_records(space).await.unwrap().len() == 1).await;
+    away.leave().await;
+    let gone = away.send(away.compose("said after it").await).await;
+    away.reads(2, gone).await;
+    let request = away.endpoint(0).request_burn(gone).await.unwrap();
+    let client = away.f.members[0].sequencer().await.unwrap();
+    client.burn(request).await.unwrap();
+    until(async || away.status(2, gone).await == Some(HistoryStatus::Burned)).await;
+    away.returns_past(gone).await;
+    owner.close().await;
+    away.f.close().await;
+}
+
 /// PRD §8.5, §12.2: who may burn is judged at the time of the burn. A moderator whose role ran
 /// out before the member returned burned with every right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -571,7 +598,18 @@ async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
     away.reads(2, gone).await;
     let request = away.endpoint(2).request_burn(gone).await.unwrap();
     let client = away.f.members[2].sequencer().await.unwrap();
-    client.burn(request).await.unwrap();
+    let asked = std::time::Instant::now();
+    if let Err(error) = client.burn(request).await {
+        let info = away.endpoint(2).space_info(space).await.unwrap();
+        panic!(
+            "{error:?} after {:?}: gone {gone:?} is {:?}, cursor {:?}, {:?}, connection {:?}",
+            asked.elapsed(),
+            away.status(2, gone).await,
+            info.cursor,
+            info.state,
+            *client.status().borrow(),
+        );
+    }
     while rtk_env::Clock::now(&rtk_env::SystemClock) <= expires {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }

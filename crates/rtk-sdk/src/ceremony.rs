@@ -1080,6 +1080,15 @@ fn with_args(proposal: &Proposal, mut typed: TypedDecision, args: &[u8]) -> Resu
     Ok(result)
 }
 
+/// The channel a decision of this principal needs that asks for `asked` by itself: whoever has a
+/// separated device decides there, and only somebody without one may in a shared shell (§20.1).
+pub(crate) fn own_separation(ctx: &Ctx<'_>, asked: Separation) -> Result<Separation> {
+    if crate::declaration::has_separate_device(ctx, ctx.principal()?)? {
+        return Ok(Separation::Required);
+    }
+    Ok(asked)
+}
+
 /// Whether `device` is one the principal's agents cannot drive (§20.1 condition 1). The org root says
 /// so of the device itself. What an identity authority declares follows from where the controllers
 /// are, which is elsewhere for every device of the principal once they were moved; there the device

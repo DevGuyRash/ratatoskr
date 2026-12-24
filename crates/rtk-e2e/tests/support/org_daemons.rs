@@ -62,15 +62,27 @@ pub async fn take_on(daemon: &mut Daemon, approval: &Value, endpoint: &str) -> U
     daemon.restart().await;
     attach(daemon, endpoint).await
 }
+/// Attach to the org's broker, however long it takes until the broker knows this device.
 pub async fn attach(daemon: &Daemon, endpoint: &str) -> UpResult {
-    completed(
-        daemon
-            .call::<ops::Up>(&UpRequest {
-                broker: Some(endpoint.to_owned()),
-                display_name: None,
-            })
-            .await,
-    )
+    let request = UpRequest {
+        broker: Some(endpoint.to_owned()),
+        display_name: None,
+    };
+    let deadline = tokio::time::Instant::now() + crate::support::WAIT * 2;
+    loop {
+        match daemon.call::<ops::Up>(&request).await {
+            reply if tokio::time::Instant::now() > deadline => return completed(reply),
+            rtk_api::dto::Response {
+                reply:
+                    rtk_api::dto::Reply::Reported {
+                        outcome: rtk_types::Outcome::TargetUnavailable,
+                        ..
+                    },
+                ..
+            } => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+            reply => return completed(reply),
+        }
+    }
 }
 
 /// Somebody new, enrolled in the issuer's org with a ticket: their daemon, attached to the org's

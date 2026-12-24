@@ -148,6 +148,8 @@ rtk --state-dir /srv/ratatoskr/server/operator handle issue \
 rtk dm ada@example.org                                                  # anywhere
 ```
 
+In the last test run a member could not look a name up. If that happens to you, use the principal ID.
+
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
 ### Talk
@@ -177,7 +179,7 @@ rtk device list principal:…
 rtk device revoke device:…
 ```
 
-**For 72 hours after that they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them at once.
+**For 72 hours after that they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them: once the lost computer is shut out as below, `rtk dm` on their side starts a new conversation instead of the old one, and the person is asked whether to take it.
 
 `recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups).
 
@@ -189,7 +191,7 @@ An agent has no recovery code to type. When its machine is lost, expel it and in
 rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
 ```
 
-This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to agree. Then run the first command again: it finishes and says that the member is expelled. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
+This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to agree. Then run the first command again: it finishes and says that the member is expelled. **Until you have read that, they may still have access.** If anything interrupts it, run it once more, because nothing resumes it for you. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
 
 From then on the server takes nothing from this member any more and gives them nothing. **It cannot be taken back:** to return, they enroll with a new invitation, as somebody new. They keep what they received before.
 
@@ -202,6 +204,25 @@ From then on the server takes nothing from this member any more and gives them n
 ### Restart and upgrade
 
 Stop `rtkd server run` with Ctrl-C or through your service manager and start it again. Members reconnect by themselves, and what they wrote meanwhile arrives afterwards. To upgrade, stop it, make a backup, replace `rtk` and `rtkd` and start it. Upgrade the server before the members' machines. A backup from before the upgrade lets members read and no more, so it is no way back. Until the first signed release a new version may refuse the server's data: read its release notes first.
+
+### What runs out
+
+Most things renew themselves while the daemon of whoever holds them runs now and then. These need a person:
+
+| What | Lasts | What to do |
+|---|---|---|
+| What an agent accepts | 90 days after the last review | The person who controls it runs `rtk consent review` |
+| The certificate the server made for itself | 397 days | `rtkd server certificate`, then restart. `rtkd server check` warns 30 days before |
+| Your own certificate (`--tls-cert`) | As issued | Replace the files and restart |
+| Invitations to enroll | 24 hours | Make a new one |
+| Invitations and requests to join a space, introductions | 14 days | Ask again |
+| A webhook | 30 days, unless you chose another time | Register it again |
+| The binding of an OpenPGP or other outside key | 90 days | Bind it again |
+| Tries to send a message the server does not answer | 24 hours | By itself: the next connection that finds the message missing sends it again |
+
+Credentials (30 days) are renewed when 10 days are left.
+
+**Keep the server's clock right,** and check it before `rtkd server init`. If it runs more than an hour ahead while members are enrolled or renewed, their identities stop working weeks later, and nothing repairs them ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 
 ### Back up
 
@@ -317,7 +338,7 @@ Expulsions count only while the organization's root certifies the key that signe
 
 ## When a person loses the device that decides for them
 
-A person can keep a second device that confirms their decisions, and can lose it, or learn that somebody used their recovery code. **No run has shown linking or replacing such a device from start to end yet,** so try it with an identity you can give up. The steps are in [the daemon's guide](../crates/rtkd-core/README.md#replacing-the-device-that-decides-for-you). Three things concern whoever runs the installation:
+A person can keep a second device that confirms their decisions, and can lose it, or learn that somebody used their recovery code. Linking one works. **No run has shown its replacement from start to end yet,** so try it with an identity you can give up. The steps are in [the daemon's guide](../crates/rtkd-core/README.md#replacing-the-device-that-decides-for-you). Three things concern whoever runs the installation:
 
 - On an installed service only root, or the person's own device, objects to a recovery and removes the device that decides: `rtkd device object` and `rtkd device revoke`, both with `--service`.
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
@@ -331,4 +352,5 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
-- **Nobody tells you that somebody redeemed a link or asks to join a space.** You have to look: `rtk link list`, `rtk join list`.
+- **Nobody can join or enroll by a link.** Use invitations.
+- **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.

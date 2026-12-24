@@ -189,6 +189,41 @@ pub enum ClientStatus {
     Closed,
 }
 
+/// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
+/// a space whose record is short (§19); these take a position there without passing through it.
+fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
+    use rtk_broker::wire::{BurnSubmit, MembershipCommit, PolicyChange};
+    use rtk_broker::{floor::FloorChange, request_control::ForceClose};
+    Ok(if frame.is::<MembershipCommit>() {
+        let commit: MembershipCommit = frame.open()?;
+        Some(commit.header.statement.space)
+    } else if frame.is::<PolicyChange>() {
+        Some(frame.open::<PolicyChange>()?.space)
+    } else if frame.is::<FloorChange>() {
+        Some(frame.open::<FloorChange>()?.space)
+    } else if frame.is::<ForceClose>() {
+        Some(frame.open::<ForceClose>()?.space)
+    } else if frame.is::<BurnSubmit>() {
+        Some(frame.open::<BurnSubmit>()?.request.statement.target.space)
+    } else {
+        None
+    })
+}
+
+impl ClientStatus {
+    /// Whether a session is established. One whose broker lost part of a space goes on for the
+    /// other spaces; [`BrokerClient::request`] refuses what would be sequenced in that one. The loss
+    /// of the broker's record of this device itself does not show here: the requests that bring the
+    /// two together again need the session, and until a person takes that loss the outbox holds
+    /// every message.
+    fn in_session(&self) -> bool {
+        matches!(
+            self,
+            ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. }
+        )
+    }
+}
+
 /// A step of a session that this endpoint's own storage or runtime can fail. The failures of each
 /// step are counted on their own, against the bound of [`MAX_APPLY_ATTEMPTS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -435,9 +470,7 @@ impl BrokerClient {
         tokio::time::timeout(timeout, async {
             loop {
                 match &*status.borrow_and_update() {
-                    ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. } => {
-                        return Ok(());
-                    }
+                    status if status.in_session() => return Ok(()),
                     ClientStatus::SessionHeld {
                         outcome: Outcome::DeviceDuplicate,
                         ..
@@ -533,8 +566,13 @@ impl BrokerClient {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        if !matches!(*self.status.borrow(), ClientStatus::Connected { .. }) {
+        if !self.status.borrow().in_session() {
             return Err(Outcome::TargetUnavailable.into());
+        }
+        if let Some(space) = sequenced_in(&frame)? {
+            self.endpoint
+                .run(move |ctx| crate::contradiction::require_whole(ctx.tx, space))
+                .await?;
         }
         let (reply, response) = oneshot::channel();
         self.commands
@@ -728,9 +766,13 @@ struct SendAttempts {
 
 impl SendAttempts {
     /// A pass over the outbox prepared what it had to, and sent it: whatever failed before did not
-    /// fail for good, and the next failure is a first one.
-    fn prepared(&mut self) {
-        self.prepare.clear();
+    /// fail for good, and the next failure is a first one. That says nothing of the spaces the pass
+    /// left out because they were `unread` yet, nor, with any of those, of a fault tied to no space.
+    fn prepared(&mut self, unread: &BTreeMap<SpaceId, Seq>) {
+        self.prepare.retain(|(space, _), _| match space {
+            Some(space) => unread.contains_key(space),
+            None => !unread.is_empty(),
+        });
     }
 
     /// The broker's refusal of the message was recorded.
@@ -879,7 +921,6 @@ async fn drive<C: Connector>(
     mut sending: bool,
     native: bool,
 ) {
-    let explicit_cursor_reads = !sending;
     let mut backoff = Backoff::new();
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
@@ -908,7 +949,6 @@ async fn drive<C: Connector>(
                     &mut commands,
                     &status,
                     SessionMode {
-                        explicit_cursor_reads,
                         native,
                         sending: &mut sending,
                         flush_asked: &flush,
@@ -1154,7 +1194,6 @@ struct Inflight {
     initial_spaces: BTreeSet<SpaceId>,
     /// Whether the session sent its first resume.
     resumed: bool,
-    explicit_cursor_reads: bool,
     /// The positions of each space still catching up that this device had passed and whose item
     /// came again. One that differs from what stood there stops the space.
     again: BTreeMap<SpaceId, BTreeSet<Seq>>,
@@ -1216,7 +1255,6 @@ impl Inflight {
 /// How a session runs, and the counts of failed attempts to apply items, to prepare queued
 /// messages and to take the steps of a session that the driver keeps from one session to the next.
 struct SessionMode<'a> {
-    explicit_cursor_reads: bool,
     native: bool,
     /// Whether this session sends what the outbox holds.
     sending: &'a mut bool,
@@ -1239,7 +1277,6 @@ async fn run_session<T: FrameTransport>(
     mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
     let SessionMode {
-        explicit_cursor_reads,
         native,
         sending,
         flush_asked,
@@ -1276,7 +1313,6 @@ async fn run_session<T: FrameTransport>(
     });
     endpoint.read_to_end().clear();
     let mut inflight = Inflight {
-        explicit_cursor_reads,
         initial_spaces,
         ..Default::default()
     };
@@ -1520,33 +1556,14 @@ async fn resume<T: FrameTransport>(
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
         inflight.read_after.insert(cursor.space, cursor.after);
-        if inflight.explicit_cursor_reads {
-            inflight.read_next.insert(cursor.space, cursor.after);
-        }
+        // Only the end of a read says that a space was caught up with, and nothing is sent there
+        // before. Resuming alone streams what is missing and never says so.
+        inflight.read_next.insert(cursor.space, cursor.after);
     }
     let cursors: Vec<_> = cursors.into_iter().map(|(cursor, _)| cursor).collect();
     let corr = session.corr();
-    let mut frames = vec![Frame::wrap(
-        corr,
-        &SessionResume {
-            cursors: cursors.clone(),
-        },
-    )?];
-    if native && !inflight.explicit_cursor_reads {
-        for cursor in cursors {
-            let corr = session.corr();
-            inflight.reads.insert(corr, cursor.space);
-            frames.push(Frame::wrap(
-                corr,
-                &rtk_proto::CursorRead {
-                    space: cursor.space,
-                    after: cursor.after,
-                    max: 128,
-                },
-            )?);
-        }
-    }
-    session.send(frames).await
+    let resume = Frame::wrap(corr, &SessionResume { cursors })?;
+    session.send(vec![resume]).await
 }
 
 fn fail_evidence(inflight: &mut Inflight) {
@@ -1620,12 +1637,16 @@ async fn flush<T: FrameTransport>(
     }
     session.send(frames).await?;
     // What a space's self-removes met is charged once the other spaces have sent: the pass
-    // went on without them, and did not prepare everything it had to.
+    // went on without them, and did not prepare everything it had to. While one of those is still
+    // being read it has sent nothing, and a later pass meets the same again.
     if let Some(fault) = unqueued {
+        if !inflight.catching_up.is_empty() {
+            return Ok(None);
+        }
         return sends.failed((fault.space, fault.entry), fault.error);
     }
     // Everything this pass had to prepare, it prepared and put in a frame.
-    sends.prepared();
+    sends.prepared(&inflight.catching_up);
     Ok(None)
 }
 
@@ -1663,12 +1684,12 @@ async fn ask_to_leave<T: FrameTransport>(
     let leaving = endpoint.run(crate::space_management::leaving_here).await?;
     inflight
         .leaving
-        .retain(|space, told| leaving.contains(space) && told.elapsed() < LEAVE_REPEAT);
+        .retain(|space, told| leaving.contains_key(space) && told.elapsed() < LEAVE_REPEAT);
     let mut frames = Vec::new();
-    for space in leaving {
+    for (space, read) in leaving {
         if let std::collections::btree_map::Entry::Vacant(untold) = inflight.leaving.entry(space) {
             untold.insert(tokio::time::Instant::now());
-            let leave = rtk_broker::wire::SpaceLeave { space };
+            let leave = rtk_broker::wire::SpaceLeave { space, read };
             frames.push(Frame::wrap(session.corr(), &leave)?);
         }
     }
@@ -1923,15 +1944,13 @@ async fn handle_frame(
         let lost = endpoint
             .run(move |ctx| crate::contradiction::lost_from(ctx.tx, space))
             .await?;
-        // A page boundary is not where the space stands. An explicit reader reads until the broker
-        // answers the same cursor before it releases the offline outbox. Any reader reads up to
-        // what it holds before it judges the broker's record, and after a loss to the end: a lost
-        // message may have burned since, and the notice of that comes last.
+        // A page boundary is not where the space stands: it is read until the broker answers the same
+        // cursor. Only then does what was written offline leave, because a consent or a right that
+        // ended meanwhile may stand on the last page, and only then is the broker's record judged.
         if inflight
             .read_after
             .get(&space)
             .is_some_and(|after| end.through > *after)
-            && (inflight.explicit_cursor_reads || end.through < held || lost.is_some())
         {
             inflight.read_after.insert(space, end.through);
             inflight.read_next.insert(space, end.through);
@@ -2078,10 +2097,15 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 .await?;
             endpoint
                 .run_changed(move |ctx| {
-                    // An earlier copy of it may have been sequenced meanwhile.
-                    if let Some(mut entry) = outbox::load(ctx.tx, id)?
-                        && entry.waits()
+                    // One that was delivered meanwhile is settled, whatever the broker says after.
+                    if let Some(mut entry) =
+                        outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits)
                     {
+                        if other == Outcome::PolicyInputStale
+                            && outbox::signed_before_change(ctx, &entry)?
+                        {
+                            return Ok(false);
+                        }
                         outbox::unlink_refused(ctx, &entry)?;
                         if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                             space::commit_refused(ctx, &entry)?;
@@ -2090,10 +2114,9 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                         entry.state = EntryState::Failed(other);
                         outbox::store(ctx.tx, &entry)?;
                     }
-                    Ok(())
+                    Ok(true)
                 })
-                .await?;
-            Ok(true)
+                .await
         }
     }
 }
@@ -2202,7 +2225,7 @@ mod tests {
             _ => panic!("the bound is spent"),
         }
         // A pass that went through starts the count again.
-        sends.prepared();
+        sends.prepared(&BTreeMap::new());
         for _ in 1..MAX_APPLY_ATTEMPTS {
             assert!(sends.failed(blame(1), storage()).is_err());
         }
@@ -2239,7 +2262,7 @@ mod tests {
         for _ in 1..MAX_APPLY_ATTEMPTS {
             assert!(sends.unsettled(first, storage()).is_err());
             // Every session prepares again what it sends again.
-            sends.prepared();
+            sends.prepared(&BTreeMap::new());
         }
         // The other message is not charged for it, and a recorded refusal starts its own count
         // over.
@@ -2374,9 +2397,10 @@ mod tests {
         assert_eq!(from(20, 5, None), 19);
         assert_eq!(from(20, 5, Some(12)), 12);
         // The loss reaches back before this device was readmitted at 15.
-        assert_eq!(from(20, 15, Some(12)), 15);
-        assert_eq!(from(20, 15, Some(0)), 15);
-        assert_eq!(from(15, 15, None), 15, "nothing of this stay is held yet");
+        // The commit that readmitted it is the first item of this stay, and comes again as well.
+        assert_eq!(from(20, 15, Some(12)), 14);
+        assert_eq!(from(20, 15, Some(0)), 14);
+        assert_eq!(from(15, 15, None), 14);
         assert_eq!(from(0, 0, None), 0);
     }
 

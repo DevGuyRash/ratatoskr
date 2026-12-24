@@ -28,6 +28,8 @@ async fn team(owner: &Daemon) -> SpaceId {
     policy.discoverability = rtk_types::Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    // Nobody can let a requester into a space that is confidential from its host in this version.
+    policy.confidentiality = rtk_types::Confidentiality::Sealed;
     let space = json!({
         "name": "team", "template": "template.team", "confidentiality": policy.confidentiality,
         "discoverability": policy.discoverability, "required_capabilities": [],
@@ -169,6 +171,38 @@ async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
 
     bob.restart().await;
     assert_eq!(removed(&alice, space, device).await, before + 1);
+}
+
+/// The daemon that expels a member is killed once the broker shut it out, before the other members
+/// have the organization's word. Its next start finishes that by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expulsion_that_was_cut_off_is_finished_by_the_next_start() {
+    let mut alice = Daemon::start().await;
+    done(&alice, &["up"]).await;
+    let (carol, _, carol_up) = enrolled(&alice).await;
+    let space = team(&alice).await;
+    joins(&carol, &alice, &json!(space)).await;
+    let (before, _) = roster(&alice, space).await;
+
+    alice
+        .restart_with_failpoints("member.expulsion.revoked=crash")
+        .await;
+    done(&alice, &["up"]).await;
+    let [proposal, code] = alice.asked_to_expel(&carol_up.principal.to_string()).await;
+    alice
+        .cli_human(&["confirm", &proposal, "--code", &code])
+        .await;
+    let mut process = alice.process.take().unwrap();
+    assert!(!process.wait().await.success());
+    let log = String::from_utf8_lossy(&process.stderr()).into_owned();
+    assert!(
+        log.contains("rtk failpoint member.expulsion.revoked: crash"),
+        "{log}"
+    );
+
+    alice.restart().await;
+    done(&alice, &["up"]).await;
+    assert_eq!(removed(&alice, space, carol_up.device).await, before + 1);
 }
 
 /// The only administrator of a space is told what it leaves behind, and leaves all the same where it

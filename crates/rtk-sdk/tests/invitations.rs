@@ -677,7 +677,7 @@ async fn an_invitation_that_replaces_a_dead_device_ends_like_any_other() {
         } else {
             let dead = team.members[BOB].device;
             let removal = endpoint.queue_native_removal(team.space, dead).await;
-            let removal = removal.unwrap();
+            let removal = removal.unwrap_or_else(|error| panic!("{ended:?}: {error:?}"));
             team.clients[by].flush();
             let committed = endpoint.commit_native_change(&team.clients[by], removal);
             committed.await.unwrap();
@@ -792,6 +792,10 @@ async fn a_second_device_does_not_return_after_the_persons_removal() {
     let _serial = FAILPOINTS.lock().await;
     let mut team = Team::new(7471, 2).await;
     let phone = team.link(BOB, 7478).await;
+    // This test carries the invitation by hand, so nobody met anybody on the way.
+    for who in [BOB, phone] {
+        sdk::introduce(&team.members[ALICE], &team.members[who]).await;
+    }
     team.consult_log().await;
     let alice = &team.members[ALICE].endpoint;
     let bob = team.members[BOB].principal;

@@ -212,14 +212,17 @@ pub async fn session(world: &World, member: &Member) -> BrokerClient {
 /// A client of the world's broker for `member`, whose KT entry it holds already.
 pub fn connect(world: &World, member: &Member) -> BrokerClient {
     let port = world.port;
-    BrokerClient::start(
+    let client = BrokerClient::start_bootstrap(
         member.endpoint.clone(),
         WssConnector::new(
             loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
             Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
             Limits::default(),
         ),
-    )
+    );
+    // As every program does once it is attached: from here on it reads and sends.
+    client.flush();
+    client
 }
 
 /// Another principal, a member of `space`, with its own session.
@@ -229,4 +232,29 @@ pub async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member,
     crate::common::introduce(&world.alice, &bob).await;
     crate::common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
     (bob, client)
+}
+
+/// Give `member` the role that creates links at L1: no member may by default (§13.8).
+pub async fn let_create_links(world: &World, space: SpaceId, member: &Member) {
+    let role = rtk_sdk::RoleWrite {
+        role: "publishers".into(),
+        expected: rtk_types::Generation(0),
+        rights: ["link:create:L1", "declassify", "request:root"]
+            .into_iter()
+            .map(|right| rtk_policy::Right::new(right).unwrap())
+            .collect(),
+        constraints: Default::default(),
+        holders: [member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "they publish for us".into(),
+        stop: Default::default(),
+    };
+    let id = world
+        .alice
+        .endpoint
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
 }
