@@ -94,6 +94,22 @@ fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
 /// whose Welcome may be on its way.
 const OUTDATED: &str = "join-declaration-outdated";
 impl Flow {
+    /// When this side stops. The exchange's deadline is for being let in. Once the Add may have been
+    /// made, the Welcome is still sent and still taken in: the requester is a member by then, and the
+    /// consent has to have stood when the Add was sequenced, not when the Welcome is read (§4.3). A
+    /// broker that knows of no Add ends it before.
+    fn until(&self) -> Timestamp {
+        let deadline = self.progress.expires;
+        match &self.phase {
+            Phase::Commit { .. }
+            | Phase::Welcome
+            | Phase::Send {
+                next: AfterSend::Welcome | AfterSend::Complete,
+                ..
+            } => deadline.saturating_add(rtk_broker::wire::WELCOME_KEPT),
+            _ => deadline,
+        }
+    }
     /// Whether this side said yes and waits for the other side's answer.
     fn invites(&self) -> bool {
         matches!(
@@ -476,7 +492,7 @@ pub(crate) fn progress(ctx: &Ctx<'_>, request: RequestId) -> Result<Option<JoinP
         return Ok(None);
     };
     if flow.progress.status == JoinStatus::Pending
-        && flow.progress.expires <= ctx.now
+        && flow.until() <= ctx.now
         && !matches!(flow.phase, Phase::Refuse { .. })
     {
         match give_up(ctx, &mut flow) {
@@ -579,7 +595,7 @@ pub(crate) fn explain_request(
     }
     let status = match flow {
         Some(flow) => match flow.progress.status {
-            JoinStatus::Pending if flow.progress.expires > ctx.now && !yes_ended(ctx, &flow)? => {
+            JoinStatus::Pending if flow.until() > ctx.now && !yes_ended(ctx, &flow)? => {
                 rtk_explain::explain::JoinRequestStatus::Pending
             }
             JoinStatus::Admitted => rtk_explain::explain::JoinRequestStatus::Admitted,
@@ -907,7 +923,7 @@ impl Endpoint {
         mut flow: Flow,
     ) -> Result<()> {
         // Freeing a link's ticket is the one step left to do after the exchange lapsed.
-        if flow.progress.expires <= self.now() && !matches!(flow.phase, Phase::Refuse { .. }) {
+        if flow.until() <= self.now() && !matches!(flow.phase, Phase::Refuse { .. }) {
             return self.run_changed(move |ctx| give_up(ctx, &mut flow)).await;
         }
         let space = flow.progress.space;

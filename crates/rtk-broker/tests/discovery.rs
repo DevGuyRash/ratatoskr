@@ -39,6 +39,7 @@ on_both! {
     the_operator_statement_is_served_with_its_release_log_inclusion => statement_inclusion;
     join_cap_counts_only_live_requests_and_retries_are_idempotent => join_cap;
     join_polls_do_not_acquire_a_writer_session => join_poll_reads_while_a_writer_is_held;
+    a_welcome_outlives_the_deadline_of_its_request => welcome_is_kept;
 }
 
 async fn bootstrap_kt(env: Env) {
@@ -1522,6 +1523,82 @@ async fn join_cap(env: Env) {
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
     open_or_refusal::<Accepted>(&requester.call(&submit(4)).await)
         .expect("expired entries release live slots");
+    requester.close().await;
+    broker.stop().await;
+}
+
+/// A request lapses after 14 days (§13.9). Whoever was let in before that and was away finds the
+/// Welcome for 14 days more, and whoever was not finds nothing.
+async fn welcome_is_kept(env: Env) {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let clock = Arc::new(rtk_env::ManualClock::new(now));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            rates: RateLimits {
+                join_requests: Rate {
+                    count: 100,
+                    per_ms: 1000,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let requester_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(owner_id.principal);
+    policy.visibility = Discoverability::Listed;
+    policy.join_mode = JoinMode::RequestToJoin;
+    policy.card = Some(space_card(&owner_id, space, "Kept", "for who is away"));
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(
+        &owner
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy,
+            })
+            .await,
+    )
+    .unwrap();
+    let step =
+        |n: u8, sealed: &[u8], answer: Option<(&[u8], rtk_types::PrincipalId)>| JoinRequestSubmit {
+            space,
+            request: rtk_types::RequestId::from_bytes([n; 16]),
+            sealed: sealed.to_vec(),
+            response: answer.map(|(bytes, _)| bytes.to_vec()),
+            recipient: answer.map(|(_, to)| to),
+        };
+    for n in [1, 2] {
+        open_or_refusal::<Accepted>(&requester.call(&step(n, &[n; 48], None)).await).unwrap();
+        let invitation = step(n, &[], Some((b"invitation", requester_id.principal)));
+        open_or_refusal::<Accepted>(&owner.call(&invitation).await).unwrap();
+    }
+    let offer = step(1, &[], Some((b"offer", owner_id.principal)));
+    open_or_refusal::<Accepted>(&requester.call(&offer).await).unwrap();
+    let welcome = step(1, &[], Some((b"welcome", requester_id.principal)));
+    open_or_refusal::<Accepted>(&owner.call(&welcome).await).unwrap();
+    owner.close().await;
+    requester.close().await;
+
+    clock.advance(DurationMs::from_days(14));
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    // Making room for another request drops what lapsed, and not this.
+    open_or_refusal::<Accepted>(&requester.call(&step(3, &[3; 48], None)).await).unwrap();
+    let kept: Accepted =
+        open_or_refusal(&requester.call(&step(1, &[], None)).await).expect("the Welcome is kept");
+    assert_eq!(kept.data.as_deref(), Some(&b"welcome"[..]));
+    let unanswered = requester.call(&step(2, &[], None)).await;
+    assert_eq!(refused(&unanswered), Outcome::NotFound);
+    requester.close().await;
+
+    clock.advance(DurationMs::from_days(14));
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    let gone = requester.call(&step(1, &[], None)).await;
+    assert_eq!(refused(&gone), Outcome::NotFound);
     requester.close().await;
     broker.stop().await;
 }

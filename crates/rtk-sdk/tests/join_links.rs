@@ -131,6 +131,55 @@ async fn an_agent_under_the_release_consent_joins_by_a_link_of_its_own_org() {
     shutdown(world).await;
 }
 
+/// The Add went through, and the guest was away before it read its Welcome. It is a member by then,
+/// so it comes in when it is back, also after the link's end and that of its consent (§4.3, §13.8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_that_was_away_comes_in_after_the_links_end() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let (space, thread, bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 315).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let alice = &world.alice.endpoint;
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "the redemption reaches its creator", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    // Alice takes the last step of a round, so Carol did not look for the Welcome yet.
+    drive(&parties, "the Welcome is handed over", || async {
+        status(alice, &seen).await == JoinStatus::Admitted
+    })
+    .await;
+    assert_eq!(status(&carol.endpoint, &seen).await, JoinStatus::Pending);
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    world.client.stop().await.ok();
+
+    clock.advance(DurationMs::from_hours(3));
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    let carol_client = connect(&world, &carol);
+    carol_client.connected(WAIT).await.unwrap();
+    assert_eq!(status(&carol.endpoint, &seen).await, JoinStatus::Pending);
+    drive(
+        &[(&carol.endpoint, &carol_client)],
+        "it comes in",
+        || async { status(&carol.endpoint, &seen).await == JoinStatus::Admitted },
+    )
+    .await;
+    let said = text(space, thread, "back again");
+    hears(&world.alice, &carol, &carol_client, said).await;
+    drop(bob);
+    carol_client.stop().await.ok();
+    shutdown(world).await;
+}
+
 /// Two people redeem one single-use link. The first holds it, the second gets the uniform
 /// not-found, and is let in once the creator refused the first, who stays out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

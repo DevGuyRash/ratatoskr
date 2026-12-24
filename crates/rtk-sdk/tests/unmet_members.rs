@@ -788,6 +788,75 @@ async fn invited_without_the_logs_word(
     shutdown(world).await;
 }
 
+/// Whoever asked, was let in and was away past the time their device gives a request finds their
+/// Welcome when they are back: they are a member by then (§4.3, §13.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requester_that_was_away_comes_in_after_its_request_lapsed() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let alice = &world.alice.endpoint;
+    eventually(alice, || async {
+        let upkeep = alice.maintain_admission_keys(&world.client).await;
+        upkeep.is_ok() && alice.admission_public_key(space).await.is_ok()
+    })
+    .await;
+    let key = alice.admission_public_key(space).await.unwrap();
+    let carol = Member::enroll(&world.pki, 9795, PrincipalKind::Human).await;
+    let mut settings = carol.endpoint.operational_defaults().await.unwrap();
+    settings.airlock_window = rtk_types::DurationMs::from_hours(1);
+    let configured = carol.endpoint.configure_operational_defaults(settings);
+    configured.await.unwrap();
+    let client = session(&world, &carol).await;
+    let request = RequestId::from_bytes([11; 16]);
+    let submission = carol
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, "may I?".into())
+        .await
+        .unwrap();
+    let queued = carol.endpoint.queue_join_submission(submission).await;
+    queued.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    eventually(alice, || async {
+        !alice.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    alice.queue_join_decision(request, true).await.unwrap();
+    let status = async |of: &rtk_sdk::Endpoint| {
+        let progress = of.join_progress(request).await.unwrap();
+        progress.expect("a stored exchange").status
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while status(alice).await != JoinStatus::Admitted {
+        assert!(tokio::time::Instant::now() < deadline, "not handed over");
+        // Alice takes the last step of a round, so Carol did not look for the Welcome yet.
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    client.stop().await.ok();
+    world.client.stop().await.ok();
+
+    clock.advance(rtk_types::DurationMs::from_hours(3));
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    let client = connect(&world, &carol);
+    client.connected(WAIT).await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while status(&carol.endpoint).await == JoinStatus::Pending {
+        assert!(tokio::time::Instant::now() < deadline, "still waits");
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status(&carol.endpoint).await, JoinStatus::Admitted);
+    let members = carol.endpoint.space_info(space).await.unwrap().members;
+    assert!(members.contains(&carol.principal), "{members:?}");
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
 /// W2 (PRD §15.3) has 300 members in a space. Somebody who never met one of them joins it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "adds 300 members one by one; run with --ignored"]
