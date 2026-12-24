@@ -140,7 +140,7 @@ pub struct PartnerOrganization {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     /// How many independent witnesses watch its log. 0: only its operator does.
-    pub witnesses: usize,
+    pub witnesses: u32,
     /// Its log contradicted itself, so nobody of it is admitted to a space any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contradicted: bool,

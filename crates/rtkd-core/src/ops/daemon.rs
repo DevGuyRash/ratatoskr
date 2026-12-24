@@ -304,7 +304,7 @@ async fn partner_organizations(
                 .map(|partner| rtk_api::dto::PartnerOrganization {
                     org: partner.org,
                     domain: partner.domain,
-                    witnesses: partner.witnesses,
+                    witnesses: u32::try_from(partner.witnesses).unwrap_or(u32::MAX),
                     contradicted: partner.contradicted,
                 })
                 .collect();
