@@ -550,6 +550,56 @@ async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
     shutdown(world).await;
 }
 
+/// Whoever found the URL can redeem it as somebody they made up. The creator keeps nothing about
+/// that and asks its human nothing, and the use is free again for a device that proves who it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_made_up_redeemer_leaves_nothing_behind() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 491).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let boxed = world.fetch(&url, true).await.unwrap();
+    let open = rtk_links::urls::OpenUrl::parse(&url).unwrap();
+    let certificate = alice.identity().await.unwrap().certificate.statement;
+    let opened =
+        rtk_links::ticket::open_box(&boxed, &open.fragment, None, &certificate, link).unwrap();
+    for n in [1u8, 2, 3] {
+        let key = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(n.into()),
+            rtk_crypto::KeyClass::Device,
+        );
+        let redemption = rtk_links::ticket::Redemption::sign(
+            link,
+            carol.principal,
+            rtk_types::DeviceId::from_bytes([n; 16]),
+            Some(rtk_proto::KeyPackageRef([n; 32])),
+            &key,
+        )
+        .unwrap();
+        let exchange = redemption.statement.exchange().unwrap();
+        let submission = rtk_links::tickets::TicketSubmission::new(
+            &opened.credential,
+            redemption,
+            b"nobody".to_vec(),
+        );
+        let body = submission.encode().unwrap();
+        let public = url.split('#').next().unwrap();
+        rtk_links::client::redeem_ticket(&world.holder(), public, body)
+            .await
+            .unwrap();
+        // The link admits one, so the next one gets its place only once this one was let go.
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        assert!(alice.join_progress(exchange).await.unwrap().is_none());
+        assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+    }
+    admit(&world, link, &url, &carol, &carol_client).await;
+    for client in [bob_client, carol_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// A guest that was removed does not come back by itself through a link that still admits others
 /// without asking (§13.8), and is not told that it is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
