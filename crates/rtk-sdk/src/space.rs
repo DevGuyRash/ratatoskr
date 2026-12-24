@@ -3335,6 +3335,11 @@ fn admission_consent(
         &invitation.group,
     )?;
     world.shared_space = shares_a_space;
+    // A link's invitation names no member's rights (§13.9). It answers this device's own redemption
+    // and comes from who made the link, which takes `invite` (§13.8, `verify_invitation`).
+    if invitation.link.is_some() {
+        world.sender_rights.extend(rights(&["invite"]));
+    }
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     // Contact is whether a stranger reaches this principal at all, whatever it proposes: a live
     // `deny` there ends an invitation to a group too (§12.9).
