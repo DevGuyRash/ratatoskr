@@ -86,14 +86,6 @@ impl ExternalResponse {
             body: Vec::new(),
         }
     }
-
-    /// The same answer with its body's SHA-256 in place of the body.
-    fn receipt(&self) -> Self {
-        Self {
-            status: self.status,
-            body: rtk_crypto::sha256(&self.body).to_vec(),
-        }
-    }
 }
 
 /// What one external call returned.
@@ -213,7 +205,8 @@ pub trait ExternalSystem: Send + Sync {
     }
     /// Whether what a call returns is for its caller alone, as what a credential reads is (§7.11
     /// steps 7-8). The response then stays in this device's attempt log, where the same request
-    /// reads it again, and the space is told how the call ended and the response's digest.
+    /// reads it again. The space is told how the call ended and nothing derived from the response:
+    /// a digest of a short one gives it away.
     fn private(&self) -> bool {
         false
     }
@@ -2386,7 +2379,10 @@ impl<S: ExternalSystem> Run<'_, S> {
         if self.artifact_response() {
             // The adapter owns artifact retention. Outcome history and the execution log
             // retain a receipt, not an extra copy of encrypted exports and their key wraps.
-            response.receipt()
+            ExternalResponse {
+                status: response.status,
+                body: rtk_crypto::sha256(&response.body).to_vec(),
+            }
         } else {
             response.clone()
         }
@@ -2395,7 +2391,7 @@ impl<S: ExternalSystem> Run<'_, S> {
     /// What the space, and so every member, is told of a response this device retains.
     fn posted_response(&self, retained: &ExternalResponse) -> ExternalResponse {
         if self.system.private() {
-            retained.receipt()
+            ExternalResponse::none()
         } else {
             retained.clone()
         }

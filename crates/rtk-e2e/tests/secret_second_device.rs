@@ -208,7 +208,11 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
                 Ok(rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails {
                     details,
                     ..
-                })) => posted.push(details),
+                })) => posted.push(
+                    rtk_codec::from_slice::<rtk_sdk::ExternalResponse>(&details)
+                        .unwrap()
+                        .body,
+                ),
                 _ => {}
             }
         }
@@ -219,14 +223,17 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let posted = posted().await;
-    assert!(posted.len() >= 2, "the outcome's details and the result");
+    assert!(
+        posted.len() >= 2,
+        "the outcome's details and the result: {}",
+        posted.len()
+    );
     for posted in posted {
-        assert!(
-            !posted
-                .windows(answer.len())
-                .any(|bytes| bytes == answer.as_bytes()),
-            "another member reads the answer"
-        );
+        let told: rtk_custodian::protocol::UseAnswer = rtk_codec::from_slice(&posted).unwrap();
+        let rtk_proto::UseResult::Done { output, .. } = told.result else {
+            panic!("how the call ended: {:?}", told.result);
+        };
+        assert!(output.is_empty(), "another member reads of the answer");
     }
     desk.online(runtime, client).await;
 
