@@ -149,11 +149,7 @@ impl Team {
     /// Alice takes one pass right after Carol's removal of Dave was sequenced, of which her device
     /// has not heard: whatever that pass commits is of an epoch that is over.
     async fn pass_overtaken(&self) {
-        let at = async |who: usize| {
-            let info = self.members[who].endpoint.space_info(self.space).await;
-            info.map(|info| (info.epoch, info.cursor)).unwrap()
-        };
-        let abreast = async || at(CAROL).await == at(ALICE).await;
+        let abreast = async || self.at(CAROL).await == self.at(ALICE).await;
         // Carol's own commit is made in the epoch the space is in.
         sdk::eventually(&self.members[CAROL].endpoint, abreast).await;
         let unheard = Unheard::start();
@@ -216,6 +212,11 @@ impl Team {
     async fn is_in(&self, who: usize) -> bool {
         let info = self.members[who].endpoint.space_info(self.space).await;
         info.is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
+    }
+    /// Where `who` stands in the space.
+    async fn at(&self, who: usize) -> (u64, rtk_types::Seq) {
+        let info = self.members[who].endpoint.space_info(self.space).await;
+        info.map(|info| (info.epoch, info.cursor)).unwrap()
     }
     async fn size(&self, seen_by: usize) -> usize {
         let info = self.members[seen_by].endpoint.space_info(self.space).await;
@@ -905,6 +906,127 @@ async fn a_withdrawn_invitation_is_forgotten_once_the_dead_device_is_out() {
         .await;
     team.until_alone(ALICE, async || team.told(ALICE, BOB).await.is_none())
         .await;
+    team.close().await;
+}
+
+/// Bob is added by Carol and never joins. She withdraws, and before her device could take him out it
+/// is off. An administrator removes him and invites him again, and this time he joins. Carol's device
+/// comes back with that step still open, and leaves him in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_was_let_in_again_is_not_removed_for_an_earlier_admission() {
+    let _serial = FAILPOINTS.lock().await;
+    let away = DurationMs::from_days(15);
+    let start = SystemClock.now().as_millis() - away.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let mut team = Team::new_on(clock.clone(), 7541, 3).await;
+    team.invite(ALICE, CAROL).await;
+    team.until("Carol's join", async || team.is_in(CAROL).await)
+        .await;
+    team.settled(ALICE, CAROL).await;
+    team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
+        .await;
+    let bob = team.members[BOB].principal;
+    let carol = &team.members[CAROL].endpoint;
+    let may_invite = async || carol.invite(team.space, bob).await.is_ok();
+    sdk::eventually(carol, may_invite).await;
+    team.invite(CAROL, BOB).await;
+    team.pass(CAROL).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(CAROL, async || team.size(CAROL).await == 3)
+        .await;
+    team.pass(CAROL).await.unwrap();
+    clock.advance(away);
+    for who in [ALICE, BOB, CAROL] {
+        let feeds = team.world.pki.feeds(1);
+        team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
+        team.restart(who).await;
+    }
+    team.consult_log().await;
+    let _ = team.pass(CAROL).await;
+    team.invite(CAROL, BOB).await;
+    let carol = &team.members[CAROL].endpoint;
+    carol.withdraw_invitation(team.space, bob).await.unwrap();
+    let abreast = async || team.at(ALICE).await == team.at(CAROL).await;
+    sdk::eventually(&team.members[ALICE].endpoint, abreast).await;
+    close_broker_client(team.clients.pop().unwrap()).await;
+    let withdrawn = IntroductionStatus::Ended(Outcome::NotAdmitted);
+    assert_eq!(team.told(CAROL, BOB).await, Some((withdrawn, true)));
+
+    let alice = &team.members[ALICE].endpoint;
+    let bobs = team.members[BOB].device;
+    let removed = async || {
+        let Ok(removal) = alice.queue_native_removal(team.space, bobs).await else {
+            return false;
+        };
+        let removed = alice.commit_native_change(&team.clients[ALICE], removal);
+        removed.await.is_ok()
+    };
+    sdk::eventually(alice, removed).await;
+    sdk::eventually(alice, async || team.size(ALICE).await == 2).await;
+    team.invite(ALICE, BOB).await;
+    for _ in 0..100 {
+        if team.is_in(BOB).await {
+            break;
+        }
+        for who in [ALICE, BOB] {
+            let _ = team.pass(who).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(team.is_in(BOB).await);
+
+    let client = connect(&team.world, &team.members[CAROL]).await;
+    team.clients.push(client);
+    let _ = team.pass(CAROL).await;
+    let abreast = async || team.at(CAROL).await == team.at(ALICE).await;
+    sdk::eventually(&team.members[CAROL].endpoint, abreast).await;
+    for _ in 0..10 {
+        for who in [CAROL, ALICE, BOB] {
+            let _ = team.pass(who).await;
+        }
+    }
+    assert_eq!(team.size(ALICE).await, 3, "Bob was removed again");
+    team.say(BOB, &[ALICE, CAROL]).await;
+    assert_eq!(team.told(CAROL, BOB).await, None);
+    team.close().await;
+}
+
+/// Bob joins, and Alice's device is off until nobody can tell it so any more. She invites him again
+/// and withdraws that, and only then reads what he wrote: he did join, and stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_joined_unnoticed_stays_when_a_later_invitation_is_withdrawn() {
+    let _serial = FAILPOINTS.lock().await;
+    let away = DurationMs::from_days(15);
+    let start = SystemClock.now().as_millis() - away.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let mut team = Team::new_on(clock.clone(), 7551, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 2)
+        .await;
+    team.pass(ALICE).await.unwrap();
+    team.until_alone(BOB, async || team.is_in(BOB).await).await;
+    clock.advance(away);
+    for who in [ALICE, BOB] {
+        let feeds = team.world.pki.feeds(1);
+        team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
+        team.restart(who).await;
+    }
+    team.consult_log().await;
+    let _ = team.pass(ALICE).await;
+    team.invite(ALICE, BOB).await;
+    let (alice, bob) = (&team.members[ALICE].endpoint, team.members[BOB].principal);
+    alice.withdraw_invitation(team.space, bob).await.unwrap();
+    team.say(BOB, &[ALICE]).await;
+    for _ in 0..10 {
+        for who in [ALICE, BOB] {
+            let _ = team.pass(who).await;
+        }
+    }
+    assert!(team.is_in(BOB).await);
+    assert_eq!(team.size(ALICE).await, 2);
+    assert_eq!(team.told(ALICE, BOB).await, None);
     team.close().await;
 }
 

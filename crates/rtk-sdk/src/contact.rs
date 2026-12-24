@@ -31,7 +31,7 @@ use rtk_crypto::{
 };
 use rtk_proto::{Signed, Statement};
 use rtk_types::{
-    DeviceId, DurationMs, HasOutcome, IntroductionId, OrgId, Outcome, PrincipalId, SpaceId,
+    DeviceId, DurationMs, HasOutcome, IntroductionId, OrgId, Outcome, PrincipalId, Seq, SpaceId,
     Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -146,6 +146,17 @@ struct Sent {
     /// Who ended it through the space.
     #[serde(default)]
     ended_by: Option<PrincipalId>,
+    /// The admission this device made in this exchange.
+    #[serde(default)]
+    admitted: Option<Admitted>,
+}
+/// How one admission of a device is told from what happened to that device before and since.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Admitted {
+    /// The position of the commit, once the broker took it.
+    at: Option<Seq>,
+    /// How much the device had sent in the space before.
+    spoken: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Phase {
@@ -207,6 +218,7 @@ impl Sent {
             joined,
             phase: Phase::Seal(Box::new(invitation)),
             ended_by: None,
+            admitted: None,
         })
     }
     fn at(self, phase: Phase) -> Self {
@@ -265,11 +277,26 @@ impl Sent {
     }
     /// Whether the device to remove is in the space still.
     fn stays(&self, ctx: &mut Ctx<'_>) -> Result<bool> {
-        let Phase::Remove(device, _) = self.phase else {
+        match self.phase {
+            Phase::Remove(device, _) => self.never_joined(ctx, device),
+            _ => Ok(false),
+        }
+    }
+    /// Whether `device` is a member by the admission of this exchange alone and was never heard
+    /// from since. One that was taken out and let in again joined by somebody else's.
+    fn never_joined(&self, ctx: &mut Ctx<'_>, device: DeviceId) -> Result<bool> {
+        let space = self.space;
+        if !is_member(ctx, space)? || !members_of(ctx, space, self.recipient)?.contains(&device) {
             return Ok(false);
-        };
-        Ok(is_member(ctx, self.space)?
-            && members_of(ctx, self.space, self.recipient)?.contains(&device))
+        }
+        // An exchange from before a version that keeps this has only the device to go by.
+        let since = crate::acknowledgment::member_since(ctx.tx, space, device)?;
+        let by_this = self
+            .admitted
+            .and_then(|admitted| admitted.at)
+            .is_none_or(|at| since == Some(at));
+        let before = self.admitted.map_or(0, |admitted| admitted.spoken);
+        Ok(by_this && spoken(ctx, space, device)? <= before)
     }
     fn open(&self) -> bool {
         !matches!(self.phase, Phase::Done(_) | Phase::Unheard(_))
@@ -554,6 +581,10 @@ fn is_member(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
         )
     }))
 }
+/// Whether `space` was closed, so that nothing happens there any more.
+fn is_closed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(space::find(ctx.tx, space)?.is_some_and(|record| record.state == crate::SpaceState::Closed))
+}
 /// This device's person invites again while an exchange with an invitation that ended still has steps
 /// to take. The yes counts from now, and goes with that exchange until the next one carries it.
 /// `None` where nothing is left of it.
@@ -570,9 +601,13 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<O
     };
     let inside = device.filter(|device| members.contains(device));
     let unheard = matches!(sent.phase, Phase::Unheard(_) | Phase::Remove(..));
+    let silent = match inside {
+        Some(device) if unheard => sent.never_joined(ctx, device)?,
+        _ => false,
+    };
     let (invitation, phase) = match inside {
         // It never joined, so it is taken out first.
-        Some(device) if unheard && !has_spoken(ctx, space, device)? => (
+        Some(device) if silent => (
             space::invite(ctx, space, recipient, note.clone())?,
             Phase::Remove(device, Next::Again),
         ),
@@ -606,6 +641,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<O
         joined,
         phase,
         ended_by: None,
+        admitted: sent.admitted,
     }))
 }
 /// The devices of `principal` in `space`, where this device is a member.
@@ -633,10 +669,9 @@ fn may_enter(
     Ok(!solo || !crate::identity_journal::withholds_high_risk(ctx, principal, device)?)
 }
 
-/// Whether `device` has sent anything in `space`, which only a device that joined can.
-fn has_spoken(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
-    let heads = crate::chain::heads(ctx.tx, space)?;
-    Ok(heads.iter().any(|head| head.sender == device))
+/// How much `device` has sent in `space`, which only a device that joined can.
+fn spoken(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<u64> {
+    Ok(crate::chain::load(ctx.tx, space, device)?.map_or(0, |chain| chain.position))
 }
 
 /// Whether a step that failed may succeed later: the broker is away or busy, a fact this endpoint
@@ -1217,7 +1252,7 @@ impl Endpoint {
         &self,
         client: &BrokerClient,
         kt: Option<&crate::KtSource>,
-        sent: Sent,
+        mut sent: Sent,
     ) -> Result<Option<Sent>> {
         let (id, space, recipient) = (sent.id, sent.space, sent.recipient);
         let org = self.homed_at(recipient).await?;
@@ -1341,7 +1376,12 @@ impl Endpoint {
                         return Ok(None);
                     }
                     crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
-                    _ => {
+                    status => {
+                        if let crate::OutboxStatus::Accepted { seq } = status
+                            && let Some(admitted) = &mut sent.admitted
+                        {
+                            admitted.at = Some(seq);
+                        }
                         let welcome = self.welcome(pending).await?;
                         let sealed = self
                             .run(move |ctx| {
@@ -1412,18 +1452,33 @@ impl Endpoint {
             }
             Phase::Remove(device, next) => {
                 let device = *device;
-                if matches!(next, Next::Again) {
-                    // It may have joined and written since this device last read the space.
-                    if !self.read_to_end().contains(&space) {
-                        return Ok(None);
-                    }
-                    if self.run(move |ctx| has_spoken(ctx, space, device)).await? {
-                        let joined = Sent {
-                            joined: true,
-                            ..sent
-                        };
-                        return self.ask_again(joined).await;
-                    }
+                let held = sent.clone();
+                let (closed, silent, inside) = self
+                    .run(move |ctx| {
+                        let members = members_of(ctx, space, recipient)?;
+                        let inside = is_member(ctx, space)? && members.contains(&device);
+                        let closed = is_closed(ctx, space)?;
+                        Ok((closed, held.never_joined(ctx, device)?, inside))
+                    })
+                    .await?;
+                // It may have joined and written since this device last read the space, or have been
+                // let in again by somebody else.
+                if silent && !closed && !self.read_to_end().contains(&space) {
+                    return Ok(None);
+                }
+                if inside && !silent && !closed {
+                    let phase = match next {
+                        Next::Again => {
+                            let joined = Sent {
+                                joined: true,
+                                ..sent
+                            };
+                            return self.ask_again(joined).await;
+                        }
+                        Next::Report(_) => Next::Report(IntroductionStatus::Accepted),
+                        Next::Forget => Next::Forget,
+                    };
+                    return self.settle_introduction(sent.at(Phase::Close(phase))).await;
                 }
                 match self.remove_unjoined(client, &sent, device).await {
                     // This device may invite but not remove. Whoever may has to do it before the
@@ -1563,7 +1618,11 @@ impl Endpoint {
                 }
                 let pending = space::admit(ctx, offer)?;
                 crate::space_management::bind_admission(ctx, pending)?;
-                let next = sent.at(Phase::Commit {
+                let admitted = Some(Admitted {
+                    at: None,
+                    spoken: spoken(ctx, sent.space, device)?,
+                });
+                let next = Sent { admitted, ..sent }.at(Phase::Commit {
                     pending,
                     device,
                     key,
@@ -1577,8 +1636,8 @@ impl Endpoint {
         Ok(next)
     }
 
-    /// Remove a device that was admitted and did not join, unless it is out. A space that is closed
-    /// or that this device was removed from takes no removal, and nothing new is read there.
+    /// Remove a device that was admitted and did not join, unless it is out. A space that this device
+    /// is not in takes no removal, and nothing new is read there.
     async fn remove_unjoined(
         &self,
         client: &BrokerClient,
@@ -1586,15 +1645,10 @@ impl Endpoint {
         device: DeviceId,
     ) -> Result<()> {
         let (space, recipient, invitation) = (sent.space, sent.recipient, sent.invitation);
+        let held = sent.clone();
         let commit = self
             .run_changed(move |ctx| {
-                let over = space::find(ctx.tx, space)?.is_none_or(|record| {
-                    matches!(
-                        record.state,
-                        crate::SpaceState::Removed | crate::SpaceState::Closed
-                    )
-                });
-                if over || !members_of(ctx, space, recipient)?.contains(&device) {
+                if is_closed(ctx, space)? || !held.never_joined(ctx, device)? {
                     return Ok(None);
                 }
                 let commit = crate::space_management::queue_removal(ctx, space, device)?;
