@@ -301,6 +301,26 @@ impl Endpoint {
         }
     }
 
+    /// The partner whose people have names under `domain`, as its root signed it, and where its log
+    /// is read.
+    pub(crate) async fn partner_of_domain(
+        &self,
+        domain: String,
+    ) -> Result<Option<(OrgId, KtSource)>> {
+        let partner = self
+            .run(move |ctx| {
+                let listed = ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])?;
+                Ok(listed
+                    .into_iter()
+                    .map(|(_, partner)| partner)
+                    .find(|partner| partner.domain() == Some(domain.as_str())))
+            })
+            .await?;
+        partner
+            .map(|partner| Ok((partner.broker.anchor.org, self.partner_source(&partner)?)))
+            .transpose()
+    }
+
     /// The source of `partner`'s log. A network brings a resolver and a TLS client, so the one made
     /// for a partner serves until its entry changes.
     fn partner_source(&self, partner: &Connection) -> Result<KtSource> {

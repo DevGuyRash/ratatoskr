@@ -458,10 +458,14 @@ impl BrokerClient {
         let mut waiting = false;
         for (partner, compared) in partners {
             let followed = async {
+                // The feeds come first: what waited in those spaces is judged under them as it
+                // comes in, and it comes once the comparison is done.
+                let burns =
+                    crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await?;
                 if !compared {
                     self.compare_with(partner).await?;
                 }
-                crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await
+                Ok(burns)
             };
             match followed.await {
                 Ok(burns) => waiting |= burns,

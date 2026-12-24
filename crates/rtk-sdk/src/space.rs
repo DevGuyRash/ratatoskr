@@ -3031,7 +3031,7 @@ fn invite_by(
         note,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: Vec::new(),
-        sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
+        sequencer: Some(crate::sequencer::id(ctx, space)?),
         broker_generation: broker_generation(ctx.tx, space)?,
         join_intent,
         link,
@@ -3105,18 +3105,6 @@ fn check_note(note: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-/// A space that another broker than this endpoint's own sequences is not joined in this build
-/// (§18.1): the endpoint pins one org's root and log and its own broker's key, so it could check
-/// neither the members of another org nor what that broker signs. Said before anything of the
-/// invitation is taken up, so that nobody consents to a space they would then wait for in vain.
-fn require_own_sequencer(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
-    let own = rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker);
-    match invitation.sequencer {
-        Some(sequencer) if sequencer != own => Err(Outcome::CapabilityAbsent.into()),
-        _ => Ok(()),
-    }
-}
-
 /// Verify an invitation's signature under its inviter device's recorded key.
 pub(crate) fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
     verify_invitation_signature(ctx, invitation)?;
@@ -3134,7 +3122,9 @@ fn verify_invitation_signature(
     invitation: &Signed<Invitation>,
 ) -> Result<AdmissionRight> {
     let statement = &invitation.statement;
-    require_own_sequencer(ctx, statement)?;
+    // Said before anything of the invitation is taken up, so that nobody consents to a space whose
+    // broker this endpoint could not check (§18.1).
+    crate::sequencer::named(ctx, statement.sequencer)?;
     let key = facts::device_key(
         ctx.tx,
         ctx.now,
@@ -4571,7 +4561,12 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // become an expiry exception. The pending join-consent still bounds this Welcome.
     let right = verify_invitation_signature(ctx, &invitation)?;
     let statement = invitation.statement.clone();
-    if find(ctx.tx, statement.space)?.is_some_and(|space| space.state == SpaceState::Contradicted) {
+    let sequencer = crate::sequencer::named(ctx, statement.sequencer)?;
+    if let Some(known) = find(ctx.tx, statement.space)?
+        // Who sequences a space this device has been in stays the same.
+        && (known.state == SpaceState::Contradicted
+            || crate::sequencer::partner(ctx.tx, statement.space)? != sequencer)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     if statement.invitee != identity.certificate.statement.principal {
@@ -4579,7 +4574,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
-    let commit = welcome.commit.verify(&ctx.inner.trust.broker)?.clone();
+    crate::sequencer::joined(ctx, statement.space, sequencer)?;
+    let commit = crate::sequencer::verify_item(ctx, &welcome.commit)?.clone();
     crate::receive::dated(ctx.tx, &welcome.commit)?;
     let inviter_key = facts::device_key(
         ctx.tx,
