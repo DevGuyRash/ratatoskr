@@ -489,7 +489,11 @@ mod linux {
     use nix::{
         mount::{MntFlags, MsFlags, mount, umount2},
         sched::{CloneFlags, unshare},
-        sys::{prctl, signal::Signal},
+        sys::{
+            prctl,
+            signal::Signal,
+            statvfs::{FsFlags, statvfs},
+        },
         unistd,
     };
     use std::{
@@ -815,17 +819,19 @@ mod linux {
             "bind mount",
         )?;
         if readonly {
+            let mut flags =
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_NOSUID;
+            // What the source's mount forbids stays forbidden: in a user namespace the kernel
+            // refuses a remount that leaves it out.
+            let source = layer(statvfs(target), "mount flags")?.flags();
+            if source.contains(FsFlags::ST_NODEV) {
+                flags |= MsFlags::MS_NODEV;
+            }
+            if source.contains(FsFlags::ST_NOEXEC) {
+                flags |= MsFlags::MS_NOEXEC;
+            }
             layer(
-                mount(
-                    None::<&str>,
-                    target,
-                    None::<&str>,
-                    MsFlags::MS_BIND
-                        | MsFlags::MS_REMOUNT
-                        | MsFlags::MS_RDONLY
-                        | MsFlags::MS_NOSUID,
-                    None::<&str>,
-                ),
+                mount(None::<&str>, target, None::<&str>, flags, None::<&str>),
                 "read-only bind",
             )?;
         }
