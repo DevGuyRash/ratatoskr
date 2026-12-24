@@ -123,10 +123,10 @@ impl Custodian {
             .devices
             .iter()
             .any(|listed| listed.device == named.device && listed.device_key == named.key);
+        // The authority may have named a key or a custodian that the log does not list yet.
+        let unlisted = |reason| Err(Error::new(Outcome::PolicyInputStale, reason));
         if !listed {
-            return Err(Error::policy(
-                "the log does not list the named device's key",
-            ));
+            return unlisted("the log does not list the named device's key");
         }
         if let Some(custodian) = &named.custodian
             && !entry.custodian_keys.contains(&custodian.statement)
