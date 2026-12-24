@@ -151,7 +151,10 @@ pub(crate) fn take_on_reissued(
     expulsion: Signed<Expulsion>,
 ) -> Result<()> {
     let root = crate::trust::root(ctx, expulsion.statement.org)?;
-    Expulsion::verify(&expulsion, authority, &root, ctx.now)?;
+    // The certificate may have run out before this device came to pin it. Whether the word counts is
+    // asked again whenever it is read.
+    let last = crate::trust::last_valid(authority);
+    Expulsion::verify(&expulsion, authority, &root, last)?;
     let principal = expulsion.statement.principal;
     ctx.tx.put(
         REISSUED,
