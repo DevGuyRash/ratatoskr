@@ -212,7 +212,7 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     assert_eq!(to_dan["channel"], "U-dan");
 }
 
-/// A pair with Bob that `user` started.
+/// A pair with Bob that `user` started or asked for again, by the invitation to it that counts now.
 async fn started(
     s: &Scenario,
     user: Account,
@@ -482,8 +482,8 @@ enum End {
     Decline,
 }
 
-/// A kept consent that cannot bring Bob in any more ends, and Dan is told once that Bob cannot be
-/// reached.
+/// A kept consent that cannot bring Bob in any more ends. Dan is told once that Bob cannot be
+/// reached, and gets another invitation out if he asks again.
 #[test]
 fn a_kept_consent_ends_with_what_it_rests_on() {
     world::on_large_stack(a_kept_consent_ends_with_what_it_rests_on_world);
@@ -495,7 +495,7 @@ async fn a_kept_consent_ends_with_what_it_rests_on_world() {
         let mut s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
         let second = unlisted(&mut s).await;
         let (id, pair, invitation) = started(&s, dan()).await;
-        let offer = consent(&second, invitation).await;
+        let offer = consent(&second, invitation.clone()).await;
         principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
             .await
             .unwrap();
@@ -534,6 +534,24 @@ async fn a_kept_consent_ends_with_what_it_rests_on_world() {
         let members = s.member.endpoint.space_info(pair).await.unwrap().members;
         assert_eq!(members, [s.member.principal].into(), "{end:?}");
         assert_eq!(told_unreachable(&s), 1, "{end:?}");
+        if matches!(end, End::Invitation | End::Hour) {
+            let again = until(&s.bob.endpoint, || async {
+                let (same, _, again) = started(&s, dan()).await;
+                assert_eq!(same, id);
+                (again != invitation).then_some(again)
+            })
+            .await;
+            // MLS reads the machine's own clock and takes no key made after the leap.
+            if end == End::Hour {
+                continue;
+            }
+            let offer = consent(&s.bob, again).await;
+            principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+                .await
+                .unwrap();
+            assert_eq!(settles(&s).await, [], "{end:?}");
+            is_in(&s, &s.bob, pair).await;
+        }
     }
 }
 

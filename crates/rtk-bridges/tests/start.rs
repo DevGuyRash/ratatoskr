@@ -28,7 +28,7 @@ use rtk_bridges::{
 use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
 use rtk_types::{ConfidentialityLabel, DurationMs, Outcome, SpaceId};
 use std::sync::{Arc, Mutex};
-use world::{BOB_HANDLE, CAROL_HANDLE, NoFiles, SERIAL, Scenario, until};
+use world::{BOB_HANDLE, CAROL_HANDLE, NoFiles, OffsetClock, SERIAL, Scenario, Terms, until};
 
 /// Hands over the events it is given, once.
 #[derive(Default)]
@@ -60,7 +60,9 @@ struct Journey {
 }
 impl Journey {
     async fn new() -> Self {
-        let s = Scenario::new().await;
+        Self::on(Scenario::new().await).await
+    }
+    async fn on(s: Box<Scenario>) -> Self {
         s.bridge_knows_handles().await;
         s.adopted().await;
         let events = Arc::new(Events::default());
@@ -395,6 +397,85 @@ async fn says_first_world() {
     })
     .await;
     assert_eq!(report.offered.len(), 1);
+}
+
+/// An invitation nobody took ends after two weeks. Whoever asks again is not left with an empty
+/// conversation: the counterpart is asked again, into the same one, unless they said no.
+#[test]
+fn asking_again_after_an_invitation_ended_invites_again_unless_the_counterpart_declined() {
+    world::on_large_stack(asks_again_world);
+}
+
+async fn asks_again_world() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    // The attachment outlives the invitations.
+    let terms = Terms {
+        hours: 25 * 24,
+        ..Default::default()
+    };
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let j = Journey::on(s).await;
+    let (bob, carol, pki) = (&j.s.bob, &j.s.carol, &j.s.world.pki);
+    let ask = contact(ConsentSubject::Anyone, ConsentDecision::Ask, pki);
+    let actions = [
+        ConsentAction::Admission,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    carol.narrow_consent(pki, vec![ask], &actions).await;
+    // Everybody the bridge has asked hears of it.
+    let hears = async |who: &sdk::Member| {
+        until(&who.endpoint, || async {
+            let report = j.counterpart(who).await;
+            (report != Default::default()).then_some(report)
+        })
+        .await
+    };
+    // The same words of the same user would be the same event, which counts once.
+    let blanks = std::cell::Cell::new(0);
+    let again = |handle: &str| {
+        blanks.set(blanks.get() + 1);
+        format!("{handle}{}", " ".repeat(blanks.get()))
+    };
+    let held = async || carol.endpoint.airlock().await.unwrap().pop();
+    j.talks("U-dan", BOB_HANDLE).await;
+    j.talks("U-dan", CAROL_HANDLE).await;
+    j.talks("U-eve", CAROL_HANDLE).await;
+    // Carol leaves one undecided and declines one.
+    assert_eq!(hears(carol).await.held.len(), 2);
+    let declined = held().await.unwrap().space;
+    carol.endpoint.decline_from_airlock(declined).await.unwrap();
+    let undecided = held().await.unwrap().space;
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    // Asking again before the end asks nobody twice.
+    j.talks("U-eve", &again(CAROL_HANDLE)).await;
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    // Bob agrees, and the bridge does not get to it.
+    let offered = hears(bob).await.offered;
+    assert_eq!(offered.len(), 1);
+
+    j.s.pass_time(&clock, DurationMs::from_days(15)).await;
+    // The bridge is handed the log's proofs of the handles anew.
+    for (who, handle) in [(bob, BOB_HANDLE), (carol, CAROL_HANDLE)] {
+        let certificate = who.endpoint.identity().await.unwrap().certificate.statement;
+        let mut facts = who.facts.clone();
+        facts.kt.push(pki.kt_handle(certificate, handle));
+        j.s.member.endpoint.record_principal(facts).await.unwrap();
+    }
+    j.talks("U-dan", &again(BOB_HANDLE)).await;
+    j.talks("U-dan", &again(CAROL_HANDLE)).await;
+    j.talks("U-eve", &again(CAROL_HANDLE)).await;
+    // He agrees again. (MLS reads the machine's own clock and takes no key made after the leap, so
+    // nobody comes in here.)
+    assert_eq!(hears(bob).await.offered, offered);
+    // Only the one she left undecided is before her again.
+    assert_eq!(hears(carol).await.held.len(), 1);
+    assert_eq!(j.counterpart(carol).await, Default::default());
+    let again = carol.endpoint.airlock().await.unwrap();
+    let again: Vec<_> = again.into_iter().map(|item| item.space).collect();
+    assert_eq!(again, [undecided]);
+    assert_ne!(undecided, declined);
 }
 
 #[test]

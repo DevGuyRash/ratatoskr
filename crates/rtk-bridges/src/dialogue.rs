@@ -412,7 +412,7 @@ impl<T: PlatformTransport> Bridge<T> {
             // On the heap: it is by far the largest thing a dialogue pass waits for.
             let taken = Box::pin(async {
                 match self.take_consent(via, pair).await {
-                    Err(error) if !waits(&error.0) => match self.pair_unreachable(pair).await {
+                    Err(error) if !waits(&error.0) => match self.give_up(pair).await {
                         Err(untold) if waits(&untold.0) => Err(untold),
                         _ => Err(error),
                     },
@@ -497,6 +497,18 @@ impl<T: PlatformTransport> Bridge<T> {
                 .contains(&offer.invitation.statement.invitee))
     }
 
+    /// Nobody comes into `pair` by the last invitation any more: the platform user is told, and may
+    /// ask for another one.
+    async fn give_up(&self, pair: RegistrationId) -> Result<()> {
+        self.pair_unreachable(pair).await?;
+        let Some(last) = self.last_invitation(pair).await? else {
+            return Ok(());
+        };
+        let (space, invitee) = (last.statement.space, last.statement.invitee);
+        let ended = self.endpoint.end_invitations(space, invitee).await;
+        ended.map_err(mapped)
+    }
+
     /// The consent kept for `pair`.
     async fn consent(&self, pair: RegistrationId) -> Result<Option<rtk_sdk::JoinOffer>> {
         self.store.get(key("pair-consent", &pair)?).await
@@ -541,11 +553,12 @@ impl<T: PlatformTransport> Bridge<T> {
         ))
     }
 
-    /// Tell the platform user, once, that whom they wanted to talk to cannot be
+    /// Tell the platform user, once for each invitation, that whom they wanted to talk to cannot be
     /// reached, in words that say nothing of why.
     async fn pair_unreachable(&self, pair: RegistrationId) -> Result<()> {
         let held = Registration::open(self.store.clone(), pair).await?;
-        let about = statement_about(held.config().space, &("pair-declined", pair))?;
+        let invitation = self.last_invitation(pair).await?;
+        let about = statement_about(held.config().space, &("pair-declined", pair, invitation))?;
         self.deliver_direct(
             &held,
             about,
@@ -908,6 +921,8 @@ impl<T: PlatformTransport> Bridge<T> {
                 .await
                 .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active)
         {
+            self.invite_again(config.space, id, space, counterpart)
+                .await?;
             return Ok(Started {
                 offer,
                 space: Some(space),
@@ -961,6 +976,33 @@ impl<T: PlatformTransport> Bridge<T> {
             registration: Some(id),
             statement: said,
         })
+    }
+
+    /// Invite the counterpart of `pair` once more if the last invitation ended and they neither came
+    /// in by it nor declined.
+    async fn invite_again(
+        &self,
+        via: SpaceId,
+        pair: RegistrationId,
+        space: SpaceId,
+        counterpart: PrincipalId,
+    ) -> Result<()> {
+        if self.is("pair-admitted", pair).await?
+            || self.is("pair-declined", pair).await?
+            || self.under_way(pair).await?.is_some()
+        {
+            return Ok(());
+        }
+        if let Some(last) = self.last_invitation(pair).await?
+            && self.is_open(&last).await?
+        {
+            return Ok(());
+        }
+        // It was for the invitation that ended.
+        self.store.delete(key("pair-consent", &pair)?).await?;
+        let invitation = self.endpoint.invite(space, counterpart).await;
+        self.send_invitation(via, pair, invitation.map_err(mapped)?)
+            .await
     }
 
     /// Hand the counterpart of `pair` their invitation, in the space `via` that reaches them.
