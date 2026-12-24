@@ -478,6 +478,10 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
     .into();
     rtk_retention::report::verify_signed_report(&report, &roster, &ctx.inner.trust.broker)?;
     let statement = &report.annotation().statement;
+    // A report carries the bytes its sender committed to. A message's plaintext has them behind
+    // their length.
+    let mut plaintext = zeroize::Zeroizing::new(Vec::new());
+    rtk_codec::write_bytes(&mut plaintext, report.plaintext());
     Ok(VerifiedMessage {
         sender_device: device,
         entry: HistoryEntry {
@@ -492,7 +496,7 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
                 &header.statement.kind,
             )?,
         },
-        body: crate::store::stored_body(report.plaintext())
+        body: rtk_proto::SealedBody::from_plaintext(&plaintext)
             .ok()
             .map(|body| SealedBodyView::of(&body, None, None)),
     })
