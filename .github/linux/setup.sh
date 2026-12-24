@@ -8,6 +8,14 @@ sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup 
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
 echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
 sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod
+# One test compares a derivation with OpenSSL's, which knows Argon2 from 3.2 on; Ubuntu has 3.0. Only the
+# program is taken from Homebrew, which the image brings along; nothing is built against it.
+brew=/home/linuxbrew/.linuxbrew/bin/brew
+HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew" install --quiet openssl@3
+mkdir -p "$RUNNER_TEMP/openssl"
+ln -sf "$("$brew" --prefix openssl@3)/bin/openssl" "$RUNNER_TEMP/openssl/openssl"
+"$RUNNER_TEMP/openssl/openssl" version
+printf '%s\n' "$RUNNER_TEMP/openssl" >> "$GITHUB_PATH"
 # Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 # The discovery tests need a network that carries multicast between two programs here; the clouds' own does not.
