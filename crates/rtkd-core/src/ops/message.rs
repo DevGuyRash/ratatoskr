@@ -540,10 +540,19 @@ async fn reshare(
     context: &DispatchContext,
 ) -> Result<Value> {
     let intent = intent_digest(operation, &input)?;
+    let mut messages = input.messages;
+    for named in input.threads {
+        let announcement = endpoint
+            .endpoint()
+            .thread_announcement(named.space, named.thread)
+            .await
+            .map_err(domain)?;
+        messages.push(announcement);
+    }
     let queued = endpoint
         .endpoint()
         .reshare(
-            input.messages,
+            messages,
             input.to.into_iter().collect(),
             input.idempotency_key,
             intent,

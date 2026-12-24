@@ -10,7 +10,7 @@
 //! The unread index lists the messages an agent has not acknowledged and the wake tier that
 //! presented each one, so a briefing shows a message's content once.
 
-use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
+use rtk_proto::{DeliveryAnnotation, Receipt, ReceiptKind, ReceiptSubject, Signed};
 use rtk_types::{
     ActivationId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq,
     SpaceId, ThreadId, Timestamp, WakeLevel, WakeTier,
@@ -32,6 +32,13 @@ const HANDED: &str = "wake-handed";
 /// A hook that has not confirmed a briefing by now did not deliver it: the harnesses are told
 /// to wait half as long.
 const HANDED_FOR: DurationMs = DurationMs::from_secs(60);
+/// The latest wake a broker granted this principal, by space: later ones may have joined it.
+const GRANTED: &str = "wake-granted";
+/// Messages whose wake joined a granted one (§11.5): that grant, and how many wakes the agent had
+/// taken when the message arrived.
+const JOINED: &str = "wake-joined";
+/// How many wakes the agent has taken.
+const TAKEN: &[u8] = b"wakes-taken";
 /// Receipts this device issued about dispatches and the ones recipients returned for its own
 /// messages, by message, issuer and kind.
 const RECEIPT_SEEN: &str = "receipt-seen";
@@ -186,9 +193,61 @@ pub(crate) fn mark_unread(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
     )
 }
 
+/// Note what a broker granted for a message that arrives with `annotation`. It gives a wake that
+/// joins an earlier one no grant of its own (§11.5).
+pub(crate) fn arrived(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+    annotation: &DeliveryAnnotation,
+) -> Result<()> {
+    let space = annotation.space.as_bytes();
+    if annotation.wake_granted != WakeLevel::None {
+        return ctx.tx.put(GRANTED, space, annotation);
+    }
+    if header.wake_requested == WakeLevel::None || !header.wake_targets.contains(&ctx.principal()?)
+    {
+        return Ok(());
+    }
+    let covering = ctx
+        .tx
+        .get::<DeliveryAnnotation>(GRANTED, space)?
+        .filter(|granted| granted.covers(annotation));
+    if let Some(covering) = covering {
+        let key = seq_key(annotation.space, annotation.seq);
+        ctx.tx.put(JOINED, &key, &(covering, taken(ctx.tx)?))?;
+    }
+    Ok(())
+}
+
+/// The grant that `message` still needs, because its wake joined that one. `None` once the agent
+/// took a wake after the message arrived: the briefing of that one lists it as unread, so it
+/// starts nothing more. `again` says that the message itself was that wake and is due again.
+pub(crate) fn joined(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    again: bool,
+) -> Result<Option<DeliveryAnnotation>> {
+    let row: Option<(DeliveryAnnotation, u64)> =
+        tx.get(JOINED, &seq_key(message.space, message.seq))?;
+    let taken = taken(tx)?;
+    Ok(row
+        .filter(|(_, at_arrival)| again || *at_arrival == taken)
+        .map(|(covering, _)| covering))
+}
+
+fn taken(tx: &Tx<'_>) -> Result<u64> {
+    Ok(tx.get(kind::SINGLETON, TAKEN)?.unwrap_or_default())
+}
+
+/// The agent takes a wake now.
+pub(crate) fn take(tx: &Tx<'_>) -> Result<()> {
+    tx.put(kind::SINGLETON, TAKEN, &taken(tx)?.wrapping_add(1))
+}
+
 /// A message left the unread index: acknowledged, burned, or no longer readable.
 pub(crate) fn clear_unread(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     tx.delete(HANDED, &seq_key(space, seq))?;
+    tx.delete(JOINED, &seq_key(space, seq))?;
     tx.delete(UNREAD, &seq_key(space, seq))
 }
 

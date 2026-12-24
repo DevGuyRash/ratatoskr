@@ -486,7 +486,7 @@ impl Default for Limits {
             long_poll_ms: 25_000,
             compute_threads: 0,
             compute_queue: 1_024,
-            wake_window_ms: 2_000,
+            wake_window_ms: rtk_proto::WAKE_WINDOW.as_millis(),
             wake_sender_budget: 120,
             wake_recipient_budget: 60,
             wake_budget_window_ms: 60_000,

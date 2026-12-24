@@ -277,6 +277,8 @@ pub struct ThreadView {
     pub space: SpaceId,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
+    /// Empty for a thread this member knows only by its messages: it was named before the member
+    /// joined, or its title burned.
     pub title: String,
 }
 
@@ -631,6 +633,10 @@ pub struct ReshareRequest {
     /// Messages of one space whose history policy is `re-share`.
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
+    /// Threads of that space whose titles to share: the newcomers see nothing older than
+    /// themselves, titles included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadRequest>,
     /// The newcomers, who are members of that space.
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub to: Vec<PrincipalId>,

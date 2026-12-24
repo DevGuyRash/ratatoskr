@@ -544,6 +544,66 @@ async fn a_wake_a_hook_took_and_never_delivered_is_due_again() {
     t.close().await;
 }
 
+/// PRD §11.5: messages within the wake window make one wake with one briefing. One that comes
+/// after the agent took that wake is in no briefing yet, so it is due itself, once for all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_that_joined_one_the_agent_already_took_is_due_itself() {
+    let t = Pair::new(9180).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    t.broker.grant_no_wake(1);
+    let along = t.wakes("in the same briefing").await;
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [first], "one wake for both");
+    assert_eq!(t.state(along).await, InboxState::InboxOnly);
+    let unread = bob.unread(16).await.unwrap().messages;
+    assert_eq!(
+        unread.iter().map(|m| m.entry.message).collect::<Vec<_>>(),
+        [along],
+        "its briefing lists the other"
+    );
+
+    t.broker.grant_no_wake(2);
+    let (late, later) = (t.wakes("late").await, t.wakes("later").await);
+    bob.start_activation(run, vec![first, along]).await.unwrap();
+    bob.finish_activation(run, ActivationEnd::Completed)
+        .await
+        .unwrap();
+    let wakes = bob.take_wakes(16).await.unwrap();
+    assert_eq!(messages(&wakes), [late], "one more wake for both");
+    assert_eq!(wakes[0].evidence.level(), WakeLevel::Normal);
+    assert_eq!(t.state(later).await, InboxState::InboxOnly);
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    // It is a wake like any other: what the hook never delivered is due again.
+    t.clock.advance(DurationMs::from_secs(61));
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [late]);
+    bob.presented(vec![late, later], vec![], WakeTier::B)
+        .await
+        .unwrap();
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    t.close().await;
+}
+
+/// A wake the broker refused stays refused: it came after the window, or asked for more than the
+/// wake before it was granted (PRD §11.2, §11.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_wake_joins_none() {
+    let t = Pair::new(9190).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+    t.broker.grant_no_wake(1);
+    let above = t.sends(t.text("above", WakeLevel::Urgent)).await;
+    t.clock.advance(DurationMs::from_secs(2));
+    t.broker.grant_no_wake(1);
+    let after = t.wakes("after").await;
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    for refused in [above, after] {
+        assert_eq!(t.state(refused).await, InboxState::InboxOnly);
+    }
+    t.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn followed_registers_follow_the_threads_the_agent_follows() {
     let t = Pair::new(9160).await;
