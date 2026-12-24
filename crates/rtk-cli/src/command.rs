@@ -4520,7 +4520,12 @@ where
                 return code;
             }
             if json_requested {
-                let value = reported(hint, Outcome::Malformed, Some("command arguments"));
+                // A command that nobody knows has no arguments to name.
+                let why = match hint {
+                    OperationId::Up => error.kind().to_string(),
+                    _ => expected_arguments(hint),
+                };
+                let value = reported(hint, Outcome::Malformed, Some(&why));
                 emit_line(render(&value, true));
                 return response_exit_code(&value);
             }
@@ -4714,8 +4719,8 @@ where
         Ok(None) => return 0,
         Err((operation, error)) => {
             let why = match error {
-                SurfaceError::NoRecoveryKey => error.to_string(),
-                _ => "command arguments".into(),
+                SurfaceError::Malformed => expected_arguments(operation),
+                _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&why));
             emit_line(render(&value, cli.json));
