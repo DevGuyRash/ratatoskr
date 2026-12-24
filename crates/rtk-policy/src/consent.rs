@@ -749,6 +749,13 @@ pub fn default_consent(
                         revealed_rule: None,
                     }
                 }
+            } else if principal_kind == PrincipalKind::Service
+                && world.secret_class.as_deref() == Some("S1")
+                && world.shared_space
+            {
+                // It only carries what is sealed to somebody else. A bridge has to receive it to
+                // say on its platform that a secret was shared (§7.11, §17.6).
+                ConsentResult::Allow { ceiling: None }
             } else {
                 ConsentResult::Ask
             }

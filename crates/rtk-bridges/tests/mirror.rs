@@ -167,7 +167,17 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
         thread,
         rtk_proto::Payload::Secret(rtk_proto::SecretPayload {
             handle,
-            envelopes: Vec::new(),
+            envelopes: vec![rtk_proto::SecretEnvelope {
+                device: s.carol.endpoint.device(),
+                custodian_key: rtk_crypto::X25519Secret::generate(
+                    &mut rtk_crypto::SeededRng::from_u64(9),
+                )
+                .public_key(),
+                envelope: rtk_crypto::HpkeEnvelope {
+                    enc: [5; 32],
+                    ciphertext: vec![6; 48],
+                },
+            }],
             policy: vec![1, 2, 3],
             authority: None,
         }),
@@ -191,15 +201,19 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
     .await;
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!((report.posted, report.withheld), (0, 1), "{report:?}");
-    let texts = s.texts();
-    assert_eq!(texts.len(), 1);
-    assert!(
-        texts[0].starts_with(rtk_bridges::outbound::SECRET_PLACEHOLDER),
-        "{texts:?}"
-    );
-    assert!(texts[0].contains("ratatoskr:loc/"));
-    let wire = String::from_utf8_lossy(&s.fake.bodies()[0]).into_owned();
-    assert!(!wire.contains("production deploy token"));
+    // The fixed words and where the message is, and nothing else of the secret: not its envelope,
+    // name, kind or policy.
+    let [body] = &s.fake.bodies()[..] else {
+        panic!("one post");
+    };
+    let notice: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(body).unwrap();
+    assert!(notice.keys().eq(["channel", "text"]), "{notice:?}");
+    let text = notice["text"].as_str().unwrap();
+    let locator = text
+        .strip_prefix(rtk_bridges::outbound::SECRET_PLACEHOLDER)
+        .unwrap();
+    assert!(locator.starts_with(" ratatoskr:loc/"), "{text}");
+    assert_eq!(locator.split_whitespace().count(), 1, "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
