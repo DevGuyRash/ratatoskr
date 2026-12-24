@@ -178,7 +178,7 @@ A person can use a further computer that reads and writes as them. This is **not
 5. **Phone:** give what `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'` prints on the first computer to `rtkd device confirm --state-dir DIR`. **Confirm only if it shows the code from step 3.** Carry its answer back into a file and run `rtk confirm --args @FILE` on the first computer.
 6. **First:** run the command of step 4 again. Now it prints the `approval`.
 7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
-8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Messages from before do not come along.
+8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Run `rtk up` on the new computer first and wait half a minute. If its list stays empty, repeat `rtk invite`. Messages from before do not come along.
 
 If a step says that a proposal has expired or is not valid yet, compare the clocks of the devices.
 
@@ -374,7 +374,9 @@ Expulsions count only while the organization's root certifies the key that signe
 
 ## When a person loses the device that decides for them
 
-A person can keep a second device that confirms their decisions, and can lose it, or learn that somebody used their recovery code. Linking one works. **No run has shown its replacement from start to end yet,** so try it with an identity you can give up. The steps are in [the daemon's guide](../crates/rtkd-core/README.md#replacing-the-device-that-decides-for-you). Three things concern whoever runs the installation:
+A person can keep a second device that confirms their decisions, and can lose it, or learn that somebody used their recovery code. Linking one and replacing a lost one have both been shown in tests. The steps are in [the daemon's guide](../crates/rtkd-core/README.md#replacing-the-device-that-decides-for-you). **Tell every person three rules:** keep the recovery code away from all devices, because whoever has it and one active device of yours can settle any objection. Have a device that decides, because a stolen device can remove every other one. Remove a stolen device at once.
+
+Three things concern whoever runs the installation:
 
 - On an installed service only root, or the person's own device, objects to a recovery and removes the device that decides: `rtkd device object` and `rtkd device revoke`, both with `--service`.
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.

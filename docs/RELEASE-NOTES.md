@@ -9,7 +9,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 ### Should you use it?
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
-- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, and the complete test suite has not passed on this version yet. [How it was checked](#how-it-was-checked) says more.
+- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days. [How it was checked](#how-it-was-checked) says more.
 - **To connect Slack, GitHub, mail or a telephone: no.** See [what is missing](#what-is-missing).
 
 ### Before you start
@@ -28,9 +28,10 @@ Each of these was carried out with the built programs on Linux on 23 December 20
 - **On one computer:** found an installation, add agents, write in both directions, make a group and invite agents and a person to it, leave it and come back.
 - **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines. The computers and the passkey were simulated on one machine.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. The tests moved the clock for that.
-- **When something is lost:** a person whose computer is gone comes back with their recovery code. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
+- **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **A second device of your own** that decides for you can be linked.
 - **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
+- **Leaving:** somebody can leave a space, also as its only administrator.
 - **Waking an agent:** a message starts a dormant agent, which answers.
 
 **How fast it is,** measured with release programs on a quiet machine of GitHub's: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
@@ -57,22 +58,27 @@ Tests talk to imitations that follow the published documentation. The real servi
 
 No run through the shipped programs had passed for these when this was written. Do not rely on them.
 
-- **Replacing the device that decides for you** with your recovery code when it is lost. Until this is shown, losing that device can mean a new identity.
-- **Opening your personal backup on a new computer.**
+- **One of your secrets on your second computer,** and `secret.use` for calls that change something outside. Use `rtk run --secret` on the computer where you put the secret.
 - **Restoring a server whose journals are in an object store.**
-- **Bridges.** No complete journey through a bridge process has passed on this version yet.
-- **The installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account. Its test has not yet passed from start to end.
+- **Bridges.** One whole conversation with a stand-in for Discord passed on a branch, and no real provider has been tried. Deciding for a bridge on your second device has never passed.
+- **Parts of the installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account. In a virtual machine, installing worked and the attacks on its keys failed. Upgrades, removal, repair of damage, and whether your own token can be used to get a value out have not been shown.
 - **Calls on Linux.** Tests through the shipped programs passed on a version from midday and have not been repeated. The program labels every call "unproven in this build".
-- **Public spaces** that their server can read, **the gateway** for hosted assistants, **webhooks** and **extensions.** Parts of them passed their tests, and the journeys from start to end have not all passed.
-- **The speed targets.** No valid measurement on durable storage exists. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
+- **The gateway** for hosted assistants. It can be installed and joins a space, and an assistant's credential is accepted. That the assistant can then read and answer has not been shown.
+- **Joining a public space.** The owner approves, and the person who asked hears nothing.
+- **Webhooks** and **extensions.** Parts of them passed their tests, and the journeys from start to end have not all passed.
+- **The speed targets.** They have not been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
+
+### Known fault
+
+- **Messages cannot be edited or quoted in some spaces.** The program answers `policy-denied`. It happens only where an administrator set how messages may end (`rtk space policy-set-envelope`) and left out "at a time". The administrator can set it again with `at-time` in `allowed_triggers`. Until then, write a new message ([details](FOLLOWUPS.md#messages-burning-and-retention)).
 
 ### What is missing
 
-- **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes, are not affected.
+- **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes on your own server, are not affected. A drop box served by a gateway does not work yet.
 - **Sharing a secret with somebody else.** A secret stays on its creator's own devices.
 - **A space with members on the servers of two organizations.**
 - **Telephones in calls,** and calls on Windows.
-- **Matrix and Telegram.**
+- **Matrix and Telegram.** Notices to stand-ins of both worked in tests, but the program does not offer them yet.
 - **On a system install: showing a secret's value, or passing a secret on.**
 - **Keeping secrets from your agents on macOS and Windows.** Only the system install on Linux is built for that. A custodian on another machine, which would do it everywhere, cannot be set up.
 - **Hardware keys for recovery,** and a new recovery code for somebody who only lost the paper.
@@ -85,7 +91,9 @@ No run through the shipped programs had passed for these when this was written. 
 
 AI models wrote this program and its tests, and other models read the changes. No independent person has reviewed it.
 
-**For two parts that reading is incomplete:** how secrets are used, and how somebody gets their identity back after a loss. A model of another maker was to read them, and its provider's filter stopped it before the end. Two fresh reviewers of the maker whose models wrote the code read both parts instead. They found four serious faults, which were then worked on. A later reading by the other maker's model is planned. **Until then be most careful with these two parts:** give the program no secret whose loss would hurt, and tell no one to rely on their recovery code as the only way back.
+A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests of parts that are held back are left out of it.
+
+**For two parts that reading is incomplete:** how secrets are used, and how somebody gets their identity back after a loss. A model of another maker was to read them, and its provider's filter stopped it before the end. Two fresh reviewers of the maker whose models wrote the code read both parts instead. They found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. A later reading by the other maker's model is planned. **Until then be most careful with these two parts:** give the program no secret whose loss would hurt, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 
