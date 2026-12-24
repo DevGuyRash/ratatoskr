@@ -838,7 +838,7 @@ fn stated(
 /// them, the next maintenance round of a member that may does.
 ///
 /// The change is durable either way. The answer says which of these it is: in effect, still
-/// waiting, and for what, or not sent yet. One that was refused is that refusal.
+/// waiting, and for what, not sent yet, or not confirmed. One that was refused is that refusal.
 pub(super) async fn change_answer(
     operation: OperationId,
     endpoint: &EndpointRuntime,
@@ -865,6 +865,9 @@ pub(super) async fn change_answer(
                 &format!("In effect since position {} of the space.", seq.0),
             )
         }
+        (_, rtk_sdk::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) => {
+            crate::api::reported(operation, outcome, None, Some(UNCONFIRMED))
+        }
         (_, rtk_sdk::OutboxStatus::Failed(outcome)) => crate::api::reported(
             operation,
             outcome,
@@ -880,12 +883,12 @@ pub(super) async fn change_answer(
         {
             Err(domain(error))
         }
-        (_, rtk_sdk::OutboxStatus::Queued) => waiting(
-            operation,
-            "Still waiting: the broker has not taken it yet. It is sent again by itself, and nothing has changed until then.",
-        ),
+        (_, rtk_sdk::OutboxStatus::Queued) => waiting(operation, UNCONFIRMED),
     }
 }
+
+/// The broker's answer is missing, and that alone does not say whether it took the change.
+const UNCONFIRMED: &str = "Not confirmed: the broker has not answered. The change may be in effect already, or take effect later without another word.";
 
 /// How long a change of a space's authority may take to be sequenced before the answer says that
 /// it still waits.

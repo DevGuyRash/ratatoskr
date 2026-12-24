@@ -921,7 +921,6 @@ async fn drive<C: Connector>(
     mut sending: bool,
     native: bool,
 ) {
-    let explicit_cursor_reads = !sending;
     let mut backoff = Backoff::new();
     let mut attempts = ApplyAttempts::default();
     let mut sends = SendAttempts::default();
@@ -950,7 +949,6 @@ async fn drive<C: Connector>(
                     &mut commands,
                     &status,
                     SessionMode {
-                        explicit_cursor_reads,
                         native,
                         sending: &mut sending,
                         flush_asked: &flush,
@@ -1196,7 +1194,6 @@ struct Inflight {
     initial_spaces: BTreeSet<SpaceId>,
     /// Whether the session sent its first resume.
     resumed: bool,
-    explicit_cursor_reads: bool,
     /// The positions of each space still catching up that this device had passed and whose item
     /// came again. One that differs from what stood there stops the space.
     again: BTreeMap<SpaceId, BTreeSet<Seq>>,
@@ -1258,7 +1255,6 @@ impl Inflight {
 /// How a session runs, and the counts of failed attempts to apply items, to prepare queued
 /// messages and to take the steps of a session that the driver keeps from one session to the next.
 struct SessionMode<'a> {
-    explicit_cursor_reads: bool,
     native: bool,
     /// Whether this session sends what the outbox holds.
     sending: &'a mut bool,
@@ -1281,7 +1277,6 @@ async fn run_session<T: FrameTransport>(
     mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
     let SessionMode {
-        explicit_cursor_reads,
         native,
         sending,
         flush_asked,
@@ -1318,7 +1313,6 @@ async fn run_session<T: FrameTransport>(
     });
     endpoint.read_to_end().clear();
     let mut inflight = Inflight {
-        explicit_cursor_reads,
         initial_spaces,
         ..Default::default()
     };
@@ -1562,35 +1556,14 @@ async fn resume<T: FrameTransport>(
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
         inflight.read_after.insert(cursor.space, cursor.after);
-        if inflight.explicit_cursor_reads {
-            inflight.read_next.insert(cursor.space, cursor.after);
-        }
+        // Only the end of a read says that a space was caught up with, and nothing is sent there
+        // before. Resuming alone streams what is missing and never says so.
+        inflight.read_next.insert(cursor.space, cursor.after);
     }
     let cursors: Vec<_> = cursors.into_iter().map(|(cursor, _)| cursor).collect();
     let corr = session.corr();
-    let mut frames = vec![Frame::wrap(
-        corr,
-        &SessionResume {
-            cursors: cursors.clone(),
-        },
-    )?];
-    // Only the end of a read says that a space was caught up with, and nothing is sent there before.
-    // Resuming alone streams what is missing and never says so.
-    if !inflight.explicit_cursor_reads {
-        for cursor in cursors {
-            let corr = session.corr();
-            inflight.reads.insert(corr, cursor.space);
-            frames.push(Frame::wrap(
-                corr,
-                &rtk_proto::CursorRead {
-                    space: cursor.space,
-                    after: cursor.after,
-                    max: 128,
-                },
-            )?);
-        }
-    }
-    session.send(frames).await
+    let resume = Frame::wrap(corr, &SessionResume { cursors })?;
+    session.send(vec![resume]).await
 }
 
 fn fail_evidence(inflight: &mut Inflight) {
@@ -1971,15 +1944,13 @@ async fn handle_frame(
         let lost = endpoint
             .run(move |ctx| crate::contradiction::lost_from(ctx.tx, space))
             .await?;
-        // A page boundary is not where the space stands. An explicit reader reads until the broker
-        // answers the same cursor before it releases the offline outbox. Any reader reads up to
-        // what it holds before it judges the broker's record, and after a loss to the end: a lost
-        // message may have burned since, and the notice of that comes last.
+        // A page boundary is not where the space stands: it is read until the broker answers the same
+        // cursor. Only then does what was written offline leave, because a consent or a right that
+        // ended meanwhile may stand on the last page, and only then is the broker's record judged.
         if inflight
             .read_after
             .get(&space)
             .is_some_and(|after| end.through > *after)
-            && (inflight.explicit_cursor_reads || end.through < held || lost.is_some())
         {
             inflight.read_after.insert(space, end.through);
             inflight.read_next.insert(space, end.through);
