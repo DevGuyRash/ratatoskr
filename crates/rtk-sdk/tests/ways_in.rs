@@ -626,7 +626,7 @@ async fn an_answer_waits_for_the_givers_own_change_and_is_refused_after_it() {
     let invitation = alice.invite(space, asking.carol.principal).await.unwrap();
     let held = asking.offer(&invitation).await;
     let before = rights_of(alice, space, me).await;
-    asking.world.client.stop().await.unwrap();
+    common::stopped(&asking.world.client).await;
     let id = alice
         .publish_authority(space, me, without(&before, "invite"))
         .await

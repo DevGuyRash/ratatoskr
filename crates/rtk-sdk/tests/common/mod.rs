@@ -1197,6 +1197,15 @@ pub fn false_anchor(epoch: u64) -> Vec<u8> {
     .unwrap()
 }
 
+/// Stop `client` and wait until its session has ended. The broker takes two living sessions of one
+/// device for a copied key and ends both, so nobody connects that device again before.
+pub async fn stopped(client: &BrokerClient) {
+    let mut status = client.status();
+    client.stop().await.unwrap();
+    let closed = status.wait_for(|status| matches!(status, rtk_sdk::ClientStatus::Closed));
+    tokio::time::timeout(WAIT, closed).await.unwrap().unwrap();
+}
+
 /// Create a direct space from `a` to `b` through the consent-gated join flow and return it once
 /// `b` has joined.
 pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member) -> SpaceId {
