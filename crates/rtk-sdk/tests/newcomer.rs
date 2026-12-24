@@ -4209,7 +4209,13 @@ impl Team {
                 clock.advance(DurationMs::from_mins(6));
             }
         }
-        panic!("the members did not work it out");
+        let mut held = Vec::new();
+        for member in members {
+            let info = member.endpoint.space_info(self.space).await.unwrap();
+            let reasons = member.endpoint.contradictions(self.space).await.unwrap();
+            held.push((info.state, info.epoch, info.cursor, info.confirmation, reasons));
+        }
+        panic!("the members did not work it out: {held:?}");
     }
     /// Each asks the others whether it is behind, if it has reason to.
     async fn ask(&self, members: &[(&Member, &BrokerClient)]) {
