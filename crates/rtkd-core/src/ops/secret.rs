@@ -803,7 +803,7 @@ async fn plan_record(
             ))
         })
         .unzip();
-    if local
+    if *local
         && !metadata.policy.veiled_uses.is_empty()
         && let Some(reason) = info.veiled_unavailable()
     {
