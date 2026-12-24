@@ -252,22 +252,33 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     assert_eq!((answer.level.as_str(), answer.live), ("L1", true));
     assert!(!answer.host_proof_paths.is_empty());
 
-    // PRD §12.9: a person starts without rules of their own and is asked instead. This one refuses
-    // somebody's requests.
+    // The reference manifest (Appendix F3) says nothing about waking or requests, which the defaults
+    // decide. So somebody's requests are refused by a rule first.
+    let consent = asked
+        .daemon
+        .call::<ops::ConsentList>(&ConsentRequest::default())
+        .await;
+    let base_version = completed(consent).version;
     let refused = ConsentNarrowChange::AddDeny {
         subject: rtk_proto::ConsentSubject::Principal(rtk_types::PrincipalId::from_bytes([7; 16])),
         action: rtk_proto::ConsentAction::Dispatch,
         scope: rtk_proto::ConsentScope::Global,
         bridge: None,
     };
-    completed(
-        asked
-            .daemon
-            .call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
-                base_version: 0,
-                changes: vec![refused],
-            })
-            .await,
+    let narrow = ConsentNarrowRequest {
+        base_version,
+        changes: vec![refused],
+    };
+    let narrowed = asked.daemon.call::<ops::ConsentNarrow>(&narrow).await;
+    assert!(
+        matches!(
+            narrowed.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{narrowed:?}"
     );
     let consent = asked
         .ask(&["security", "consent"], SecurityQuestion::Consent {})
