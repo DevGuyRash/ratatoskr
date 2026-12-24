@@ -59,6 +59,7 @@ on_both! {
     an_unproved_leaf_cannot_keep_another_devices_journal_entitlement => local_unproved_leaf;
     enrollment_probation_reaches_the_remote_sequencer => principal_probation;
     peering_requires_fresh_independently_witnessed_kt => witnessed_trust;
+    a_broker_that_restarts_with_an_old_head_reads_the_peers_log => old_head_renewed;
     a_peer_cannot_carry_traffic_until_its_revocations_are_replayed => replay_gate;
     sender_resume_checks_the_position_and_journal_hash => sender_resume;
     two_brokers_with_blocked_writes_reset_within_the_write_deadline => blocked_writes;
@@ -4117,4 +4118,104 @@ async fn endpoint_questions(env: Env) {
     alice.close().await;
     bob.close().await;
     pair.stop().await;
+}
+
+/// Serves `note` as the head of an org's log over HTTPS, witnessed anew at each request.
+async fn served_log(env: &Env, note: rtk_kt::CheckpointNote) -> rtk_broker::LogSource {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let certificate = env.ca.issue_localhost();
+    let tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(certificate.server_config()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let Ok(mut stream) = tls.accept(tcp).await else {
+                continue;
+            };
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                match stream.read_u8().await {
+                    Ok(byte) => asked.push(byte),
+                    Err(_) => break,
+                }
+            }
+            if !asked.starts_with(b"GET /v1/kt/checkpoint ") {
+                continue;
+            }
+            let body = refresh_peer_note(&note, now());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.as_bytes().len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    rtk_broker::LogSource {
+        origin: format!("https://{address}"),
+        ca: env.ca.cert_der().to_vec(),
+        addresses: vec![address.ip()],
+    }
+}
+
+/// §18.1: the head a broker was configured with counts for an hour. One that starts later reads the
+/// peer's log and trusts the peer from then on. Where it was not told where the log is, it does not
+/// start, and what another key signed as the log it does not take.
+async fn old_head_renewed(env: Env) {
+    use rtk_types::HasOutcome;
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", other.id, "b.example").await;
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+        ..Start::default()
+    };
+    let long_ago = rtk_types::Timestamp::from_millis(now().as_millis() - 2 * 3_600_000);
+    let mut pin = b_site.as_peer(&ca);
+    let log = pin.kt.get_mut(&other.id).unwrap();
+    let current = log.checkpoint.clone();
+    log.checkpoint = refresh_peer_note(&current, long_ago);
+    let settings = |peer: Peer| rtk_broker::federation::FederationSettings {
+        listen: a_site.address(),
+        identity: a_site.cert.identity(),
+        peers: vec![peer],
+    };
+    let refused = env
+        .try_start_with(
+            &a_site.stores,
+            a_site.seed,
+            options(),
+            Some(settings(pin.clone())),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+
+    let b = b_site
+        .start(&env, vec![a_site.as_peer(&ca)], options())
+        .await;
+    let forged = rtk_kt::CheckpointNote::sign(current.head().clone(), &log_key(8)).unwrap();
+    for (served, trusted) in [(forged, false), (current, true)] {
+        let mut pin = pin.clone();
+        let log = pin.kt.get_mut(&other.id).unwrap();
+        // The fixture signs what it serves with the log's own key, so a forged log is one that the
+        // configuration knows under another.
+        if !trusted {
+            log.log_key = log_key(8).public_key();
+            log.checkpoint = served.clone();
+        }
+        log.source = Some(served_log(&env, served).await);
+        let a = a_site.start(&env, vec![pin], options()).await;
+        if trusted {
+            wait_peered(&a, b_site.id()).await;
+        } else {
+            tokio::time::sleep(QUIET).await;
+            assert!(!a.running.peered(b_site.id()));
+        }
+        a.stop().await;
+    }
+    b.stop().await;
 }

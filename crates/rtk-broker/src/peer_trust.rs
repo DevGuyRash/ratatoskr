@@ -53,10 +53,7 @@ const MAX_ANSWER: usize = 256 * 1024;
 
 impl LogSource {
     /// The network that reaches this log and nothing else.
-    pub(crate) fn network(
-        &self,
-        clock: Arc<dyn rtk_env::Clock>,
-    ) -> BrokerResult<rtk_net::Network> {
+    pub(crate) fn network(&self, clock: Arc<dyn rtk_env::Clock>) -> BrokerResult<rtk_net::Network> {
         let unusable = |_| BrokerError::Config("federation: unusable log address".into());
         let destination = rtk_net::Destination::parse(&self.origin).map_err(unusable)?;
         if destination.protocol() != rtk_net::Protocol::Https {
@@ -149,9 +146,8 @@ impl rtk_net::Dns for LogDns {
     fn resolve<'a>(
         &'a self,
         host: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>>
+    {
         if host == self.host && !self.addresses.is_empty() {
             return Box::pin(std::future::ready(Ok(self.addresses.clone())));
         }

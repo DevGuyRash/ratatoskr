@@ -4,7 +4,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{Member, Pki, introduce, manual_pki};
+use common::{Member, Pki, introduce, system_pki};
 use rtk_proto::PrincipalKind;
 use rtk_types::{HasOutcome, Outcome};
 
@@ -20,7 +20,7 @@ async fn outcome_of(member: &Member, other: &Member) -> Option<Outcome> {
 
 #[tokio::test]
 async fn only_people_of_listed_orgs_are_recorded() {
-    let (home, _) = manual_pki();
+    let home = system_pki();
     let (partner, stranger) = (home.separate_org(9), home.separate_org(11));
     let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
     let bob = Member::enroll(&partner, 2, PrincipalKind::Human).await;
@@ -54,7 +54,7 @@ async fn only_people_of_listed_orgs_are_recorded() {
 /// A list counts only with the signature of the endpoint's own org, and as a whole.
 #[tokio::test]
 async fn a_list_that_is_not_the_own_orgs_counts_for_nothing() {
-    let (home, _) = manual_pki();
+    let home = system_pki();
     let (partner, stranger) = (home.separate_org(9), home.separate_org(11));
     let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
     let bob = Member::enroll(&partner, 2, PrincipalKind::Human).await;
@@ -91,7 +91,7 @@ async fn a_list_that_is_not_the_own_orgs_counts_for_nothing() {
 /// own log, are not touched by it.
 #[tokio::test]
 async fn a_partners_forked_log_stops_only_that_partner() {
-    let (home, _) = manual_pki();
+    let home = system_pki();
     // The same org twice: one operator that keeps two logs under one key.
     let (shown, hidden) = (home.separate_org(9), home.separate_org(9));
     let alice = Member::enroll(&home, 1, PrincipalKind::Human).await;
