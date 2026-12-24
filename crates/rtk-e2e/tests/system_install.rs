@@ -167,6 +167,13 @@ fn host(arguments: &[&str]) {
         }
     }
     proof["steps"] = steps.into();
+    // The part with the veiled use names the cell init it ran with.
+    proof["cell_init"] = reports
+        .iter()
+        .map(|report| &report["cell_init"])
+        .find(|init| !init.is_null())
+        .expect("a veiled use ran")
+        .clone();
     proof["not_covered"] = open
         .map(|(_, claim, known)| serde_json::json!({"claim": claim, "known": known}))
         .to_vec()
@@ -233,9 +240,7 @@ fn signs_records(share: &Path, proof: &Path) {
     };
     let init = share.join("bin/rtk-cell-init");
     tool("trust", &[&desk, &output]).unwrap();
-    // No veiled use ran, so nobody can sign that one works with this cell init.
-    assert!(tool("sign", &[&desk, "1".as_ref(), &rtkd, proof, &output, &init]).is_err());
-    tool("sign", &[&desk, "1".as_ref(), &rtkd, proof, &output]).unwrap();
+    tool("sign", &[&desk, "1".as_ref(), &rtkd, proof, &output, &init]).unwrap();
     let read = |name: &str| std::fs::read(output.join(name)).unwrap();
     let trust: rtk_kt::ReleaseTrust = rtk_codec::from_slice(&read("release-trust.rce")).unwrap();
     let conformance: rtk_sdk::installation::ConformanceRecord =

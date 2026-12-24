@@ -82,7 +82,6 @@ Do not rely on these.
 - **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
 - **Deciding on your second device what a bridge asks:** whether it is attached, whose account somebody's is, and whether a command from outside is run. The test of this fails, and the cause is not known.
 - **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs, `rtk-calls-media` ([where to put it](../crates/rtkd-core/README.md#telephone-calls)).
-- **Running a program with a secret in a hardware cell on a system install** (a veiled use). The service refuses it.
 - **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
 
 ### Known faults
