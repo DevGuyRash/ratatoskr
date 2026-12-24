@@ -791,7 +791,6 @@ async fn invited_without_the_logs_word(
 /// Whoever asked, was let in and was away past the time their device gives a request finds their
 /// Welcome when they are back: they are a member by then (§4.3, §13.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a device whose airlock window is not 14 days cannot ask to join; docs/FOLLOWUPS.md"]
 async fn a_requester_that_was_away_comes_in_after_its_request_lapsed() {
     let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));

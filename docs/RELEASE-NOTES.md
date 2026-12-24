@@ -86,7 +86,6 @@ Do not rely on these.
 
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
-- **A device cannot ask to join a space** if you changed how long it keeps requests from strangers, which is 14 days unless you set something else. Nobody is told.
 
 ### What is missing
 
