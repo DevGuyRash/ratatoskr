@@ -1,6 +1,7 @@
 use crate::*;
 use crate::{
     instance::{EFFECT_REPORT_BYTES, EffectReservation, Inner, InvocationLease},
+    manifest::E2_LOOKUPS,
     meter::Meter,
     runtime::HostFunction,
 };
@@ -452,10 +453,19 @@ impl HostContext {
         if response_limit == 0 {
             return Err(Error::Invalid(Invalid::Limits));
         }
+        let sent = request.destination.len() as u64 + request.body.len() as u64 + response_limit;
+        let (requests, bytes) = match &self.operation.outcome_lookup {
+            None => (1, sent),
+            Some(prefix) => {
+                let looked_up = prefix.len() as u64 + 64 + response_limit;
+                let (sends, lookups) = (u64::from(E2_SENDS), u64::from(E2_LOOKUPS));
+                (sends + lookups, sends * sent + lookups * looked_up)
+            }
+        };
         self.meter.external(
             destination.origin().as_str(),
-            1,
-            request.destination.len() as u64 + request.body.len() as u64 + response_limit,
+            requests,
+            bytes,
             self.inner.services.clock.now(),
         )?;
         self.meter.charge(

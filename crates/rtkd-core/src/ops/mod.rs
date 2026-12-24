@@ -51,10 +51,12 @@ pub mod up;
 mod webhook;
 pub mod withdrawal;
 
-/// The background owners of one endpoint: its join exchanges and its link duties.
+/// The background owners of one endpoint: its join exchanges, its link duties and the open effects
+/// of its extensions.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
     _links: tokio_util::task::AbortOnDropHandle<()>,
+    _extensions: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 /// Shared state made available to every family module.
@@ -139,6 +141,9 @@ impl DispatchContext {
             return;
         }
         let device = endpoint.device();
+        let extensions = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            crate::extension::run(endpoint.clone()),
+        ));
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
@@ -156,6 +161,7 @@ impl DispatchContext {
             Drivers {
                 joins: driver,
                 _links: links,
+                _extensions: extensions,
             },
         );
     }

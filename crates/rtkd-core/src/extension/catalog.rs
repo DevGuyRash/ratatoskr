@@ -8,7 +8,7 @@ use crate::operator_files::{OperatorFile, Writer};
 use crate::{Error, Result};
 use rtk_crypto::{KeyClass, SigningKey, VerifyingKey};
 use rtk_policy::{OperationDescriptor, OperationRegistry, Right};
-use rtk_types::HasOutcome;
+use rtk_types::{DurationMs, EffectClass, HasOutcome, OperationalDefaults};
 use rtk_wasm::{Budgets, Capability, ExtensionPackage, Manifest, Runtime, Side};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, net::IpAddr, path::Path, sync::Arc};
@@ -77,17 +77,23 @@ impl Catalog {
             {
                 return Err(Error::malformed("extension catalog package"));
             }
-            // An extension's effect reaches an origin the guest names, which offers no durable
-            // key or lookup (§10.2), so this build performs extension effects only as E3.
-            if manifest
-                .operations
-                .iter()
-                .any(|op| op.effective_class() == rtk_types::EffectClass::E2)
-            {
-                return Err(Error::refused(
-                    rtk_types::Outcome::CapabilityAbsent,
-                    "extension E2 operation",
-                ));
+            // A sink whose keys do not outlast every retry and redrive is E3 (§10.2), and the
+            // operation has to say so. An endpoint with longer horizons of its own checks again
+            // before each effect.
+            let horizons = OperationalDefaults::default();
+            for op in &manifest.operations {
+                if op.effective_class() == EffectClass::E2 {
+                    rtk_types::defaults::check_dedup_retention(
+                        op.external_retention.unwrap_or(DurationMs::ZERO),
+                        horizons
+                            .retry_horizon
+                            .saturating_add(horizons.redrive_window),
+                        horizons.signature_freshness,
+                    )
+                    .map_err(|outcome| {
+                        Error::refused(outcome, "how long an extension's E2 system keeps its keys")
+                    })?;
+                }
             }
             // A swap keeps the endpoint's operation registry, which is fixed at start.
             let first = provision.first(&manifest.namespace);

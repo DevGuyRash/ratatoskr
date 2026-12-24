@@ -28,6 +28,7 @@ fn operation(name: &str, rights: &[&str]) -> OperationDescriptor {
         e3_stance: E3Stance::AtMostOnce,
         duplicate_tolerant: false,
         external_retention: None,
+        outcome_lookup: None,
         approval_required: false,
         human_ceremony: false,
         completion: BTreeSet::new(),

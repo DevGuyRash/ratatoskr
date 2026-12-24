@@ -908,7 +908,9 @@ impl EffectRunner {
             .await
     }
 
-    async fn classification(
+    /// The class and stance `op` runs under against a system that declares `declaration`, with
+    /// this endpoint's retry and redrive horizons.
+    pub async fn classification(
         &self,
         op: &str,
         declaration: ExternalDeclaration,

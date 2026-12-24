@@ -7,19 +7,25 @@
 //! process opens no socket (its seccomp filter refuses every one, so a compromised runtime
 //! cannot reach a network around this module) and never sees a key, an idempotency key or a
 //! journal receipt.
+//!
+//! An effect is E3 unless the signed manifest names the outcome lookup of an E2 operation (§10.2).
+//! The runner then looks an ambiguous outcome up by its key, and sends again under the same key
+//! only when the sink answers that it never acted on it.
 use rtk_proto::OutcomeStatus;
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
     Endpoint, ExternalDeclaration, ExternalSystem, HttpSystem, LookupAnswer,
 };
 use rtk_types::{
-    E3Stance, EffectClass, Generation, HasOutcome, MessageRef, Outcome, RegistrationId, RequestId,
-    Timestamp,
+    DurationMs, EffectClass, Generation, HasOutcome, MessageRef, Outcome, Param, RegistrationId,
+    RequestId, Timestamp,
 };
 use rtk_wasm::{
-    Capability, GatewayExecution, InvocationScope,
+    Capability, E2_SENDS, GatewayExecution, InvocationScope, OperationDescriptor,
     ipc::{EffectAnswer, EffectCall},
+    lookup_origin,
 };
+use std::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroizing;
 
 /// What the endpoint admitted for one invocation. The child's effect call must match it.
@@ -28,11 +34,8 @@ pub(crate) struct Admitted {
     pub generation: Generation,
     pub scope: InvocationScope,
     pub message: MessageRef,
-    pub class: EffectClass,
-    pub stance: E3Stance,
-    pub duplicate_tolerant: bool,
-    /// The response statuses the operation's verified manifest accepts as its effect done.
-    pub completion: std::collections::BTreeSet<u16>,
+    /// The operation as the module's verified manifest defines it.
+    pub operation: OperationDescriptor,
     /// The grants this invocation was admitted under.
     pub grants: Vec<AdmittedGrant>,
 }
@@ -54,27 +57,66 @@ impl Admitted {
     }
 }
 
-fn declaration(duplicate_tolerant: bool) -> ExternalDeclaration {
-    // A guest-chosen origin offers no durable keys or lookup, so it never earns E2 (§10.2).
+/// What the operator's signed manifest says of the system an operation calls. An E3 operation's
+/// origin promises nothing. An E2 operation's keeps the key for a stated time and answers a lookup
+/// by it.
+fn declaration(operation: &OperationDescriptor) -> ExternalDeclaration {
+    let keyed = operation.outcome_lookup.is_some();
     ExternalDeclaration {
-        durable_external_keys: false,
-        external_lookup: false,
-        external_retention: rtk_types::DurationMs::ZERO,
-        duplicate_tolerant,
+        durable_external_keys: keyed,
+        external_lookup: keyed,
+        external_retention: operation
+            .external_retention
+            .filter(|_| keyed)
+            .unwrap_or(DurationMs::ZERO),
+        duplicate_tolerant: operation.duplicate_tolerant,
     }
 }
 
 struct NetworkSystem {
     http: HttpSystem,
+    operation: OperationDescriptor,
     target: String,
     body: Zeroizing<Vec<u8>>,
     message: MessageRef,
-    duplicate_tolerant: bool,
-    completion: std::collections::BTreeSet<u16>,
+    /// How often this run may still send.
+    sends: AtomicU32,
+}
+impl NetworkSystem {
+    fn new(
+        network: &rtk_net::Network,
+        operation: &OperationDescriptor,
+        target: &str,
+        body: Zeroizing<Vec<u8>>,
+        response_bytes: usize,
+        message: MessageRef,
+        sends: u32,
+    ) -> Self {
+        Self {
+            http: HttpSystem::new(
+                network.clone(),
+                rtk_net::Limits {
+                    request_bytes: body.len().max(1),
+                    response_bytes,
+                    ..Default::default()
+                },
+                EffectTarget {
+                    effect_url: target.to_owned(),
+                    lookup_url: operation.outcome_lookup.clone(),
+                    declaration: declaration(operation),
+                },
+            ),
+            operation: operation.clone(),
+            target: target.to_owned(),
+            body,
+            message,
+            sends: AtomicU32::new(sends),
+        }
+    }
 }
 impl ExternalSystem for NetworkSystem {
     fn declaration(&self) -> ExternalDeclaration {
-        declaration(self.duplicate_tolerant)
+        declaration(&self.operation)
     }
     fn target(&self) -> &str {
         &self.target
@@ -90,6 +132,15 @@ impl ExternalSystem for NetworkSystem {
         })
     }
     async fn call(&self, permit: &EffectPermit, operation: &str, _: &[u8]) -> CallResult {
+        if self
+            .sends
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_err()
+        {
+            return CallResult::NotSent;
+        }
         // The body is the guest's; the attempt commits to the request's own arguments and target.
         match self.http.call(permit, operation, &self.body).await {
             // A 2xx says the sink accepted the request, and nothing follows about what it did
@@ -98,15 +149,24 @@ impl ExternalSystem for NetworkSystem {
             CallResult::Done(response)
                 if !response
                     .status
-                    .is_some_and(|status| self.completion.contains(&status)) =>
+                    .is_some_and(|status| self.operation.completion.contains(&status)) =>
             {
                 CallResult::Ambiguous(response)
             }
             result => result,
         }
     }
-    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-        LookupAnswer::Unknown
+    async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+        match self.http.lookup(permit).await {
+            // Only 200 says that the key was acted on; any other success says something else.
+            LookupAnswer::Found(response) if response.status != Some(200) => LookupAnswer::Unknown,
+            // "Not acted on" is what permits another send. Where none is left the outcome stays
+            // open: for the next lookup, for the request to be invoked again, or for a person.
+            LookupAnswer::NotFound if self.sends.load(Ordering::Relaxed) == 0 => {
+                LookupAnswer::Unknown
+            }
+            answer => answer,
+        }
     }
 }
 
@@ -124,6 +184,34 @@ pub(crate) async fn perform(
     }
 }
 
+/// Ask the system an E2 effect was sent to what became of it, and record what it answers (§10.2:
+/// after a crash the outcome is looked up). It carries the key and nothing of the request, and it
+/// never sends the effect: the capability to do that ended with the invocation (§16.4).
+pub(crate) async fn look_up(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    network: &rtk_net::Network,
+    operation: &OperationDescriptor,
+    destination: &str,
+    message: MessageRef,
+    request: RequestId,
+) -> Result<(), Outcome> {
+    let system = NetworkSystem::new(
+        network,
+        operation,
+        destination,
+        Zeroizing::new(Vec::new()),
+        rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize,
+        message,
+        0,
+    );
+    EffectRunner::new(endpoint.clone())
+        .run(client, message.space, request, &system)
+        .await
+        .map(drop)
+        .map_err(|error| error.outcome())
+}
+
 async fn run(
     endpoint: &Endpoint,
     client: &BrokerClient,
@@ -135,9 +223,9 @@ async fn run(
     if context.instance != admitted.instance
         || context.generation != admitted.generation
         || context.scope != admitted.scope
-        || context.class != admitted.class
-        || context.stance != admitted.stance
-        || admitted.class != EffectClass::E3
+        || context.class != admitted.operation.effective_class()
+        || context.stance != admitted.operation.effective_stance()
+        || context.class == EffectClass::E1
     {
         return Err(Outcome::PolicyDenied);
     }
@@ -147,6 +235,12 @@ async fn run(
         return Err(Outcome::PolicyDenied);
     }
     let origin = destination.origin().as_str().to_owned();
+    // Another system's answer says nothing about an effect sent here.
+    if let Some(prefix) = &admitted.operation.outcome_lookup
+        && lookup_origin(prefix).as_ref() != Some(&origin)
+    {
+        return Err(Outcome::PolicyDenied);
+    }
     // Authority is decided first, at the action boundary: the request, and a grant that
     // confers exactly this origin, must verify now. A name no held grant confers is never
     // resolved, because a lookup is itself a way to send data out (§16.2), and it is never
@@ -199,27 +293,35 @@ async fn run(
         .min(rtk_types::defaults::RESPONSE_BODY_READ_MAX as u32)
         .max(1) as usize;
     let body = Zeroizing::new(call.network.body.clone());
-    let system = NetworkSystem {
-        http: HttpSystem::new(
-            network.clone(),
-            rtk_net::Limits {
-                request_bytes: body.len().max(1),
-                response_bytes: limit,
-                ..Default::default()
-            },
-            EffectTarget {
-                effect_url: call.network.destination.clone(),
-                lookup_url: None,
-                declaration: declaration(admitted.duplicate_tolerant),
-            },
-        ),
-        target: call.network.destination.clone(),
-        body,
-        message: admitted.message,
-        duplicate_tolerant: admitted.duplicate_tolerant,
-        completion: admitted.completion.clone(),
+    let sends = if admitted.operation.outcome_lookup.is_some() {
+        E2_SENDS
+    } else {
+        // The runner repeats an E3 effect only where the operation allows duplicates, and bounds
+        // that itself.
+        u32::MAX
     };
+    let system = NetworkSystem::new(
+        network,
+        &admitted.operation,
+        &call.network.destination,
+        body,
+        limit,
+        admitted.message,
+        sends,
+    );
     let runner = EffectRunner::new(endpoint.clone());
+    // A sink that forgets its keys before this endpoint's retries and redrives end is not E2
+    // (§10.2). Nothing is journaled or sent under a class it does not have.
+    let class = runner
+        .classification(&admitted.scope.operation.to_string(), system.declaration())
+        .await
+        .map_err(|error| error.outcome())?
+        .class();
+    if class != context.class {
+        return Err(Outcome::BoundViolated {
+            parameter: Param::DedupRetention,
+        });
+    }
     let space = admitted.scope.space;
     let request = admitted.scope.request;
     let result = runner
