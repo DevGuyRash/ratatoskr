@@ -770,9 +770,15 @@ impl Extensions {
             .await
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "extension request"))?;
-        if current
-            .claim
-            .is_none_or(|claim| claim.0 != endpoint.device())
+        // A request that is invoked again, to finish an effect left open, may find its own claim
+        // lapsed: nothing could be recorded under that one.
+        let lapsed = current
+            .claim_expires_at
+            .is_none_or(|until| until <= endpoint.now());
+        if lapsed
+            || current
+                .claim
+                .is_none_or(|claim| claim.0 != endpoint.device())
         {
             let generation = current
                 .claim

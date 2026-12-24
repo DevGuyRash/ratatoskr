@@ -2932,6 +2932,37 @@ async fn an_e2_effect_whose_answer_was_lost_is_looked_up_and_happens_once() {
     assert_eq!((counts.duplicates, counts.replayed), (0, 0));
     assert!(k.unknown().await.effects.is_empty());
 }
+
+/// PRD §10.2, §16.4: the capability to send ends with the invocation. The same request invoked again
+/// under fresh grants looks first, and then sends under the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_left_open_is_finished_by_invoking_its_request_again() {
+    use rtk_testkit::Disposition;
+    let k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    for _ in 0..rtk_wasm::E2_SENDS {
+        k.fake.queue(Disposition::FailBefore(503));
+    }
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    let open = outcome_of(k.e.invoke(request, grants.clone()).await);
+    assert!(matches!(open, Outcome::OutcomeUnknown { .. }), "{open}");
+    assert_eq!(k.fake.counts().performed, 0);
+
+    // The grants of the first invocation are spent.
+    assert_eq!(
+        outcome_of(k.e.invoke(request, grants).await),
+        Outcome::PolicyDenied
+    );
+    let sends = u64::from(rtk_wasm::E2_SENDS);
+    assert_eq!(k.fake.counts().requests, sends);
+
+    let fresh =
+        k.e.network_grants(&k.installation, &k.origin, 20, request)
+            .await;
+    completed_invocation(k.e.invoke(request, fresh).await);
+    let counts = k.fake.counts();
+    assert_eq!((counts.requests, counts.performed), (sends + 1, 1));
+    assert!(k.unknown().await.effects.is_empty());
+}
 fn completed_invocation(reply: Reply<ExtensionInvocation>) {
     match reply {
         Reply::Completed { .. } => {}
