@@ -4430,8 +4430,10 @@ where
     ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
         // Read once for the whole commit: a large one names as many packages as it adds devices.
         #[cfg(feature = "gateway-links")]
-        let mut redeemed: Vec<(rtk_links::tickets::PackageUse, rtk_links::machine::LinkRecord)> =
-            Vec::new();
+        let mut redeemed: Vec<(
+            rtk_links::tickets::PackageUse,
+            rtk_links::machine::LinkRecord,
+        )> = Vec::new();
         #[cfg(feature = "gateway-links")]
         for package in crate::mls::welcome_references(&commit.welcome)
             .map_err(|_| BrokerError::refused(Outcome::Malformed))?

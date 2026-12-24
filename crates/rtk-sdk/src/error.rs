@@ -83,9 +83,7 @@ pub enum SdkError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NotifyRefused {
     /// The space's policy.
-    #[error(
-        "This space allows no notices to other services. Whoever administers it decides that."
-    )]
+    #[error("This space allows no notices to other services. Whoever administers it decides that.")]
     Space,
     /// The principal lacks `read` there.
     #[error("You have no right to read this space, so you can get no notices of it.")]
