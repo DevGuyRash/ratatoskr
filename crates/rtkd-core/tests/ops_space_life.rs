@@ -663,6 +663,50 @@ async fn a_member_burns_its_own_copy_and_the_floor_holds_it_back() {
     life.close().await;
 }
 
+/// §8.2, §8.8: a space lists the triggers its members may choose. The end that an edit or a quote
+/// takes over from its message is no choice, so both work where nobody may choose an end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_message_takes_over_is_not_chosen_by_its_sender() {
+    let life = Life::new().await;
+    life.envelope(DurationMs::ZERO, None).await;
+    let at = life.f.members[0]
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_days(1));
+    let chosen = life.message("chosen", burn(BurnTrigger::AtTime { at }, false));
+    assert_outcome(
+        &life.api[0].call::<ops::MessageSend>(&chosen).await,
+        Outcome::PolicyDenied,
+    );
+    let message = life.send(0, life.message("the codde", None)).await;
+    let mut reply = life.message("which one?", None);
+    reply.reply_to = Some(message);
+    reply.quote = Some(QuoteInput {
+        excerpt: rtk_proto::Excerpt::Text("codde".into()),
+    });
+    life.send(1, reply).await;
+    let edit = MessageEditRequest {
+        message,
+        text: "the code".into(),
+        idempotency_key: rtk_types::RequestId::from_bytes([62; 16]),
+        automatic: None,
+    };
+    let edited = life.api[0].call::<ops::MessageEdit>(&edit).await.reply;
+    assert!(
+        matches!(
+            edited,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
+        ),
+        "{edited:?}"
+    );
+    until(async || life.find(1, "code").await.is_some()).await;
+    life.close().await;
+}
+
 /// §8.3: an edit ends with the message it replaces, so one that would end before the floor is
 /// refused, and its author is told what to do instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

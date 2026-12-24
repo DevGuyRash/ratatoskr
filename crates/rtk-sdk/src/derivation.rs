@@ -608,7 +608,7 @@ pub(crate) fn seed_fork(
         let copy = carry(ctx, manifest, payloads, source, destination.to_string())?;
         let mut compose = Compose::new(destination, thread, Payload::External(copy));
         compose.derived_from.extend(plan.sources.iter().copied());
-        compose.burn = Some(burn);
+        compose.inherit(burn);
         let id = crate::outbox::queue(ctx, compose)?;
         if has_attachments {
             // The draft cannot be encrypted or sent until its independently keyed blobs
@@ -736,7 +736,7 @@ pub(crate) fn tell_members(ctx: &mut Ctx<'_>, copy: MessageRef, body: &SealedBod
             body: rtk_codec::to_vec(&Provenance { copy, statement })?,
         }),
     );
-    compose.burn = Some(burn);
+    compose.inherit(burn);
     compose.retention = Some(retention);
     let id = crate::outbox::queue(ctx, compose)?;
     let mut key = seq_key(copy.space, copy.seq);
@@ -1102,7 +1102,7 @@ impl ExternalSystem for ExportSystem {
                 }
                 manifest.attachments = attachments.iter().map(|a| a.info()).collect();
                 let retained = manifest.retention;
-                let burn = manifest.burn.clone();
+                let mut burn = manifest.burn.clone();
                 let event = permit.effect.to_string();
                 let copy = carry(ctx, manifest, payloads, permit.space, event)?;
                 let mut compose =
@@ -1110,19 +1110,15 @@ impl ExternalSystem for ExportSystem {
                 compose.derived_from.extend(plan.sources.iter().copied());
                 compose.attachments = attachments;
                 compose.retention = Some(retained);
-                compose.burn = Some(burn);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.
                 if let Some(ceiling) = retained.ceiling() {
                     let at = ctx.now.saturating_add(ceiling);
-                    let burn = compose
-                        .burn
-                        .as_mut()
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
                     let mut triggers = burn.triggers.triggers().to_vec();
                     triggers.push(rtk_types::BurnTrigger::AtTime { at });
                     burn.triggers = rtk_types::BurnClass::new(triggers);
                 }
+                compose.inherit(burn);
                 let id = crate::outbox::queue(ctx, compose)?;
                 ctx.tx.put(EXPORTED, &permit.ext_key.0, &id)?;
                 for source in &plan.sources {
