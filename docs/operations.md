@@ -158,8 +158,6 @@ rtk --state-dir /srv/ratatoskr/server/operator handle issue \
 rtk dm ada@example.org                                                  # anywhere
 ```
 
-In the last test run a member could not look a name up. If that happens to you, use the principal ID.
-
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
 ### A second computer for the same person
@@ -189,6 +187,8 @@ A person can use a further computer that reads and writes as them. This is **not
 6. **First:** run the command of step 4 again. Now it prints the `approval`.
 7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
 8. **The new computer is in no space yet.** On the first one run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. Run `rtk up` on the new computer first and wait half a minute. If its list stays empty, repeat `rtk invite`. Messages from before do not come along.
+
+It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
 
 If a step says that a proposal has expired or is not valid yet, compare the clocks of the devices.
 
@@ -266,7 +266,7 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 Credentials (30 days) are renewed when 10 days are left.
 
-**Keep the server's clock right,** and check it before `rtkd server init`. If it runs more than an hour ahead while members are enrolled or renewed, their identities stop working weeks later, and nothing repairs them ([details](FOLLOWUPS.md#clocks-and-long-absence)).
+**Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 
 ### Back up
 
@@ -447,8 +447,8 @@ Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through 
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
-- **A lost disk ends the server.** Then you set up a new one and invite everybody again.
+- **A lost disk ends the server.** Then you set up a new one and invite everybody again. A space cannot move to another server either.
 - **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
-- **People on the servers of two organizations cannot share a space.**
+- **A space holds people of at most two organizations,** and nothing tells its members that another organization's server runs it.
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
