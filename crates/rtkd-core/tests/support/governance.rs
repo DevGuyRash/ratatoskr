@@ -556,7 +556,7 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
-            member.start_remote_broker(&address).await.unwrap();
+            connect(member, &address).await;
         }
         let invitation = members[0]
             .endpoint()
@@ -642,6 +642,15 @@ impl Fixture {
         drop(self.members);
         self.broker.shutdown().await;
     }
+}
+
+/// Connect `runtime` to the fixture's broker at `address`. The witnesses that [`static_kt`] pins
+/// answer nobody, so each round in which the daemon asks them takes the freshness of the log away.
+/// It stops asking here, and reads what the broker says of the log once more.
+pub async fn connect(runtime: &EndpointRuntime, address: &str) {
+    runtime.start_remote_broker(address).await.unwrap();
+    runtime.stop_monitoring().await;
+    let _ = runtime.sequencer().await.unwrap().refresh_authority().await;
 }
 
 pub async fn synchronize(
