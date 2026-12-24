@@ -346,6 +346,28 @@ async fn an_agents_credential_opens_nothing_and_a_confined_agent_cannot_rewrite_
             .is_some_and(|detail| detail.contains("the starter's own files"))
     })
     .await;
+    // Nor may it reach that file where a link leads to it.
+    let file = w.home.path().join("config/agents.toml");
+    std::fs::rename(&file, w.file("agents.toml")).unwrap();
+    std::fs::write(
+        w.file("agents.toml"),
+        format!(
+            "[agent]\ncommand = [{:?}]\nworkspace = {:?}\n",
+            w.file("agent.sh"),
+            w.file("")
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(w.file("agents.toml"), &file).unwrap();
+    let before = w.last_run().await["ended_at"].clone();
+    until("the link is seen through", async || {
+        let last = w.last_run().await;
+        last["ended_at"] != before
+            && last["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("the starter's own files"))
+    })
+    .await;
     assert_eq!(w.read("log"), "");
     w.close().await;
     session.await.unwrap().unwrap();

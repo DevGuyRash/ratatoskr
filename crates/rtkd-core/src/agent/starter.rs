@@ -7,9 +7,10 @@
 //! in the operator's own `agents.toml`: the service names no program, argument or directory.
 //!
 //! Each end checks the other by the account the kernel names. The service also asks for the
-//! installation's own credential, which no agent is given, so that an agent's token opens
-//! nothing here. The class a run got is this account's word alone, so the service keeps counting
-//! the run as unconfined.
+//! operator's own credential, so that the token of a run or of a further agent opens nothing here.
+//! Whoever has the operator's credential could already have one issued for every local agent. The
+//! class a run got is this account's word alone, so the service keeps counting the run as
+//! unconfined.
 //!
 //! The service asks and the starter answers, one frame each. When the connection ends the starter
 //! ends its runs, as a keeper does when its daemon is gone. The record of a run
@@ -132,7 +133,7 @@ impl Starter {
                 () = stop.cancelled() => return,
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        if let Err(error) = within(GREETING, self.greet(&context, stream)).await {
+                        if let Err(error) = self.greet(&context, stream).await {
                             tracing::warn!(%error, "an agent starter was not admitted");
                         }
                     }
@@ -147,7 +148,10 @@ impl Starter {
     }
 
     async fn greet(&self, context: &DispatchContext, mut stream: LocalStream) -> Result<()> {
-        let credential = rtk_ipc::read_secret_frame(&mut stream, MAX_CREDENTIAL).await?;
+        let credential = within(GREETING, async {
+            Ok(rtk_ipc::read_secret_frame(&mut stream, MAX_CREDENTIAL).await?)
+        })
+        .await?;
         let owner = match std::str::from_utf8(&credential)
             .ok()
             .and_then(|value| context.tokens.verify_authorization(value).ok())
@@ -155,6 +159,8 @@ impl Starter {
             Some(token) => context.agents.is_owner(token).await,
             None => false,
         };
+        // The pulse has no shorter limit here: a question that is given up closes the connection it
+        // was asked on, and that ends the runs of the starter that is there.
         let refusal = if !owner {
             Some("only the operator's own credential may start agents")
         } else if self.pulse().await.is_ok() {
@@ -163,10 +169,10 @@ impl Starter {
             None
         };
         if let Some(reason) = refusal {
-            send(&mut stream, &Answer::Refused(reason.into())).await?;
+            within(GREETING, send(&mut stream, &Answer::Refused(reason.into()))).await?;
             return Err(Error::denied(reason));
         }
-        send(&mut stream, &Answer::Done).await?;
+        within(GREETING, send(&mut stream, &Answer::Done)).await?;
         *self.link.lock().await = Some(stream);
         self.connected.send_replace(true);
         Ok(())
@@ -334,12 +340,17 @@ impl Place {
         crate::config::check_agent_directory(&program.workspace)
             .and_then(|()| crate::config::check_pass_environment(&program.pass_environment))
             .map_err(|error| format!("{}: {error}", self.programs.display()))?;
-        // From in there a confined agent could write what the next wake starts, unconfined.
+        // From in there a confined agent could write what the next wake starts, unconfined. The
+        // file itself counts too: it may be a link to somewhere else.
         if program.confined
-            && [Some(self.state.as_path()), self.programs.parent()]
-                .into_iter()
-                .flatten()
-                .any(|own| overlaps(&program.workspace, own))
+            && [
+                Some(self.state.as_path()),
+                self.programs.parent(),
+                Some(self.programs.as_path()),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|own| overlaps(&program.workspace, own))
         {
             return Err("its workspace holds the starter's own files".into());
         }
@@ -470,10 +481,10 @@ pub async fn run() -> Result<()> {
             "agents are started by the account that operates the service, never by root",
         ));
     }
-    let mut lock = None;
+    let mut held = Held::default();
     let mut said = None;
     loop {
-        let ended = connect(&mut lock).await;
+        let ended = connect(&mut held).await;
         if own_installer().is_none() {
             return Ok(());
         }
@@ -496,21 +507,35 @@ pub async fn run() -> Result<()> {
     }
 }
 
-async fn connect(lock: &mut Option<std::fs::File>) -> Result<()> {
+/// What this process keeps from one connection to the next.
+#[derive(Default)]
+struct Held {
+    /// See [`claim`].
+    lock: Option<std::fs::File>,
+    /// The installed build this process was found to be. Reading a whole executable can take
+    /// longer than the service waits for a greeting; the next connection then finds it here.
+    build: Option<[u8; 32]>,
+}
+
+async fn connect(held: &mut Held) -> Result<()> {
     let access = Access::load(Service::Endpoint)?;
     let stream = rtk_ipc::connect_stream(Service::Endpoint.starter_socket()).await?;
     if rtk_ipc::peer_credentials(&stream)?.uid != access.server_uid {
         return Err(Error::denied("another account answers for the service"));
     }
-    if Installation::for_service()?.verify_self().is_err() {
-        return Err(Error::refused(
-            Outcome::CasConflict,
-            "this is not the installed rtkd; start the installed one",
-        ));
+    let installation = Installation::for_service()?;
+    if held.build != Some(installation.build()) {
+        if installation.verify_self().is_err() {
+            return Err(Error::refused(
+                Outcome::CasConflict,
+                "this is not the installed rtkd; start the installed one",
+            ));
+        }
+        held.build = Some(installation.build());
     }
     let place = Place::of_session(&access)?;
-    if lock.is_none() {
-        *lock = Some(claim(&place.state)?);
+    if held.lock.is_none() {
+        held.lock = Some(claim(&place.state)?);
     }
     serve(stream, &access.authorization, &place).await
 }
