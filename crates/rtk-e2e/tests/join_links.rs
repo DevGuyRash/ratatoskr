@@ -342,7 +342,6 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
         let (_, sent) = daemon
             .cli(&["send", "--space", &id, "--text", text], None)
             .await;
-        // The broker may have taken it at once.
         let taken = sent["reply"]["status"] == "completed";
         assert!(
             taken || sent["reply"]["outcome"] == "durably-queued",
