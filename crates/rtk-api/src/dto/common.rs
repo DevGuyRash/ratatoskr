@@ -254,6 +254,16 @@ pub struct SpaceRequest {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SpaceLeaveRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Leave although nobody who stays can administer the space: nobody can invite, remove members
+    /// or change roles there from then on.
+    #[serde(default)]
+    pub leave_unadministered: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MessageRequest {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,

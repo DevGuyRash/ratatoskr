@@ -1232,6 +1232,12 @@ where
         },
         // Which principals are here, and which of them recover, is nobody else's business.
         Err(BrokerError::Refused(Outcome::NotAdmitted)) => not_found(),
+        // Told only to a device that could have objected.
+        Err(BrokerError::Refused(Outcome::PolicyInputStale)) => respond(
+            StatusCode::GONE,
+            "text/plain",
+            Bytes::from_static(b"expired"),
+        ),
         Err(error) => enrollment_failure(error),
     }
 }

@@ -121,10 +121,15 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
     let kept = steps.last().unwrap();
     assert_eq!(kept["if"], "always()");
     assert_eq!(kept["with"]["name"], "results-${{ matrix.part }}");
+    // With a second path the artifact would hold the directories, and the verdict finds nothing.
+    assert_eq!(kept["with"]["path"], "target/xtask-results/**");
 
     let verdict = &workflow["jobs"]["verdict"];
     assert_eq!(verdict["needs"], "part");
-    assert!(verdict["if"].as_str().unwrap().contains("always()"));
+    assert!(
+        verdict["if"].as_str().unwrap().contains("!cancelled()"),
+        "also after a failed part"
+    );
     assert!(
         verdict["steps"]
             .as_array()

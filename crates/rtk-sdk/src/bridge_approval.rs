@@ -741,15 +741,13 @@ impl Endpoint {
             .await
     }
 
-    /// The attachments that stand in `space` now, as every member derives them. They are the space's
-    /// own state, no message in it, so they ask for no right to read.
+    /// The attachments that stand in `space` now, as every member derives them, without those whose
+    /// attacher this endpoint knows to be revoked. They are the space's own state, no message in it,
+    /// so they ask for no right to read.
     pub async fn bridge_attachments(&self, space: SpaceId) -> Result<Vec<HeldAttachment>> {
         self.run(move |ctx| {
             space::load(ctx.tx, space)?;
-            Ok(held(ctx.tx, space)?
-                .into_values()
-                .filter(|row| row.stands(ctx.now))
-                .collect())
+            standing(ctx, space)
         })
         .await
     }
@@ -916,6 +914,29 @@ impl HeldAttachment {
             && self.ended.is_none_or(|ended| message.seq < ended)
             && at < self.attachment.expires
     }
+    /// When a revocation of the attacher, or of the device it declared this on, ended it, or why this
+    /// endpoint cannot tell. This is no part of the space's state, which ends it where a commit takes
+    /// the attacher out: members read of a revocation at different times.
+    fn revoked(
+        &self,
+        ctx: &crate::endpoint::Ctx<'_>,
+    ) -> Result<std::result::Result<Option<Timestamp>, Outcome>> {
+        let attacher = self.attachment.attacher;
+        crate::receive::verdict(crate::departure::revoked_at(ctx, attacher, self.device))
+    }
+    /// Whether no revocation had ended it at `at`. What was sequenced after the last this endpoint
+    /// heard of revocations counts only while that is recent enough to act on.
+    fn unrevoked(&self, ctx: &crate::endpoint::Ctx<'_>, at: Timestamp) -> Result<bool> {
+        let heard = crate::facts::marks(ctx.tx)?.revocation;
+        if heard.is_none_or(|(_, heard)| heard < at)
+            && crate::receive::verdict(crate::facts::require_fresh_authority(ctx.tx, ctx.now))?
+                .is_err()
+        {
+            return Ok(false);
+        }
+        let revoked = self.revoked(ctx)?;
+        Ok(revoked.is_ok_and(|ended| ended.is_none_or(|ended| at < ended)))
+    }
     /// Whether the attacher, on the device that declared it, and the bridge are in the group.
     fn has_its_parties(&self, roster: &[DeviceCertificate]) -> bool {
         let attachment = &self.attachment;
@@ -939,6 +960,21 @@ pub(crate) fn held(
         .into_iter()
         .map(|(_, row)| (row.attachment.registration, row))
         .collect())
+}
+
+/// The attachments of `space` that stand now, as far as this endpoint knows: the space's state holds
+/// them, and no revocation read here has ended them before the space is told (PRD §4.7).
+pub(crate) fn standing(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+) -> Result<Vec<HeldAttachment>> {
+    let mut standing = Vec::new();
+    for row in held(ctx.tx, space)?.into_values() {
+        if row.stands(ctx.now) && !matches!(row.revoked(ctx)?, Ok(Some(_))) {
+            standing.push(row);
+        }
+    }
+    Ok(standing)
 }
 
 /// Check the attachments a newcomer was handed at `commit` as far as it can: whether the space
@@ -1167,7 +1203,8 @@ pub(crate) fn apply_detached(
 /// Whether `principal` was, where `message` was sequenced `at`, a bridge attached to its space for
 /// `platform` (PRD §17.6), or is the bridge its own membership lock names (§6.11). A member that is
 /// neither speaks for no platform, whatever its messages look like, and a bridge before its
-/// attachment and after it is a member like any other.
+/// attachment and after it is a member like any other. The attachment ends with a revocation of its
+/// attacher (§4.7), also before the space has taken the attacher out.
 pub(crate) fn is_bridge(
     ctx: &crate::endpoint::Ctx<'_>,
     message: MessageRef,
@@ -1182,11 +1219,16 @@ pub(crate) fn is_bridge(
     }
     let mut rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, space.as_bytes())?;
     rows.extend(ctx.tx.scan(PAST, space.as_bytes())?);
-    Ok(rows.iter().any(|(_, row)| {
-        row.attachment.bridge == principal
+    for (_, row) in &rows {
+        if row.attachment.bridge == principal
             && row.attachment.platform == platform
             && row.covers(message, at)
-    }))
+            && row.unrevoked(ctx, at)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn carry(

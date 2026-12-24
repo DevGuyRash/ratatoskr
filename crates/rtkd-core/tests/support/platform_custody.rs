@@ -238,8 +238,10 @@ impl Custody {
             OsRng.fill_bytes(&mut bytes);
             bytes
         };
+        let nonce: [u8; 32] = rtk_crypto::sha256(&random());
         let policy = UsePolicy {
-            handle: SecretHandleId::from_bytes(random()),
+            // A handle holds its creator, as the statement signed below says it does.
+            handle: rtk_proto::secret_handle_id(owner.principal, &nonce).unwrap(),
             lineage: LineageId::from_bytes(random()),
             creator: owner.principal,
             generation: Generation(1),
@@ -375,6 +377,17 @@ impl Custody {
             IngestAnswer::Sealed { payload, .. } => payload,
             other => panic!("activation: {other:?}"),
         };
+        let statement = owner
+            .endpoint
+            .sign_secret_authority(
+                nonce,
+                policy.generation,
+                space,
+                IngestOrigin::Import,
+                *creator.root.as_bytes(),
+            )
+            .await
+            .unwrap();
         record(
             state,
             space,
@@ -385,6 +398,7 @@ impl Custody {
             confirmation,
             grants,
             recipients,
+            statement,
         );
         policy.handle
     }
@@ -483,6 +497,7 @@ fn record(
     confirmation: Signed<CeremonyConfirmation>,
     grants: Vec<GrantFacts>,
     recipients: Vec<CustodianRecipient>,
+    statement: Signed<rtk_proto::SecretAuthority>,
 ) {
     #[derive(serde::Serialize)]
     struct Record<'a> {
@@ -501,7 +516,7 @@ fn record(
         // A record is read only as it is written, so every field of it is here, the empty ones too.
         signers: Vec<()>,
         recipients: Vec<CustodianRecipient>,
-        authority: Option<()>,
+        authority: Option<Signed<rtk_proto::SecretAuthority>>,
         replaces: Option<()>,
         replaced: bool,
         outbox: Option<()>,
@@ -557,7 +572,7 @@ fn record(
         revealed_at: None,
         signers: Vec::new(),
         recipients,
-        authority: None,
+        authority: Some(statement),
         replaces: None,
         replaced: false,
         outbox: None,

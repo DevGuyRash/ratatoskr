@@ -470,13 +470,10 @@ impl<'de> Deserialize<'de> for RecoveryAdmission {
 }
 
 impl RecoveryAdmission {
-    /// The journal record that opens the objection window for this admission (§4.6), refused
-    /// unless the announcement is the admitted device's own and dated like its certificate, which
-    /// must not be later than `now`: one from the future would never open a window.
-    pub fn announced(
-        &self,
-        now: Timestamp,
-    ) -> Result<crate::journal::IdentityRecord, IdentityError> {
+    /// Refuse this admission unless the announcement is the admitted device's own and dated like its
+    /// certificate, which must not be later than `now`: one from the future would never open a
+    /// window.
+    pub fn check(&self, now: Timestamp) -> Result<(), IdentityError> {
         let certificate = &self.certificate.statement;
         crate::journal::RecoveryAnnouncement::of_recovered(
             &self.announcement,
@@ -486,11 +483,29 @@ impl RecoveryAdmission {
         if certificate.issued_at > now {
             return Err(IdentityError::PolicyDenied);
         }
+        Ok(())
+    }
+
+    /// The journal record that opens the objection window for this admission (§4.6), where `signer`
+    /// is the recovery signer that made it. It admits the device and changes the code in one.
+    pub fn announced(
+        &self,
+        signer: VerifyingKey,
+        now: Timestamp,
+    ) -> Result<crate::journal::IdentityRecord, IdentityError> {
+        self.check(now)?;
+        let code = crate::journal::SpentCode {
+            signer,
+            rotation: self.rotation.clone(),
+            device_signature: self.device_signature,
+        };
+        code.check(&self.certificate)?;
         Ok(crate::journal::IdentityRecord::Recovery {
             announcement: self.announcement.clone(),
             authority: None,
             certificate: Some(self.certificate.clone()),
             controllers: self.controllers.clone(),
+            code: Some(code),
         })
     }
 }

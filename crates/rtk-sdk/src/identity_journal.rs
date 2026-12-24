@@ -418,12 +418,25 @@ pub(crate) fn ended(
     if crate::departure::expelled(tx, trust, now, principal)? {
         return Ok(true);
     }
+    Ok(reissued_at(tx, trust, now, principal)?.is_some())
+}
+
+/// When the re-issuance of `principal`, as [`ended`] describes it, took effect, if one has.
+pub(crate) fn reissued_at(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+) -> Result<Option<Timestamp>> {
     Ok(held_recoveries(tx, trust, now, principal)?
         .iter()
-        .any(|record| {
+        .filter(|record| {
             record.announcement.statement.kind == rtk_identity::RecoveryEventKind::IdentityReissued
                 && record.announcement.statement.device.is_none()
-                && matches!(record.state, RecoveryState::Applied { .. })
+        })
+        .find_map(|record| match record.state {
+            RecoveryState::Applied { at } => Some(at),
+            _ => None,
         }))
 }
 

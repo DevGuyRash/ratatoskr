@@ -122,6 +122,38 @@ fn public_wire_records_match_compatibility_vectors() {
     );
 }
 
+/// PRD §19: reservations moved out of the record, and a record stored with one is still read.
+#[test]
+fn a_record_stored_with_a_reservation_is_still_read() {
+    let (live, _) = activate(common::spec(72, LinkLevel::L0, LinkVerb::View));
+    let row = NewLink::new(live, None, None).unwrap().into_record();
+    let bytes = rtk_codec::to_vec(&row).unwrap();
+    // The field's key, then the tag of its `Option`.
+    let none = b"\x07pending\x00";
+    let at = bytes
+        .windows(none.len())
+        .position(|window| window == none)
+        .expect("a new record says that nothing is reserved");
+    let reservation = Redemption::sign(
+        id(72),
+        creator(),
+        device(),
+        Some(KeyPackageRef([17; 32])),
+        &signer(),
+    )
+    .unwrap()
+    .statement;
+    let mut stored = bytes[..at + none.len() - 1].to_vec();
+    stored.push(1);
+    stored.extend(rtk_codec::to_vec(&reservation).unwrap());
+    stored.extend(&bytes[at + none.len()..]);
+
+    let read: rtk_links::machine::LinkRecord = rtk_codec::from_slice(&stored).unwrap();
+    assert_eq!(read.declaration(), row.declaration());
+    assert_eq!(read.state(NOW), State::Live);
+    assert_eq!(read.redemptions(), 0, "a reservation used nothing up");
+}
+
 proptest::proptest! {
     #[test]
     fn domain_frames_reject_hostile_rce_without_panicking(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..8192)) {
@@ -360,7 +392,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
             "f5aa855f4626bcdea882d1d3fcfe0feb651d5898a36389f0acd45a2b72fba9a2",
             "f8f8246f807ee543be81bc380b7da1835a4563013bafcca796f8776d95a07e32",
             "17103932e5829f16a15f1bc14bea1f065de50a3f9a62578226ad081d450e46ac",
-            "ACCEPTANCE",
+            "908f9f8da34dfc19639bd28a73202d598f73c6633db63b3230810ee378d95d6e",
             "85154f22202dc9ac5fc6d08c9b0b7b9ba186b87c422d347aaa050cb4ac48f4b0",
             "239aaa66a3294534e30f6dd94a40be9d3817e34b8c402f54eda650f4ae92db56",
             "40a1189cf8a849c1c88b37ac24ec5778e1723f5e8cd65d69474e61e0bbe0b723"

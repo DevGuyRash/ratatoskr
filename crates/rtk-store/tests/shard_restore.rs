@@ -140,11 +140,7 @@ async fn restore_covers_completed_and_interrupted_relocation_targets() {
         router.set_restore_decision(&decision).await.unwrap();
         let target = SqlitePrimaryStore::open(&target_path).unwrap();
         assert_eq!(target.restore_refusal().await.unwrap(), decision.refusal());
-        let journal = SqliteJournalStore::in_memory().unwrap();
-        let gaps = router
-            .mark_evidence_gaps(&journal, space, since, None)
-            .await
-            .unwrap();
+        let gaps = router.mark_evidence_gaps(space, since).await.unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].request_id, record.request_id);
         source.move_space_to(&target, space, lease).await.unwrap();

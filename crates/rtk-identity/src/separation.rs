@@ -254,7 +254,8 @@ impl SignedOrgCustody {
         if self.authority.org != root.org() || custody.principal != principal {
             return Err(IdentityError::PolicyDenied);
         }
-        self.authority.verify(root, custody.at)?;
+        // It stays the org's word after the root was rotated.
+        root.certified(&self.authority).verify(root, custody.at)?;
         self.custody
             .verify(&self.authority.key)
             .map_err(|_| IdentityError::SignatureInvalid)

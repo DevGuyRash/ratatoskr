@@ -161,6 +161,12 @@ pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> R
             combined.stop_execution |= andon.stop_execution;
         }
     }
+    // What this device never read may have been a stop, or have taken a right. Until another member
+    // was seen to hold the same state, its agents start nothing there.
+    if crate::newcomer::may_be_behind(tx, space)? {
+        combined.pause_dispatch = true;
+        combined.stop_execution = true;
+    }
     Ok(combined)
 }
 

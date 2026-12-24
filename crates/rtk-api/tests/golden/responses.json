@@ -1210,7 +1210,10 @@
           4096,
           16384,
           65536
-        ]
+        ],
+        "leaving": [],
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -1318,7 +1321,10 @@
           4096,
           16384,
           65536
-        ]
+        ],
+        "closed": null,
+        "leaving": [],
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -7584,7 +7590,8 @@
         "wake": {
           "granted": "none",
           "requested": "normal",
-          "tier": "E"
+          "tier": "E",
+          "outcome": null
         },
         "receipts": []
       },
@@ -7801,7 +7808,9 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           },
           {
             "at": 1000,
@@ -7840,7 +7849,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           },
           {
             "at": 1000,
@@ -7865,7 +7876,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -7952,7 +7965,9 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           },
           {
             "at": 1000,
@@ -7991,7 +8006,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           },
           {
             "at": 1000,
@@ -8016,7 +8033,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           }
         ],
         "next_cursor": "page-2"
@@ -8236,7 +8255,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -8297,7 +8318,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -8369,7 +8392,9 @@
           "supersedes": null,
           "superseded_by": null,
           "host_readable": false,
-          "provenance": null
+          "provenance": null,
+          "burn_label": null,
+          "shared": null
         },
         "edited": null
       },
@@ -8533,7 +8558,9 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "host_readable": true,
-        "provenance": "verified by the host, not by a member; forgeable by the host"
+        "provenance": "verified by the host, not by a member; forgeable by the host",
+        "shared": null,
+        "burn_label": null
       },
       "status": "completed"
     },
@@ -8580,7 +8607,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           },
           {
             "at": 1000,
@@ -8611,7 +8640,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": "asserted by the member that brought it in, not by its author"
+            "provenance": "asserted by the member that brought it in, not by its author",
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -8695,7 +8726,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -9437,7 +9470,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         },
         "result": {
@@ -9825,7 +9860,10 @@
           4096,
           16384,
           65536
-        ]
+        ],
+        "leaving": [],
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -9860,7 +9898,10 @@
           4096,
           16384,
           65536
-        ]
+        ],
+        "leaving": [],
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -9895,7 +9936,10 @@
           4096,
           16384,
           65536
-        ]
+        ],
+        "closed": null,
+        "leaving": [],
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -9928,7 +9972,8 @@
         "until": 5000,
         "accepted": true,
         "outcome": null,
-        "notice": null
+        "notice": null,
+        "ended_by": null
       },
       "status": "completed"
     },
@@ -9955,7 +10000,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.leave/3"
+    "schema": "cli.json.space.leave/4"
   },
   "space.legal_hold.apply": {
     "operation": "space.legal_hold.apply",
@@ -9999,7 +10044,10 @@
               4096,
               16384,
               65536
-            ]
+            ],
+            "closed": null,
+            "leaving": [],
+            "agents_held": null
           }
         ],
         "next_cursor": "page-2"
@@ -10128,7 +10176,10 @@
           4096,
           16384,
           65536
-        ]
+        ],
+        "leaving": [],
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -10295,7 +10346,10 @@
           4096,
           16384,
           65536
-        ]
+        ],
+        "leaving": [],
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -10428,8 +10482,12 @@
             4096,
             16384,
             65536
-          ]
-        }
+          ],
+          "closed": null,
+          "leaving": [],
+          "agents_held": null
+        },
+        "recovery_note": null
       },
       "status": "completed"
     },
@@ -10646,7 +10704,8 @@
             "until": 5000,
             "accepted": false,
             "outcome": "declined-by-recipient-policy",
-            "notice": null
+            "notice": null,
+            "ended_by": null
           }
         ]
       },
@@ -10713,7 +10772,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next": null
@@ -10830,7 +10891,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           }
         ],
         "next": null

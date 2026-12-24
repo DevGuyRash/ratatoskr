@@ -198,6 +198,7 @@ pub(super) fn run(
             authority: Some(certificate),
             certificate: None,
             controllers: None,
+            code: None,
         }),
     ));
     let open = replay(&pair, &journal, 273, &[])?;

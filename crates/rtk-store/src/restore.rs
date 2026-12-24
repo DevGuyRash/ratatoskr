@@ -265,21 +265,17 @@ pub fn evidence_gap_id(request: RequestId) -> crate::DedupKey {
     bytes.extend_from_slice(request.as_bytes());
     crate::DedupKey(rtk_crypto::sha256(&bytes))
 }
-/// Persists every unprovable candidate from actual primary claims. Attempt submission checks
+/// Persists every unprovable candidate from actual primary claims of a space whose evidence the
+/// caller could not show complete. Whoever inspected the journal decides that: only it knows how
+/// far the primary had applied it and what its witnesses hold. Attempt submission checks
 /// these marks; a broker's authorized reconciliation handler clears them after resolution.
-pub async fn mark_evidence_gaps<P: crate::JournalApplier, J: JournalStore>(
+pub async fn mark_evidence_gaps<P: crate::JournalApplier>(
     primary: &P,
-    journal: &J,
     space: rtk_types::SpaceId,
     since: Timestamp,
-    witness: Option<JournalHead>,
 ) -> crate::StoreResult<Vec<EvidenceGap>> {
     use crate::ApplyTxn;
     let scope = Scope::Space(space);
-    let health = inspect_journal(journal, scope, 0, witness).await;
-    if health.complete() && matches!(journal.qualification(), Qualification::Independent { .. }) {
-        return Ok(Vec::new());
-    }
     let mut tx = primary
         .begin_apply(JournalKind::Evidence, scope, None)
         .await?;

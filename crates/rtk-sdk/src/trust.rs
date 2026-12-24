@@ -47,6 +47,41 @@ struct LiveRoot {
     rotations: Vec<OrgRootStatement>,
 }
 
+/// The root a broker says it stands on, where that is another than this endpoint's (§18.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootDifference {
+    /// The org.
+    pub org: OrgId,
+    /// The broker's root.
+    pub root: VerifyingKey,
+    /// Its generation.
+    pub generation: u64,
+    /// Whether the broker is the one that was not told: of a later root, or that this one is
+    /// compromised. Otherwise this endpoint was not.
+    pub broker_behind: bool,
+}
+
+/// What the broker last said of the root it stands on, by org: key, generation, compromised.
+const AT_BROKER: &str = "org-root-at-broker";
+type AtBroker = (VerifyingKey, u64, bool);
+
+/// Where `held`, what the broker says, differs from the live root here. A broker that knows of a
+/// rotation hands it on, so after following what it holds the two agree, unless one of them was
+/// left out of a change made by hand or the broker withholds one.
+fn difference(root: &OrgRoot, held: &AtBroker) -> Option<RootDifference> {
+    let (key, generation, compromised) = *held;
+    if key == root.key() && compromised == root.is_compromised() {
+        return None;
+    }
+    Some(RootDifference {
+        org: root.org(),
+        root: key,
+        generation,
+        broker_behind: generation < root.generation()
+            || generation == root.generation() && (root.is_compromised() || !compromised),
+    })
+}
+
 fn installed(trust: &TrustAnchors, org: OrgId) -> Result<&OrgRoot> {
     trust
         .org_roots
@@ -450,8 +485,36 @@ impl Endpoint {
                     tracing::debug!(target: "rtk_sdk", outcome = %error.outcome(), %org, "passed over an org-root statement");
                 }
             }
+            let said: AtBroker = (held.root, held.generation, held.compromised);
+            self.run(move |ctx| {
+                if ctx.tx.get::<AtBroker>(AT_BROKER, org.as_bytes())? == Some(said) {
+                    return Ok(());
+                }
+                if let Some(other) = difference(&root(ctx, org)?, &said) {
+                    tracing::warn!(target: "rtk_sdk", %org, generation = other.generation, broker_behind = other.broker_behind, "the broker stands on another root of the org");
+                }
+                ctx.tx.put(AT_BROKER, org.as_bytes(), &said)
+            })
+            .await?;
         }
         Ok(unserved)
+    }
+
+    /// The orgs whose root is another at the broker than here, as of the last
+    /// [`Self::sync_org_roots`]. That there is none proves nothing about a broker that lies.
+    pub async fn org_root_differences(&self) -> Result<Vec<RootDifference>> {
+        self.run(|ctx| {
+            let trust = &ctx.inner.trust;
+            let mut differences = Vec::new();
+            for pinned in &trust.org_roots {
+                let org = pinned.org();
+                if let Some(said) = ctx.tx.get::<AtBroker>(AT_BROKER, org.as_bytes())? {
+                    differences.extend(difference(&root(ctx, org)?, &said));
+                }
+            }
+            Ok(differences)
+        })
+        .await
     }
 
     /// The live pinned root of `org`: its key, generation and whether it is compromised.

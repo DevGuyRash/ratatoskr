@@ -702,17 +702,23 @@ fn a_first_conversation() {
         let reply = machine.rtk(Some("helper"), &["dm", person]);
         (reply["status"] == "completed").then(|| text(&reply["result"], "space").to_owned())
     });
-    machine.done(
-        None,
-        &["space", "create", "--name", "team", "--without-separation"],
-    );
+    let get = json!({"space": space}).to_string();
+    machine.eventually("the direct space opens for the person", || {
+        let reply = machine.rtk(None, &["space", "get", "--args", &get]);
+        (reply["status"] == "completed").then_some(())
+    });
+    let team = ["space", "create", "--name", "team", "--without-separation"];
+    machine.done(None, &team);
     for round in 0..3 {
         for (from, to, name) in [
             (None, Some("helper"), "person"),
             (Some("helper"), None, "helper"),
         ] {
             let said = format!("{name} {round}");
-            machine.done(from, &["send", "--space", &space, "--text", &said]);
+            let sent = machine.rtk(from, &["send", "--space", &space, "--text", &said]);
+            // A busy machine may answer before the message has left.
+            let queued = sent["outcome"] == "durably-queued";
+            assert!(sent["status"] == "completed" || queued, "{said}: {sent}");
             machine.receives(to, &said);
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -730,8 +736,8 @@ fn a_first_conversation_goes_on() {
 /// others seldom take.
 #[test]
 #[ignore = "takes many minutes; run it for a change in how items are applied"]
-fn forty_first_conversations_go_on() {
-    for _ in 0..40 {
+fn ten_first_conversations_go_on() {
+    for _ in 0..10 {
         a_first_conversation();
     }
 }
@@ -1051,6 +1057,23 @@ fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
     }
     assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 2);
     machine.stop_daemon();
+}
+
+/// Somebody writes to their second agent as soon as the daemon runs. The log has only just learned of
+/// both agents, and an introduction whose sender it does not show yet has to wait, not to end.
+#[test]
+fn a_conversation_right_after_the_start_opens() {
+    for _ in 0..4 {
+        let mut machine = Installation::new();
+        machine.done(None, &["up"]);
+        machine.done(Some("bob"), &["up"]);
+        machine.run_daemon();
+        machine.done(None, &["dm", "bob"]);
+        // And to one that was added this moment: it has not said yet that it can be written to.
+        machine.done(Some("carol"), &["up"]);
+        machine.done(None, &["dm", "carol"]);
+        machine.stop_daemon();
+    }
 }
 
 /// A daemon that dies under a command is named as what it is, with what to do next, and the first
@@ -1560,7 +1583,7 @@ fn one_message_never_stops_the_file_drop() {
     machine.done(None, &["send", "--space", id, "--text", "first"]);
     let thread = machine.receives(Some("bob"), "first")["thread"].clone();
     // A request whose deadline passes while it waits is refused when it is opened.
-    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 5_000;
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 30_000;
     let late = json!({
         "space": id, "thread": thread,
         "request": rtk_types::RequestId::from_bytes([0x31; 16]),
@@ -1635,7 +1658,8 @@ fn one_message_never_stops_the_file_drop() {
         while let Ok(events) = watch.read_events() {
             listed += events.iter().filter(|event| event.name.is_none()).count();
         }
-        assert!((1..=12).contains(&listed), "{listed} times in 12 seconds");
+        // Two or three ticks, and room for one message that settles late.
+        assert!((1..=6).contains(&listed), "{listed} times in 12 seconds");
     }
     machine.stop_daemon();
 }

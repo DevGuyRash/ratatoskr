@@ -4569,16 +4569,21 @@
   },
   {
     "name": "space_leave",
-    "description": "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody.",
+    "description": "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.",
     "inputSchema": {
       "$defs": {
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "SpaceRequest": {
+        "SpaceLeaveRequest": {
           "additionalProperties": false,
           "properties": {
+            "leave_unadministered": {
+              "default": false,
+              "description": "Leave although nobody who stays can administer the space: nobody can invite, remove members\nor change roles there from then on.",
+              "type": "boolean"
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             }
@@ -4589,10 +4594,15 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.leave/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.leave/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "leave_unadministered": {
+          "default": false,
+          "description": "Leave although nobody who stays can administer the space: nobody can invite, remove members\nor change roles there from then on.",
+          "type": "boolean"
+        },
         "space": {
           "$ref": "#/$defs/SpaceId"
         }
@@ -11738,15 +11748,16 @@
   },
   {
     "name": "outbox_redrive",
-    "description": "Redrive an exhausted immutable send with its original idempotency key after reauthorization.",
+    "description": "Send a message again that did not leave in time, after reauthorization and under its original idempotency key.",
     "inputSchema": {
       "$defs": {
         "OutboxRedriveRequest": {
           "additionalProperties": false,
-          "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
+          "description": "A send that did not leave, for its author to send again or to drop (§10.1).",
           "properties": {
             "idempotency_key": {
-              "$ref": "#/$defs/RequestId"
+              "$ref": "#/$defs/RequestId",
+              "description": "The key the caller sent it with, or the one `daemon.status` lists it under."
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -11770,10 +11781,66 @@
       "$id": "urn:ratatoskr:cli.json.outbox.redrive/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
+      "description": "A send that did not leave, for its author to send again or to drop (§10.1).",
       "properties": {
         "idempotency_key": {
-          "$ref": "#/$defs/RequestId"
+          "$ref": "#/$defs/RequestId",
+          "description": "The key the caller sent it with, or the one `daemon.status` lists it under."
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "idempotency_key"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "outbox_drop",
+    "description": "Drop a message that did not leave in time, and erase its text here.",
+    "inputSchema": {
+      "$defs": {
+        "OutboxRedriveRequest": {
+          "additionalProperties": false,
+          "description": "A send that did not leave, for its author to send again or to drop (§10.1).",
+          "properties": {
+            "idempotency_key": {
+              "$ref": "#/$defs/RequestId",
+              "description": "The key the caller sent it with, or the one `daemon.status` lists it under."
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "idempotency_key"
+          ],
+          "type": "object"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.outbox.drop/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "A send that did not leave, for its author to send again or to drop (§10.1).",
+      "properties": {
+        "idempotency_key": {
+          "$ref": "#/$defs/RequestId",
+          "description": "The key the caller sent it with, or the one `daemon.status` lists it under."
         },
         "space": {
           "$ref": "#/$defs/SpaceId"

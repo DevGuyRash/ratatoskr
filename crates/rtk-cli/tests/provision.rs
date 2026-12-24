@@ -1,6 +1,6 @@
 //! Adding an extension module to this machine as its operator (PRD §16.4).
 #![cfg(unix)]
-use rtkd_core::extension::{ERROR_WATCHER_MODULE, error_watcher};
+use rtkd_core::extension::error_watcher;
 use serde_json::Value;
 use std::{path::Path, process::Command};
 
@@ -48,16 +48,13 @@ fn a_module_that_cannot_be_loaded_is_refused_with_its_reason_and_changes_nothing
     }
 }
 
-/// The template is there, or the person is told why it is not.
+/// The template that ships is one an operator can add. It reads what is reported and writes a
+/// report, so it runs in a confined process only, which this command is not.
 #[test]
-fn the_error_watcher_template_is_provisioned_or_refused_with_its_reason() {
+fn the_error_watcher_template_is_provisioned() {
     let state = tempfile::tempdir().unwrap();
     let (provisioned, reply) = provision(state.path(), &["--template", "error-watcher"]);
-    assert_eq!(provisioned, !ERROR_WATCHER_MODULE.is_empty(), "{reply}");
-    assert_eq!(state.path().join("extensions.rce").exists(), provisioned);
-    if provisioned {
-        assert_eq!(reply["namespace"], "ratatoskr.error-watcher");
-    } else {
-        assert_eq!(reply["reply"]["reason"], CANNOT_LOAD, "{reply}");
-    }
+    assert!(provisioned, "{reply}");
+    assert_eq!(reply["namespace"], "ratatoskr.error-watcher");
+    assert!(state.path().join("extensions.rce").exists());
 }

@@ -566,12 +566,6 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
             });
             text.push_str(&render_disputed(&recovery.disputed));
-            if let Some(named) = recovery
-                .named
-                .filter(|named| plan.survivors.contains(named))
-            {
-                text.push_str(&format!("Principal {named} goes on all the same.\n"));
-            }
             if let Some(excluded) = plan.excluded {
                 text.push_str(&format!(
                     "Principal {excluded} stays out and can't be invited to the new space.\n"

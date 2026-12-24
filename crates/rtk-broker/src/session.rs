@@ -79,6 +79,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::JOIN_REQUEST
                 | wire::ops::READMITTERS_READ
                 | wire::ops::READMITTERS
+                | wire::ops::LEAVE
                 | wire::ops::BRIDGE_HANDOFF
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | wire::ops::BRIDGE_HANDOFFS
@@ -141,37 +142,15 @@ fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::Autho
     wire::AuthorityHeads { heads, events }
 }
 
-/// Whether `(cap, op)` only reads what is already stored (the cursor reads a fail-closed broker
-/// still serves, §19): a cursor read, a resume of delivery from cursors, an attachment chunk
-/// read, and ending the session.
+/// Whether `(cap, op)` is one of the cursor reads that a fail-closed broker still serves (§19): a
+/// cursor read, a resume of delivery from cursors, and ending the session. Its rosters and its log
+/// may be older than somebody's removal, so whoever connects gets nothing else, neither an
+/// attachment nor what the broker knows of other people.
 pub(crate) fn is_read(cap: &str, op: &str) -> bool {
-    if cap == AUTHORITY_CAP
-        && matches!(
-            op,
-            wire::ops::AUTHORITY_HEADS
-                | wire::ops::PRINCIPAL_AUTHORITY_HEADS
-                | wire::ops::ORG_ROOT_READ
-                | wire::ops::IDENTITY_LOG
-                | wire::ops::PEER_DIRECTORY
-                | wire::ops::KT_READ
-                | wire::ops::LINK_DIAGNOSTIC
-        )
-    {
-        return true;
-    }
-    if cap == caps::EVIDENCE_JOURNAL && op == wire::ops::APPROVAL_CONSUMPTION {
-        return true;
-    }
-    if cap == AUTHORITY_CAP && matches!(op, wire::ops::NOTIFY_GET | wire::ops::BRIDGE_GET) {
-        return true;
-    }
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,
-            core_ops::CURSOR_READ
-                | core_ops::SESSION_RESUME
-                | core_ops::SESSION_CLOSE
-                | wire::ops::BLOB_GET
+            core_ops::CURSOR_READ | core_ops::SESSION_RESUME | core_ops::SESSION_CLOSE
         )
 }
 
@@ -912,7 +891,9 @@ where
 /// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
 ///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
 ///
-/// The certificate's signature is checked wherever the admitting key is known here.
+/// A certificate one device of the principal signed for another stays good when the signer rotates its
+/// key or is removed (§4.5, §4.7): the log holds it word for word, with the key the device proves here.
+/// One that a device of somebody else signed needs that person's confirmation by the authority.
 pub(crate) async fn verify_certificate<P, J>(
     shared: &Arc<Shared<P, J>>,
     certificate: &Signed<rtk_proto::DeviceCertificate>,
@@ -928,8 +909,19 @@ where
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
         // A proxied device's org is its home broker's to pin.
-        Err(_) if vouched => None,
+        Err(BrokerError::Refused(Outcome::NotAdmitted)) if vouched => None,
         Err(error) => return Err(error),
+    };
+    // Revoked in this principal's own journal: the signer was a device of this principal, and of
+    // nobody else.
+    let admitter_removed = match certificate.statement.admitted_by {
+        rtk_proto::Admitter::Device(admitter) if admitter != certificate.statement.device => {
+            shared
+                .journals
+                .is_revoked(certificate.statement.principal, admitter)
+                .await?
+        }
+        _ => false,
     };
     let certificate = certificate.clone();
     let credential = credential.clone();
@@ -975,45 +967,35 @@ where
                 Ok(())
             }
             rtk_proto::Admitter::Device(admitter) => {
-                let key = entry.as_ref().and_then(|entry| {
-                    entry
-                        .devices
-                        .iter()
-                        .find(|cert| cert.device == admitter)
-                        .map(|cert| cert.device_key)
+                let own = entry.as_ref().is_some_and(|entry| {
+                    entry.devices.iter().any(|listed| listed.device == admitter)
                 });
-                match key {
-                    Some(key) => {
-                        certificate.verify(&key)?;
-                        Ok(())
-                    }
-                    // The home broker checked the admitter's signature against its KT.
-                    None if vouched => Ok(()),
-                    None => {
-                        // A parent or separate human approved the agent. Its key is not
-                        // a member of the new set and cannot authorize subsequent adds.
-                        let proof = entry
-                            .as_ref()
-                            .and_then(|e| e.sponsored_admission())
-                            .ok_or_else(refused)?;
-                        let (root, authorities) = trusted()?;
-                        authorities
-                            .iter()
-                            .any(|authority| {
-                                rtk_identity::DeviceSet::from_sponsored(
-                                    certificate.clone(),
-                                    proof,
-                                    authority,
-                                    root,
-                                    credential.kind,
-                                    None,
-                                )
-                                .is_ok()
-                            })
-                            .then_some(())
-                            .ok_or_else(refused)
-                    }
+                // The home broker looked at a proxied device in its own log.
+                if own || admitter_removed || vouched {
+                    return Ok(());
                 }
+                // A parent or separate human approved the agent. Its key is not a member of the new
+                // set and cannot authorize subsequent adds.
+                let proof = entry
+                    .as_ref()
+                    .and_then(|e| e.sponsored_admission())
+                    .ok_or_else(refused)?;
+                let (root, authorities) = trusted()?;
+                authorities
+                    .iter()
+                    .any(|authority| {
+                        rtk_identity::DeviceSet::from_sponsored(
+                            certificate.clone(),
+                            proof,
+                            authority,
+                            root,
+                            credential.kind,
+                            None,
+                        )
+                        .is_ok()
+                    })
+                    .then_some(())
+                    .ok_or_else(refused)
             }
             // The recovery signer's key is not published; the KT listing (or the home broker)
             // vouches for the admission.
@@ -2160,6 +2142,14 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &named)?])
         }
+        (caps::SIGNATURE_BINDING, wire::ops::LEAVE) => {
+            let request: wire::SpaceLeave = frame.open()?;
+            let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::Leave { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &accepted)?])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             let request: wire::JoinCardRead = frame.open()?;
             let read = ask_session(session, retry, handle(shared, request.space), |reply| {
@@ -3015,6 +3005,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
             frame.open::<wire::ReadmittersRead>().ok()?.space
         }
+        (caps::SIGNATURE_BINDING, wire::ops::LEAVE) => frame.open::<wire::SpaceLeave>().ok()?.space,
         (caps::SIGNATURE_BINDING, wire::ops::BRIDGE_HANDOFF) => {
             frame.open::<wire::BridgeHandoffSubmit>().ok()?.space
         }

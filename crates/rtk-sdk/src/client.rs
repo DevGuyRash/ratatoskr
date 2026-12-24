@@ -1165,6 +1165,8 @@ struct Inflight {
     /// ask again, and the delays between the tries.
     read_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
     push: crate::push::Presented,
+    /// The spaces this device is leaving, and when it last told their sequencer so.
+    leaving: BTreeMap<SpaceId, tokio::time::Instant>,
 }
 
 impl Inflight {
@@ -1301,6 +1303,14 @@ async fn run_session<T: FrameTransport>(
                     .take(
                         SessionStep::Resume,
                         resume(endpoint, &mut session, &mut inflight, native),
+                    )
+                    .await?;
+            }
+            if *sending {
+                steps
+                    .take(
+                        SessionStep::Reports,
+                        ask_to_leave(endpoint, &mut session, &mut inflight),
                     )
                     .await?;
             }
@@ -1636,6 +1646,36 @@ async fn send_frame(
     } else {
         Ok(Frame::wrap(corr, &message)?)
     }
+}
+
+/// How often a device that leaves a space tells its sequencer so, until it is out.
+const LEAVE_REPEAT: Duration = Duration::from_secs(60);
+
+/// Tell the sequencer of each space this device leaves that any member may take it out (§12.4). It
+/// goes ahead of the request the members read, so that whoever answers that first is not refused.
+/// Nothing waits for the answer: the request stands until this device is out, and repeating it
+/// changes nothing.
+async fn ask_to_leave<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+    inflight: &mut Inflight,
+) -> Result<()> {
+    let leaving = endpoint.run(crate::space_management::leaving_here).await?;
+    inflight
+        .leaving
+        .retain(|space, told| leaving.contains(space) && told.elapsed() < LEAVE_REPEAT);
+    let mut frames = Vec::new();
+    for space in leaving {
+        if let std::collections::btree_map::Entry::Vacant(untold) = inflight.leaving.entry(space) {
+            untold.insert(tokio::time::Instant::now());
+            let leave = rtk_broker::wire::SpaceLeave { space };
+            frames.push(Frame::wrap(session.corr(), &leave)?);
+        }
+    }
+    if !frames.is_empty() {
+        session.send(frames).await?;
+    }
+    Ok(())
 }
 
 /// Ask how the pending quorum wakes stand when one of them may have been decided (§6.6).
@@ -2038,10 +2078,14 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 .await?;
             endpoint
                 .run_changed(move |ctx| {
-                    if let Some(mut entry) = outbox::load(ctx.tx, id)? {
+                    // An earlier copy of it may have been sequenced meanwhile.
+                    if let Some(mut entry) = outbox::load(ctx.tx, id)?
+                        && entry.waits()
+                    {
                         outbox::unlink_refused(ctx, &entry)?;
                         if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                             space::commit_refused(ctx, &entry)?;
+                            crate::space_management::self_remove_refused(ctx, entry.space, id)?;
                         }
                         entry.state = EntryState::Failed(other);
                         outbox::store(ctx.tx, &entry)?;

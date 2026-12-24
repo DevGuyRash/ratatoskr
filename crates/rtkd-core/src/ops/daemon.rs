@@ -230,6 +230,19 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .as_ref()
         .and_then(|endpoint| endpoint.endpoint().clock_difference())
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
+    let unsent = match &context.endpoint {
+        Some(endpoint) => endpoint.endpoint().unsent(None).await.map_err(domain)?,
+        None => Vec::new(),
+    };
+    let unsent = unsent
+        .into_iter()
+        .map(|message| rtk_api::dto::UnsentMessage {
+            space: message.space,
+            idempotency_key: rtk_types::RequestId::from_bytes(message.id.0),
+            written_at: message.written_at,
+            until: message.until,
+        })
+        .collect();
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
     for agent in context
         .endpoint
@@ -241,6 +254,27 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             if !expiring.contains(&overdue) {
                 expiring.push(overdue);
             }
+        }
+    }
+    let mut org_roots = Vec::new();
+    if let Some(endpoint) = &context.endpoint
+        && let Ok(server) = endpoint.broker_origin().await
+    {
+        let differences = endpoint.endpoint().org_root_differences().await;
+        for other in differences.map_err(domain)? {
+            org_roots.push(rtk_api::dto::OrgRootDifference {
+                org: other.org,
+                server: server.clone(),
+                root: data_encoding::HEXLOWER.encode(&other.root.to_bytes()),
+                generation: other.generation,
+                server_behind: other.broker_behind,
+                remedy: if other.broker_behind {
+                    "whoever runs the server installs the organization's present root there with `rtkd org-root install --anchor <file>` and restarts it; a rotation, or a root declared stolen, can also be brought to it with `rtk org-root apply`"
+                } else {
+                    "ask the organization's operator for the present root and its fingerprint, and pin it here with `rtkd org-root repin`"
+                }
+                .into(),
+            });
         }
     }
     crate::api::completed(
@@ -256,7 +290,9 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             held,
             expiring,
             clock,
+            unsent,
             rejoining,
+            org_roots,
         },
     )
 }

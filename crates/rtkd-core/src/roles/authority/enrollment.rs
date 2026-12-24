@@ -58,6 +58,11 @@ fn announcements(record: &rtk_authority::PrincipalRecord) -> Vec<rtk_identity::I
                 authority: None,
                 certificate: Some(recovery.certificate.clone()),
                 controllers: recovery.controllers.clone(),
+                code: Some(rtk_identity::SpentCode {
+                    signer: recovery.signer,
+                    rotation: recovery.rotation.clone(),
+                    device_signature: recovery.device_signature,
+                }),
             })
         })
         .collect()
