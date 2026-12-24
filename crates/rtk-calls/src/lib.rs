@@ -12,17 +12,16 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
-#[cfg(unix)]
 pub mod driver;
 mod error;
 pub mod ipc;
 pub mod keys;
+mod link;
 pub mod machine;
 pub mod media;
-#[cfg(unix)]
 pub mod process;
-#[cfg(unix)]
 mod recording;
+pub mod service;
 pub mod signaling;
 
 pub use error::Error;

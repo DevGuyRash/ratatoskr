@@ -5,7 +5,9 @@ use crate::{
     Error,
     audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_MILLIS, MediaCrypto},
-    machine::{Call, CallId, MAX_PARTICIPANTS, SendProfile, SpeakingMode, StreamInstance},
+    machine::{
+        CallId, MAX_PARTICIPANTS, RelayedCall, SendProfile, SpeakingMode, StreamInstance,
+    },
 };
 use rtk_types::DeviceId;
 #[cfg(feature = "test-support")]
@@ -585,20 +587,27 @@ pub struct ForwarderOutput {
     pub disconnected: Vec<DeviceId>,
 }
 impl Forwarder {
-    pub fn new(call: &Call, local: SocketAddr, now: Instant) -> Result<Self, Error> {
-        call.require_active()?;
-        if !(2..=MAX_PARTICIPANTS).contains(&call.cap())
+    pub fn new(
+        call: impl Into<RelayedCall>,
+        local: SocketAddr,
+        now: Instant,
+    ) -> Result<Self, Error> {
+        let call = call.into();
+        if !call.active {
+            return Err(Error::Inactive);
+        }
+        if !(2..=MAX_PARTICIPANTS).contains(&call.cap)
             || local.port() == 0
             || local.ip().is_unspecified()
         {
             return Err(Error::Malformed);
         }
         Ok(Self {
-            call: call.id(),
-            revision: call.revision(),
+            call: call.id,
+            revision: call.revision,
             local,
-            mode: call.mode(),
-            cap: call.cap(),
+            mode: call.mode,
+            cap: call.cap,
             legs: BTreeMap::new(),
             last_now: now,
         })
@@ -609,21 +618,24 @@ impl Forwarder {
     pub fn deadline(&self) -> Option<Instant> {
         self.legs.values().map(|l| l.session.timeout).min()
     }
-    /// The authenticated daemon supplies the Call, whose join operation checked
-    /// rights, current MLS membership, media profile and capacity. Never deserialize
-    /// this authority from an untrusted public signaling request.
+    /// The authenticated controller of this call supplies its state, whose join operation
+    /// checked rights, current MLS membership, media profile and capacity. Never take it from
+    /// anybody else's signaling request.
     pub fn join(
         &mut self,
-        call: &Call,
+        call: impl Into<RelayedCall>,
         device: DeviceId,
         offer: &str,
         now: Instant,
     ) -> Result<(String, ForwarderOutput), Error> {
-        self.check_call(call)?;
-        call.require_active()?;
+        let call = call.into();
+        self.check_call(&call)?;
+        if !call.active {
+            return Err(Error::Inactive);
+        }
         self.check_time(now)?;
         let stream = *call
-            .participants()
+            .participants
             .get(&device)
             .ok_or(Error::PolicyDenied)?;
         // A rejoin holds a newer reservation and replaces the leg of the departed process,
@@ -672,29 +684,30 @@ impl Forwarder {
             },
         ))
     }
-    pub fn sync_call(&mut self, call: &Call) -> Result<Vec<DeviceId>, Error> {
+    pub fn sync_call(&mut self, call: impl Into<RelayedCall>) -> Result<Vec<DeviceId>, Error> {
+        let call = call.into();
         // An explicit mode change retires every negotiated leg. Only a strictly
         // newer authenticated call snapshot may change metadata visibility.
-        if call.mode() != self.mode {
-            if call.id() != self.call || call.cap() != self.cap || call.revision() <= self.revision
+        if call.mode != self.mode {
+            if call.id != self.call || call.cap != self.cap || call.revision <= self.revision
             {
                 return Err(Error::PolicyDenied);
             }
             let removed = self.legs.keys().copied().collect();
             self.legs.clear();
-            self.mode = call.mode();
-            self.revision = call.revision();
+            self.mode = call.mode;
+            self.revision = call.revision;
             return Ok(removed);
         }
-        self.check_call(call)?;
+        self.check_call(&call)?;
         let removed = self
             .legs
             .keys()
-            .filter(|id| !call.is_active() || !call.participants().contains_key(id))
+            .filter(|id| !call.active || !call.participants.contains_key(id))
             .copied()
             .collect();
         self.legs
-            .retain(|id, _| call.is_active() && call.participants().contains_key(id));
+            .retain(|id, _| call.active && call.participants.contains_key(id));
         Ok(removed)
     }
     pub fn leave(&mut self, device: DeviceId) {
@@ -813,15 +826,15 @@ impl Forwarder {
         }
         Ok(out)
     }
-    fn check_call(&mut self, call: &Call) -> Result<(), Error> {
-        if call.id() != self.call
-            || call.cap() != self.cap
-            || call.mode() != self.mode
-            || call.revision() < self.revision
+    fn check_call(&mut self, call: &RelayedCall) -> Result<(), Error> {
+        if call.id != self.call
+            || call.cap != self.cap
+            || call.mode != self.mode
+            || call.revision < self.revision
         {
             return Err(Error::PolicyDenied);
         }
-        self.revision = call.revision();
+        self.revision = call.revision;
         Ok(())
     }
     fn check_time(&mut self, now: Instant) -> Result<(), Error> {

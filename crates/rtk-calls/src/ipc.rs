@@ -1,13 +1,13 @@
 //! Authenticated daemon/control protocol. Key frames have an explicit zeroizing
 //! encoding instead of implementing Serialize for secret material. Only the daemon
-//! may originate these commands; endpoints do not supply Call authority snapshots.
+//! may originate these commands; endpoints do not supply the state of a call.
 #[cfg(feature = "test-support")]
 use crate::media::Voice;
 use crate::{
     Error,
     audio::{MAX_PLAYBACK_FRAMES, PcmFrame, ReceivedAudio},
     keys::EpochKeys,
-    machine::{Call, SpeakingMode},
+    machine::{RelayedCall, SpeakingMode},
 };
 use rtk_types::{DeviceId, Outcome};
 use serde::{Deserialize, Serialize};
@@ -38,20 +38,21 @@ pub enum Control {
     /// Drain the bounded playback queue. Each frame identifies its sender and RTP time.
     ReadAudio,
     /// Forwarder only: bind the UDP socket so its address can be announced with the call
-    /// before the call's identity (which `StartForwarder` needs) exists.
+    /// before the call's identity (which `StartForwarder` needs) exists. A forwarder that
+    /// somebody else runs binds where its operator says and leaves `bind` aside.
     BindForwarder {
         bind: SocketAddr,
     },
     StartForwarder {
         bind: SocketAddr,
-        call: Call,
+        call: RelayedCall,
     },
     Join {
-        call: Call,
+        call: RelayedCall,
         device: DeviceId,
         offer: String,
     },
-    SyncCall(Call),
+    SyncCall(RelayedCall),
     Stats,
     Stop,
 }
@@ -157,17 +158,15 @@ fn limits() -> rtk_codec::Limits {
 
 /// No key frame can be sent until rtk-ipc has checked both peer UID and token.
 /// On cancellation or I/O failure discard the stream (framing is not resumable).
-#[cfg(unix)]
 pub async fn send_command(
-    stream: &mut rtk_ipc::AuthenticatedUnixStream,
+    stream: &mut rtk_ipc::AuthenticatedStream,
     command: &Command,
 ) -> Result<(), Error> {
     stream.send(&command.encode()?).await?;
     Ok(())
 }
-#[cfg(unix)]
 pub async fn receive_command(
-    stream: &mut rtk_ipc::AuthenticatedUnixStream,
+    stream: &mut rtk_ipc::AuthenticatedStream,
 ) -> Result<Command, Error> {
     let bytes = Zeroizing::new(stream.recv().await?);
     Command::decode(&bytes)
