@@ -172,7 +172,7 @@ pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> R
 /// start nothing there. It says nothing about anybody else's work, and no shared event is judged
 /// by it.
 pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
-    if crate::missed::unsettled(ctx.tx, space)?.is_some() {
+    if crate::newcomer::may_be_behind(ctx.tx, space)? {
         return Ok(Andon {
             pause_dispatch: true,
             stop_execution: true,

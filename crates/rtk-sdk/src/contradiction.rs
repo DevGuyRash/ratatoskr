@@ -103,34 +103,11 @@ pub(crate) fn reject_commit(
         )?;
         mark(ctx, space, true)?;
     }
-    // One that missed a control may be judging without what the commit rests on. The lock is in the
-    // group's own state.
-    if !breaks_lock && crate::missed::unsettled(ctx.tx, space)?.is_some() {
-        return space::contradict_with(ctx, space, crate::missed::BEHIND);
+    // One that missed a control may be judging without what the commit rests on.
+    if crate::newcomer::misses_any(ctx.tx, space)? {
+        return space::contradict_with(ctx, space, "missing-control");
     }
     space::contradict_with(ctx, space, "invalid-commit")
-}
-/// Whether the space of `record` stopped here for nothing but that this device missed a control. That
-/// is a doubt about its own state and evidence against nobody, so it may be admitted again with a
-/// fresh leaf and take the members' state (§4.6). Any other reason beside it keeps the space stopped.
-/// Until it returns it reads no further: what follows is for the group it comes back to.
-pub(crate) fn only_behind(tx: &Tx<'_>, record: &space::SpaceRecord) -> Result<bool> {
-    if record.state != SpaceState::Contradicted || lost(tx, record.space)? {
-        return Ok(false);
-    }
-    let reasons = tx.scan::<String>(kind::CONTRADICTION, record.space.as_bytes())?;
-    Ok(!reasons.is_empty()
-        && reasons
-            .iter()
-            .all(|(_, reason)| reason == crate::missed::BEHIND))
-}
-/// This device holds the members' state of `space` again: it no longer stands where it stopped.
-pub(crate) fn returned(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
-    tx.delete_prefix(kind::CONTRADICTION, space.as_bytes())?;
-    for of in [FORK_POINT, CONCERNS, CONTRADICTION_SEEN] {
-        tx.delete(of, space.as_bytes())?;
-    }
-    Ok(())
 }
 /// `space` stops at the item being applied: everything before it is from before the fork, whatever
 /// position a member's own statements name. What this device holds is kept now, because the log

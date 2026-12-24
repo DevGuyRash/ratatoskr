@@ -28,7 +28,7 @@ use rtk_proto::{
     Signed,
 };
 use rtk_sdk::{AuthorityRules, BrokerClient, RejoinRequest, SpaceKind, SpaceState};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, Seq, SpaceId, Timestamp};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 use std::sync::Arc;
 
@@ -903,104 +903,6 @@ async fn a_device_removed_since_its_backup_can_give_the_space_up() {
     })
     .await;
     for client in [a, b] {
-        close_broker_client(client).await;
-    }
-}
-
-/// What `member` holds at `seq` of `space`, as a host delivers it that keeps the content back.
-fn without_content(member: &Member, space: SpaceId, seq: Seq) -> rtk_proto::Deliver {
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Held {
-        annotation: rtk_proto::SignedAnnotation,
-        header: rtk_proto::SignedHeader,
-    }
-    let key = [space.as_bytes().as_slice(), &seq.0.to_be_bytes()].concat();
-    let held = "SELECT value FROM sdk_records WHERE kind = 'message' AND key = ?1";
-    let bytes: Vec<u8> = rusqlite::Connection::open(&member.db)
-        .unwrap()
-        .query_row(held, [key], |row| row.get(0))
-        .unwrap();
-    let held: Held = rtk_codec::from_slice(&bytes).unwrap();
-    rtk_proto::Deliver {
-        annotation: held.annotation,
-        header: held.header,
-        mls: Vec::new(),
-    }
-}
-
-/// Bob never got a change of Carol's rights and nobody joins or leaves. His device finds out by itself
-/// that the members hold something else, stops, and asks the broker who may let it in again. It comes
-/// back with the change, is confirmed, and takes part as before. Nothing of that holds up the other
-/// space it is in.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_device_that_missed_a_change_for_good_comes_back_by_itself() {
-    let world = Deployment::start().await;
-    let alice = member(&world, 7201).await;
-    let bob = member(&world, 7202).await;
-    let carol = member(&world, 7203).await;
-    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
-        introduce(one, other).await;
-    }
-    let a = world.client(&alice).await;
-    let b = world.client(&bob).await;
-    let c = world.client(&carol).await;
-    let other = space(&world, &alice, &a, &[(&bob, &b)], false).await;
-    let group = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], true).await;
-    judged(&alice, &a, group).await;
-    let before = alice.endpoint.space_info(group).await.unwrap().cursor;
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(group).await.unwrap().cursor >= before
-    })
-    .await;
-    close_broker_client(b).await;
-
-    let burn = Right::new("burn").unwrap();
-    let rights = ["read", "send", "invite", "burn"].map(|right| Right::new(right).unwrap());
-    let rules = AuthorityRules {
-        rights: Some(rights.into()),
-        ..Default::default()
-    };
-    let changed = alice
-        .endpoint
-        .publish_authority(group, carol.principal, rules);
-    let changed = a.wait_accepted(changed.await.unwrap(), WAIT).await.unwrap();
-    let withheld = without_content(&alice, group, changed);
-    bob.endpoint.process_delivery(withheld).await.unwrap();
-    let info = bob.endpoint.space_info(group).await.unwrap();
-    assert_eq!(info.cursor, changed, "nothing else was sequenced meanwhile");
-    assert!(info.agents_held);
-
-    let b = resumed(&world, &bob).await;
-    tokio::time::timeout(WAIT * 3, async {
-        while state(&bob, group).await != SpaceState::Contradicted {
-            bob.endpoint.request_state_confirmations().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the members say what they hold");
-    assert_eq!(state(&bob, other).await, SpaceState::Active);
-    let awaited = bob.endpoint.awaited_readmissions().await.unwrap();
-    assert!(
-        awaited.is_empty(),
-        "it holds up no work elsewhere: {awaited:?}"
-    );
-
-    returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await;
-    let view = bob.endpoint.authority_view(group, carol.principal).await;
-    assert!(view.unwrap().rights.contains(&burn));
-    eventually(&bob.endpoint, || async {
-        let sure = bob.endpoint.state_confirmation(group).await.unwrap();
-        sure == rtk_sdk::StateConfirmation::Confirmed
-    })
-    .await;
-    assert!(!bob.endpoint.space_info(group).await.unwrap().agents_held);
-    judged(&bob, &b, group).await;
-    judged(&alice, &a, group).await;
-    for member in [&alice, &carol] {
-        assert_eq!(state(member, group).await, SpaceState::Active);
-    }
-    for client in [a, b, c] {
         close_broker_client(client).await;
     }
 }

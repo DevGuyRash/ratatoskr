@@ -198,7 +198,6 @@ pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod local_delegate;
 mod mention;
-mod missed;
 mod monetary;
 mod native_broker;
 mod newcomer;
