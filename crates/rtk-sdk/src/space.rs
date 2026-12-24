@@ -3118,7 +3118,7 @@ fn check_note(note: Option<&str>) -> Result<()> {
 }
 /// Verify an invitation's signature under its inviter device's recorded key.
 pub(crate) fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
-    verify_invitation_signature(ctx, invitation)?;
+    verify_invitation_signature(ctx, invitation, ctx.now)?;
     if invitation.statement.expires <= ctx.now {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
@@ -3128,9 +3128,13 @@ pub(crate) fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) 
 /// Returns the right the inviter invites under. A restored device also takes an invitation from
 /// a member that stands in for its own principal, the only holder of `invite` (§4.6 step 4); it
 /// checks that against the roster once it can read one.
+///
+/// The request it answers and the inviter's right have to stand `at` that time: now, or when the
+/// Add was sequenced, for a device that was away since.
 fn verify_invitation_signature(
     ctx: &Ctx<'_>,
     invitation: &Signed<Invitation>,
+    at: Timestamp,
 ) -> Result<AdmissionRight> {
     let statement = &invitation.statement;
     // Said before anything of the invitation is taken up, so that nobody consents to a space whose
@@ -3174,7 +3178,7 @@ fn verify_invitation_signature(
     if let Some(intent) = &statement.join_intent {
         crate::join::verify_intent(
             ctx.tx,
-            ctx.now,
+            at,
             &ctx.inner.trust,
             intent,
             statement.space,
@@ -3194,23 +3198,20 @@ fn verify_invitation_signature(
         }
         _ => false,
     };
-    let right = match authentic.invitation_right(
-        statement.inviter,
-        statement.join_intent.is_some(),
-        ctx.now,
-    ) {
-        // A link's invitation shows no rights. The redeemer checked above that it answers its own
-        // redemption, and every member checks that the link's creator may admit it.
-        Err(_) if statement.link.is_some() => AdmissionRight::Invite,
-        Err(_)
-            if statement.invitee == ctx.principal()?
-                && authentic.holds_at(statement.invitee, "invite", ctx.now)
-                && returning =>
-        {
-            AdmissionRight::StandIn
-        }
-        right => right?,
-    };
+    let right =
+        match authentic.invitation_right(statement.inviter, statement.join_intent.is_some(), at) {
+            // A link's invitation shows no rights. The redeemer checked above that it answers its own
+            // redemption, and every member checks that the link's creator may admit it.
+            Err(_) if statement.link.is_some() => AdmissionRight::Invite,
+            Err(_)
+                if statement.invitee == ctx.principal()?
+                    && authentic.holds_at(statement.invitee, "invite", at)
+                    && returning =>
+            {
+                AdmissionRight::StandIn
+            }
+            right => right?,
+        };
     if statement.policy.kind == SpaceKind::Group && right != AdmissionRight::StandIn {
         crate::posture::floor(
             ctx.tx,
@@ -3297,6 +3298,17 @@ fn admission_consent(
     ctx: &mut Ctx<'_>,
     invitation: &Invitation,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
+    let now = ctx.now;
+    admission_consent_at(ctx, invitation, now)
+}
+
+/// [`admission_consent`] where a request of this device's own has to stand `at` that time, as in
+/// [`verify_invitation_signature`].
+fn admission_consent_at(
+    ctx: &mut Ctx<'_>,
+    invitation: &Invitation,
+    at: Timestamp,
+) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let identity = ctx.identity()?;
     // A restored device returns to the space it was in under the consent given when it joined.
     if let Some(record) = find(ctx.tx, invitation.space)?
@@ -3374,7 +3386,7 @@ fn admission_consent(
             Some(intent) if intent.statement.device == ctx.inner.device => {
                 crate::receive::verdict(crate::join::verify_intent(
                     ctx.tx,
-                    ctx.now,
+                    at,
                     &ctx.inner.trust,
                     intent,
                     invitation.space,
@@ -4621,7 +4633,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let invitation = welcome.invitation.clone();
     // Only invitation expiry may be ignored here; signature/admission/policy failures never
     // become an expiry exception. The pending join-consent still bounds this Welcome.
-    let right = verify_invitation_signature(ctx, &invitation)?;
+    // What the invitation rests on had to stand when the Add was sequenced, like the consent below.
+    // The broker's signature on that time is checked before anything is kept.
+    let added_at = welcome.commit.statement.delivered_at;
+    let right = verify_invitation_signature(ctx, &invitation, added_at)?;
     let statement = invitation.statement.clone();
     let sequencer = crate::sequencer::named(ctx, statement.sequencer)?;
     let known = find(ctx.tx, statement.space)?;
@@ -4691,7 +4706,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     crate::withdrawal::require_usable(ctx.tx, &statement.group.required)?;
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
-    let (decision, _) = admission_consent(ctx, &statement)?;
+    let (decision, _) = admission_consent_at(ctx, &statement, added_at)?;
     // A space this restored device is to return to takes a stranger to it only on its controller's
     // word. One that removed it invites it like anybody else.
     let stranger = match &previous {
