@@ -1604,8 +1604,12 @@ pub(crate) fn views_limited(held: &receive::MessageRecord) -> bool {
 }
 
 /// Whether this device knows of a permitted view that is still to be taken, and none that waits
-/// for its acknowledgment (§8.4).
+/// for its acknowledgment (§8.4). A restore erases the content, because views taken after the
+/// snapshot are unknown: then none is left, whatever the count from the snapshot says.
 pub(crate) fn view_available(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    if receive::message_body(ctx.tx, message.space, message.seq)?.is_none() {
+        return Ok(false);
+    }
     let claims: Option<ReadClaims> = ctx
         .tx
         .get(kind::CLAIM, &seq_key(message.space, message.seq))?;
