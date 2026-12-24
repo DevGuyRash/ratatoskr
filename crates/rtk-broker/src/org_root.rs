@@ -410,16 +410,18 @@ pub(crate) async fn apply<T: ApplyTxn>(
         .await
 }
 
-/// Every statement held for a pinned org, oldest first. All of it proves itself.
+/// Every statement held for a pinned org, oldest first, each of which proves itself, and the root
+/// this broker stands on.
 pub(crate) async fn read<P, J>(shared: &Shared<P, J>, org: OrgId) -> BrokerResult<OrgRoots>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    shared
-        .anchor(org)
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = trust(shared, org).await?;
     Ok(OrgRoots {
         statements: statements(shared, org).await?,
+        root: trust.root.key(),
+        generation: trust.root.generation(),
+        compromised: trust.compromised.is_some(),
     })
 }

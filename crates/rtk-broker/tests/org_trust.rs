@@ -324,6 +324,11 @@ async fn clock_set_back(mut env: Env) {
     let earlier = genuine.rotation.issued_at.as_millis() - 3_600_000;
     let broker = env.start(at(Timestamp::from_millis(earlier))).await;
     let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    // It says so itself, for a member to compare with the root they know.
+    let read = OrgRootRead { org: env.org.id };
+    let held: OrgRoots = open_or_refusal(&client.call(&read).await).unwrap();
+    assert_eq!((held.root, held.generation), (root.verifying_key(), 1));
+    assert!(!held.compromised);
     submit(&mut client, declared_by(&env, &env.org.root))
         .await
         .unwrap_err();
