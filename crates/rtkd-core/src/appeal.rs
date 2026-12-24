@@ -14,9 +14,13 @@ use rtk_proto::Signed;
 use rtk_types::{HasOutcome, Outcome, ProposalId, Timestamp};
 use std::path::Path;
 
+/// The most pages one read takes: what the broker answers one address in a minute leaves room for the
+/// objection after it.
+const MAX_PAGES: usize = 32;
+
 /// Post `appeal` to the broker of `runtime`, and take on what it answers: each entry with the
-/// broker's receipt.
-async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
+/// broker's receipt. Returns the journal position of the last one.
+async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<Option<u64>> {
     let provision = runtime.broker_provision().await?;
     let url = provision
         .endpoint
@@ -60,6 +64,7 @@ async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
     }
     let entries: Vec<IdentityLogEntry> =
         rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("broker answer"))?;
+    let last = entries.last().map(|entry| entry.receipt.statement.position);
     let notices = entries
         .into_iter()
         .map(|entry| rtk_sdk::IdentityNotice {
@@ -71,18 +76,28 @@ async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
         .endpoint()
         .take_identity_notices(notices)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    Ok(last)
 }
 
 /// Learn of the recoveries this device can object to.
 pub(crate) async fn read(runtime: &EndpointRuntime) -> Result<()> {
     let principal = principal(runtime).await?;
-    let read = RecoveryRead {
-        principal,
-        at: runtime.endpoint().now(),
-    };
-    let read = Signed::sign(read, &second_device::device_key(runtime)?).map_err(domain)?;
-    post(runtime, RecoveryAppeal::Read(read)).await
+    let key = second_device::device_key(runtime)?;
+    let mut after = 0;
+    for _ in 0..MAX_PAGES {
+        let read = RecoveryRead {
+            principal,
+            after,
+            at: runtime.endpoint().now(),
+        };
+        let read = Signed::sign(read, &key).map_err(domain)?;
+        match post(runtime, RecoveryAppeal::Read(read)).await? {
+            Some(last) if last > after => after = last,
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 /// Object to the recovery shown under `proposal`.
@@ -93,7 +108,8 @@ pub(crate) async fn object(runtime: &EndpointRuntime, proposal: ProposalId) -> R
         .objection(proposal)
         .await
         .map_err(domain)?;
-    post(runtime, RecoveryAppeal::Object(objection)).await
+    post(runtime, RecoveryAppeal::Object(objection)).await?;
+    Ok(())
 }
 
 async fn principal(runtime: &EndpointRuntime) -> Result<rtk_types::PrincipalId> {

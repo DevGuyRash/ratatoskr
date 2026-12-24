@@ -50,6 +50,9 @@ use crate::wire::{
 /// The largest identity event the journal accepts. Statements, vetoes and announcements are a
 /// few kilobytes; a controller set with external key material stays well within this.
 const MAX_EVENT_BYTES: usize = 128 * 1024;
+
+/// From this size on, a page of what a device without a session reads takes no further entry.
+const APPEAL_PAGE_BYTES: usize = 512 * 1024;
 /// Entries returned by one journal read.
 const LOG_PAGE: usize = 128;
 /// How far this broker's clock may have been set back for the journal's times to go on from the
@@ -739,8 +742,16 @@ where
             if !recoveries.announced.iter().any(concerns) {
                 return Ok(Vec::new());
             }
-            let mut entries = Vec::with_capacity(recoveries.history.len());
+            let mut entries = Vec::new();
+            let mut bytes = 0;
             for (position, at, event) in recoveries.history {
+                if position <= read.statement.after {
+                    continue;
+                }
+                if bytes >= APPEAL_PAGE_BYTES {
+                    break;
+                }
+                bytes += encode(&event)?.len();
                 entries.push(IdentityLogEntry {
                     receipt: receipt(shared, principal, position, &event, at)?,
                     event,

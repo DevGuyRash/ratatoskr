@@ -1759,6 +1759,8 @@ pub enum RecoveryAppeal {
 pub struct RecoveryRead {
     /// The principal.
     pub principal: PrincipalId,
+    /// The journal position after which to read. The answer is one page; an empty one is the end.
+    pub after: u64,
     /// When it was signed; it is good for the broker's replay window.
     pub at: Timestamp,
 }
