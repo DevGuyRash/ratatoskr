@@ -101,7 +101,7 @@ pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process,
         .port();
     let home = custodian.join("custodian");
     let record = |name: &str| work.path().join("records").join(name).display().to_string();
-    step(
+    let made = step(
         rtkd,
         &[
             "init",
@@ -109,6 +109,15 @@ pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process,
             &format!("https://127.0.0.1:{port}"),
             "--address",
             "127.0.0.1",
+        ],
+        &home,
+        None,
+    );
+    assert_eq!(made["states"], "SC-3", "without the records: {made}");
+    let recorded = step(
+        rtkd,
+        &[
+            "records",
             "--release-trust",
             &record("release-trust.rce"),
             "--conformance",
@@ -117,6 +126,7 @@ pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process,
         &home,
         None,
     );
+    assert_eq!(recorded["states"], "SC-1", "{recorded}");
     let request = step(rtkd, &["request"], state, None);
     let answer = step(
         rtkd,
@@ -145,6 +155,25 @@ pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process,
         answer["handover"].as_str(),
     );
     (serving, connected)
+}
+
+/// Record what a passing run proved of exactly this `rtkd` (§25 F2), as whoever signs its
+/// conformance record reads it.
+pub fn write_proof(rtkd: &Path) {
+    let proof = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .unwrap()
+        .join("remote-custodian-proof.json");
+    let build = rtk_crypto::sha256(&std::fs::read(rtkd).unwrap());
+    let report = serde_json::json!({
+        "construction": rtkd_core::custody::REMOTE,
+        "build": data_encoding::HEXLOWER.encode(&build),
+        "passed": true,
+    });
+    std::fs::write(&proof, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let proven = rtkd_core::release_desk::proven_conformance(rtkd, &proof, None, now).unwrap();
+    assert!(proven.constructions.contains(rtkd_core::custody::REMOTE));
 }
 
 /// The other machine, running until it is told to stop.
