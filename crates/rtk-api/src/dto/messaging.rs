@@ -69,6 +69,9 @@ pub struct SpaceView {
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
     pub confirmation: SpaceConfirmation,
+    /// Why this device's agents start nothing in the space, if this device may have missed a change
+    /// there. People read and write as before.
+    pub agents_held: Option<String>,
     pub verification: SpaceVerification,
     /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
     /// members hold stays readable under the space's retention policy.

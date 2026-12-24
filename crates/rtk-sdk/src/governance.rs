@@ -1769,10 +1769,14 @@ pub(crate) fn require_use_threshold(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let set = current_controller_set(ctx)?;
+    // The statement is of now, so a revoked key signs none, whatever later date a clock that ran
+    // ahead gave the revocation (§4.7).
+    let mut bindings = crate::identity_bindings::live(ctx, statement.statement.principal)?;
+    bindings.retain(|binding| binding.revocation().is_none());
     let count = rtk_identity::valid_controller_signature_count(
         &set,
         statement,
-        &crate::identity_bindings::live(ctx, statement.statement.principal)?,
+        &bindings,
         ctx.now,
         ctx.now,
         crate::facts::marks(ctx.tx)?

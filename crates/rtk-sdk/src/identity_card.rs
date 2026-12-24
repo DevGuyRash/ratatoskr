@@ -134,6 +134,11 @@ impl IdentityCard {
         self.facts.principal()
     }
 
+    /// Add what the log shows of the principal now. It is verified with the rest of the card.
+    pub(crate) fn shown_by(&mut self, proof: facts::KtProof) {
+        self.facts.kt.push(proof);
+    }
+
     /// The log's proofs of the principal's devices, as the card was made.
     pub(crate) fn lookups(&self) -> &[facts::KtProof] {
         &self.facts.kt

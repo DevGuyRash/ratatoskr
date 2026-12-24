@@ -585,9 +585,15 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         let asked = json!({ "handle": handle }).to_string();
         machine.rtk(&["handle", "resolve", "--args", &asked])["reply"].take()
     };
-    let found = resolve(&bob, "carol@example.org");
-    assert_eq!(found["result"]["principal"], carol, "{found}");
-    assert_eq!(resolve(&bob, "nobody@example.org")["status"], "reported");
+    // Carol has to have been online with the name once.
+    let asked = json!({ "handle": "carol@example.org" }).to_string();
+    bob.wait_for(&["handle", "resolve", "--args", &asked], |found| {
+        (found["principal"] == carol).then_some(())
+    });
+    let nobody = resolve(&bob, "nobody@example.org");
+    assert_eq!(nobody["outcome"], "target-unavailable", "{nobody}");
+    let reason = nobody["reason"].as_str().unwrap();
+    assert!(reason.contains("nobody has this name"), "{reason}");
     // A name that looks like one that is taken is refused, and so is anybody but the operator.
     let taken = server.machine.rtk(&[
         "handle",
@@ -1027,6 +1033,32 @@ fn a_person_who_lost_their_computer_comes_back_with_their_code() {
     assert!(before.iter().any(|item| item["this_device"] == true));
     new.done(&["device", "revoke", lost]);
     assert!(devices().iter().all(|item| item["device"] != lost));
+    // Others can write to them. Their old conversation has nobody left who reads it, so this is a new
+    // one, as soon as the other side knows that the lost computer is out. It asks the person first.
+    let until = Instant::now() + Duration::from_secs(150);
+    let mut asked = ada.rtk(&["dm", &petra_id]);
+    while asked["reply"]["status"] == "completed" {
+        assert_eq!(asked["reply"]["result"]["space"], space, "{asked}");
+        assert!(
+            Instant::now() < until,
+            "ada still writes to a lost computer"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        asked = ada.rtk(&["dm", &petra_id]);
+    }
+    let proposal = new.wait_for(&["airlock", "list"], |airlock| {
+        airlock["held"][0]["proposal"].as_str().map(str::to_owned)
+    });
+    let shown = new.rtk(&["confirm", &proposal]);
+    let decision = shown["reply"]["reason"].as_str().unwrap();
+    let (_, code) = decision.rsplit_once("Code: ").unwrap();
+    new.rtk(&["confirm", &proposal, "--code", code]);
+    let again = open_direct(&ada, &petra_id);
+    assert_ne!(again, space);
+    say(&ada, &again, "welcome back");
+    hears(&new, "welcome back");
+    say(&new, &again, "I am back");
+    hears(&ada, "I am back");
     new_daemon.stop();
     ada_daemon.stop();
     running.stop();
@@ -1300,7 +1332,8 @@ fn independent_witnesses_watch_a_server() {
         });
         std::fs::write(file("about.json"), about.to_string()).unwrap();
         let mut configure = party.command(rtkd());
-        configure.args(["witness-configure", "--state-dir", "witness"]);
+        configure.args(["witness-configure", "--state-dir"]);
+        configure.arg(file("witness"));
         configure.args([
             "--declaration",
             "about.json",
@@ -1324,7 +1357,9 @@ fn independent_witnesses_watch_a_server() {
         std::fs::write(&sent, &configured.stdout).unwrap();
         records.push(sent.to_str().unwrap().to_owned());
         let mut witness = party.command(rtkd());
-        witness.args(["witness", "--state-dir", "witness"]);
+        witness
+            .args(["witness", "--state-dir"])
+            .arg(file("witness"));
         let service = Service(witness.stdin(Stdio::null()).spawn().unwrap());
         running.push((party, service));
     }
@@ -1356,6 +1391,23 @@ fn independent_witnesses_watch_a_server() {
     say(&ada, &space, "watched by two");
     hears(&bob, "watched by two");
     assert!(server.directory.join("witnessed/heads.rce").exists());
+    // The operator sees whether the witnesses keep up.
+    let deadline = Instant::now() + Duration::from_secs(130);
+    let check = || {
+        let mut check = server.machine.command(rtkd());
+        check.args(["server", "check", "--dir"]);
+        let checked = check.arg(&server.directory).output().unwrap();
+        String::from_utf8(checked.stdout).unwrap()
+    };
+    while !check().contains("Enough witnesses signed") {
+        assert!(Instant::now() < deadline, "{}", check());
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // One of two is not enough.
+    running.pop().unwrap().1.stop();
+    server.enroll_undecided_agent().1.stop();
+    let said = check();
+    assert!(said.contains("Too few witnesses signed"), "{said}");
     for daemon in [ada_daemon, bob_daemon, service] {
         daemon.stop();
     }

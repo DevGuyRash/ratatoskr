@@ -234,6 +234,45 @@ impl Endpoint {
         .await
     }
 
+    /// Note that `member` is being expelled, until [`Self::close_expulsion`]: one that is cut off in
+    /// between is among the [`Self::unfinished_expulsions`].
+    pub async fn open_expulsion(&self, member: PrincipalId) -> Result<()> {
+        self.run(move |ctx| {
+            ctx.tx.put(
+                crate::identity_confirm::EXPULSION_OPEN,
+                member.as_bytes(),
+                &ctx.now,
+            )
+        })
+        .await
+    }
+
+    /// The expulsion of `member` is finished, or was refused.
+    pub async fn close_expulsion(&self, member: PrincipalId) -> Result<()> {
+        self.run(move |ctx| {
+            ctx.tx
+                .delete(crate::identity_confirm::EXPULSION_OPEN, member.as_bytes())
+        })
+        .await
+    }
+
+    /// The members whose expulsion was decided here and then cut off. The broker may have shut one
+    /// out already, without the signed word on which the others put it out of their spaces (§4.7).
+    pub async fn unfinished_expulsions(&self) -> Result<Vec<PrincipalId>> {
+        self.run(|ctx| {
+            ctx.tx
+                .scan::<Timestamp>(crate::identity_confirm::EXPULSION_OPEN, &[])?
+                .into_iter()
+                .map(|(key, _)| {
+                    <[u8; 16]>::try_from(key.as_slice())
+                        .map(PrincipalId::from_bytes)
+                        .map_err(|_| crate::store::corrupt("expulsion"))
+                })
+                .collect()
+        })
+        .await
+    }
+
     /// The administrator of the installed service this endpoint serves removes `device`: the word
     /// of whoever installed it stands for the confirmation (§17.5).
     pub async fn removal_decided_by_administrator(&self, device: DeviceId) -> Result<()> {

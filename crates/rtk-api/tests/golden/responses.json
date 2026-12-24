@@ -1212,7 +1212,8 @@
           65536
         ],
         "leaving": [],
-        "closed": null
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -1322,7 +1323,8 @@
           65536
         ],
         "closed": null,
-        "leaving": []
+        "leaving": [],
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -9860,7 +9862,8 @@
           65536
         ],
         "leaving": [],
-        "closed": null
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -9897,7 +9900,8 @@
           65536
         ],
         "leaving": [],
-        "closed": null
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -9934,7 +9938,8 @@
           65536
         ],
         "closed": null,
-        "leaving": []
+        "leaving": [],
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -9995,7 +10000,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.leave/3"
+    "schema": "cli.json.space.leave/4"
   },
   "space.legal_hold.apply": {
     "operation": "space.legal_hold.apply",
@@ -10041,7 +10046,8 @@
               65536
             ],
             "closed": null,
-            "leaving": []
+            "leaving": [],
+            "agents_held": null
           }
         ],
         "next_cursor": "page-2"
@@ -10172,7 +10178,8 @@
           65536
         ],
         "leaving": [],
-        "closed": null
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -10341,7 +10348,8 @@
           65536
         ],
         "leaving": [],
-        "closed": null
+        "closed": null,
+        "agents_held": null
       },
       "status": "completed"
     },
@@ -10476,7 +10484,8 @@
             65536
           ],
           "closed": null,
-          "leaving": []
+          "leaving": [],
+          "agents_held": null
         },
         "recovery_note": null
       },

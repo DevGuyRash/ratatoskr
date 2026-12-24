@@ -33,7 +33,7 @@ These path changes apply to the current shell. For a persistent installation, ru
 
 ## Start your first agents
 
-Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first and set it in every shell you use below.
+Check that the computer's clock is right: an installation founded with a clock that is more than an hour ahead stops working later. Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first and set it in every shell you use below.
 
 ```sh
 rtk up
@@ -172,7 +172,7 @@ Require active tokens with matching issuer and audience, an unexpired `exp` and 
 
 Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.
 
-A saved notification preference does not confirm delivery. `rtk contact set` names a person in your own contact list, and a registration that opted in to `sender_alias` sends that name and never one the sender chose. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. **Do not plan with one yet.** Their parts were tried against local stand-ins of the providers, never against a provider, and no complete journey through a bridge process passes at present. An ordinary installation cannot run one either, because its custodian may not use a platform credential ([what is open](docs/FOLLOWUPS.md#bridges)).
+A saved notification preference does not confirm delivery. `rtk contact set` names a person in your own contact list, and a registration that opted in to `sender_alias` sends that name and never one the sender chose. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. **Do not plan with one yet.** Their parts were tried against local stand-ins of the providers, never against a provider, and no complete journey through a bridge process has passed on this version yet. An ordinary installation cannot run one either, because its custodian may not use a platform credential ([what is open](docs/FOLLOWUPS.md#bridges)).
 
 ## Verify the build
 

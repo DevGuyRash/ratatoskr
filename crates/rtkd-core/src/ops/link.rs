@@ -384,6 +384,7 @@ pub(crate) async fn redeemable(
     endpoint: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Redeemable> {
+    admission_links()?;
     let transfer = Some(input.credential_transfer);
     let url = holder_url(endpoint, context, input.link, transfer).await?;
     let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
@@ -418,6 +419,20 @@ pub(super) async fn join(
         .redeem_join_ticket(ticket)
         .await
         .map_err(domain)
+}
+
+/// Whether join and enrollment links work (§13.5). While they do not, this daemon neither makes
+/// nor redeems one, and says so. What is left to repair is in `docs/FOLLOWUPS.md`, Links.
+const ADMISSION_LINKS_READY: bool = false;
+
+fn admission_links() -> Result<()> {
+    if ADMISSION_LINKS_READY {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::CapabilityAbsent,
+        "joining and enrolling by link come in a later release; no such link is made or redeemed yet",
+    ))
 }
 
 /// A shortener is called with the creator's own shlink key, held as a sealed secret and used
@@ -466,6 +481,12 @@ async fn create(
     }
     let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
+    if matches!(
+        input.verb,
+        rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll
+    ) {
+        admission_links()?;
+    }
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,
         rtk_policy::LinkVerb::Post => Some(

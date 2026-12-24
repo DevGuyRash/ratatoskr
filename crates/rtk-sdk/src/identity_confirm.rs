@@ -26,6 +26,8 @@ const REVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 pub(crate) const REMOVAL_DECIDED: &str = "device-removal-decided";
 /// The members somebody confirmed the expulsion of.
 pub(crate) const EXPULSION_DECIDED: &str = "expulsion-decided";
+/// The expulsions that were decided and are not finished, by member: since when.
+pub(crate) const EXPULSION_OPEN: &str = "expulsion-open";
 
 /// What a confirmed identity proposal did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +163,7 @@ impl Endpoint {
                     IdentityDecision::Expel { member } => {
                         ctx.tx
                             .put(EXPULSION_DECIDED, member.as_bytes(), &confirmation)?;
+                        ctx.tx.put(EXPULSION_OPEN, member.as_bytes(), &ctx.now)?;
                         Confirmed::Done(IdentityOutcome::ExpulsionDecided(member))
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
