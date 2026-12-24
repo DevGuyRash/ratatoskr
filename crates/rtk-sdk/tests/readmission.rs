@@ -907,7 +907,7 @@ async fn a_device_removed_since_its_backup_can_give_the_space_up() {
 
 /// What `member` holds at `seq` of `space`, as a host delivers it that keeps the content back.
 fn without_content(member: &Member, space: SpaceId, seq: Seq) -> rtk_proto::Deliver {
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Serialize, serde::Deserialize)]
     struct Held {
         annotation: rtk_proto::SignedAnnotation,
         header: rtk_proto::SignedHeader,
