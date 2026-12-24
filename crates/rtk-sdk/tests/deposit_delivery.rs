@@ -174,6 +174,7 @@ async fn nothing_waits_for_a_member_that_was_removed_and_returned() {
     let (world, clock) = passing_world().await;
     let space = bare_space(&world).await;
     let (bob, client) = second_member(&world, space, 319).await;
+    let_create_links(&world, space, &bob).await;
     let (_, mut found) = waiting_secrets(&world, (&bob, &client), space, 2).await;
     redeemed_and_refused(&world, &client, found.remove(0)).await;
 
@@ -204,6 +205,7 @@ async fn a_removed_member_gives_a_resting_deposit_up_at_once() {
     let (world, _clock) = passing_world().await;
     let space = bare_space(&world).await;
     let (bob, client) = second_member(&world, space, 320).await;
+    let_create_links(&world, space, &bob).await;
     let (_, mut found) = waiting_secrets(&world, (&bob, &client), space, 1).await;
     redeemed_and_refused(&world, &client, found.remove(0)).await;
     let alice = &world.alice.endpoint;
@@ -254,6 +256,7 @@ async fn a_closed_space_gives_its_deposits_up() {
 /// it was deposited through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_contradicted_space_keeps_a_deposit_until_its_link_ends() {
+    use rtk_broker::wire::LogRecord;
     use rtk_store::PrimaryStore;
     let _turn = ONE_AT_A_TIME.lock().await;
     let (world, clock) = passing_world().await;
@@ -263,22 +266,38 @@ async fn a_contradicted_space_keeps_a_deposit_until_its_link_ends() {
     let (_, mut found) = waiting_secrets(&world, creator, space, 1).await;
     redeemed_and_refused(&world, &world.client, found.remove(0)).await;
     // The sequencer signs another item for a position that Alice has applied.
-    let last = world
+    let log = world
         .primary
         .read_space_from(space, rtk_types::Seq(1), 1000)
         .await
-        .unwrap()
-        .pop()
         .unwrap();
-    let mut other: rtk_proto::Deliver = rtk_codec::from_slice(&last.ciphertext).unwrap();
-    let position = other.annotation.statement.seq;
+    let (item, record) = log
+        .iter()
+        .rev()
+        .find_map(|item| match LogRecord::decode(&item.ciphertext).unwrap() {
+            LogRecord::Message(record) => Some((item, record)),
+            _ => None,
+        })
+        .unwrap();
     common::eventually(alice, || async {
-        alice.space_info(space).await.unwrap().cursor >= position
+        alice.space_info(space).await.unwrap().cursor >= item.seq
     })
     .await;
-    let mut statement = other.annotation.statement.clone();
-    statement.header_digest = rtk_types::HeaderDigest::from_bytes([0x5A; 32]);
-    other.annotation = rtk_proto::Signed::sign(statement, &world.pki.broker).unwrap();
+    let annotation = rtk_proto::DeliveryAnnotation {
+        space,
+        seq: item.seq,
+        generation: item.generation,
+        delivered_at: record.accepted_at,
+        wake_granted: rtk_types::WakeLevel::None,
+        header_digest: rtk_types::HeaderDigest::from_bytes([0x5A; 32]),
+        epoch: record.epoch,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    let other = rtk_proto::Deliver {
+        annotation: rtk_proto::Signed::sign(annotation, &world.pki.broker).unwrap(),
+        header: record.header,
+        mls: record.mls,
+    };
     alice.process_delivery(other).await.unwrap();
     let state = alice.space_info(space).await.unwrap().state;
     assert_eq!(state, rtk_sdk::SpaceState::Contradicted);

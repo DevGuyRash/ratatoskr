@@ -483,6 +483,16 @@ async fn secret_box(pair: &Pair, daemon: &Daemon, creator: PrincipalId) -> Strin
         "mode": "partitioned", "uses": 2, "slices": [{"recipient": creator, "size": 2}],
     });
     metadata["policy"]["expiry"] = serde_json::json!(now.saturating_add(DurationMs::from_hours(1)));
+    metadata["policy"]["q_l"] = 16.into();
+    metadata["policy"]["require_charged"] = false.into();
+    metadata["policy"]["acknowledgments"] = serde_json::json!(["acknowledged: reveal-equivalent"]);
+    metadata["policy"]["contained_uses"] = serde_json::json!([{
+        "form": {"kind": "http-header", "name": "authorization"},
+        "destination": {
+            "kind": "origin", "origin": "https://api.example", "method": "GET", "path_prefix": "/",
+        },
+        "rate": {"uses": 10, "per": 60_000},
+    }]);
     let request = LinkCreateRequest {
         passphrase_transfer: None,
         uses: Some(2),
