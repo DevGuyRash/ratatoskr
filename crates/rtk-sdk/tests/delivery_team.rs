@@ -3090,8 +3090,8 @@ async fn a_member_away_past_a_deadline_holds_the_request_and_its_result() {
         })
         .await
         .unwrap();
-    let seq = team.a.wait_accepted(outbox, WAIT).await.unwrap();
-    through(&team.bob, team.space, seq).await;
+    let asked = team.a.wait_accepted(outbox, WAIT).await.unwrap();
+    through(&team.bob, team.space, asked).await;
     EffectRunner::new(team.bob.endpoint.clone())
         .claim(&team.b, team.space, request, Generation(1))
         .await
@@ -3118,10 +3118,11 @@ async fn a_member_away_past_a_deadline_holds_the_request_and_its_result() {
         let result = history.iter().find(|row| row.message.seq == seq).unwrap();
         assert!(!matches!(result.status, rtk_sdk::HistoryStatus::Denied(_)));
     }
-    let run = EffectRunner::new(team.carol.endpoint.clone())
-        .claim(&team.c, team.space, request, Generation(2))
-        .await;
-    assert!(run.is_err());
+    let history = team.carol.endpoint.history(team.space).await.unwrap();
+    let asked = history.iter().find(|row| row.message.seq == asked).unwrap();
+    let carol = &team.carol.endpoint;
+    let run = carol.authorize_tool(asked.message, "send".into(), Vec::new());
+    assert!(run.await.is_err());
     team.close().await;
 }
 
@@ -3255,6 +3256,9 @@ async fn a_long_wait_loses_nothing_that_came_behind_it() {
         introduce(member, &dave).await;
     }
     let before = team.carol.endpoint.space_info(team.space).await.unwrap();
+    // A newcomer holds the space's locator key once it is online.
+    let d = BrokerClient::start(dave.endpoint.clone(), team.broker.connector());
+    d.connected(WAIT).await.unwrap();
     join(&team.pki, &team.alice, &team.a, &dave, team.space).await;
     let thread = team.main_thread().await;
     let mut last = Seq(0);
@@ -3273,5 +3277,6 @@ async fn a_long_wait_loses_nothing_that_came_behind_it() {
     assert!(held.cursor < commit.annotation.statement.seq);
     team.carol.endpoint.process_delivery(commit).await.unwrap();
     through(&team.carol, team.space, last).await;
+    d.close().await;
     team.close().await;
 }
