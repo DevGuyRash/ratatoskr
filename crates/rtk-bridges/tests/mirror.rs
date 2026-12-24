@@ -881,6 +881,42 @@ async fn an_opt_in_withdrawn_after_the_ledger_entry_stops_the_resumed_post() {
     );
 }
 
+/// §12.9, §3.9: what a member writes right after an opt-in that their computer dated four minutes
+/// ahead reaches the platform. Taking it back counts at once, though its date is the earlier one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_right_after_an_opt_in_dated_ahead_reaches_the_platform() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let opt_in = rtk_policy::ConsentProjection {
+        principal: s.bob.principal,
+        space: s.space,
+        cg: 1,
+        value: DerivativeValue::WithinSpace,
+        bridge_attachments: [s.id].into(),
+        published_at: s.world.pki.now().saturating_add(DurationMs::from_mins(4)),
+    };
+    let info = s.bob.endpoint.space_info(s.space).await.unwrap();
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-consent".into(),
+        body: rtk_codec::to_vec(&opt_in).unwrap(),
+    });
+    let control = rtk_sdk::Compose::new(s.space, info.main_thread, control);
+    let sent = s.bob.endpoint.send(control).await.unwrap();
+    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    s.says(&s.bob, &s.b, "written right after it").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (1, 0), "{report:?}");
+    assert_eq!(s.texts(), ["written right after it"]);
+
+    s.withdraw_opt_ins(&s.bob).await;
+    assert!(s.sync(&s.bob, &s.b).await);
+    s.says(&s.bob, &s.b, "not for the platform").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!((report.posted, report.withheld), (0, 1), "{report:?}");
+    assert!(!s.texts().concat().contains("not for the platform"));
+}
+
 /// What the bridge's endpoint would decide for each kind of export of one of `author`'s messages
 /// that its own policy allows everywhere.
 async fn exports(

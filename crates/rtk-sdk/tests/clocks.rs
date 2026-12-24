@@ -113,7 +113,30 @@ impl Room {
         came_to.map(drop).map_err(|error| error.outcome())
     }
 
-    /// The number of Bob's decision about derivatives each member holds, and what it says.
+    /// Bob writes something, Alice reads it, and quotes it.
+    async fn quoted(&self) -> Result<(), Outcome> {
+        let thread = self.bob.endpoint.space_info(self.space).await.unwrap();
+        let text = |text: &str| {
+            let (text, supersedes) = (text.to_owned(), None);
+            let words = Payload::Text(rtk_proto::TextPayload { text, supersedes });
+            Compose::new(self.space, thread.main_thread, words)
+        };
+        let sent = self.bob.endpoint.send(text("the plan is ready")).await;
+        let sent = sent.unwrap();
+        self.clients[1].wait_accepted(sent, WAIT).await.unwrap();
+        self.level().await;
+        let excerpt = rtk_proto::Excerpt::Text("plan".into());
+        let mut reply = text("which one?");
+        reply.reply_to = Some(self.bob.endpoint.sent_ref(sent).await.unwrap());
+        reply.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let quoted = self.alice.endpoint.send(reply).await;
+        quoted.map(drop).map_err(|error| error.outcome())
+    }
+
+    /// The number of Bob's decision about derivatives each member goes by now, and what it says.
     async fn decided(&self) -> [Option<(u64, DerivativeValue)>; 3] {
         let bob = self.bob.principal;
         let mut held = [None; 3];
@@ -123,9 +146,9 @@ impl Room {
                 .consent_projections(self.space, [bob].into())
                 .await
                 .unwrap();
-            let later = member.endpoint.now().saturating_add(SIX);
+            let (now, hour) = (member.endpoint.now(), DurationMs::from_hours(1));
             *held = decisions
-                .fresh(bob, self.space, later, DurationMs::from_days(1))
+                .fresh(bob, self.space, now, hour)
                 .map(|decision| (decision.cg, decision.value));
         }
         held
@@ -180,7 +203,8 @@ impl Room {
     }
 }
 
-/// Bob, whose clock is a little ahead, takes back what he allowed: it counts for everybody.
+/// Bob, whose clock is a little ahead, allows something and takes it back: each counts for everybody
+/// at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawal_counts_for_everybody_though_its_authors_clock_is_ahead() {
     for (seed, ahead) in [(8_401, DurationMs::from_secs(2)), (8_411, FOUR)] {
@@ -194,11 +218,13 @@ async fn a_withdrawal_counts_for_everybody_though_its_authors_clock_is_ahead() {
                 .unwrap();
             room.level().await;
         };
+        room.his.set(ahead.as_millis() as i64);
         publish(DerivativeValue::Allow).await;
         assert_eq!(room.decided().await, [Some((1, DerivativeValue::Allow)); 3]);
-        room.his.set(ahead.as_millis() as i64);
+        assert_eq!(room.quoted().await, Ok(()));
         publish(DerivativeValue::Deny).await;
         assert_eq!(room.decided().await, [Some((2, DerivativeValue::Deny)); 3]);
+        assert_eq!(room.quoted().await, Err(Outcome::QuoteDeniedByAuthor));
         room.close().await;
     }
 }

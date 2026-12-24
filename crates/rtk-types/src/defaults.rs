@@ -312,6 +312,9 @@ pub const REVOCATION_FEED_FRESHNESS: DurationMs = DurationMs::from_mins(5);
 /// dates to say how fresh it is ([`Timestamp::is_fresh`](crate::Timestamp::is_fresh)). The clocks
 /// of two machines never agree exactly.
 pub const CLOCK_LEAD: DurationMs = DurationMs::from_mins(1);
+/// How far ahead of the sequencer's time a signer may date a statement for the members to take it
+/// (PRD §9.1, §12.9, §7.10, §12.3, §14.1).
+pub const SIGNER_LEAD: DurationMs = DurationMs::from_mins(5);
 /// `consent-freshness` (§3.9).
 pub const CONSENT_FRESHNESS: DurationMs = DurationMs::from_hours(1);
 /// `burn-sync-max-staleness` (§3.9).
