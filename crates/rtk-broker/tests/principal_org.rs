@@ -1,0 +1,177 @@
+//! A principal has one org for good (§4.1, §18.1). A peer's identity authority can sign a credential
+//! that names somebody of this broker's org as its own. Their certificates are public, and a first
+//! device that certified itself names no org. Such a credential revokes nobody here, and nobody
+//! reads or writes with it in their name. Both stores.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::peers::{FakePeer, PeerCa, Site, wait_peered};
+use common::*;
+use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
+use rtk_proto::{
+    Admitter, AuthorityEvent, CursorRead, Frame, PrincipalKind, RevocationId, RevocationTarget,
+    SessionId,
+};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq};
+
+on_both! {
+    a_peers_org_cannot_revoke_somebody_of_this_one => revoked_by_a_peer;
+    a_peers_org_cannot_act_as_somebody_of_this_one => relayed_by_a_peer;
+}
+
+/// Alice, a person of the broker's own org, whose first device certified itself, and a scripted
+/// peer that homes `peer_org`.
+struct World {
+    broker: TestBroker,
+    alice: Identity,
+    peer_org: Org,
+    peer: FakePeer,
+}
+
+async fn world(env: &Env) -> World {
+    let peer_org = Org::new(false);
+    let ca = PeerCa::new();
+    let site = Site::main(env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [peer_org.id].into(),
+        kt: peer_kt([peer_org.id]),
+        handle_domains: BTreeSet::new(),
+    };
+    let trust = vec![env.org.anchor.clone(), peer_org.anchor.clone()];
+    let options = Start {
+        trust: Some(trust),
+        ..Start::default()
+    };
+    let broker = site.start(env, vec![pin], options).await;
+    let peer = FakePeer::connect(&site, &ca, &cert, key, None).await;
+    wait_peered(&broker, peer.id).await;
+
+    let principal = PrincipalId::from_bytes(random16());
+    let device = DeviceId::from_bytes(random16());
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let own = certificate(principal, device, &key, Admitter::Device(device), &key);
+    let credential = env.org.credential(principal, PrincipalKind::Human);
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(principal),
+            kt_entry_of(principal, &credential, &[&own]),
+        )
+        .await;
+    let alice = Identity {
+        principal,
+        device,
+        certificate: own,
+        key,
+        credential,
+    };
+    World {
+        broker,
+        alice,
+        peer_org,
+        peer,
+    }
+}
+
+fn route(peer: &FakePeer, message: u8) -> Route {
+    Route {
+        message: [message; 32],
+        path: vec![peer.id],
+        hops_left: MAX_HOPS,
+    }
+}
+
+fn revocation(peer: &FakePeer, message: u8, org: &Org, principal: PrincipalId) -> PeerMessage {
+    PeerMessage::Authority {
+        route: route(peer, message),
+        credential: Box::new(org.credential(principal, PrincipalKind::Human)),
+        event: Box::new(AuthorityEvent::Revocation {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(principal),
+            compromised_since: None,
+            at: now(),
+        }),
+    }
+}
+
+async fn revoked_by_a_peer(env: Env) {
+    let mut world = world(&env).await;
+    let mut alice = Client::connect(world.broker.addr, &env.ca, &world.alice).await;
+    let forged = revocation(&world.peer, 1, &world.peer_org, world.alice.principal);
+    world.peer.send(&forged).await;
+    // One of its own people after it: the link stood, and both were judged.
+    let own = PrincipalId::from_bytes(random16());
+    let genuine = revocation(&world.peer, 2, &world.peer_org, own);
+    world.peer.send(&genuine).await;
+    let authority = world.broker.running.authority();
+    tokio::time::timeout(WAIT, async {
+        while !authority
+            .revoked(RevocationTarget::Principal(own))
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the peer revokes its own people");
+    let target = RevocationTarget::Principal(world.alice.principal);
+    assert!(!authority.revoked(target).await.unwrap());
+    create_space(&mut alice).await;
+    alice.close().await;
+    drop(world.peer);
+    world.broker.stop().await;
+}
+
+async fn relayed_by_a_peer(env: Env) {
+    let mut world = world(&env).await;
+    let mut alice = Client::connect(world.broker.addr, &env.ca, &world.alice).await;
+    let space = create_space(&mut alice).await;
+    let read = CursorRead {
+        space,
+        after: Seq(0),
+        max: 16,
+    };
+    let origin = Origin {
+        certificate: world.alice.certificate.clone(),
+        credential: world
+            .peer_org
+            .credential(world.alice.principal, PrincipalKind::Human),
+        probationary: false,
+        authorities: Vec::new(),
+    };
+    let request = PeerMessage::Request {
+        id: 7,
+        route: route(&world.peer, 1),
+        space,
+        session: SessionId::from_bytes(random16()),
+        origin: Box::new(origin),
+        frame: Frame::wrap(5, &read).unwrap(),
+    };
+    world.peer.send(&request).await;
+    let answer = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(PeerMessage::Response { id: 7, frames }) = world.peer.recv(WAIT).await {
+                return frames;
+            }
+        }
+    })
+    .await
+    .expect("the request is answered");
+    assert_eq!(answer.len(), 1);
+    assert_eq!(refused(&answer[0]), Outcome::NotAdmitted);
+    // It took nothing from her either: her own session goes on.
+    create_space(&mut alice).await;
+    alice.close().await;
+    drop(world.peer);
+    world.broker.stop().await;
+}

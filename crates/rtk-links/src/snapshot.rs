@@ -26,16 +26,53 @@ pub struct SnapshotAttachment {
     pub content: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SnapshotMessage {
     pub message: MessageRef,
     pub author: PrincipalId,
+    /// The author's delegate that wrote it, as the link's creator says (§12.5). Omitted where the
+    /// creator knows of none, which keeps the encoding snapshots had before they named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<PrincipalId>,
     pub thread: ThreadId,
     pub at: Timestamp,
     pub payload: rtk_proto::Payload,
     pub reply_to: Option<MessageRef>,
     pub refs: Vec<rtk_proto::Locator>,
     pub attachments: Vec<SnapshotAttachment>,
+}
+
+impl<'de> Deserialize<'de> for SnapshotMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            message: MessageRef,
+            author: PrincipalId,
+            #[serde(default)]
+            on_behalf_of: rtk_proto::compat::Newer<Option<PrincipalId>>,
+            thread: ThreadId,
+            at: Timestamp,
+            payload: rtk_proto::Payload,
+            reply_to: Option<MessageRef>,
+            refs: Vec<rtk_proto::Locator>,
+            attachments: Vec<SnapshotAttachment>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            message: fields.message,
+            author: fields.author,
+            on_behalf_of: fields.on_behalf_of.0,
+            thread: fields.thread,
+            at: fields.at,
+            payload: fields.payload,
+            reply_to: fields.reply_to,
+            refs: fields.refs,
+            attachments: fields.attachments,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

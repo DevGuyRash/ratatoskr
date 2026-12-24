@@ -608,9 +608,12 @@ pub(crate) async fn revoke(
         .await;
     let acknowledged = unless_refused(runtime, device, published).await?;
     rtk_env::failpoint!("device.removal.revoked").map_err(domain)?;
-    let position = match &authority {
-        Some(authority) => authority.journal_head().await.map_err(domain)?.position,
-        None => acknowledged.position,
+    // Asked again, it is the same removal, however far the journal has come since.
+    let applied = runtime.endpoint().removal_position(device).await;
+    let position = match (applied.map_err(domain)?, &authority) {
+        (Some(applied), _) => applied.0,
+        (None, Some(authority)) => authority.journal_head().await.map_err(domain)?.position,
+        (None, None) => acknowledged.position,
     };
     record.journal_position = Some(rtk_types::Seq(position));
     let spaces = runtime

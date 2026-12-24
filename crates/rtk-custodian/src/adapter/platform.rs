@@ -3,7 +3,9 @@
 //! journal binding, custody, scrubbing and durable outcomes. Socket sessions own bounded
 //! heartbeat/event tasks; session retirement cancels them.
 mod mail;
+mod matrix;
 mod socket;
+mod telegram;
 mod transfer;
 
 use super::schema::{bridge_platform, fixed_error, outside};
@@ -21,6 +23,8 @@ use zeroize::Zeroizing;
 pub const GITHUB_MARK: &str = "<!-- posted by a ratatoskr bridge -->";
 pub const MAX_FILE: usize = 512 * 1024;
 pub const MAX_DOCUMENT: usize = 768 * 1024;
+/// The name of a post: up to 17 of the longest IDs Matrix has, with a space between two.
+pub const MAX_POST: usize = 17 * 256;
 /// Non-secret, creator-fixed routing facts for a platform use. `gateway` is the exact
 /// allowed session/upload origin (or the exact callback URL for Twilio verification, and the
 /// media origin of an SMS provider that serves received MMS files without authentication).
@@ -28,6 +32,11 @@ pub const MAX_DOCUMENT: usize = 768 * 1024;
 /// Teams: the credential is the bot's client secret, `gateway` its Microsoft Entra token
 /// endpoint, and `account` the app ID followed by the path of the connector's service URL, for
 /// example `<app id>/teams` for `https://smba.trafficmanager.net/teams/`.
+///
+/// Matrix: `account` is the bridge account's full user ID. Telegram: it is the bot's username.
+/// Voice: the credential is a Telnyx API key, `account` the Call Control application's ID followed
+/// by the calling number (`<connection id>/+15550100`), and `gateway` the one `wss` origin a call's
+/// audio may be streamed to.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub platform: String,
@@ -71,6 +80,7 @@ fn enabled(platform: &str) -> bool {
         "matrix" => cfg!(feature = "adapter-platform-matrix"),
         "telegram" => cfg!(feature = "adapter-platform-telegram"),
         "twilio" => cfg!(feature = "adapter-platform-twilio"),
+        "voice" => cfg!(feature = "adapter-platform-voice"),
         _ => false,
     }
 }
@@ -128,6 +138,13 @@ pub enum Request {
     Poll {
         cursor: Option<String>,
     },
+    /// What a Matrix room said between two positions, newest first: a sync says no more of a busy
+    /// room than its last events, and where the ones before them start.
+    Messages {
+        room: String,
+        from: String,
+        to: String,
+    },
     Post {
         target: String,
         text: String,
@@ -170,6 +187,30 @@ pub enum Request {
     /// Read one Twilio message for authenticated inbound creation-time checks.
     TwilioMessage {
         sid: String,
+    },
+    Phone(PhoneCommand),
+}
+/// What a voice bridge does with a telephone call (PRD §17.6 "Phone: voice"), in Telnyx's Call
+/// Control API. Each command carries the attempt's key, so the provider ignores a repeat.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PhoneCommand {
+    /// Ring `to` and stream the call's audio, both ways, over `stream_url`.
+    Dial {
+        to: String,
+        stream_url: String,
+    },
+    /// Say `text` to the person on `call` with the provider's own voice.
+    Speak {
+        call: String,
+        text: String,
+    },
+    /// Turn an incoming call away before it is answered.
+    Reject {
+        call: String,
+    },
+    Hangup {
+        call: String,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,7 +272,7 @@ impl Request {
             }
             Self::Delete { target, post } => {
                 atom(target, 256)?;
-                atom(post, 256)?;
+                atom(post, MAX_POST)?;
             }
             Self::Mail { from, to, mime } => {
                 mail::address(from)?;
@@ -253,6 +294,11 @@ impl Request {
                 if let Some(cursor) = resume {
                     atom(&cursor.session, 256)?;
                 }
+            }
+            Self::Messages { room, from, to } => {
+                atom(room, 256)?;
+                atom(from, 1024)?;
+                atom(to, 1024)?;
             }
             Self::Poll { cursor } => {
                 if let Some(cursor) = cursor {
@@ -286,6 +332,26 @@ impl Request {
                     return Err(outside());
                 }
             }
+            Self::Phone(command) => match command {
+                PhoneCommand::Dial { to, stream_url } => {
+                    let digits = to.strip_prefix('+').ok_or_else(outside)?;
+                    if !(7..=15).contains(&digits.len())
+                        || !digits.bytes().all(|b| b.is_ascii_digit())
+                        || stream_url.len() > 2048
+                        || rtk_net::Destination::parse(stream_url)?.protocol()
+                            != rtk_net::Protocol::Wss
+                    {
+                        return Err(outside());
+                    }
+                }
+                PhoneCommand::Speak { call, text } => {
+                    atom(call, 256)?;
+                    if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
+                        return Err(outside());
+                    }
+                }
+                PhoneCommand::Reject { call } | PhoneCommand::Hangup { call } => atom(call, 256)?,
+            },
         }
         Ok(request)
     }
@@ -295,8 +361,12 @@ impl Request {
             Self::Mail { .. }
             | Self::Post { .. }
             | Self::PostMedia { .. }
-            | Self::Delete { .. } => "send",
-            Self::Mailbox { .. } | Self::Socket { .. } | Self::Poll { .. } => "receive",
+            | Self::Delete { .. }
+            | Self::Phone(_) => "send",
+            Self::Mailbox { .. }
+            | Self::Socket { .. }
+            | Self::Poll { .. }
+            | Self::Messages { .. } => "receive",
             Self::Upload { .. } => "upload",
             Self::Download { .. } | Self::TelegramFile { .. } | Self::TwilioMessage { .. } => {
                 "download"
@@ -325,6 +395,10 @@ impl PlatformPlan {
         let kind = match &self.request {
             Request::Notify { .. } => rtk_delivery::OutboundKind::NotifyNotice,
             Request::Delete { .. } => rtk_delivery::OutboundKind::BurnDeletion,
+            // Ending a call twice ends it once.
+            Request::Phone(PhoneCommand::Reject { .. } | PhoneCommand::Hangup { .. }) => {
+                return true;
+            }
             Request::Post { .. } | Request::Upload { .. }
                 if !matches!(self.platform.as_str(), "sms" | "twilio" | "email") =>
             {
@@ -378,14 +452,17 @@ impl BoundAdapter for Adapter {
         }
         let allowed = match request {
             Request::PostMedia { .. } => matches!(platform.as_str(), "sms" | "twilio"),
-            Request::Notify { .. } => true,
+            // A telephone has no notice: SMS carries them.
+            Request::Notify { .. } => platform != "voice",
             Request::Mail { .. } | Request::Mailbox { .. } => platform == "email",
             Request::Socket { .. } => matches!(platform.as_str(), "slack" | "discord"),
+            Request::Messages { .. } => platform == "matrix",
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
             Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
             Request::VerifyGithub { .. } => platform == "github",
-            _ => platform != "email",
+            Request::Phone(_) => platform == "voice",
+            _ => !matches!(platform.as_str(), "email" | "voice"),
         };
         if !allowed {
             return Err(outside());

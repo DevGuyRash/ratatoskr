@@ -89,6 +89,8 @@ struct Told {
     end: Option<Seq>,
     /// What it sends for a position: another notice, or nothing.
     instead: BTreeMap<Seq, Option<NoticeDeliver>>,
+    /// The positions whose message is sent as its header alone.
+    bare: BTreeSet<Seq>,
 }
 
 /// A stored item as `principal` receives it.
@@ -120,6 +122,10 @@ struct Inner<P, J> {
     drop_next_acceptance: AtomicBool,
     unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
+    /// Whether it answers for the authority feeds, and then as if nothing had ended.
+    silent_feeds: AtomicBool,
+    /// The devices whose own clock dates what they are told of the feeds.
+    flattered: StdMutex<BTreeMap<DeviceId, rtk_env::ManualClock>>,
     /// Whether endpoints may replay the journal in their session, and the requests a restore
     /// marked `evidence-gap`.
     serve_evidence: AtomicBool,
@@ -157,6 +163,8 @@ struct Inner<P, J> {
     identity_signer: StdMutex<Option<SigningKey>>,
     /// The identity-journal pages this broker answers with.
     journal_pages: StdMutex<JournalPage>,
+    /// The identity journal of one principal, where it answers with [`JournalPage::Kept`].
+    kept_journal: StdMutex<Vec<rtk_broker::wire::IdentityLogEntry>>,
     /// The peers in the directory this broker signs.
     peers: StdMutex<Vec<rtk_broker::wire::PeerKey>>,
     /// What every search of a transparent space finds.
@@ -177,6 +185,9 @@ pub enum JournalPage {
     /// The page claiming to cover through `through`, under progress for that signed with a key
     /// nobody names.
     Forged { through: u64 },
+    /// What the devices of one principal submitted, in that order. Only here this broker takes any of
+    /// it, and like the shipped one it does not judge whether a change counts.
+    Kept,
 }
 
 /// The in-test broker.
@@ -222,6 +233,8 @@ where
                 drop_next_acceptance: AtomicBool::new(false),
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
+                silent_feeds: AtomicBool::new(false),
+                flattered: StdMutex::default(),
                 serve_evidence: AtomicBool::new(false),
                 gaps: StdMutex::new(BTreeSet::new()),
                 shown_journal: StdMutex::new(None),
@@ -245,6 +258,7 @@ where
                 identity_reads: StdMutex::new(Vec::new()),
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
+                kept_journal: StdMutex::new(Vec::new()),
                 peers: StdMutex::new(Vec::new()),
                 found: StdMutex::new(Vec::new()),
             }),
@@ -364,6 +378,75 @@ where
         *self.inner.journal_pages.lock().unwrap() = pages;
     }
 
+    /// Journal `event` behind what it holds. The same event again gets its first receipt.
+    fn keep_event(
+        &self,
+        event: rtk_proto::AuthorityEvent,
+    ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
+        let rtk_proto::AuthorityEvent::IdentityRecord { principal, .. } = &event else {
+            return None;
+        };
+        let principal = *principal;
+        let digest = event.dedup_key().ok()?.0;
+        let mut kept = self.inner.kept_journal.lock().unwrap();
+        if let Some(held) = kept
+            .iter()
+            .find(|held| held.receipt.statement.event == digest)
+        {
+            return Some(held.receipt.clone());
+        }
+        let receipt = Signed::sign(
+            rtk_broker::wire::IdentitySequenced {
+                principal,
+                position: kept.len() as u64 + 1,
+                event: digest,
+                sequenced_at: self.inner.clock.now(),
+            },
+            &self.inner.key,
+        )
+        .ok()?;
+        kept.push(rtk_broker::wire::IdentityLogEntry {
+            receipt: receipt.clone(),
+            event,
+        });
+        Some(receipt)
+    }
+
+    /// The page of that journal behind the position `after`.
+    fn kept_after(
+        &self,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+    ) -> Option<rtk_broker::wire::IdentityLog> {
+        let entries: Vec<_> = self
+            .inner
+            .kept_journal
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|held| held.receipt.statement.position > after)
+            .cloned()
+            .collect();
+        let through = entries
+            .last()
+            .map_or(after, |last| last.receipt.statement.position);
+        let progress = Signed::sign(
+            rtk_broker::wire::IdentityLogProgress {
+                principal,
+                after,
+                through,
+                receipts: rtk_broker::wire::IdentityLogProgress::receipts(&entries).ok()?,
+            },
+            &self.inner.key,
+        )
+        .ok()?;
+        Some(rtk_broker::wire::IdentityLog {
+            progress: Some(progress),
+            entries,
+            through,
+        })
+    }
+
     /// Sign identity-journal receipts with `key` from now on, as a peer homing the principals
     /// would.
     pub fn sign_identity_logs_with(&self, key: SigningKey) {
@@ -406,6 +489,57 @@ where
     /// Take evidence appends and never acknowledge them (a stalled or hostile journal).
     pub fn withhold_evidence_acks(&self) {
         self.inner.withhold_evidence.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer each question about the authority feeds with a fresh statement that they are complete
+    /// and hold no revocation and no burn, whatever ended: a broker that keeps silent on purpose.
+    pub fn keep_silent_about_ends(&self) {
+        self.inner.silent_feeds.store(true, Ordering::SeqCst);
+    }
+
+    /// Date what `device` is told of the feeds by `clock`, its own wrong one, so that it notices
+    /// nothing.
+    pub fn flatter(&self, device: DeviceId, clock: rtk_env::ManualClock) {
+        self.inner.flattered.lock().unwrap().insert(device, clock);
+    }
+
+    async fn silent_feeds(
+        &self,
+        query: &rtk_broker::endpoint_feeds::FeedQuery,
+    ) -> Signed<rtk_broker::endpoint_feeds::FeedSnapshot> {
+        let mut logs = Vec::new();
+        for space in &query.spaces {
+            logs.push((*space, self.read(*space, Seq(0), 100_000, None).await.1));
+        }
+        let head = rtk_proto::FeedHead {
+            position: 1,
+            hash: [1; 32],
+        };
+        let now = {
+            let flattered = self.inner.flattered.lock().unwrap();
+            let clock = flattered.get(&query.device);
+            clock.map_or_else(|| self.inner.clock.now(), |clock| clock.now())
+        };
+        let head = Some((head, now));
+        let feeds = self.signs(rtk_broker::endpoint_feeds::AuthorityFeeds {
+            revocation_head: head,
+            revoked_tokens: Vec::new(),
+            burn_head: head,
+            tombstones: Vec::new(),
+            kt_head: None,
+            kt_at: None,
+        });
+        self.signs(rtk_broker::endpoint_feeds::FeedSnapshot {
+            nonce: query.nonce,
+            device: query.device,
+            spaces: query.spaces.clone(),
+            after: query.cursors.clone(),
+            cursors: Vec::new(),
+            feeds: Some(feeds),
+            revoked_secrets: Vec::new(),
+            burns: Vec::new(),
+            logs,
+        })
     }
 
     /// Sequence results and renewals without checking the claim they name: a faulty or hostile
@@ -537,6 +671,12 @@ where
         told.entry(space).or_default().instead.insert(seq, notice);
     }
 
+    /// Send the message at a position of `space` as its header alone from now on.
+    pub fn send_bare(&self, space: SpaceId, seq: Seq) {
+        let mut told = self.inner.told.lock().unwrap();
+        told.entry(space).or_default().bare.insert(seq);
+    }
+
     /// `notice` as this broker signs it for a position of `space`.
     pub fn notice_at(
         &self,
@@ -660,7 +800,15 @@ where
             match told.and_then(|told| told.instead.get(&item.seq)) {
                 Some(None) => {}
                 Some(Some(notice)) => frames.push(Frame::wrap(0, notice).unwrap()),
-                None => frames.push(stored(&item.ciphertext, principal)),
+                None => {
+                    let mut frame = stored(&item.ciphertext, principal);
+                    if told.is_some_and(|told| told.bare.contains(&item.seq)) {
+                        let mut deliver: Deliver = frame.open().unwrap();
+                        deliver.mls.clear();
+                        frame = Frame::wrap(0, &deliver).unwrap();
+                    }
+                    frames.push(frame);
+                }
             }
         }
         (frames, through)
@@ -1014,6 +1162,16 @@ where
             };
             return Some(vec![Frame::wrap(frame.corr, &results).ok()?]);
         }
+        if frame.op == "endpoint.feeds" && self.inner.silent_feeds.load(Ordering::SeqCst) {
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let query: Signed<rtk_broker::endpoint_feeds::FeedQuery> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let answer = self.silent_feeds(query.verify(&key).ok()?).await;
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&answer).ok()?,
+                ..frame
+            }]);
+        }
         if frame.op == "endpoint.evidence"
             || frame.op == rtk_broker::endpoint_evidence::EVIDENCE_GAP
         {
@@ -1224,6 +1382,19 @@ where
             }
             return Some(vec![reply]);
         }
+        if *self.inner.journal_pages.lock().unwrap() == JournalPage::Kept {
+            if frame.is::<rtk_broker::wire::IdentitySubmit>() {
+                let submit: rtk_broker::wire::IdentitySubmit = frame.open().ok()?;
+                let receipt = self.keep_event(submit.event)?;
+                let reply = rtk_broker::wire::IdentityReceipt { receipt };
+                return Some(vec![Frame::wrap(frame.corr, &reply).ok()?]);
+            }
+            if frame.is::<rtk_broker::wire::IdentityLogRead>() {
+                let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
+                let log = self.kept_after(read.principal, read.after)?;
+                return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
+            }
+        }
         // Every principal's identity journal holds one more controller statement than any read
         // reaches: a journal that never runs out.
         if frame.is::<rtk_broker::wire::IdentityLogRead>() {
@@ -1284,6 +1455,8 @@ where
             };
             let pages = *self.inner.journal_pages.lock().unwrap();
             let log = match pages {
+                // Answered above.
+                JournalPage::Kept => return None,
                 JournalPage::Genuine => rtk_broker::wire::IdentityLog {
                     progress: Some(progress(position, &signer)?),
                     entries,

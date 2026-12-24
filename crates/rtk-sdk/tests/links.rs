@@ -296,6 +296,52 @@ impl World {
     }
 }
 
+/// §12.5, §13.4: a reader of a snapshot sees that a delegate wrote a message for its author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_names_the_delegate_that_wrote_a_message_for_its_author() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    // Alice lets her messages into snapshots from here on.
+    let (space, _) = space_with_message(&world, "her own words").await;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let delegate = common::local_delegate(endpoint, space, thread, world.pki.now()).await;
+    let id = rtk_types::RequestId::from_bytes([91; 16]);
+    let (outbox, _) = endpoint
+        .as_local_delegate(delegate, id)
+        .await
+        .unwrap()
+        .request(
+            id,
+            rtk_sdk::RequestSpec {
+                space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability: rtk_proto::CapabilityRef(Vec::new()),
+                deadline: world.pki.now().saturating_add(DurationMs::from_mins(30)),
+                parent: None,
+                audience: rtk_proto::Audience::ThreadSubscribers,
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
+    let message = endpoint.sent_ref(outbox).await.unwrap();
+    let repeatable = rtk_links::RetrievalMode::Repeatable;
+    let made = made_over(&world, space, message, LinkLevel::L1, repeatable, None).await;
+    let boxed = world.fetch(&made.url, false).await.unwrap();
+    let content = world.open(&made, &boxed, None).await.unwrap();
+    let snapshot = Snapshot::decode(&content).unwrap();
+    let [shown] = &snapshot.messages[..] else {
+        panic!("one message: {snapshot:?}")
+    };
+    assert_eq!(shown.author, world.alice.principal);
+    assert_eq!(shown.on_behalf_of, Some(delegate));
+    shutdown(world).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     let world = world().await;
@@ -1170,6 +1216,8 @@ async fn an_l3_link_is_created_for_its_gateway_to_import_and_ends_when_revoked()
     // The named gateway imports exactly what was handed over.
     #[cfg(feature = "gateway")]
     {
+        // It has read in the space's evidence that the link was made, as after every start.
+        bob_client.synchronize_evidence(space).await.unwrap();
         // Only the named gateway imports the link, and only with the generated credential.
         let imported = bob_client
             .import_gateway_link(handoff.creation.clone(), handoff.authorization.clone())
@@ -1756,17 +1804,20 @@ async fn a_role_lets_a_member_create_links() {
             )
             .await
             .unwrap();
-        world.client.wait_accepted(id, WAIT).await.unwrap();
+        world.client.wait_accepted(id, WAIT).await.unwrap()
     };
     write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
     let boxed = made_drop_by(&world, (&bob, &bob_client), input.clone(), None).await;
     assert!(world.fetch(&boxed.url, false).await.is_ok());
-    write(1, &[], rtk_sdk::RoleMutation::Edit).await;
-    common::eventually(&bob.endpoint, || async { prepare().await.is_err() }).await;
-    assert_eq!(
-        prepare().await.unwrap_err().outcome(),
-        Outcome::PolicyDenied
-    );
+    let taken_back = write(1, &[], rtk_sdk::RoleMutation::Edit).await;
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= taken_back
+    })
+    .await;
+    // The same request again is the link that was made with it; another one is refused.
+    let another = drop_input(space, LinkLevel::L1, 3, &world);
+    let refused = bob.endpoint.prepare_link(another, world.origin(), None);
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
@@ -2066,6 +2117,12 @@ async fn a_box_redeems_nothing_its_space_could_not_take() {
         .await
         .unwrap();
     let role = world.client.wait_accepted(role, WAIT).await.unwrap();
+    // As the daemon does after a role changed: the broker lets nobody add whom it knows no right of.
+    common::eventually(alice, || async {
+        let aligned = alice.align_broker_rights(&world.client, space).await;
+        aligned.unwrap()
+    })
+    .await;
     common::eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().cursor >= role
     })

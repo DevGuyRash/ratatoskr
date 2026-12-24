@@ -154,6 +154,9 @@ pub struct Compose {
     pub wake_targets: BTreeSet<PrincipalId>,
     /// Burn triggers; `None` takes the space default.
     pub burn: Option<HeaderBurnClass>,
+    /// Those of `burn` that come from the messages this one is made of. They are no choice of the
+    /// sender's, so the space's list of triggers its members may choose does not apply to them.
+    pub(crate) inherited: rtk_types::BurnClass,
     /// Message-level tightening of the enclosing thread/space envelope (PRD §8.2).
     pub retention: Option<rtk_types::RetentionClass>,
     /// The request lineage and authority, for typed requests and their results.
@@ -183,11 +186,18 @@ impl Compose {
             wake: WakeLevel::None,
             wake_targets: BTreeSet::new(),
             burn: None,
+            inherited: rtk_types::BurnClass::default(),
             retention: None,
             request: None,
             state_change: None,
             budget_claim: None,
         }
+    }
+
+    /// Burn as the messages this one is made of do.
+    pub(crate) fn inherit(&mut self, burn: HeaderBurnClass) {
+        self.inherited = burn.triggers.clone();
+        self.burn = Some(burn);
     }
 }
 
@@ -565,6 +575,18 @@ pub(crate) fn signed_before_change(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Re
     Ok(true)
 }
 
+/// How often a message goes again while this device knows of no newer policy than it was signed
+/// under.
+const STALE_POLICY_TRIES: u32 = 8;
+
+/// The refusal of the message `entry` can overtake the broker's notice of the change that caused it.
+/// It waits for that notice through a few tries before the refusal is final.
+pub(crate) fn may_hear_of_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(matches!(entry.kind, EntryKind::Message)
+        && matches!(entry.state, EntryState::Prepared { .. })
+        && crate::transmission::refusals(ctx.tx, entry.id)? < STALE_POLICY_TRIES)
+}
+
 /// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
 fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
     unlink_refused(ctx, &entry)?;
@@ -602,6 +624,7 @@ fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::withdrawal::CONTROL,
                     crate::approval::REVOKE_CONTROL,
                     crate::safety::CONTROL,
+                    crate::secret_word::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
@@ -708,7 +731,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     // The space says which triggers its members may choose. What a message inherits from its
     // sources, the time their own ceiling leaves among it, is no choice, and is checked where the
     // sources were sent.
-    crate::space_management::check_send(&record, &burn_class)?;
+    let chosen = burn_class.triggers.triggers().iter();
+    let chosen = chosen.filter(|trigger| !compose.inherited.triggers().contains(trigger));
+    let chosen = HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(chosen.copied()),
+        hide_until_floor: burn_class.hide_until_floor,
+    };
+    crate::space_management::check_send(&record, &chosen)?;
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
     let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
@@ -968,12 +997,13 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
 }
 
-/// Whether `payload` only stops content from leaving the space: the end of a bridge's attachment, or an
-/// author's withdrawal of a consent. Nothing holds it up.
+/// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
+/// a bridge's attachment, an author's withdrawal of a consent, or a creator's word on which of its
+/// secrets stand, which names handles and no content. Nothing holds it up.
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::bridge_approval::DETACHED =>
+            if name == crate::bridge_approval::DETACHED || name == crate::secret_word::CONTROL =>
         {
             Ok(true)
         }
@@ -2133,6 +2163,8 @@ impl Endpoint {
                 if slots == 0 {
                     return Ok((redrives, Vec::new()));
                 }
+                let mut unread = unread;
+                unread.extend(crate::sequencer::waiting(ctx)?);
                 let reading = Reading {
                     unread,
                     read,
@@ -2211,6 +2243,11 @@ impl Endpoint {
                 return Ok(OutboxStatus::Held(Outcome::CeremonyRequired));
             }
             let status = entry.status();
+            if status == OutboxStatus::Queued
+                && let Some(outcome) = crate::sequencer::held(ctx, entry.space)?
+            {
+                return Ok(OutboxStatus::Held(outcome));
+            }
             if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
                 return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
                     reason: None,

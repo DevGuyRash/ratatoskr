@@ -647,7 +647,28 @@ pub async fn cosign(directory: &Path) -> Result<()> {
 /// Declare the root in `directory` compromised since `since`.
 pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    let (anchor, root) = present(&mut input, directory).await?;
+    let statement = RootCompromiseStatement {
+        org: anchor.org,
+        root: root.verifying_key(),
+        compromised_since: since,
+    };
+    declare(&mut input, statement, &root).await
+}
+
+/// Sign the list of the org's partners with the root in `directory` ([`crate::partners`]).
+#[cfg(any(unix, windows))]
+pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let (anchor, root) = present(&mut input, directory).await?;
+    let own = anchor.namespace.as_ref();
+    let own = own.map(|namespace| namespace.statement.domain.as_str());
+    crate::partners::sign(&mut input, anchor.org, own, &root, files, out).await
+}
+
+/// The anchor of the org whose trust a person hands in, and its present root from `directory`.
+async fn present(input: &mut DeviceInput, directory: &Path) -> Result<(TrustAnchor, SigningKey)> {
+    let current: OrgTrust = carried(input, "trust", "org trust").await?;
     let root = held(key_store(directory)?.as_ref(), ROOT)?;
     if root.verifying_key() != current.anchor.root {
         return Err(Error::refused(
@@ -655,12 +676,7 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
             "the root in this directory is not the org's present root",
         ));
     }
-    let statement = RootCompromiseStatement {
-        org: current.anchor.org,
-        root: root.verifying_key(),
-        compromised_since: since,
-    };
-    declare(&mut input, statement, &root).await
+    Ok((current.anchor, root))
 }
 
 /// Sign and print that `root` is compromised, once a person confirmed it.

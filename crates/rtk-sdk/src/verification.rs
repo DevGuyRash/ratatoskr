@@ -5,7 +5,9 @@
 //! * **What is compared.** The epoch authenticator, every sender chain at one position of the
 //!   space's sequence, and the KT head. A peer's view names a position and an epoch this device
 //!   has passed by the time it reads it, so each device can still say what it held there. A peer's
-//!   KT head counts when it is one this device accepted, or was proved a prefix of one.
+//!   KT head counts when it is one this device accepted, or was proved a prefix of one. It is a head
+//!   of the peer's own org's log, and is held against what this device saw of that log: members of
+//!   two orgs keep two logs, whose heads say nothing about each other (§18.1).
 //! * **What is held.** A message is queued as always (§5.1: an endpoint whose marks are stale may
 //!   queue sends), stays unsealed, and says `verification-stale`. What decides who is in the space
 //!   and what they may do, what stops work, and the comparison itself still leave: otherwise
@@ -17,12 +19,15 @@
 //!   members' agreement on epoch, chains and KT is what `verified-within` asks for.
 use crate::endpoint::{Ctx, Endpoint};
 use crate::outbox::EntryState;
+use crate::partner::{OrgLog, log_of, log_of_principal};
 use crate::space::SpaceRecord;
 use crate::store::{Tx, kind, seq_key};
 use crate::{OutboxId, Result, SdkError};
 use rtk_kt::{ComparisonArtifacts, VerificationState};
 use rtk_proto::{Checkpoint, DeviceCertificate, Signed};
-use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, HasOutcome, OrgId, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.comparison/2";
@@ -31,8 +36,11 @@ const PEER: &str = "peer-checkpoint";
 const CLAIMS: usize = 16;
 const VIEW: &str = "verification-view";
 pub(crate) const KT_NOTE: &[u8] = b"known-kt-checkpoint";
+const VERIFIED_NOTE: &[u8] = b"verified-kt-checkpoint";
 /// KT checkpoints this device accepted, or proved a prefix of one it accepted, by tree size.
 const KT_NOTES: &str = "known-kt-checkpoints";
+/// The same of the partners' logs, by org and tree size.
+const PARTNER_NOTES: &str = "partner-kt-checkpoints";
 /// The most witnesses this device ever counted on a KT head.
 const WITNESSED: &[u8] = b"kt-witnesses-seen";
 /// Where the comparisons of a space stand here.
@@ -107,18 +115,43 @@ fn put_exchange(tx: &Tx<'_>, space: SpaceId, exchange: &Exchange) -> Result<()> 
     tx.put(EXCHANGE, space.as_bytes(), exchange)
 }
 
-/// A KT checkpoint this device accepted.
-pub(crate) fn keep_note(tx: &Tx<'_>, note: &rtk_kt::CheckpointNote) -> Result<()> {
-    tx.put(kind::SINGLETON, KT_NOTE, note)?;
-    keep_prefix(tx, note)
+/// Where the checkpoints of `log` are kept.
+fn notes(log: &OrgLog) -> (&'static str, Vec<u8>) {
+    match log.partner() {
+        None => (KT_NOTES, Vec::new()),
+        Some(org) => (PARTNER_NOTES, org.as_bytes().to_vec()),
+    }
 }
-fn keep_prefix(tx: &Tx<'_>, note: &rtk_kt::CheckpointNote) -> Result<()> {
-    tx.put(KT_NOTES, &note.head().size.to_be_bytes(), note)?;
-    let kept = tx.scan::<rtk_kt::CheckpointNote>(KT_NOTES, &[])?;
+fn note_key(prefix: &[u8], size: u64) -> Vec<u8> {
+    [prefix, &size.to_be_bytes()].concat()
+}
+/// A checkpoint of `log` this device accepted.
+pub(crate) fn keep_note(tx: &Tx<'_>, log: &OrgLog, note: &rtk_kt::CheckpointNote) -> Result<()> {
+    tx.put(kind::SINGLETON, &log.key(KT_NOTE), note)?;
+    keep_prefix(tx, log, note)
+}
+fn keep_prefix(tx: &Tx<'_>, log: &OrgLog, note: &rtk_kt::CheckpointNote) -> Result<()> {
+    let (table, prefix) = notes(log);
+    tx.put(table, &note_key(&prefix, note.head().size), note)?;
+    let kept = tx.scan::<rtk_kt::CheckpointNote>(table, &prefix)?;
     for (key, _) in kept.iter().take(kept.len().saturating_sub(KEPT)) {
-        tx.delete(KT_NOTES, key)?;
+        tx.delete(table, key)?;
     }
     Ok(())
+}
+/// The checkpoint of `log` at `size` that this device accepted, or proved a prefix of one.
+fn note_at(tx: &Tx<'_>, log: &OrgLog, size: u64) -> Result<Option<rtk_kt::CheckpointNote>> {
+    let (table, prefix) = notes(log);
+    tx.get(table, &note_key(&prefix, size))
+}
+/// A checkpoint of `log` its witnesses signed in time.
+pub(crate) fn keep_verified(
+    tx: &Tx<'_>,
+    log: &OrgLog,
+    note: &rtk_kt::CheckpointNote,
+) -> Result<()> {
+    tx.put(kind::SINGLETON, &log.key(VERIFIED_NOTE), note)?;
+    keep_note(tx, log, note)
 }
 /// A KT head was found signed by `counted` independent witnesses.
 pub(crate) fn witnessed(tx: &Tx<'_>, counted: u64) -> Result<()> {
@@ -187,11 +220,12 @@ pub(crate) fn hold(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<Outcome
         .map(|error| error.outcome()))
 }
 
-/// Admission proofs and explicit checkpoint refreshes share one monotonic log anchor (§7.6).
-pub(crate) fn known_kt_head(tx: &Tx<'_>) -> Result<Option<rtk_kt::CheckpointNote>> {
+/// Admission proofs and explicit checkpoint refreshes share one monotonic anchor of each log
+/// (§7.6).
+pub(crate) fn known_kt_head(tx: &Tx<'_>, log: &OrgLog) -> Result<Option<rtk_kt::CheckpointNote>> {
     let verified: Option<rtk_kt::CheckpointNote> =
-        tx.get(kind::SINGLETON, b"verified-kt-checkpoint")?;
-    let known: Option<rtk_kt::CheckpointNote> = tx.get(kind::SINGLETON, KT_NOTE)?;
+        tx.get(kind::SINGLETON, &log.key(VERIFIED_NOTE))?;
+    let known: Option<rtk_kt::CheckpointNote> = tx.get(kind::SINGLETON, &log.key(KT_NOTE))?;
     Ok([verified, known]
         .into_iter()
         .flatten()
@@ -202,13 +236,14 @@ pub(crate) fn known_kt_head(tx: &Tx<'_>) -> Result<Option<rtk_kt::CheckpointNote
 /// The owning KT evaluator verifies both log signatures before constructing fork evidence.
 pub(crate) fn kt_conflict(
     tx: &Tx<'_>,
-    trust: &crate::KtTrust,
+    log: &OrgLog,
     input: &rtk_kt::CheckpointNote,
     now: Timestamp,
 ) -> Result<Option<(rtk_kt::CheckpointNote, rtk_kt::CheckpointNote)>> {
     let mut notes = vec![input.clone()];
-    for key in [KT_NOTE, b"verified-kt-checkpoint"] {
-        if let Some(note) = tx.get::<rtk_kt::CheckpointNote>(kind::SINGLETON, key)? {
+    let trust = &log.kt;
+    for key in [KT_NOTE, VERIFIED_NOTE] {
+        if let Some(note) = tx.get::<rtk_kt::CheckpointNote>(kind::SINGLETON, &log.key(key))? {
             for previous in &notes {
                 if note.head().size == previous.head().size
                     && note.head().root != previous.head().root
@@ -246,8 +281,11 @@ fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     key.extend_from_slice(device.as_bytes());
     key
 }
+/// Compare the two sides of `pair`. The right one is a peer's, or a device's later claim. Its KT
+/// head and what is held against it are heads of the log of its own org.
 fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<VerificationState> {
-    let trust = &ctx.inner.trust.kt;
+    let log = log_of_principal(ctx.tx, &ctx.inner.trust, pair.right_device.principal)?;
+    let trust = &log.kt;
     Ok(rtk_kt::compare_views(
         &VerificationState::Unchecked,
         &pair.left,
@@ -378,9 +416,16 @@ fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> 
         None => Ok(VerificationState::Unchecked),
     }
 }
-pub(crate) fn note(tx: &Tx<'_>) -> Result<rtk_kt::CheckpointNote> {
-    tx.get(kind::SINGLETON, KT_NOTE)?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+/// The latest checkpoint this device accepted of the log that names `device`.
+pub(crate) fn note_for(ctx: &Ctx<'_>, device: DeviceId) -> Result<rtk_kt::CheckpointNote> {
+    let log = match crate::facts::principal_of(ctx.tx, device)? {
+        Some(principal) => log_of_principal(ctx.tx, &ctx.inner.trust, principal)?,
+        None => OrgLog::own(&ctx.inner.trust),
+    };
+    note(ctx.tx, &log)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+}
+fn note(tx: &Tx<'_>, log: &OrgLog) -> Result<Option<rtk_kt::CheckpointNote>> {
+    tx.get(kind::SINGLETON, &log.key(KT_NOTE))
 }
 fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint>> {
     let position = crate::space::load(ctx.tx, space)?.cursor;
@@ -459,13 +504,17 @@ fn sign_checkpoint(
 fn own(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<ComparisonArtifacts> {
     Ok(ComparisonArtifacts {
         checkpoint: own_checkpoint(ctx, space)?,
-        kt_checkpoint: note(ctx.tx)?,
+        kt_checkpoint: note_for(ctx, ctx.inner.device)?,
     })
 }
-/// This device's side of a comparison with `remote`: its view at the position and epoch that view
-/// names, and the KT head it holds at that head's size. Equal heads are one statement, so the
+/// This device's side of a comparison with `remote`, a view of `peer`'s: its view at the position and
+/// epoch that view names, and the head it holds of the peer's log at that head's size. Equal heads are one statement, so the
 /// peer's copy, whose witness signatures are checked like any other's, may stand for both.
-fn own_against(ctx: &Ctx<'_>, remote: &ComparisonArtifacts) -> Result<Option<ComparisonArtifacts>> {
+fn own_against(
+    ctx: &Ctx<'_>,
+    remote: &ComparisonArtifacts,
+    peer: PrincipalId,
+) -> Result<Option<ComparisonArtifacts>> {
     let theirs = &remote.checkpoint.statement;
     let space = theirs.space;
     let Some(authenticator) = ctx
@@ -475,10 +524,8 @@ fn own_against(ctx: &Ctx<'_>, remote: &ComparisonArtifacts) -> Result<Option<Com
         return Ok(None);
     };
     let head = remote.kt_checkpoint.head();
-    let Some(known) = ctx
-        .tx
-        .get::<rtk_kt::CheckpointNote>(KT_NOTES, &head.size.to_be_bytes())?
-    else {
+    let log = log_of_principal(ctx.tx, &ctx.inner.trust, peer)?;
+    let Some(known) = note_at(ctx.tx, &log, head.size)? else {
         return Ok(None);
     };
     let checkpoint = sign_checkpoint(ctx, space, theirs.position, (theirs.epoch, authenticator))?;
@@ -624,7 +671,7 @@ pub(crate) fn observe(
     if matches!(previous, VerificationState::Contradicted { .. }) {
         return Ok(previous);
     }
-    let Some(left) = own_against(ctx, &remote)? else {
+    let Some(left) = own_against(ctx, &remote, certificate.principal)? else {
         if guest {
             return state(ctx, space);
         }
@@ -660,6 +707,23 @@ pub(crate) fn observe(
         _ => {}
     }
     Ok(result)
+}
+
+/// The log of `partner`, or of this endpoint's own org.
+fn chosen(ctx: &Ctx<'_>, partner: Option<OrgId>) -> Result<OrgLog> {
+    match partner {
+        Some(org) => log_of(ctx.tx, &ctx.inner.trust, org),
+        None => Ok(OrgLog::own(&ctx.inner.trust)),
+    }
+}
+/// Whether `view` was made by somebody whom `log` names.
+fn speaks_of(ctx: &Ctx<'_>, log: &OrgLog, view: &ComparisonArtifacts) -> Result<bool> {
+    let signer = crate::facts::principal_of(ctx.tx, view.checkpoint.statement.signer)?;
+    let signer = match signer {
+        Some(signer) => log_of_principal(ctx.tx, &ctx.inner.trust, signer),
+        None => return Ok(log.partner().is_none()),
+    };
+    Ok(crate::receive::verdict(signer)?.is_ok_and(|found| found.partner() == log.partner()))
 }
 
 /// The KT log is known further: judge the peers' views that waited for it.
@@ -735,12 +799,7 @@ fn on_its_way(tx: &Tx<'_>, exchange: &Exchange) -> Result<bool> {
 /// Queue this device's view. Without a KT checkpoint it has none to give.
 fn send(ctx: &mut Ctx<'_>, space: SpaceId, asks: Option<u32>) -> Result<Option<OutboxId>> {
     let record = crate::space::load(ctx.tx, space)?;
-    if !record.is_operational()
-        || ctx
-            .tx
-            .get::<rtk_kt::CheckpointNote>(kind::SINGLETON, KT_NOTE)?
-            .is_none()
-    {
+    if !record.is_operational() || note(ctx.tx, &OrgLog::own(&ctx.inner.trust))?.is_none() {
         return Ok(None);
     }
     let view = own(ctx, space)?;
@@ -855,11 +914,16 @@ impl Endpoint {
         })
         .await
     }
-    /// The KT heads of peers' views that wait to be judged and lie behind this device's own head:
-    /// a driver fetches the proof that each is a prefix of it.
-    pub(crate) async fn unproved_kt_heads(&self) -> Result<Vec<rtk_kt::LogHead>> {
-        self.run(|ctx| {
-            let Some(known) = known_kt_head(ctx.tx)? else {
+    /// The heads of the log of `partner`, or of this endpoint's own org, in peers' views that wait
+    /// to be judged and lie behind the head this device knows: a driver fetches the proof that each
+    /// is a prefix of it.
+    pub(crate) async fn unproved_kt_heads(
+        &self,
+        partner: Option<OrgId>,
+    ) -> Result<Vec<rtk_kt::LogHead>> {
+        self.run(move |ctx| {
+            let log = chosen(ctx, partner)?;
+            let Some(known) = known_kt_head(ctx.tx, &log)? else {
                 return Ok(Vec::new());
             };
             let mut heads = Vec::new();
@@ -869,7 +933,8 @@ impl Endpoint {
             {
                 let head = view.kt_checkpoint.head();
                 if head.size < known.head().size
-                    && !ctx.tx.exists(KT_NOTES, &head.size.to_be_bytes())?
+                    && speaks_of(ctx, &log, &view)?
+                    && note_at(ctx.tx, &log, head.size)?.is_none()
                     && !heads.contains(head)
                 {
                     heads.push(head.clone());
@@ -882,18 +947,24 @@ impl Endpoint {
     }
     /// Record that a waiting peer's KT head is a prefix of this device's, by `proof`, and judge
     /// that view.
-    pub(crate) async fn prove_kt_head(&self, head: rtk_kt::LogHead, proof: Vec<u8>) -> Result<()> {
+    pub(crate) async fn prove_kt_head(
+        &self,
+        partner: Option<OrgId>,
+        head: rtk_kt::LogHead,
+        proof: Vec<u8>,
+    ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let known = note(ctx.tx)?;
+            let log = chosen(ctx, partner)?;
+            let known =
+                known_kt_head(ctx.tx, &log)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
             rtk_kt::verify_consistency(&head, known.head(), &proof)?;
             for (_, (view, _)) in ctx
                 .tx
                 .scan::<(ComparisonArtifacts, Option<Timestamp>)>(UNJUDGED, &[])?
             {
-                if view.kt_checkpoint.head() == &head {
-                    view.kt_checkpoint
-                        .verify_log_signature(&ctx.inner.trust.kt.log_key)?;
-                    keep_prefix(ctx.tx, &view.kt_checkpoint)?;
+                if view.kt_checkpoint.head() == &head && speaks_of(ctx, &log, &view)? {
+                    view.kt_checkpoint.verify_log_signature(&log.kt.log_key)?;
+                    keep_prefix(ctx.tx, &log, &view.kt_checkpoint)?;
                 }
             }
             judge_waiting(ctx)

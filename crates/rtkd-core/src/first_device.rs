@@ -1,13 +1,13 @@
 //! A person's first device (PRD §4.2, §4.6, §20.1): the native client that enrolls it, on a computer
 //! of theirs that hosts no agent.
 //!
-//! The invitation comes from the organization, and the device makes every key itself: its own, two
-//! controller keys and the recovery signer. The person reads in the terminal what that creates and
-//! confirms it, then authenticates with a passkey or a security key. A browser is the only program
-//! that reaches those on every platform, so this process serves it one page over loopback, from its
-//! own signed binary; no host's code takes part. The organization's authority checks the
-//! confirmation and the passkey before it certifies anybody, and once it did, the recovery code is
-//! shown here, once.
+//! The invitation comes from the organization, by hand or behind a link (§13.5), and the device
+//! makes every key itself: its own, two controller keys and the recovery signer. The person reads
+//! in the terminal what that creates and confirms it, then authenticates with a passkey or a
+//! security key. A browser is the only program that reaches those on every platform, so this
+//! process serves it one page over loopback, from its own signed binary; no host's code takes part.
+//! The organization's authority checks the confirmation and the passkey before it certifies
+//! anybody, and once it did, the recovery code is shown here, once.
 use crate::{
     Error, Result, endpoint::EndpointRuntime, ops::domain, secret_confirmation::DeviceInput,
 };
@@ -19,13 +19,13 @@ use axum::{
     routing::get,
 };
 use rtk_crypto::{KeyStore, OsRng, WebAuthnRelyingParty, X25519Secret};
-use rtk_identity::{EnrollmentAuthentication, FirstDeviceAuthentication};
+use rtk_identity::{EnrollmentAuthentication, EnrollmentTicket, FirstDeviceAuthentication};
 use rtk_proto::{
     CeremonyChannel, CeremonyConfirmation, CeremonyDecision, ControllerSignature, KeyMaterial,
     Signed,
 };
-use rtk_sdk::{TicketHandoff, TicketPresented, TypedDecision};
-use rtk_types::Outcome;
+use rtk_sdk::{TicketBearer, TicketHandoff, TicketPresented, TypedDecision};
+use rtk_types::{HasOutcome, Outcome};
 use std::{path::Path, sync::Arc};
 use tokio::sync::mpsc;
 
@@ -61,15 +61,11 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
             None => Err(enrolled),
         };
     }
-    let parse = || {
-        TicketHandoff::parse(invitation)
-            .map_err(|_| Error::malformed("invitation: copy it whole, with the part after `#`"))
-    };
-    let handoff = parse()?;
-    if handoff.ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
+    let (invited, ticket) = Invited::read(&runtime, invitation).await?;
+    if ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "this invitation is for an agent: ask for one made with `--human`",
+            "this invitation is for an agent: ask for one made with `--human`, or for a link made with `--enroll person`",
         ));
     }
     let controllers = crate::identity::controller_set(&keys)?;
@@ -82,10 +78,13 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
             recipient
         }
     };
+    if invited.resumed(&runtime).await? {
+        return show_code(&runtime, &recipient, state).await;
+    }
     let present = async |confirmation, authentication| {
         endpoint
             .present_enrollment_ticket(
-                parse()?.ticket,
+                Invited::read(&runtime, invitation).await?.1,
                 controllers.clone(),
                 Some(recipient.public_key()),
                 confirmation,
@@ -99,8 +98,7 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
         // Everything was confirmed before, and the organization's answer got lost.
         TicketPresented::Presentation(presentation) => {
             println!("Going on with what you confirmed earlier.");
-            let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
-            admit(&runtime, &claim).await?;
+            invited.admit(&runtime, *presentation).await?;
             return show_code(&runtime, &recipient, state).await;
         }
     };
@@ -157,9 +155,8 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     else {
         return Err(Error::denied("first-device presentation"));
     };
-    let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
     println!("Asking the organization to admit you…");
-    admit(&runtime, &claim).await?;
+    invited.admit(&runtime, *presentation).await?;
     show_code(&runtime, &recipient, state).await
 }
 
@@ -187,7 +184,7 @@ async fn show_code(
         <[u8; 16]>::try_from(secret.as_slice()).map_err(|_| Error::malformed("recovery code"))?,
     );
     println!(
-        "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
+        "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. It also opens the backups you make. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
         crate::recovery::written(&secret).as_str(),
         state.display(),
         principal = identity.certificate.statement.principal,
@@ -196,15 +193,119 @@ async fn show_code(
     Ok(())
 }
 
-/// Have the organization redeem `claim`, and take on the identity it grants.
-async fn admit(runtime: &EndpointRuntime, claim: &rtk_identity::TicketClaim) -> Result<()> {
-    let approval = crate::identity::redeem_remotely(runtime, claim).await?;
-    let identity = runtime
-        .endpoint()
-        .install_link(approval)
-        .await
-        .map_err(domain)?;
-    runtime.save_bootstrap(identity)
+/// How the person was invited, beside the ticket itself.
+enum Invited {
+    /// They hold the ticket's bearer token.
+    ByHand(TicketBearer),
+    /// They hold a link whose creator compares a code with them (§13.5).
+    ByLink(rtk_types::LinkId, rtk_net::Network),
+}
+/// How often a link is asked whether its creator decided.
+const ASK_LINK: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Invited {
+    async fn read(runtime: &EndpointRuntime, invitation: &str) -> Result<(Self, EnrollmentTicket)> {
+        let invitation = invitation.trim();
+        if !invitation.starts_with("https://") {
+            let TicketHandoff { ticket, bearer } =
+                TicketHandoff::parse(invitation).map_err(|_| {
+                    Error::malformed("invitation: copy it whole, with the part after `#`")
+                })?;
+            return Ok((Self::ByHand(bearer), ticket));
+        }
+        let url = rtk_links::urls::OpenUrl::parse(invitation).map_err(domain)?;
+        let network = runtime
+            .link_network(url.destination().origin().as_str())
+            .await?;
+        // Opened once, the ticket stays here, so this can be read again.
+        let (link, ticket) = runtime
+            .endpoint()
+            .open_enrollment_link(invitation, None, &network)
+            .await
+            .map_err(domain)?;
+        Ok((Self::ByLink(link, network), ticket))
+    }
+
+    /// Have the organization admit this device as `presentation` says, and take on the identity it
+    /// grants.
+    async fn admit(
+        &self,
+        runtime: &EndpointRuntime,
+        presentation: rtk_identity::TicketPresentation,
+    ) -> Result<()> {
+        let endpoint = runtime.endpoint();
+        let approval = match self {
+            Self::ByHand(bearer) => {
+                let claim = bearer.claim(presentation).map_err(domain)?;
+                crate::identity::redeem_remotely(runtime, &claim).await?
+            }
+            Self::ByLink(link, network) => {
+                let redeemed = endpoint.redeem_enrollment_link(*link, presentation).await;
+                answered(endpoint, redeemed.map_err(domain)?, network).await?
+            }
+        };
+        take_on(runtime, approval).await
+    }
+
+    /// Go on with a link this device redeemed before. Its answer stays there for days, also when
+    /// the link and its ticket have expired since. `false` when there is nothing to go on with.
+    async fn resumed(&self, runtime: &EndpointRuntime) -> Result<bool> {
+        let Self::ByLink(link, network) = self else {
+            return Ok(false);
+        };
+        let endpoint = runtime.endpoint();
+        let redeemed = endpoint.enrollment_link_redemption(*link).await;
+        let Some(redeemed) = redeemed.map_err(domain)? else {
+            return Ok(false);
+        };
+        let approval = answered(endpoint, redeemed, network).await?;
+        take_on(runtime, approval).await?;
+        Ok(true)
+    }
+}
+
+async fn take_on(runtime: &EndpointRuntime, approval: rtk_identity::LinkApproval) -> Result<()> {
+    let identity = runtime.endpoint().install_link(approval).await;
+    runtime.save_bootstrap(identity.map_err(domain)?)
+}
+
+/// What the creator of the link `redeemed` made of this device, once they compared its code.
+async fn answered(
+    endpoint: &rtk_sdk::Endpoint,
+    redeemed: rtk_sdk::LinkRedemption,
+    network: &rtk_net::Network,
+) -> Result<rtk_identity::LinkApproval> {
+    println!(
+        "Compare this code with whoever sent you the link, in person or on a call:\n\n  Code   {}\n\nThis goes on once they said yes. You can stop it and run the same command again.",
+        redeemed.code
+    );
+    loop {
+        match endpoint
+            .enrollment_link_answer(redeemed.link, network)
+            .await
+        {
+            Ok(Some(rtk_sdk::LinkAnswer::Approval(approval))) => return Ok(*approval),
+            Ok(Some(rtk_sdk::LinkAnswer::OrgTicket(..))) => {
+                return Err(Error::denied("an organization's ticket is for an agent"));
+            }
+            Ok(None) => {}
+            Err(error) => match HasOutcome::outcome(&error) {
+                Outcome::NotFound => {
+                    return Err(Error::refused(
+                        Outcome::NotAdmitted,
+                        "whoever sent you the link said no, or it ended, or somebody else used it first: tell them, and ask for a new one",
+                    ));
+                }
+                // The server or the network is away for a moment. A link that ended says so.
+                Outcome::TargetUnavailable
+                | Outcome::OutcomeUnknown { .. }
+                | Outcome::Overloaded
+                | Outcome::Failed => {}
+                _ => return Err(domain(error)),
+            },
+        }
+        tokio::time::sleep(ASK_LINK).await;
+    }
 }
 
 /// What the page posts. The person's browser made it; the authority checks every byte again.

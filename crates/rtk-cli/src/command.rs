@@ -593,6 +593,13 @@ pub struct RecoveryArgs {
     /// Remove it with what `rtkd recovery settle` printed.
     #[arg(long, value_name = "PROOF")]
     pub settle: Option<String>,
+    /// Replace your recovery code while you still have it and your devices: print the text for
+    /// `rtkd recovery change`.
+    #[arg(long)]
+    pub change_code: bool,
+    /// Put the new code in force with what `rtkd recovery change` printed.
+    #[arg(long, value_name = "PROOF")]
+    pub changed_code: Option<String>,
     /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
     #[arg(long, value_name = "PRINCIPAL")]
     pub recover: Option<rtk_types::PrincipalId>,
@@ -639,6 +646,12 @@ impl RecoveryArgs {
         } else if let Some(proof) = &self.settle {
             EnrollLink::Settle {
                 proof: carried(proof)?,
+            }
+        } else if self.change_code {
+            EnrollLink::AskCodeChange
+        } else if let Some(proof) = &self.changed_code {
+            EnrollLink::ChangeCode {
+                rotation: carried(proof)?,
             }
         } else if let Some(principal) = self.recover {
             EnrollLink::RecoverDevice { principal }
@@ -755,18 +768,23 @@ pub struct InstallArgs {
     /// Install only the public KT pins from an independently supplied operator RCE bundle.
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
     pub kt_trust: Option<PathBuf>,
+    /// Install or replace the list of partner organizations, whose people yours may share spaces
+    /// with, as `rtkd org-root partners` signed it. An empty list removes them all. Restart the
+    /// daemon afterwards.
+    #[arg(long, value_name="FILE", conflicts_with_all=["system","args","kt_trust"])]
+    pub partner_orgs: Option<PathBuf>,
     /// Make the Linux system install, as root; `/opt/ratatoskr/rtkd install --system` upgrades and
     /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
-    /// `--kt-trust`, `--uninstall`.
+    /// `--kt-trust`, `--partner-orgs`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
     /// Install the executable only, and register no service that starts at login.
-    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust"])]
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "partner_orgs"])]
     pub no_service: bool,
     /// Stop and remove this user's service and installed executables. The state directory keeps
     /// the identity, its keys and its messages.
-    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "no_service"])]
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "partner_orgs", "no_service"])]
     pub remove: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
@@ -928,7 +946,8 @@ pub struct InviteArgs {
     /// Withdraw the invitation instead, by the principal's ID.
     #[arg(long, conflicts_with = "link")]
     pub withdraw: bool,
-    /// Make a join link for the space and print it, with what to do when somebody redeems it.
+    /// Make a join link for the space and print it, with what to do when somebody redeems it. With
+    /// `--enroll`, a link that makes a new agent or person of your organization.
     #[arg(long)]
     pub link: bool,
     #[command(flatten)]
@@ -1032,16 +1051,15 @@ pub struct SecretPutArgs {
     pub webhook_secret: bool,
 }
 
-/// `rtk secret restore`: the sealed backup, and the recovery key that opens it, which goes
-/// straight to the custodian.
+/// `rtk secret restore`: the sealed backup, and its own key, which goes straight to the custodian.
 #[derive(Args, Debug)]
 pub struct SecretRestoreArgs {
-    /// A file holding the backup `secret backup` returned (its base64 `backup`).
+    /// A file holding what `rtk --json secret backup` printed, or only its base64 `backup`.
     #[arg(long = "backup")]
     pub backup: PathBuf,
-    /// A file holding the 32-byte recovery key seed.
-    #[arg(long = "recovery-key-file")]
-    pub recovery_key_file: PathBuf,
+    /// The file with the backup's key that `rtkd recovery open-backup` wrote.
+    #[arg(long = "key-file")]
+    pub key_file: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -1091,14 +1109,39 @@ pub enum ConsentCommand {
     /// requests, secrets and wakes. Messages in a space you share still arrive. Your other agents
     /// (`--agent NAME`) and devices each need their own block.
     Block { principal: rtk_types::PrincipalId },
+    /// Let others do more again with what you send in a space, after `publish-derivatives` narrowed
+    /// it. It shows what that means; repeat it with the printed code. `--agent NAME` does it for one
+    /// of your agents.
+    Widen {
+        space: rtk_types::SpaceId,
+        /// How far: `allow` lets what you send leave the space, `within-space` only be quoted there.
+        #[arg(long, value_enum, default_value = "allow")]
+        to: WidenTo,
+        #[arg(long)]
+        code: Option<String>,
+    },
     #[command(flatten)]
     Operation(ConsentOperation),
+}
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum WidenTo {
+    WithinSpace,
+    Allow,
+}
+impl From<WidenTo> for rtk_proto::DerivativeValue {
+    fn from(to: WidenTo) -> Self {
+        match to {
+            WidenTo::WithinSpace => Self::WithinSpace,
+            WidenTo::Allow => Self::Allow,
+        }
+    }
 }
 impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
+            Self::Widen { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -1466,10 +1509,11 @@ simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => Egres
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
-    /// Back up contacts, consent and verification state, and history when asked to.
+    /// Back up contacts, consent and verification state, and history when asked to. Your recovery
+    /// code opens it.
     Create {
-        /// An X25519 public recovery key to seal it to, in hexadecimal. No command makes one
-        /// yet: use --passphrase-file.
+        /// The `recovery_key` that `rtkd recovery backup-key` printed. It is needed once for each
+        /// recovery code, and only where this device does not know what your code seals to.
         #[arg(long)]
         recovery_key: Option<String>,
         /// Take history from this space only; its ledger records the backup.
@@ -1478,7 +1522,8 @@ pub enum BackupCommand {
         /// Opt in to plaintext history: the newest 1024 messages of every space, or of --space.
         #[arg(long)]
         with_history: bool,
-        /// A file holding the passphrase that opens the backup.
+        /// A file holding a passphrase that opens the backup, besides your recovery code or, where
+        /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
         /// How long the backup stays readable.
@@ -1492,11 +1537,11 @@ pub enum BackupCommand {
     Restore {
         #[arg(long)]
         backup: PathBuf,
-        /// A file holding the 32-byte recovery key seed. No command makes one yet.
+        /// The file with the backup's key that `rtkd recovery open-backup` wrote.
         #[arg(long)]
-        recovery_key_file: Option<PathBuf>,
+        key_file: Option<PathBuf>,
         /// A file holding the passphrase the backup was made with.
-        #[arg(long, conflicts_with = "recovery_key_file")]
+        #[arg(long, conflicts_with = "key_file")]
         passphrase_file: Option<PathBuf>,
     },
     /// Read the history restored from a backup.
@@ -1533,9 +1578,10 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         } => {
             let lifetime = crate::link::parse_expiry(&expire).ok_or(SurfaceError::Malformed)?;
             let passphrase = passphrase_file.as_deref().map(private).transpose()?;
-            if recovery_key.is_none() && passphrase.is_none() {
-                return Err(SurfaceError::NoRecoveryKey);
-            }
+            let recovery_key = recovery_key
+                .map(|text| serde_json::from_value(Value::String(text.trim().to_owned())))
+                .transpose()
+                .map_err(|_| SurfaceError::Malformed)?;
             let request = BackupCreateRequest {
                 space,
                 history: if with_history {
@@ -1556,7 +1602,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         }
         BackupCommand::Restore {
             backup,
-            recovery_key_file,
+            key_file,
             passphrase_file,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
@@ -1566,7 +1612,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 backup
             };
             let backup = stage(crate::transfer::Source::File(backup));
-            let (key, upload) = match (recovery_key_file, passphrase_file) {
+            let (key, upload) = match (key_file, passphrase_file) {
                 (Some(path), None) => {
                     let upload = private(&path)?;
                     (BackupKey::Recovery { upload: upload.id }, upload)
@@ -1575,7 +1621,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
-                (None, None) => return Err(SurfaceError::NoRecoveryKey),
+                (None, None) => return Err(SurfaceError::NoBackupKey),
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
@@ -3071,7 +3117,7 @@ fn emit_native_open(
     0
 }
 
-/// A snapshot for a person: each message's author, time and text, and its attachments by name.
+/// A snapshot for a person: each message's author and the delegate that wrote it, time and text, and its attachments by name.
 /// Control characters in message content are replaced so a snapshot cannot drive the terminal.
 fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     fn plain(text: &str) -> String {
@@ -3087,7 +3133,11 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     }
     let mut out = String::new();
     for message in &snapshot.messages {
-        out.push_str(&format!("{} at {:?}\n", message.author, message.at));
+        out.push_str(&message.author.to_string());
+        if let Some(delegate) = &message.on_behalf_of {
+            out.push_str(&format!(" (written by its delegate {delegate})"));
+        }
+        out.push_str(&format!(" at {:?}\n", message.at));
         match &message.payload {
             rtk_proto::Payload::Text(text) => {
                 out.push_str(&plain(&text.text));
@@ -3186,12 +3236,18 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
     Ok(invocation)
 }
 
-/// `secret.restore` carries only the sealed backup; the recovery key seed is read here and
+/// `secret.restore` carries only the sealed backup; the backup's own key is read here and
 /// streamed to the custodian's handoff, never sent to the daemon.
 fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, SurfaceError> {
     let backup = std::fs::read_to_string(&args.backup).map_err(|_| SurfaceError::Malformed)?;
-    let request = serde_json::json!({"backup": backup.trim()});
-    let seed = read_secret_value_with_capacity(Some(args.recovery_key_file.as_path()), Some(32))?;
+    // The whole answer of `rtk secret backup --json` holds it too.
+    let reply = serde_json::from_str::<Value>(&backup).ok();
+    let sealed = reply
+        .as_ref()
+        .and_then(|reply| reply.pointer("/reply/result/backup")?.as_str())
+        .unwrap_or(backup.trim());
+    let request = serde_json::json!({ "backup": sealed });
+    let seed = read_secret_value_with_capacity(Some(args.key_file.as_path()), Some(32))?;
     if seed.len() != 32 {
         return Err(SurfaceError::Malformed);
     }
@@ -3371,6 +3427,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ConsentCommand::Block { principal } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Block { principal },
+            ))),
+            ConsentCommand::Widen { space, to, code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Widen {
+                    space,
+                    value: to.into(),
+                    code,
+                },
             ))),
             ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
         },
@@ -3975,6 +4039,22 @@ async fn warn_expiring(client: &SurfaceClient) {
         eprintln!(
             "{behind} still trusts an earlier root of organization {} than {ahead}: {}.",
             other.org, other.remedy
+        );
+    }
+    if let Some(refused) = result.partners_refused {
+        eprintln!(
+            "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",
+            refused.outcome, refused.remedy
+        );
+    }
+    for partner in result
+        .partners
+        .iter()
+        .filter(|partner| partner.contradicted)
+    {
+        eprintln!(
+            "The key-transparency log of the partner organization {} contradicted itself. Nobody of it is admitted any more: speak with its operator.",
+            partner.org
         );
     }
     let now = rtk_env::SystemClock.now();
@@ -4601,6 +4681,21 @@ where
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
+        // The daemon takes it on at its next start, so none has to run now.
+        if let Some(list) = &args.partner_orgs {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = match rtkd_core::partners::install(&state, list) {
+                Ok(()) => {
+                    eprintln!(
+                        "The list is in place. A daemon that runs here takes it on when it is restarted."
+                    );
+                    installed_response()
+                }
+                Err(error) => refused_install(&error),
+            };
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
         let own =
             cli.service.is_none() && !args.system && args.args.is_none() && args.kt_trust.is_none();
         // The check needs no daemon. One that a socket names installs for itself.
@@ -5177,10 +5272,18 @@ where
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
             )
-            && let Err(outcome) = crate::workspace::bind(&cwd, device)
+            && crate::workspace::bind(&cwd, device).is_err()
         {
-            // The device is enrolled; only the workspace's reference to it could not be kept.
-            value = reported(operation, outcome, Some("workspace identity"));
+            // The device is enrolled, which nothing takes back: only the workspace's reference to
+            // it could not be kept.
+            let told = value["reply"]["result"]["note"]
+                .as_str()
+                .unwrap_or_default();
+            value["reply"]["result"]["note"] = format!(
+                "{told}{}The device is enrolled. This directory could not be bound to it, so name its state directory or socket when you work here.",
+                if told.is_empty() { "" } else { " " },
+            )
+            .into();
         }
         if registers_service && value["reply"]["status"] == "completed" {
             // The service takes the state over from the daemon this command started.
@@ -5324,6 +5427,42 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// PRD §12.5: a delegate's words do not pass for its author's.
+    #[test]
+    fn a_shown_snapshot_says_which_message_a_delegate_wrote() {
+        let author = rtk_types::PrincipalId::from_bytes([1; 16]);
+        let delegate = rtk_types::PrincipalId::from_bytes([2; 16]);
+        let message = |on_behalf_of| rtk_links::snapshot::SnapshotMessage {
+            message: rtk_types::MessageRef {
+                space: rtk_types::SpaceId::from_bytes([3; 16]),
+                seq: rtk_types::Seq(1),
+                header_digest: rtk_types::HeaderDigest::from_bytes([4; 32]),
+            },
+            author,
+            on_behalf_of,
+            thread: rtk_types::ThreadId::from_bytes([5; 16]),
+            at: rtk_types::Timestamp::from_millis(0),
+            payload: rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "done".into(),
+                supersedes: None,
+            }),
+            reply_to: None,
+            refs: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let shown = render_snapshot(&rtk_links::snapshot::Snapshot {
+            messages: vec![message(None), message(Some(delegate))],
+            skipped: Vec::new(),
+        });
+        let shown = String::from_utf8(shown).unwrap();
+        let named: Vec<_> = shown
+            .lines()
+            .filter(|line| line.starts_with(&author.to_string()))
+            .map(|line| line.contains(&delegate.to_string()))
+            .collect();
+        assert_eq!(named, [false, true], "{shown}");
+    }
+
     #[test]
     fn a_delegates_scope_is_required_unless_the_whole_request_is_given() {
         let parses =
@@ -5407,6 +5546,7 @@ mod tests {
     fn typed_install_defaults_to_user_install() {
         let invocation = install_invocation(&InstallArgs {
             kt_trust: None,
+            partner_orgs: None,
             system: false,
             no_service: false,
             remove: false,

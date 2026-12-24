@@ -32,6 +32,13 @@ impl BridgeStore {
             ingests: Arc::default(),
         }
     }
+    /// Attachments this bridge holds, adopted and not yet detached.
+    pub(crate) async fn attachments(&self) -> Result<Vec<RegistrationId>> {
+        Ok(self
+            .get(key("bridge-attachments", &())?)
+            .await?
+            .unwrap_or_default())
+    }
     pub(crate) fn gate(
         &self,
         id: RegistrationId,

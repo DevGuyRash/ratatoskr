@@ -311,12 +311,7 @@ pub(super) async fn relay(
     let (me, sdk) = (endpoint.principal(), endpoint.endpoint());
     // One relay of a secret at a time, across the calls that build and send it.
     let _write = crate::secret_state::lock(input.handle).await;
-    let held = Usable::load(
-        &context.state_dir,
-        input.handle,
-        me,
-        sdk.secret_sequencer_key(),
-    )?;
+    let held = Usable::load(&context.state_dir, input.handle, me, sdk).await?;
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     let state = sdk

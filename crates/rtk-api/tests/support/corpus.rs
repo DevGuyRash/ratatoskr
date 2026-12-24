@@ -176,11 +176,20 @@ pub fn responses() -> BTreeMap<String, Value> {
     rows
 }
 
+/// A recovery code's word for the key its principal's backups are sealed to.
+fn example_backup_key() -> rtk_proto::Signed<rtk_identity::BackupKeyBinding> {
+    rtk_identity::RecoveryCode::from_bytes(&[2; 16])
+        .unwrap()
+        .bind_backup_key(rtk_types::PrincipalId::from_bytes([1; 16]))
+        .unwrap()
+}
+
 /// A custody backup: only ciphertext sealed to a recovery key.
 fn example_backup() -> rtk_proto::CustodyBackup {
     serde_json::from_value(json!({
         "custodian": vec![1u8; 32],
         "recovery_key": vec![2u8; 32],
+        "backup_key": {"enc": vec![7u8; 32], "ciphertext": vec![8u8; 48]},
         "declaration": "opted in",
         "keys": {"enc": vec![3u8; 32], "ciphertext": vec![4u8; 16]},
         "secrets": {"enc": vec![5u8; 32], "ciphertext": vec![6u8; 16]},
@@ -262,7 +271,7 @@ pub fn requests() -> BTreeMap<String, Value> {
         ),
         (
             "secret.backup",
-            json!({"recovery_key": "02".repeat(32), "declaration": "opted in"}),
+            json!({"recovery_key": Rce::new(&example_backup_key()).unwrap(), "declaration": "opted in"}),
         ),
         (
             "secret.restore",

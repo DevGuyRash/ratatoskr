@@ -115,11 +115,13 @@ impl Custodian {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
                 let bundle = PolicyBundle::decode(&payload.policy)?;
+                // Its principal and this custodian's key, in one row.
+                let me = self.inner.keys.named_in(&bundle.policy);
                 if !bundle
                     .policy
                     .recipients
                     .iter()
-                    .any(|r| r.principal == record.principal)
+                    .any(|r| r.principal == record.principal && r.custodian == me)
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -578,6 +580,7 @@ impl Custodian {
                                     reveal_equivalent: false,
                                     echo_detected: false,
                                     attempt: None,
+                                    on_behalf_of: None,
                                 },
                             )?;
                             old

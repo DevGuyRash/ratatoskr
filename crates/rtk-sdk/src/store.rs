@@ -113,6 +113,8 @@ pub(crate) mod kind {
     pub const AUTHORITY_CURSOR: &str = "authority-cursor";
     /// Live pinned org roots, by org.
     pub const ORG_ROOT: &str = "org-root";
+    /// The partner orgs of the installed list, by org (§18.1).
+    pub const PARTNER_ORG: &str = "partner-org";
     /// Installed external-key role bindings, by binding ID.
     pub const BINDING: &str = "binding";
     /// The installed external-key role bindings of other principals this endpoint is the org

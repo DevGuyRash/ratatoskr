@@ -409,6 +409,16 @@ pub enum ControllerStatementBody {
         /// The relaxed policy.
         policy: DerivativePolicy,
     },
+    /// The `consent:loosen` of the projection an author published in one space: what others may
+    /// derive there from now on. It names the decision it replaces and counts for no other.
+    DerivativeLoosen {
+        /// The space.
+        space: SpaceId,
+        /// The consent generation `cg` in force when it was decided. The new one is the next.
+        base: u64,
+        /// The wider decision.
+        value: DerivativeValue,
+    },
     /// An author's bridge opt-in.
     BridgeOptIn {
         /// The attachment or platform and operator.
@@ -454,6 +464,9 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::ControllerChange { .. } => classes::CONTROLLER_CHANGE,
             ControllerStatementBody::Veto { .. } => classes::CONTROLLER_VETO,
             ControllerStatementBody::DerivativeRelax { .. } => classes::CONTROLLER_DERIVATIVE_RELAX,
+            ControllerStatementBody::DerivativeLoosen { .. } => {
+                classes::CONTROLLER_DERIVATIVE_LOOSEN
+            }
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,
             ControllerStatementBody::Reveal { .. } => classes::CONTROLLER_REVEAL,

@@ -172,7 +172,7 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
 }
 /// Judge a plan by what this device itself holds.
 fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<ReinitializationDecision> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, plan.source)?;
     crate::recovery_evidence::require_ready(ctx)?;
     let found = found(ctx, plan.source)?;
     space::verify_template(ctx, &plan.template)?;
@@ -345,7 +345,7 @@ impl Endpoint {
         template: rtk_policy::TemplateDocument,
     ) -> Result<RecoveryProposal> {
         self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, source)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let me = ctx.principal()?;
             let record = space::load(ctx.tx, source)?;

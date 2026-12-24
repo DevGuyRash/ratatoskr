@@ -426,7 +426,6 @@ impl Endpoint {
             if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human {
                 return Err(Outcome::CeremonyRequired.into());
             }
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let proposal = crate::ceremony::pending(ctx.tx, confirmation.statement.proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let crate::TypedDecision::MentionPull {
@@ -438,6 +437,7 @@ impl Endpoint {
             else {
                 return Err(Outcome::PolicyDenied.into());
             };
+            crate::facts::require_fresh_in(ctx, space)?;
             let key = rtk_codec::to_vec(&(space, sender))?;
             if generation != ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0)
                 || expires <= ctx.now

@@ -121,6 +121,38 @@ pub struct DaemonStatus {
     /// agree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub org_roots: Vec<OrgRootDifference>,
+    /// The organizations of other servers whose people may share spaces with those of this one, as
+    /// the administrator's installed list names them (PRD §18.1). Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partners: Vec<PartnerOrganization>,
+    /// Why the installed list of partners does not count, so that nobody of another organization is
+    /// trusted. Absent while it counts, or none is installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partners_refused: Option<PartnersRefused>,
+}
+
+/// An organization of another server that the administrator trusts (PRD §18.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PartnerOrganization {
+    #[schemars(with = "Via<OrgId>")]
+    pub org: OrgId,
+    /// The domain of its handles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// How many independent witnesses watch its log. 0: only its operator does.
+    pub witnesses: u32,
+    /// Its log contradicted itself, so nobody of it is admitted to a space any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contradicted: bool,
+}
+
+/// An installed list of partners that does not count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PartnersRefused {
+    #[schemars(with = "Via<Outcome>")]
+    pub outcome: Outcome,
+    /// Who has to do what, in words for a person.
+    pub remedy: String,
 }
 
 /// A server and this device that stand on different roots of an organization, because one of them was
@@ -319,8 +351,9 @@ pub struct JoinView {
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
     pub accepted: bool,
-    /// For a redeemed link: what to compare with its creator, over a channel the host does not
-    /// control, before they admit this device.
+    /// What to compare with whoever admits this device, over a channel the host does not control.
+    /// The creator of a link compares it where the link asks for that, and whoever approves a
+    /// request where the space is host-confidential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// For a redeemed link: where it leads.
@@ -556,6 +589,17 @@ pub enum EnrollLink {
             description = "Canonical RCE artifact: SettlementProof. The recovery code's agreement to the removal and the change to the next code; both signatures are checked against the recovery signer in force."
         )]
         proof: Rce<rtk_identity::SettlementProof>,
+    },
+    /// On a device of the principal: the text to carry to the person's recovery client
+    /// (`rtkd recovery change`), which hands over from the recovery code in force to a fresh one
+    /// (§4.6, §4.11).
+    AskCodeChange,
+    /// On that device: put the fresh code in force with what the recovery client signed.
+    ChangeCode {
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code. Its signature is checked against the recovery signer in force."
+        )]
+        rotation: Rce<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
     },
     /// On a new device, when every device of `principal` was lost (§4.6): the text to carry to the
     /// person's recovery client (`rtkd recovery use`), which certifies this device.

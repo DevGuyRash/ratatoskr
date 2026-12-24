@@ -325,6 +325,8 @@ pub fn render_ceremony(context: &AdmissionContext) -> Result<String> {
         data_encoding::BASE64URL_NOPAD.encode(&rtk_codec::to_vec(context)?)
     ))
 }
+/// Whether `confirmation` proves `proposal` for `context` at `now`. Whoever dated `now` has another
+/// clock than the human's devices, so it is compared with the expiry and with no date of theirs.
 pub fn verify_ceremony(
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
@@ -349,11 +351,9 @@ pub fn verify_ceremony(
         || c.proposal != proposal.id
         || c.class != proposal.class
         || c.decision != CeremonyDecision::Confirm
-        || now < proposal.created_at
         || now >= proposal.expiry
         || c.confirmed_at < proposal.created_at
         || c.confirmed_at >= proposal.expiry
-        || c.confirmed_at > now.saturating_add(crate::machine::MAX_CLOCK_SKEW)
         || c.rendered != rtk_proto::rendered_digest(proposal, &rendered)?
         || !matches!(
             c.channel,

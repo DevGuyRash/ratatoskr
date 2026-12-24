@@ -573,3 +573,56 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
     }
     a.close().await;
 }
+
+/// §7.9, §12.5: a restored message still says that a delegate wrote it for its author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_message_names_the_delegate_that_wrote_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 6341, PrincipalKind::Human).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let template = pki.template(SpaceTemplate::Solo);
+    let space = alice.endpoint.create_space(template, SpaceKind::Solo).await;
+    let space = space.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let delegate = common::local_delegate(&alice.endpoint, space, thread, pki.now()).await;
+    let own = alice.endpoint.send_text(space, thread, "mine".into()).await;
+    let helped = alice
+        .endpoint
+        .as_local_delegate(delegate, rtk_types::RequestId::from_bytes([1; 16]))
+        .await
+        .unwrap()
+        .send_text(space, thread, "my helper's".into())
+        .await;
+    let mut history = Vec::new();
+    for id in [own.unwrap(), helped.unwrap()] {
+        a.wait_accepted(id, WAIT).await.unwrap();
+        history.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    let recovery = || X25519Secret::generate(&mut SeededRng::from_u64(6344));
+    let plan = BackupPlan {
+        space,
+        history,
+        recovery: Some(recovery().public_key()),
+        expires: pki.now().saturating_add(DurationMs::from_days(20)),
+    };
+    let backup = alice.endpoint.create_backup(plan, None).await.unwrap();
+    let second = alice.link_device(&pki, 6345).await;
+    let opened = second
+        .endpoint
+        .open_backup(backup.envelope, recovery())
+        .await;
+    let restored = second.endpoint.restore_backup(opened.unwrap()).await;
+    assert_eq!(restored.unwrap().messages, 2);
+    let held = second.endpoint.restored_messages(None, 16).await.unwrap();
+    let writers: Vec<_> = held
+        .iter()
+        .map(|held| (held.sender, held.on_behalf_of))
+        .collect();
+    assert_eq!(
+        writers,
+        [(alice.principal, None), (alice.principal, Some(delegate))]
+    );
+    a.close().await;
+}

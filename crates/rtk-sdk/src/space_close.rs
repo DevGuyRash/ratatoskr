@@ -98,7 +98,7 @@ pub(crate) fn apply(
         return Ok(());
     }
     let space = header.statement.space;
-    let annotated = annotation.verify(&ctx.inner.trust.broker)?;
+    let annotated = crate::sequencer::verify_item(ctx, annotation)?;
     let mut record = space::load(ctx.tx, space)?;
     if record.state == SpaceState::Removed || load(ctx.tx, space)?.is_some() {
         return Ok(());
