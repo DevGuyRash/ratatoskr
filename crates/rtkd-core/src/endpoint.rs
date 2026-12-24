@@ -1684,7 +1684,8 @@ impl EndpointRuntime {
                     .await;
                 // A sequencer on the LAN may have moved since this session found it (§5.1).
                 if connected.is_ok() || session.remote.is_none() || lan.is_none() {
-                    return connected.map_err(domain);
+                    let context = crate::renewal::unanswered(&session.client);
+                    return connected.map_err(|error| assembly(error, context));
                 }
             }
             if let Some(session) = slot.take() {
@@ -1702,7 +1703,7 @@ impl EndpointRuntime {
             connector,
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
-            let context = crate::renewal::unanswered(&client, "remote broker session");
+            let context = crate::renewal::unanswered(&client);
             // Why it was refused is asked of the broker too, which takes this lock.
             drop(slot);
             return Err(crate::renewal::session_refusal(self, error, context).await);

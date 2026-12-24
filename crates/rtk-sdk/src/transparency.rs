@@ -160,14 +160,21 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
             ..
         } => format!("controller set {set:?}"),
         MonitorAlert::UnexpectedAttribute(attribute) => format!("attribute {attribute:?}"),
-        MonitorAlert::UnexpectedRecoveryKey { key, counts } => {
+        MonitorAlert::UnexpectedRecoveryKey {
+            key,
+            counts,
+            recorded_at,
+        } => {
             let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
             let then = if *counts {
-                "Whoever has it can recover this identity: that takes effect after 72 hours. If you made it, as before this device was restored from an older backup, accept this alert: the code then takes the place of one that was made here since. If not, somebody else has the key of this identity's first device: object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
+                "Whoever has it can take over this identity: a recovery with it takes effect after 72 hours. Accept it only if you have this code on paper, or know that this computer was put back from a copy older than the code. It then takes the place of one that was made here since. If it is not yours, do not accept it: somebody else has the key of this identity's first device. Object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
             } else {
                 "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none"
             };
-            format!("recovery code with the key {key}, which was not made on this device. {then}")
+            format!(
+                "recovery code with the key {key}, recorded in the identity journal at {}, which was not made on this device. {then}",
+                recorded_at.rfc3339()
+            )
         }
     }
 }

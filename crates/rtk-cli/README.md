@@ -34,7 +34,7 @@ For a local installation without a running daemon, pass the same `--state-dir` t
 
 `rtk andon ls --args '{"space":"…"}'` lists the andons in force in a space, and every preflight for that space names them. `rtk consent publish --args '{"space":"…"}'` publishes your consent rules about reaching you in that space (contact, dispatch, wake, mention and reply notification) so that other members' preflights can answer. Until then they say `unknown`. Publish again after changing a rule.
 
-`rtk device alerts` lists what key transparency shows under your principal that this device did not add. If you added an entry yourself, name its `id` in `rtk device accept-alerts --args '{"alerts":["…"]}'` and confirm the proposal from a separated device. A device you link from this one raises no alert here. It also lists a first recovery code in your identity journal that was not made on this device, says whether others accept it and what you can do; until you accept it, every `rtk` command reminds you.
+`rtk device alerts` lists what key transparency shows under your principal that this device did not add. If you added an entry yourself, name its `id` in `rtk device accept-alerts --args '{"alerts":["…"]}'` and confirm the proposal from a separated device. A device you link from this one raises no alert here. It also lists a first recovery code in your identity journal that was not made on this device, says when it was recorded, whether others accept it and what you can do; until you accept it, every `rtk` command reminds you. If you have no separated device yet, you accept that code, and nothing else with it, on this computer: `rtk confirm PROPOSAL` shows what it means and prints the code that confirms it.
 
 ## Reporting defects
 

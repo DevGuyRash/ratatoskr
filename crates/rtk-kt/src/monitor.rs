@@ -23,6 +23,8 @@ pub enum MonitorAlert {
         key: rtk_crypto::VerifyingKey,
         /// Whether readers go by it.
         counts: bool,
+        /// When the sequencer recorded it.
+        recorded_at: Timestamp,
     },
 }
 

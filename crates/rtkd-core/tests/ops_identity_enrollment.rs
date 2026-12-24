@@ -52,6 +52,7 @@ on_daemon_stack! {
     a_persons_second_daemon_is_let_into_a_space_by_the_first
     a_device_is_let_in_only_once_the_server_has_the_recovery_code
     a_recovery_code_that_somebody_else_made_is_shown_to_the_person
+    without_a_server_no_recovery_code_is_made_and_the_person_reads_why
     a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority
     controllers_on_the_agents_own_machine_are_refused_on_either_device
     an_organization_declares_a_member_whose_controllers_are_on_another_machine
@@ -1154,6 +1155,66 @@ async fn a_device_is_let_in_only_once_the_server_has_the_recovery_code() {
     f.close().await;
 }
 
+/// A device that cannot ask its server whether a first recovery code was journaled before makes none
+/// (PRD §4.6). `rtk enroll` and `rtk up` say that the server is out of reach and what to do.
+async fn without_a_server_no_recovery_code_is_made_and_the_person_reads_why() {
+    let f = Fixture::new().await;
+    let first = f.members[0].clone();
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let broker = f.dirs[0].path().join("broker");
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: f.address.clone(),
+        ca: std::fs::read(broker.join("tls.der")).unwrap(),
+        broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+        anchor: first.broker_anchor().await.unwrap(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    std::fs::write(
+        f.dirs[0].path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    rtkd_core::identity::maintain(&first).await.unwrap();
+    let endpoint = first.endpoint();
+    assert!(endpoint.identity_journal_through().await.unwrap() > 0);
+    f.broker.shutdown().await;
+
+    let plain = EnrollRequest {
+        link: None,
+        display_name: "Alice".into(),
+        ..enroll(EnrollLink::Invite)
+    };
+    let up = UpRequest {
+        broker: Some(f.address.clone()),
+        display_name: None,
+    };
+    // The daemon waits for its server before it answers.
+    let wait = Duration::from_secs(60);
+    let up = a.client.call::<ops::Up>(&up, wait).await.unwrap();
+    let enroll = a.client.call::<ops::Enroll>(&plain, wait).await.unwrap();
+    let answers = [refusal(enroll), refusal(up)];
+    for reason in &answers {
+        assert!(reason.contains("its server"), "{answers:?}");
+        assert!(reason.contains("again"), "{answers:?}");
+    }
+    let facts = endpoint.identity_facts(first.principal()).await;
+    assert_eq!(facts.unwrap().recovery_key, None);
+    a.close().await;
+}
+
+/// What a person reads of a refusal that proposes nothing.
+fn refusal<T: std::fmt::Debug>(response: Response<T>) -> String {
+    match response.reply {
+        Reply::Reported {
+            reason: Some(reason),
+            result: None,
+            proposal_id: None,
+            ..
+        } => reason,
+        reply => panic!("expected a refusal with its reason: {reply:?}"),
+    }
+}
+
 /// Somebody who has the key of a person's only device journals a first recovery code of their own
 /// (PRD §4.6, §7.6). The person reads that, with what they can do, among their alerts and in the
 /// daemon's status, which every `rtk` command shows.
@@ -1193,7 +1254,7 @@ async fn a_recovery_code_that_somebody_else_made_is_shown_to_the_person() {
         panic!("{:?}", status.foreign_codes);
     };
     assert_eq!(shown.principal, first.principal());
-    assert!(shown.description.contains("object to every recovery"));
+    assert!(shown.description.contains("Object to every recovery"));
     let listed =
         |alert: &IdentityAlert| alert.id == shown.alert && alert.description == shown.description;
     assert!(alerts.alerts.iter().any(listed));

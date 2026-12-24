@@ -67,8 +67,12 @@ pub(super) async fn dispatch(
     let proposal = match crate::recovery::prepare_handoff(&endpoint).await {
         Ok(proposal) => proposal,
         Err(error) => {
-            let error = super::super::endpoint::assembly(error, "recovery proposal");
-            return crate::api::reported(operation, error.outcome(), None, error.context());
+            return crate::api::reported(
+                operation,
+                error.outcome(),
+                None,
+                error.context().or(Some("recovery proposal")),
+            );
         }
     };
     let recovery_note = match proposal {

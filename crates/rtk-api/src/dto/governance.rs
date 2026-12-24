@@ -837,7 +837,8 @@ pub struct IdentityAlerts {
 }
 
 /// Say that the named alerts are about the principal's own additions. A separated confirmation
-/// decides; the others stay raised.
+/// decides; a person who has no separated device accepts a first recovery code of theirs, and nothing
+/// else with it, in the shell of their machine. The others stay raised.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityAlertsAcceptRequest {

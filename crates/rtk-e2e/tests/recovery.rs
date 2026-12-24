@@ -1,8 +1,12 @@
 //! A person loses every device and comes back with a recovery code (PRD §4.6, §4.2, §20.1), with
 //! the shipped programs alone: `rtkd recovery` is the only place the code is shown or typed.
 #![cfg(target_os = "linux")]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
 #[path = "support/org_daemons.rs"]
 mod org_daemons;
+#[path = "support/provisioned.rs"]
+mod provisioned;
 #[path = "support/recovery_client.rs"]
 mod recovery_client;
 #[path = "support/second_device.rs"]
@@ -13,7 +17,7 @@ use org_daemons::{attach, blank, done, enrolled, phone_of, reply, take_on, text}
 use recovery_client::Client;
 use rtk_api::{dto::UpRequest, ops};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use support::{Daemon, completed};
 
 /// The admission of `daemon`'s device with `code`, and the code that replaces it. Nothing signed
@@ -114,4 +118,71 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
     let (fresh, _) = authorize(&rtkd, &another, &principal, &next_code).await;
     done(&issuer, &["enroll", "--admit-recovery", text(&fresh)]).await;
+}
+
+/// Put a copy of the directory `from` in the place of `to`.
+fn put_back(from: &Path, to: &Path) {
+    if to.exists() {
+        std::fs::remove_dir_all(to).unwrap();
+    }
+    let copy = std::process::Command::new("cp")
+        .arg("-a")
+        .args([from, to])
+        .status();
+    assert!(copy.unwrap().success());
+}
+
+/// PRD §4.6, §20.1: somebody has one computer and puts it back from a copy older than their recovery
+/// code. The code that counts was then not made on it, so it lets no other device in before they said
+/// in its shell that the code is theirs. After that their second device decides, and the shell does
+/// not any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_who_put_their_only_computer_back_keeps_their_code_and_links_a_device() {
+    let env = common::Env::new(common::Backend::Sqlite).await.unwrap();
+    let (mut daemon, _broker, endpoint) = provisioned::provisioned_person(&env, false).await;
+    let rtkd = daemon.executable().to_owned();
+    let place = tempfile::tempdir().unwrap();
+    let old = place.path().join("old");
+    drop(daemon.process.take());
+    put_back(daemon.state.path(), &old);
+    daemon.restart().await;
+    // The first one makes the code, and the next one has the journal take it.
+    let up = attach(&daemon, &endpoint).await;
+    assert!(up.recovery_proposal.is_some());
+    attach(&daemon, &endpoint).await;
+
+    drop(daemon.process.take());
+    put_back(&old, daemon.state.path());
+    daemon.restart().await;
+    let up = attach(&daemon, &endpoint).await;
+    assert_eq!(up.recovery_proposal, None);
+    let note = up.recovery_note.unwrap();
+    assert!(note.contains("not made on this device"), "{note}");
+
+    let phone = second_device::SecondDevice::new(&place.path().join("phone"), None);
+    let invitation = done(&daemon, &["enroll", "--add-device"]).await;
+    let admit = phone.join(&rtkd, &invitation);
+    let admit = admit.each_ref().map(String::as_str);
+    let refused = reply(&daemon, &admit).await;
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+
+    let status = done(&daemon, &["daemon", "status"]).await;
+    let alert = text(&status["foreign_codes"][0]["alert"]).to_owned();
+    let accept = json!({ "alerts": [alert] }).to_string();
+    let accept = ["device", "accept-alerts", "--args", &accept];
+    let asked = reply(&daemon, &accept).await;
+    let proposal = text(&asked["proposal_id"]).to_owned();
+    assert!(text(&asked["reason"]).contains("rtk confirm"), "{asked}");
+    let shown = reply(&daemon, &["confirm", &proposal]).await;
+    let shown = text(&shown["reason"]);
+    assert!(shown.contains("on paper"), "{shown}");
+    let (_, code) = shown.rsplit_once("Code: ").unwrap();
+    let confirm = ["confirm", &proposal, "--code", code.trim()];
+    let accepted = reply(&daemon, &confirm).await;
+    assert_eq!(accepted["outcome"], "durably-queued", "{accepted}");
+    let status = done(&daemon, &["daemon", "status"]).await;
+    assert!(status["foreign_codes"].is_null(), "{status}");
+
+    let admitted = done(&daemon, &admit).await;
+    phone.finish(&rtkd, &admitted);
 }

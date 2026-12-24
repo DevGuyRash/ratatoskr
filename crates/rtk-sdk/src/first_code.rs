@@ -75,11 +75,11 @@ fn journal(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<Vec<JournaledIdentit
     crate::identity_journal::entries(ctx.tx, principal, principal == ctx.principal()?)
 }
 
-/// Every first code in `journal` that the first device in `facts` signed, with its position.
+/// Every first code in `journal` that the first device in `facts` signed, with its entry.
 fn named<'a>(
     journal: &'a [JournaledIdentity],
     facts: &'a PrincipalFacts,
-) -> impl Iterator<Item = (u64, &'a Signed<RecoveryBinding>)> {
+) -> impl Iterator<Item = (&'a JournaledIdentity, &'a Signed<RecoveryBinding>)> {
     journal.iter().filter_map(|entry| {
         let IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound {
             binding,
@@ -89,16 +89,17 @@ fn named<'a>(
         };
         let first = &facts.chain.first()?.certificate.statement;
         check_binding(binding, facts.principal(), first).ok()?;
-        Some((entry.position, binding))
+        Some((entry, binding))
     })
 }
 
 /// What the journal says about the first recovery code of the principal of `facts`.
 pub(crate) fn journaled(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<FirstCode> {
     let journal = journal(ctx, facts)?;
-    let Some((position, binding)) = named(&journal, facts).next() else {
+    let Some((entry, binding)) = named(&journal, facts).next() else {
         return Ok(FirstCode::Unnamed);
     };
+    let position = entry.position;
     if position > crate::identity_journal::read_through(ctx, facts.principal())? {
         return Ok(FirstCode::Unread);
     }
@@ -149,7 +150,8 @@ pub(crate) fn contradicted(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool
 /// What followed the code in the journal rests on it: a later code did not check without it, and a
 /// change after that one is held in its place already. So the changes are taken again in the order of
 /// the journal, as everybody has them who read it from the start. Until the journal has all that is
-/// held here, the code waits: no removal is lost over it.
+/// held here, the code waits: no device and no removal is lost over it. A change of a device's key is
+/// journaled only once every space has it, so one that the journal lacks is kept beside.
 pub(crate) fn take_on(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     let Some(held) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(());
@@ -190,21 +192,51 @@ pub(crate) fn take_on(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     for notice in crate::identity_journal::entries_of(ctx.tx, principal, own)? {
         crate::identity_journal::learn_device_set(ctx, &notice.event)?;
     }
-    let complete = crate::facts::load(ctx.tx, principal)?.is_some_and(|facts| {
-        held.chain.iter().all(|entry| facts.chain.contains(entry))
-            && held.removals.iter().all(|held| {
-                let device = held.removal.statement.device;
-                let mut removed = facts.removals.iter();
-                removed.any(|removal| removal.removal.statement.device == device)
-            })
-            && held.rotations.iter().all(|held| {
-                let mut rotated = facts.rotations.iter();
-                rotated.any(|record| record.rotation == held.rotation)
-            })
-    });
+    let replayed = crate::facts::load(ctx.tx, principal)?.unwrap_or(first);
+    let complete = held
+        .chain
+        .iter()
+        .all(|entry| replayed.chain.contains(entry))
+        && held.removals.iter().all(|held| {
+            let device = held.removal.statement.device;
+            let mut removed = replayed.removals.iter();
+            removed.any(|removal| removal.removal.statement.device == device)
+        });
     if !complete {
-        ctx.tx.put(kind::PEER, principal.as_bytes(), &held)?;
+        return ctx.tx.put(kind::PEER, principal.as_bytes(), &held);
     }
+    for change in &held.rotations {
+        keep_rotation(ctx, principal, change)?;
+    }
+    Ok(())
+}
+
+/// Keep the change of a device's key that was held here, where the journal has not brought it. It
+/// stays in its place, which the later cards of the principal name too, or else comes last.
+fn keep_rotation(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    change: &crate::facts::KeyRotationRecord,
+) -> Result<()> {
+    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    let mut known = facts.rotations.iter();
+    if known.any(|known| known.rotation == change.rotation) {
+        return Ok(());
+    }
+    for after_certificates in [change.after_certificates, facts.chain.len()] {
+        let mut facts = facts.clone();
+        facts.rotations.push(crate::facts::KeyRotationRecord {
+            after_certificates,
+            rotation: change.rotation.clone(),
+        });
+        let kept = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts);
+        if crate::receive::verdict(kept)?.is_ok() {
+            return Ok(());
+        }
+    }
+    tracing::warn!(target: "rtk_sdk", %principal, device = %change.rotation.device, "a change of a device's key does not fit the journal of its identity and is dropped");
     Ok(())
 }
 
@@ -215,7 +247,7 @@ fn report_foreign(ctx: &Ctx<'_>, facts: &PrincipalFacts, journaled: &FirstCode) 
         return Ok(());
     }
     let made = crate::recovery_handoff::made_here(ctx, facts.principal())?;
-    for (_, binding) in named(&journal(ctx, facts)?, facts) {
+    for (entry, binding) in named(&journal(ctx, facts)?, facts) {
         let key = binding.statement.key;
         if [made, facts.recovery_key].contains(&Some(key)) || is_accepted(ctx, key)? {
             continue;
@@ -225,6 +257,7 @@ fn report_foreign(ctx: &Ctx<'_>, facts: &PrincipalFacts, journaled: &FirstCode) 
             MonitorAlert::UnexpectedRecoveryKey {
                 key,
                 counts: matches!(journaled, FirstCode::Counts(counts) if **counts == *binding),
+                recorded_at: entry.sequenced_at,
             },
         )?;
     }

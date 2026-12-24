@@ -61,6 +61,7 @@ pub(crate) const PERSON: Duration = Duration::from_secs(15 * 60);
 const CODE_EXISTS: &str = "This identity already has a recovery code: the one that was written down last. It is not kept on this device, so it cannot be shown here.";
 const NO_CODE: &str = "This identity has no recovery code, and none can be made any more. Keep at least one of its devices: if all are lost, only whoever runs its organization can issue it anew.";
 const FOREIGN_CODE: &str = "The recovery code that counts for this identity was not made on this device, and nobody accepted it here. Somebody else may have it and the key of this device. `rtk device alerts` says what you can do.";
+const UNREAD: &str = "This device could not read the journal of this identity from its server, which may be out of reach now. So it cannot tell whether a recovery code was made before, and makes none. Nothing was changed. Check that the server runs and that this computer reaches it, and run this command again.";
 /// The proposal to hand over the recovery code of this device's principal, which is made now where
 /// there is none ([`rtk_sdk::Endpoint::prepare_recovery_handoff`]). The journal is read before one is
 /// made: a device restored from an older backup does not know the code it made since, and a second
@@ -74,11 +75,12 @@ pub(crate) async fn prepare_handoff(
     if facts.recovery_key.is_none() && facts.chain.len() == 1 {
         match runtime.sequencer().await {
             Ok(client) => {
-                endpoint.sync_identity(&client).await.map_err(domain)?;
+                let read = endpoint.sync_identity(&client).await;
+                read.map_err(|error| crate::endpoint::assembly(error, UNREAD))?;
             }
             // A device that never read its journal has not been at a server yet, so there is none.
             Err(_) if endpoint.identity_journal_through().await.map_err(domain)? == 0 => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(crate::endpoint::assembly(error, UNREAD)),
         }
     }
     endpoint.prepare_recovery_handoff().await.map_err(domain)

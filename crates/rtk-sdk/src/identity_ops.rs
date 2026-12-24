@@ -63,6 +63,20 @@ impl IdentityDecision {
         }
     }
 
+    /// Whether a person whose agents reach every device they have may decide this in a shell of
+    /// their machine, without a separated confirmation (§20.1). Linking their first separate device
+    /// needs it, and so does what holds that up: their own first recovery code, where this device
+    /// does not know it. An operator without a separate device expels that way too.
+    pub fn decided_in_shell(&self) -> bool {
+        match self {
+            Self::LinkDevice { .. } | Self::Expel { .. } => true,
+            Self::AcceptAlerts { alerts } => alerts
+                .iter()
+                .all(|alert| matches!(alert, rtk_kt::MonitorAlert::UnexpectedRecoveryKey { .. })),
+            _ => false,
+        }
+    }
+
     pub(crate) fn render(&self, owner: PrincipalId) -> Result<String> {
         Ok(match self {
             Self::LinkDevice { invitation, offer } => format!(
@@ -105,7 +119,7 @@ impl IdentityDecision {
             }
             Self::AcceptAlerts { alerts } => {
                 let mut text = format!(
-                    "Accept as added by principal {owner} what key transparency lists for it and this device did not add. If you did not add an entry yourself, do not confirm: somebody else may be acting as you.\n"
+                    "Accept as added by principal {owner} what key transparency or its identity journal lists for it and this device did not add. If you did not add an entry yourself, do not confirm: somebody else may be acting as you.\n"
                 );
                 for alert in alerts {
                     text.push_str(&crate::transparency::describe_alert(alert));

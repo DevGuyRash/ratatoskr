@@ -120,14 +120,10 @@ impl Endpoint {
                 if pending.principal != principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                // A person's first separate device is linked before any channel is separated: that
-                // comparison is confirmed where it is made, and labeled for it (§20.1). So is an
-                // expulsion where the operator has no such device.
-                let in_shell = matches!(
-                    decision,
-                    IdentityDecision::LinkDevice { .. } | IdentityDecision::Expel { .. }
-                ) && confirmation.statement.channel
-                    == rtk_proto::CeremonyChannel::SharedShell
+                // What a person decides before any channel is separated is confirmed where it is
+                // made, and labeled for it (§20.1).
+                let in_shell = decision.decided_in_shell()
+                    && confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell
                     && !crate::declaration::has_separate_device(ctx, principal)?;
                 crate::ceremony::complete_own(
                     ctx,

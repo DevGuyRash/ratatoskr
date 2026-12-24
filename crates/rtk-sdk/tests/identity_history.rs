@@ -23,7 +23,8 @@ use rtk_sdk::{
     PrincipalFacts, SpaceKind,
 };
 use rtk_types::{
-    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp,
+    ClientClass, ControllerSeparation, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome,
+    PrincipalId, Timestamp,
 };
 
 /// What the program logged in this process, from the first call on.
@@ -606,10 +607,56 @@ impl Met {
     async fn alerts(&self) -> Vec<(rtk_crypto::VerifyingKey, bool)> {
         let status = self.alice.endpoint.transparency_status().await.unwrap();
         let codes = status.alerts.into_iter().map(|alert| match alert {
-            rtk_kt::MonitorAlert::UnexpectedRecoveryKey { key, counts } => (key, counts),
+            rtk_kt::MonitorAlert::UnexpectedRecoveryKey { key, counts, .. } => (key, counts),
             other => panic!("{other:?}"),
         });
         codes.collect()
+    }
+
+    /// The org declares, in the declaration of that number, how far Alice's controllers are from her
+    /// agents.
+    async fn declare(&self, generation: u64, separation: ControllerSeparation) {
+        let enforcement = rtk_types::EnforcementClass::X0;
+        let posture = self
+            .pki
+            .posture(&self.alice.endpoint, generation, enforcement);
+        let mut posture = posture.await.statement;
+        posture.declaration.controller_separation = separation;
+        for controller in &mut posture.controllers {
+            controller.separation = separation;
+            controller.on_agent_host = separation == ControllerSeparation::Cc3;
+        }
+        let declared = Signed::sign(posture, &self.pki.root).unwrap();
+        self.alice.endpoint.record_posture(declared).await.unwrap();
+    }
+
+    /// Alice accepts `alerts` in a shell of her computer. Returns what she read before.
+    async fn accept_in_shell(&self, alerts: &[rtk_kt::MonitorAlert]) -> rtk_sdk::Result<String> {
+        let endpoint = &self.alice.endpoint;
+        let accept = rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts {
+            alerts: alerts.to_vec(),
+        };
+        let proposal = endpoint.prepare_identity_decision(accept).await?;
+        let read = endpoint.proposal(proposal).await?.text;
+        let mut shell = common::confirmed(&self.alice, proposal).await.statement;
+        shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+        let shell = Signed::sign(shell, &self.first_device().0).unwrap();
+        endpoint.confirm_identity(&self.a, proposal, shell).await?;
+        Ok(read)
+    }
+
+    /// When the server recorded `code` in Alice's journal.
+    async fn recorded_at(&self, code: &RecoveryCode) -> Timestamp {
+        let journal = self.alice.endpoint.identity_notices().await.unwrap();
+        let named = journal.iter().find(|entry| {
+            matches!(
+                rtk_identity::IdentityEvent::from_authority(&entry.event),
+                Ok(Some(rtk_identity::IdentityEvent::Record(IdentityRecord::DeviceSet(
+                    DeviceSetChange::RecoveryBound { binding },
+                )))) if binding.statement.key == code.verifying_key()
+            )
+        });
+        named.unwrap().receipt.statement.sequenced_at
     }
 
     /// The key of Alice's first device, and when that became one.
@@ -891,6 +938,97 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     assert!(made.is_none(), "the one made here is destroyed");
     let journaled = alice.endpoint.journal_first_code(&met.a).await;
     assert!(journaled.unwrap());
+}
+
+/// §4.6, §20.1: Alice has one computer, which her agents reach, and she put it back from a copy older
+/// than her first code. She says in its shell that the journal's code is hers, after she read when it
+/// was recorded and what accepting it means. No other alert goes along with it, and once she has a
+/// device that decides, the shell does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_with_one_computer_accepts_their_code_in_its_shell() {
+    let met = Met::new([9_641]).await;
+    met.declare(2, ControllerSeparation::Cc3).await;
+    let (key, since) = met.first_device();
+    let written = other_code(30);
+    met.bind(&written, &key, since).await;
+    met.alice.endpoint.sync_identity(&met.a).await.unwrap();
+    let alice = &met.alice.endpoint;
+    let code = alice.transparency_status().await.unwrap().alerts;
+    assert_eq!(met.alerts().await, [(written.verifying_key(), true)]);
+
+    // Key transparency lists a device under her name that she did not add either.
+    let known = met.alice.facts.kt[0].clone();
+    alice.expect_kt_entry(known.lookup.entry).await.unwrap();
+    let mut stranger = met.alice.facts.chain[0].certificate.statement.clone();
+    stranger.device = DeviceId::from_bytes([198; 16]);
+    let listed = met.pki.kt(stranger);
+    let note = &listed.checkpoint;
+    let direct = ["w1", "w2"].map(|witness| (witness.to_owned(), note.clone()));
+    let since_then = met.pki.kt_consistency(known.checkpoint.head());
+    let both = alice
+        .monitor_transparency(note.clone(), since_then, listed.lookup, direct.into())
+        .await;
+    let both = both.unwrap().alerts;
+    assert_eq!(both.len(), 2);
+    let device = both.iter().filter(|alert| !code.contains(alert));
+    let device: Vec<_> = device.cloned().collect();
+
+    let needs_device = Outcome::SeparationRequired;
+    for alerts in [&both, &device] {
+        let refused = met.accept_in_shell(alerts).await;
+        assert_eq!(refused.unwrap_err().outcome(), needs_device);
+    }
+    met.declare(3, ControllerSeparation::Cc1).await;
+    let refused = met.accept_in_shell(&code).await;
+    assert_eq!(refused.unwrap_err().outcome(), needs_device);
+    met.declare(4, ControllerSeparation::Cc3).await;
+    let read = met.accept_in_shell(&code).await.unwrap();
+    let recorded = met.recorded_at(&written).await.rfc3339();
+    for told in [&*recorded, "take over", "on paper", "do not accept"] {
+        assert!(read.contains(told), "{told}: {read}");
+    }
+
+    assert_eq!(alice.transparency_status().await.unwrap().alerts, device);
+    let own = alice.identity_facts(met.alice.principal).await.unwrap();
+    assert_eq!(own.recovery_key, Some(written.verifying_key()));
+    assert!(alice.journal_first_code(&met.a).await.unwrap());
+}
+
+/// §4.5, §4.6: Alice's only device announces its new key to Bob and is lost before it journals that.
+/// Bob, who knew of no code of hers, still takes the code from her journal, and her recovery with it,
+/// and keeps the new key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_change_that_was_never_journaled_does_not_hide_the_code() {
+    let mut met = Met::new([9_651, 9_652]).await;
+    let code = with_code(&mut met.alice).await;
+    let journaled = met.alice.endpoint.journal_first_code(&met.a).await;
+    assert!(journaled.unwrap());
+
+    // The server takes nothing for a journal meanwhile, so the new key gets as far as the space.
+    met.broker.serve_journal_pages(JournalPage::Genuine);
+    let device = met.alice.device;
+    let rotate = rtk_sdk::identity_ops::IdentityDecision::RotateDevice { device };
+    let proposal = met.alice.endpoint.prepare_identity_decision(rotate).await;
+    let proposal = proposal.unwrap();
+    let confirmation = common::confirmed(&met.alice, proposal).await;
+    let principal = met.alice.principal;
+    let bob = &met.others[0].0.endpoint;
+    let heard = || async { bob.identity_facts(principal).await.unwrap().rotations.len() == 1 };
+    tokio::select! {
+        _ = met.alice.endpoint.confirm_identity(&met.a, proposal, confirmation) => {}
+        () = eventually(bob, heard) => {}
+    }
+    eventually(bob, heard).await;
+    let before = bob.identity_facts(principal).await.unwrap();
+    assert_eq!(before.recovery_key, None);
+    met.broker.serve_journal_pages(JournalPage::Kept);
+
+    let new = Device::new(51);
+    met.recover(&code, &new).await;
+    let held = met.read_by(0).await;
+    assert_eq!(held.recovery_key, Some(code.verifying_key()));
+    assert_eq!(held.rotations, before.rotations);
+    assert!(devices(&held).contains(&new.id));
 }
 
 /// §4.6: a server that takes the first code and does not show it in the journal has not recorded it.
