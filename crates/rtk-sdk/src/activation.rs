@@ -34,11 +34,11 @@ const HANDED: &str = "wake-handed";
 const HANDED_FOR: DurationMs = DurationMs::from_secs(60);
 /// The latest wake a broker granted this principal, by space: later ones may have joined it.
 const GRANTED: &str = "wake-granted";
-/// Messages whose wake joined a granted one (§11.5): that grant, and how many wakes the agent had
-/// taken when the message arrived.
+/// Messages whose wake joined a granted one (§11.5): that grant, and what [`TAKEN`] counted when
+/// the message arrived.
 const JOINED: &str = "wake-joined";
-/// How many wakes the agent has taken.
-const TAKEN: &[u8] = b"wakes-taken";
+/// How many wakes the agent has taken whose briefing covers a space, by space.
+const TAKEN: &str = "wakes-taken";
 /// Receipts this device issued about dispatches and the ones recipients returned for its own
 /// messages, by message, issuer and kind.
 const RECEIPT_SEEN: &str = "receipt-seen";
@@ -193,55 +193,71 @@ pub(crate) fn mark_unread(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
     )
 }
 
-/// Note what a broker granted for a message that arrives with `annotation`. It gives a wake that
-/// joins an earlier one no grant of its own (§11.5).
+/// Note a wake the broker granted, whatever became of its message here: later ones may have joined
+/// it (§11.5), and its sender may be somebody whose messages this endpoint refuses.
+pub(crate) fn granted(tx: &Tx<'_>, annotation: &DeliveryAnnotation) -> Result<()> {
+    if annotation.wake_granted == WakeLevel::None {
+        return Ok(());
+    }
+    tx.put(GRANTED, annotation.space.as_bytes(), annotation)
+}
+
+/// Note which granted wake that of an arriving message joined, if it did. A broker gives such a
+/// wake no grant of its own (§11.5).
 pub(crate) fn arrived(
     ctx: &Ctx<'_>,
     header: &rtk_proto::PublicHeader,
     annotation: &DeliveryAnnotation,
 ) -> Result<()> {
-    let space = annotation.space.as_bytes();
-    if annotation.wake_granted != WakeLevel::None {
-        return ctx.tx.put(GRANTED, space, annotation);
-    }
-    if header.wake_requested == WakeLevel::None || !header.wake_targets.contains(&ctx.principal()?)
+    if annotation.wake_granted != WakeLevel::None
+        || header.wake_requested == WakeLevel::None
+        || !header.wake_targets.contains(&ctx.principal()?)
     {
         return Ok(());
     }
     let covering = ctx
         .tx
-        .get::<DeliveryAnnotation>(GRANTED, space)?
+        .get::<DeliveryAnnotation>(GRANTED, annotation.space.as_bytes())?
         .filter(|granted| granted.covers(annotation));
     if let Some(covering) = covering {
         let key = seq_key(annotation.space, annotation.seq);
-        ctx.tx.put(JOINED, &key, &(covering, taken(ctx.tx)?))?;
+        let taken = taken(ctx.tx, annotation.space)?;
+        ctx.tx.put(JOINED, &key, &(covering, taken))?;
     }
     Ok(())
 }
 
-/// The grant that `message` still needs, because its wake joined that one. `None` once the agent
-/// took a wake after the message arrived: the briefing of that one lists it as unread, so it
-/// starts nothing more. `again` says that the message itself was that wake and is due again.
+/// The grant that `message` still needs, because its wake joined that one. `None` once a briefing
+/// showed the message, or the agent took a wake after it arrived, whose briefing lists it as
+/// unread: it starts nothing more. `again` says that the message itself was that wake and is due
+/// again.
 pub(crate) fn joined(
     tx: &Tx<'_>,
     message: MessageRef,
     again: bool,
 ) -> Result<Option<DeliveryAnnotation>> {
-    let row: Option<(DeliveryAnnotation, u64)> =
-        tx.get(JOINED, &seq_key(message.space, message.seq))?;
-    let taken = taken(tx)?;
-    Ok(row
-        .filter(|(_, at_arrival)| again || *at_arrival == taken)
-        .map(|(covering, _)| covering))
+    let key = seq_key(message.space, message.seq);
+    let Some((covering, at_arrival)) = tx.get::<(DeliveryAnnotation, u64)>(JOINED, &key)? else {
+        return Ok(None);
+    };
+    let waits = at_arrival == taken(tx, message.space)?
+        && tx.get::<Option<WakeTier>>(UNREAD, &key)? == Some(None)
+        && !load(tx)?.is_some_and(|run| run.shown.contains(&message));
+    Ok((again || waits).then_some(covering))
 }
 
-fn taken(tx: &Tx<'_>) -> Result<u64> {
-    Ok(tx.get(kind::SINGLETON, TAKEN)?.unwrap_or_default())
+fn taken(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
+    Ok(tx.get(TAKEN, space.as_bytes())?.unwrap_or_default())
 }
 
-/// The agent takes a wake now.
-pub(crate) fn take(tx: &Tx<'_>) -> Result<()> {
-    tx.put(kind::SINGLETON, TAKEN, &taken(tx)?.wrapping_add(1))
+/// The agent takes a wake now. Its briefing says nothing of a space that automation holds off
+/// from, so what waits there still needs a wake of its own.
+pub(crate) fn take(ctx: &Ctx<'_>) -> Result<()> {
+    for record in briefed_spaces(ctx)? {
+        let taken = taken(ctx.tx, record.space)?.wrapping_add(1);
+        ctx.tx.put(TAKEN, record.space.as_bytes(), &taken)?;
+    }
+    Ok(())
 }
 
 /// A message left the unread index: acknowledged, burned, or no longer readable.
