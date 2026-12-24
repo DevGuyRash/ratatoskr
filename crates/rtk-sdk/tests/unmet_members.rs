@@ -798,9 +798,12 @@ async fn a_requester_that_was_away_comes_in_after_its_request_lapsed() {
     let mut world = connect_world(pki, alice).await;
     let space = bare_space_of(&world, SpaceTemplate::Community).await;
     let alice = &world.alice.endpoint;
+    // The space can be asked only once its card shows the key, which is a step after the key.
     eventually(alice, || async {
         let upkeep = alice.maintain_admission_keys(&world.client).await;
-        upkeep.is_ok() && alice.admission_public_key(space).await.is_ok()
+        upkeep.is_ok()
+            && alice.admission_public_key(space).await.is_ok()
+            && alice.maintain_admission_keys(&world.client).await.is_ok()
     })
     .await;
     let key = alice.admission_public_key(space).await.unwrap();
