@@ -1310,6 +1310,24 @@ fn a_daemon_gets_its_broker_back_by_itself() {
     machine.stop_daemon();
 }
 
+/// Somebody types the next command while the daemon in the other terminal is still starting. It
+/// uses that one.
+#[test]
+fn a_command_waits_for_the_daemon_that_is_starting() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let mut starting = machine
+        .command(None, &["daemon", "run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    machine.done(None, &["up"]);
+    assert!(starting.try_wait().unwrap().is_none(), "one daemon stays");
+    machine.daemon = Some(starting);
+    machine.stop_daemon();
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]

@@ -19,7 +19,7 @@ use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Longer than one maintenance round of a daemon that keeps running, on a loaded machine.
 const WAIT: Duration = Duration::from_secs(240);
@@ -233,6 +233,71 @@ fn two_agents_left_alone_still_work_after_more_than_a_year() {
 }
 
 const HOUR: Duration = Duration::from_secs(3600);
+/// A group space on machines whose agents nothing keeps from their controller's key.
+const TEAM: [&str; 5] = ["space", "create", "--name", "team", "--without-separation"];
+
+/// A daemon that nobody touches for an hour, a night and a week does each ordinary thing as it did
+/// after its start. What it read then has long run out: the broker's revocations and burns after
+/// minutes, the log's checkpoint after an hour, consent and membership declarations after days
+/// (PRD §5.1, §7.6). Nothing here restarts it.
+#[test]
+fn a_daemon_left_alone_does_every_ordinary_thing_as_after_its_start() {
+    let mut machine = Machine::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let bob = text(&bob, "principal").to_owned();
+    machine.start();
+    let direct = machine.done(None, &["dm", &bob]);
+    let direct = text(&direct, "space").to_owned();
+    let team = machine.done(None, &TEAM);
+    let team = text(&team, "space").to_owned();
+    machine.done(None, &["invite", &team, &bob]);
+
+    for (round, quiet) in [HOUR, 10 * HOUR, 7 * 24 * HOUR].into_iter().enumerate() {
+        machine.clock.pass(quiet);
+        let today = |what: &str| format!("round {round}: {what}");
+        let accepted = |space: &str, who: &str| {
+            let sent = machine.done(None, &["airlock", "list"])["sent"].take();
+            let sent = sent.as_array().unwrap().iter();
+            let mut sent = sent.filter(|sent| sent["space"] == *space && sent["recipient"] == *who);
+            sent.any(|sent| sent["accepted"] == true).then_some(())
+        };
+        // An invitation comes first, because it needs everything that can have run out.
+        let name = format!("helper-{round}");
+        let helper = machine.done(Some(&name), &["up"]);
+        let helper = text(&helper, "principal").to_owned();
+        machine.done(None, &["invite", &team, &helper]);
+        machine.eventually(&today("a newcomer is admitted"), || {
+            accepted(&team, &helper)
+        });
+        machine.eventually(&today("the newcomer has the space"), || {
+            machine.belongs(Some(&name), &team).then_some(())
+        });
+        // Bob admits nobody, and he leaves and returns.
+        let leave = json!({"space": team}).to_string();
+        machine.rtk(Some("bob"), &["space", "leave", "--args", &leave]);
+        machine.done(None, &["invite", &team, &bob]);
+        machine.eventually(&today("Bob returns"), || accepted(&team, &bob));
+
+        // A first contact, a space of one's own, and a link to what is said there.
+        machine.eventually(&today("a first contact"), || {
+            let (reply, _) = machine.rtk(Some(&name), &["dm", &bob]);
+            (reply["status"] == "completed").then_some(())
+        });
+        let now = SystemTime::now() + machine.clock.moved();
+        let now = now.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let link = json!({
+            "space": team, "level": "L1", "verb": "post", "mode": "repeatable",
+            "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
+            "uses": 3, "expiry": now + 2 * HOUR.as_millis() as u64,
+        });
+        let link = machine.change(None, &["link", "create"], &link);
+        assert!(link["share_url"].is_string(), "{link}");
+        machine.talk(&direct, [None, Some("bob")]);
+        machine.talk(&team, [None, Some(&name)]);
+    }
+    machine.stop();
+}
 
 /// One member's machine is off while everything happens in a space that can: somebody is added,
 /// removed and added again, a role and the policy change, messages expire and are deleted, a file
@@ -261,18 +326,11 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
     let mia = away.done(None, &["up"]);
     let mia = text(&mia, "principal");
 
-    let created = json!({
-        "name": "team", "template": "template.team", "confidentiality": "sealed",
-        "discoverability": "unlisted", "required_capabilities": [], "retention": null,
-        "policy": null, "profile": "standard", "history_policy": "none",
-        "archive_custodians": [], "witnesses": null, "kt_max_staleness": null,
-        "verified_within": null,
-    });
-    let space = home.change(None, &["space", "create"], &created);
+    let space = home.done(None, &TEAM);
     let space = text(&space, "space").to_owned();
     let member = |principal: &str| json!({"space": space, "principal": principal});
-    home.change(None, &["space", "invite"], &member(bob));
-    home.change(None, &["space", "invite"], &member(mia));
+    home.done(None, &["invite", &space, bob]);
+    home.done(None, &["invite", &space, mia]);
     home.eventually("Bob is a member", || {
         home.belongs(Some("bob"), &space).then_some(())
     });
@@ -297,7 +355,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
         .enumerate()
     {
         away.stop();
-        home.change(None, &["space", "invite"], &member(carol));
+        home.done(None, &["invite", &space, carol]);
         home.eventually("Carol is a member", || {
             home.belongs(Some("carol"), &space).then_some(())
         });
@@ -352,7 +410,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
                 "witnesses": null, "register_writers": null,
             }),
         );
-        home.change(None, &["space", "invite"], &member(carol));
+        home.done(None, &["invite", &space, carol]);
         home.eventually("Carol is back", || {
             home.belongs(Some("carol"), &space).then_some(())
         });

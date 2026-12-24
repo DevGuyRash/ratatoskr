@@ -97,6 +97,8 @@ pub struct PublicBootstrap {
 
 pub use rtk_sdk::provision::RemoteBrokerProvision;
 
+/// How long after a failed read of the authority feeds the next one is tried.
+const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often it looks for messages that time alone made due.
@@ -169,6 +171,7 @@ impl BrokerSession {
         let follow = endpoint.clone();
         let mut roots: Option<tokio::time::Instant> = None;
         let mut requests: Option<tokio::time::Instant> = None;
+        let mut authority: Option<tokio::time::Instant> = None;
         let links = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -200,6 +203,17 @@ impl BrokerSession {
                     requests = Some(tokio::time::Instant::now());
                     if let Err(error) = follow.settle_due_burns().await {
                         tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
+                    }
+                }
+                // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
+                // that was read at the start would be too old after five quiet minutes.
+                if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
+                    && client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && follow.authority_due().await.unwrap_or(false)
+                {
+                    authority = Some(tokio::time::Instant::now());
+                    if let Err(error) = client.refresh_authority().await {
+                        tracing::debug!(outcome = %error.outcome(), "current authority was not read");
                     }
                 }
                 // A device that shares no space with whoever changed the org's root learns of it
