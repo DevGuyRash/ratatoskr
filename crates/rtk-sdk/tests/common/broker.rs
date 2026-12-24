@@ -142,6 +142,8 @@ struct Inner<P, J> {
     told: StdMutex<BTreeMap<SpaceId, Told>>,
     /// How many more cursor reads of a space are refused.
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
+    /// How many more resumes of a space are refused, with everything else they name.
+    busy: StdMutex<BTreeMap<SpaceId, u64>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
     /// The devices no commit may say it removes, and how many such commits were refused.
@@ -234,6 +236,7 @@ where
                 refuse_after_acceptance: AtomicBool::new(false),
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
+                busy: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
                 kept: StdMutex::default(),
@@ -487,6 +490,11 @@ where
     /// Refuse the next `count` cursor reads of `space`, as while its sequencer is away.
     pub fn refuse_reads(&self, space: SpaceId, count: u64) {
         self.inner.unreadable.lock().unwrap().insert(space, count);
+    }
+
+    /// Refuse the next `count` resumes that name `space`, as a busy one does. Its reads are answered.
+    pub fn refuse_resumes(&self, space: SpaceId, count: u64) {
+        self.inner.busy.lock().unwrap().insert(space, count);
     }
 
     /// Close every live session (the clients reconnect and resume).
@@ -1060,6 +1068,15 @@ where
         }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
+            let refused = resume.cursors.iter().any(|cursor| {
+                let mut busy = self.inner.busy.lock().unwrap();
+                let left = busy.entry(cursor.space).or_default();
+                std::mem::replace(left, left.saturating_sub(1)) > 0
+            });
+            if refused {
+                let outcome = Outcome::TargetUnavailable;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+            }
             let mut out = Vec::new();
             for cursor in resume.cursors {
                 let unreadable = {

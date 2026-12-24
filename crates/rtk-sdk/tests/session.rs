@@ -456,6 +456,68 @@ async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
     }
 }
 
+/// A busy space refuses to be streamed and answers the read all the same. The device looks caught up
+/// then, so it has to ask for the stream again by itself: what is said later reaches it in the
+/// same session, in that space and in the one it named beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_that_refused_to_be_streamed_is_heard_live_later() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7612, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let template = pki.template(SpaceTemplate::Team);
+        let created = alice.endpoint.create_space(template, SpaceKind::Group);
+        let space = created.await.unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    b.close().await;
+    let say = async |space, text: &str| {
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = alice.endpoint.send_text(space, thread, text.into()).await;
+        let id = id.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+    let hears = async |message| {
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.body(message).await.is_ok()
+        })
+        .await;
+    };
+    let mut missed = Vec::new();
+    for space in &spaces {
+        missed.push(say(*space, "while Bob was away").await);
+    }
+
+    broker.refuse_resumes(spaces[0], 3);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let ClientStatus::Connected { session } = b.status().borrow().clone() else {
+        panic!("connected");
+    };
+    // The reads bring what was missed, although nothing is streamed yet.
+    for message in missed {
+        hears(message).await;
+    }
+    for space in &spaces {
+        hears(say(*space, "live again").await).await;
+    }
+    assert!(
+        matches!(b.status().borrow().clone(), ClientStatus::Connected { session: now } if now == session),
+        "one session for all of it"
+    );
+    a.close().await;
+    b.close().await;
+}
+
 /// While one space can't be read, as when its sequencer is another broker that is away, the session
 /// goes on for the others. Only that read is tried again, until it is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

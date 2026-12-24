@@ -273,7 +273,7 @@ pub struct BrokerClient {
 const COMMAND_CAPACITY: usize = 64;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 /// How long a session waits for the authority feeds before it goes on without them.
-const FEEDS_DEADLINE: Duration = Duration::from_secs(5);
+const FEEDS_DEADLINE: Duration = Duration::from_secs(20);
 const SEND_WINDOW: usize = 32;
 const SESSION_LIFETIME: DurationMs = DurationMs::from_hours(1);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
@@ -1264,6 +1264,11 @@ struct Inflight {
     reads: BTreeMap<u64, SpaceId>,
     /// Spaces this session resumed, and where the stay in each began: one that was left and joined again is resumed anew.
     subscribed: BTreeMap<SpaceId, Seq>,
+    /// The spaces each resume under way is about.
+    resumes: BTreeMap<u64, Vec<SpaceId>>,
+    /// Spaces the broker refused to stream, as while they are busy: when to resume them again, and
+    /// the delays between the tries. Each is then asked for by itself, so that none keeps another.
+    resume_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
     /// Spaces already present before this connection's handshake. New locally-created native
     /// spaces wait for their publication acknowledgment before either resume or outbox send.
     initial_spaces: BTreeSet<SpaceId>,
@@ -1292,6 +1297,19 @@ impl Inflight {
             .entry(space)
             .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
         *due = tokio::time::Instant::now() + delays.wait(draw);
+    }
+
+    /// The broker did not take the resume of `spaces`, so nothing that happens there comes by itself. It
+    /// may answer a read of them all the same.
+    fn not_resumed(&mut self, spaces: Vec<SpaceId>, draw: Option<u64>) {
+        for space in spaces {
+            self.subscribed.remove(&space);
+            let (due, delays) = self
+                .resume_later
+                .entry(space)
+                .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
+            *due = tokio::time::Instant::now() + delays.wait(draw);
+        }
     }
 
     /// Ask again for the spaces whose time has come. One already asked for is not due before its
@@ -1465,7 +1483,9 @@ async fn run_session<T: FrameTransport>(
             // What refused the read refused to stream the space, too, whoever asked for the reads.
             if inflight.read_later.contains_key(&space) {
                 let cursors = vec![Cursor { space, after }];
-                reads.push(Frame::wrap(session.corr(), &SessionResume { cursors })?);
+                let corr = session.corr();
+                inflight.resumes.insert(corr, vec![space]);
+                reads.push(Frame::wrap(corr, &SessionResume { cursors })?);
             }
             let corr = session.corr();
             inflight.reads.insert(corr, space);
@@ -1597,8 +1617,14 @@ async fn resume<T: FrameTransport>(
     native: bool,
 ) -> Result<()> {
     let subscribed = inflight.subscribed.clone();
+    let now = tokio::time::Instant::now();
+    let later = inflight.resume_later.iter();
+    let later: BTreeSet<SpaceId> = later
+        .filter(|(_, (due, _))| *due > now)
+        .map(|(space, _)| *space)
+        .collect();
     let initial_spaces = inflight.initial_spaces.clone();
-    let cursors = endpoint
+    let mut cursors = endpoint
         .run(move |ctx| {
             rtk_env::failpoint!("client.resume")?;
             let mut cursors = Vec::new();
@@ -1611,6 +1637,7 @@ async fn resume<T: FrameTransport>(
                         | SpaceState::Leaving
                         | SpaceState::Closed
                 ) || subscribed.get(&record.space) == Some(&record.joined_at)
+                    || later.contains(&record.space)
                     || !crate::device_rotation::resumable(ctx, &record)?
                 {
                     continue;
@@ -1638,10 +1665,17 @@ async fn resume<T: FrameTransport>(
             Ok(cursors)
         })
         .await?;
+    // One batch takes only so many frames. The others are still due at the next pass.
+    let mut alone = 0;
+    cursors.retain(|(cursor, _)| {
+        alone += usize::from(inflight.resume_later.contains_key(&cursor.space));
+        alone <= SEND_WINDOW || !inflight.resume_later.contains_key(&cursor.space)
+    });
     if cursors.is_empty() && inflight.resumed {
         return Ok(());
     }
-    inflight.resumed = true;
+    // The first one says that this session listens, also when it names nothing.
+    let first = !std::mem::replace(&mut inflight.resumed, true);
     for (cursor, (held, joined_at)) in &cursors {
         inflight.catching_up.insert(cursor.space, *held);
         inflight.subscribed.insert(cursor.space, *joined_at);
@@ -1650,10 +1684,22 @@ async fn resume<T: FrameTransport>(
         // before. Resuming alone streams what is missing and never says so.
         inflight.read_next.insert(cursor.space, cursor.after);
     }
-    let cursors: Vec<_> = cursors.into_iter().map(|(cursor, _)| cursor).collect();
-    let corr = session.corr();
-    let resume = Frame::wrap(corr, &SessionResume { cursors })?;
-    session.send(vec![resume]).await
+    let (alone, together): (Vec<_>, Vec<_>) = cursors
+        .into_iter()
+        .map(|(cursor, _)| cursor)
+        .partition(|cursor| inflight.resume_later.contains_key(&cursor.space));
+    let together = (first || !together.is_empty()).then_some(together);
+    let mut frames = Vec::new();
+    for cursors in together
+        .into_iter()
+        .chain(alone.into_iter().map(|cursor| vec![cursor]))
+    {
+        let corr = session.corr();
+        let spaces = cursors.iter().map(|cursor| cursor.space).collect();
+        inflight.resumes.insert(corr, spaces);
+        frames.push(Frame::wrap(corr, &SessionResume { cursors })?);
+    }
+    session.send(frames).await
 }
 
 fn fail_evidence(inflight: &mut Inflight) {
@@ -1997,6 +2043,13 @@ async fn handle_frame(
             }
         } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
             let _ = reply.send(Err(SdkError::Outcome(outcome)));
+        } else if let Some(spaces) = inflight.resumes.remove(&frame.corr) {
+            // Where the broker does not know this device, a read says so, and what follows from it.
+            if outcome != Outcome::NotFound && !spaces.is_empty() {
+                tracing::info!(target: "rtk_sdk", spaces = spaces.len(), %outcome, "spaces are resumed again later");
+                let draw = jitter(endpoint).await;
+                inflight.not_resumed(spaces, draw);
+            }
         } else if let Some(space) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {
                 tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
@@ -2017,6 +2070,10 @@ async fn handle_frame(
             endpoint
                 .run_changed(move |ctx| crate::quorum::refused(ctx, id, outcome))
                 .await?;
+        }
+    } else if frame.is::<rtk_broker::wire::Accepted>() {
+        for space in inflight.resumes.remove(&frame.corr).unwrap_or_default() {
+            inflight.resume_later.remove(&space);
         }
     } else if frame.is::<AttemptAck>() {
         let ack: AttemptAck = frame.open()?;
