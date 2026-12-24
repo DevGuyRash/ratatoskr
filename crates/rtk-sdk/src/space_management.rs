@@ -1708,24 +1708,27 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         return Ok(());
     }
     // The roster loads the space's MLS group, so read it only where somebody is leaving.
-    let mut leaving = leaving(ctx.tx, space)?;
-    for principal in leaving.keys().copied().collect::<Vec<_>>() {
+    let mut due = Vec::new();
+    for (principal, request) in leaving(ctx.tx, space)? {
         let key = leave_key(space, principal);
-        let refused = ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)?;
-        if refused.is_some_and(|refused| !refused.is_over(ctx.now)) {
-            leaving.remove(&principal);
+        match ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)? {
+            None => due.push((request, 0)),
+            Some(refused) if refused.is_over(ctx.now) => due.push((request, refused.times)),
+            Some(_) => {}
         }
     }
-    if leaving.is_empty() {
+    if due.is_empty() {
         return Ok(());
     }
     let members = space::roster(ctx, space)?;
-    for request in leaving.into_values() {
+    for (request, refused) in due {
         let remaining = members
             .iter()
             .filter(|member| request.devices.contains(&member.device))
             .collect::<Vec<_>>();
-        if let Some(member) = remaining.first() {
+        // Each device asks the sequencer for itself: after a refusal it is another one's turn.
+        let turn = usize::try_from(refused).unwrap_or(0) % remaining.len().max(1);
+        if let Some(member) = remaining.get(turn) {
             let id = space::remove_device(ctx, space, member.device)?;
             ctx.tx.put(SELF_REMOVE, &id.0, &member.device)?;
             return Ok(());
