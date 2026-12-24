@@ -352,4 +352,5 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
-- **Nobody tells you that somebody redeemed a link or asks to join a space.** You have to look: `rtk link list`, `rtk join list`.
+- **Nobody can join or enroll by a link.** Use invitations.
+- **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
