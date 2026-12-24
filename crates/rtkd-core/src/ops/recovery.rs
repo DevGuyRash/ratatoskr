@@ -94,6 +94,8 @@ async fn status(
             .into_iter()
             .map(|(of, acknowledged_at)| BrokerRegressionView {
                 guidance: match (of.space, acknowledged_at) {
+                    // The server showed nothing of the space at all.
+                    (Some(_), None) if of.broker == 0 => super::ONLY_THE_SERVER_SAYS,
                     (Some(_), None) => "PRD §4.6, §19: the broker's record of this space is older than what this device holds. Nothing is sent in this space until the broker has its record again. Messages in other spaces go on, but no work with outside effects starts until then, or until a person confirms the step `acknowledge-regression`.",
                     (None, None) => "PRD §4.6, §19: the broker's record of this device is older than the device's own state. Nothing is sent in any space and no work with outside effects starts until the broker has its record again, or a person confirms the step `acknowledge-regression`.",
                     (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the broker has its record again. Other spaces go on. To go on without it, start a new space with its members.",

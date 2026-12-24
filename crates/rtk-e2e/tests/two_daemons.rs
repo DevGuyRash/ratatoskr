@@ -239,6 +239,10 @@ impl Pair {
     }
 
     async fn has(&self, who: &Daemon, text: &str) -> bool {
+        self.message(who, text).await.is_some()
+    }
+
+    async fn message(&self, who: &Daemon, text: &str) -> Option<rtk_types::MessageRef> {
         let search = SearchRequest {
             space: Some(self.space),
             query: text.into(),
@@ -249,7 +253,8 @@ impl Pair {
         };
         let found = completed(who.call::<ops::MessageSearch>(&search).await);
         let mut items = found.items.iter();
-        items.any(|item| item.text.as_deref() == Some(text))
+        let found = items.find(|item| item.text.as_deref() == Some(text));
+        found.map(|item| item.message)
     }
 
     async fn may(&self, who: PrincipalId, operation: &str, daemon: &Daemon) -> bool {
@@ -716,6 +721,63 @@ fn copy_state(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// What happened while a daemon was off reaches the person when it is on again: that a message of
+/// theirs arrived (PRD §9.2), and that they were removed from the space, by whom (§4.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_that_was_off_tells_what_arrived_and_who_removed_it() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    drop(pair.bob.process.take());
+    pair.alice_says("before Alice goes", 100).await;
+    pair.reads(&pair.alice, "before Alice goes").await;
+    drop(pair.alice.process.take());
+
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    pair.bob_reads("before Alice goes").await;
+    // His daemon reports what it read within its next pass. Nobody is there who could show it.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(pair.bob.process.take());
+
+    pair.alice.restart().await;
+    up(&pair.alice, &pair.remote).await;
+    let message = pair
+        .message(&pair.alice, "before Alice goes")
+        .await
+        .unwrap();
+    let ask = ExplainRequest {
+        target: ExplainTarget::Message(message),
+        diagram: false,
+    };
+    until("Alice learns that Bob's device has it", || async {
+        let told = completed(pair.alice.call::<ops::Explain>(&ask).await);
+        told.receipts.iter().any(|receipt| {
+            receipt.kind == "delivered-to-endpoint" && receipt.device == pair.people[1].1
+        })
+    })
+    .await;
+
+    let gone = MemberRequest {
+        space: pair.space,
+        principal: pair.people[1].0,
+    };
+    completed(pair.alice.call::<ops::SpaceRemove>(&gone).await);
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    until("Bob's daemon tells of the removal", || async {
+        let status = completed(pair.bob.call::<ops::DaemonStatus>(&Empty {}).await);
+        status.removals.iter().any(|removed| {
+            removed.space == pair.space
+                && removed.removal.signed
+                && removed.removal.by == Some(pair.people[0].0)
+        })
+    })
+    .await;
+    let view = pair.view(&pair.bob).await;
+    assert!(view.removed);
+    assert!(view.removal.unwrap().meaning.contains("signed that"));
 }
 
 /// PRD §4.6 step 1: an epoch that commits still waiting for the device explain is no sign of a

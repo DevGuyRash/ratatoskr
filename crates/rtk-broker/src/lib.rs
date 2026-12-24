@@ -105,6 +105,7 @@ mod raft;
 mod raft_store;
 pub mod read_claim;
 pub mod registration;
+mod reports;
 mod router;
 mod server;
 mod session;

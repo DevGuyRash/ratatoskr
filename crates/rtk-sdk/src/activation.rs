@@ -304,19 +304,45 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         if !own {
             continue;
         }
-        let issuer = space::roster(ctx, message.space)?
-            .into_iter()
-            .find(|certificate| certificate.device == device);
-        match issuer {
-            Some(certificate) if receipt.verify(&certificate.device_key).is_ok() => {
-                keep_receipt(ctx.tx, &receipt)?;
-            }
-            _ => {
-                tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
-            }
+        // One that came while this device was connected comes once more when it is back.
+        let key = receipt_key(*message, &receipt.statement)?;
+        let held: Option<Signed<Receipt>> = ctx.tx.get(RECEIPT_SEEN, &key)?;
+        if held.as_ref() == Some(&receipt) {
+            continue;
+        }
+        if issued_by_member(ctx, message.space, device, &receipt)? {
+            keep_receipt(ctx.tx, &receipt)?;
+        } else {
+            tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
         }
     }
     Ok(())
+}
+
+/// Whether `device` signed `receipt` as a member of `space`. One that has left since still
+/// answers for what it said before.
+fn issued_by_member(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    receipt: &Signed<Receipt>,
+) -> Result<bool> {
+    let member = space::roster(ctx, space)?
+        .into_iter()
+        .find(|certificate| certificate.device == device);
+    if let Some(member) = member {
+        return Ok(receipt.verify(&member.device_key).is_ok());
+    }
+    if !crate::label_state::was_admitted(ctx.tx, space, device)? {
+        return Ok(false);
+    }
+    let Some(principal) = crate::facts::principal_of(ctx.tx, device)? else {
+        return Ok(false);
+    };
+    let (at, trust) = (receipt.statement.observed_at(), &ctx.inner.trust);
+    let keys = crate::facts::device_keys_at(ctx.tx, at, trust, principal, device);
+    let signed = keys.and_then(|keys| crate::facts::verify_with_one(receipt, &keys));
+    Ok(receive::verdict(signed)?.is_ok())
 }
 
 /// Report the dispatch of a wake through `tier`. Of a message with limited views the receipt is

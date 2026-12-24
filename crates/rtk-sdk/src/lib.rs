@@ -235,6 +235,7 @@ pub use recovery_handoff::{BackupRecipient, RECOVERY_CODE_CONTEXT, ReleasedCode}
 mod broker_consent;
 mod reinitialize;
 mod rejoin;
+mod removal;
 mod reporting;
 mod reputation;
 mod request;
@@ -259,6 +260,7 @@ mod secret_standing;
 mod secret_word;
 mod space;
 mod space_close;
+pub use removal::{Removal, RemovalCause, SignedRemoval};
 pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;

@@ -225,8 +225,17 @@ where
     let roster = roster(shared, space).await?;
     let read = primary.read_cursor(space, device).await?.unwrap_or(Seq(0));
     // A stay it has not read to its end comes first, also when it was added again since.
-    let left = roster.departed.get(&device);
-    let (joined_at, until) = match (left, roster.members.get(&device)) {
+    let member = roster.members.get(&device);
+    let left = match roster.departed.get(&device) {
+        Some(left) => Some(left.clone()),
+        None if member.is_none_or(|entry| read < entry.joined_at) => primary
+            .read_register(space, crate::wire::departure_key(device))
+            .await?
+            .map(|bytes| crate::wire::decode::<crate::wire::Departure>(&bytes))
+            .transpose()?,
+        None => None,
+    };
+    let (joined_at, until) = match (&left, member) {
         (Some(left), _) if read < left.until => (left.entry.joined_at, Some(left.until)),
         (_, Some(entry)) => (entry.joined_at, None),
         (Some(left), None) => (left.entry.joined_at, Some(left.until)),

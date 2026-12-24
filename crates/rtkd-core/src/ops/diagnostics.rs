@@ -780,6 +780,7 @@ async fn explain_endpoint(
                 rtk_explain::explain::Denial::Outcome(outcome) => rtk_api::dto::DenialTrace {
                     outcome: outcome.clone(),
                     published_reason: None,
+                    meaning: None,
                 },
                 rtk_explain::explain::Denial::Recipient {
                     outcome,
@@ -931,15 +932,29 @@ async fn explain_endpoint(
         HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
             outcome: outcome.clone(),
             published_reason: None,
+            meaning: None,
         }),
         HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
             outcome: Outcome::TargetBurned,
             published_reason: None,
+            meaning: None,
         }),
         HistoryStatus::Commit
         | HistoryStatus::HistoryOnly
         | HistoryStatus::NotAddressed
         | HistoryStatus::Withheld => {}
+    }
+    if entry.status == HistoryStatus::Own
+        && let Some(outcome) = endpoint.denial(message).await.map_err(domain)?
+    {
+        denials.push(rtk_api::dto::DenialTrace {
+            outcome,
+            published_reason: None,
+            meaning: Some(
+                "The server says that a recipient's device refused this message. A refusal carries no signature, so only the server answers for it. A receipt is signed by the device it names."
+                    .into(),
+            ),
+        });
     }
     let receipts = endpoint.receipts(message).await.map_err(domain)?;
     for receipt in &receipts {
@@ -990,6 +1005,7 @@ async fn explain_endpoint(
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
                     },
                     published_reason: None,
+                    meaning: None,
                 });
             }
         }
