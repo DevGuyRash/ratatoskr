@@ -1297,8 +1297,8 @@ fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
 /// custodian's existing use API, over mutually authenticated TLS with pinned SPKIs, after its
 /// signed statement verifies against the configured identity. The daemon reports SC-1 once its KT
 /// entry carries that statement, and lists, reads and explains the remote custodian's secrets; what only a custodian on this host
-/// can do (ingest, cells) is `capability-absent`. A pin that does not match the custodian's
-/// certificate starts nothing.
+/// can do (ingest, cells) is `capability-absent`. Whoever answers in the
+/// custodian's place without its keys gets no call, and the daemon runs at SC-3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     use rtk_custodian::remote::serve_remote;
@@ -1394,40 +1394,6 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         rtk_ipc::ensure_secure_socket_dir(state.path()).unwrap();
         std::fs::write(state.path().join("daemon.toml"), toml).unwrap();
     };
-    // A pin that is not the custodian's certificate's: the daemon starts nothing.
-    configure(port, [23; 32]);
-    let mut refused = Command::new(daemon_binary().await)
-        .args(["run", "--state-dir"])
-        .arg(state.path())
-        .arg("--token-stdin")
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        let mut seed = zeroize::Zeroizing::new([0; 32]);
-        OsRng.fill_bytes(&mut *seed);
-        refused.stdin.take().unwrap().write_all(&*seed).unwrap();
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(status) = refused.try_wait().unwrap() {
-            break status;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = refused.kill();
-            let _ = refused.wait();
-            panic!("a daemon pinned to another custodian kept running");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert!(
-        !status.success(),
-        "a daemon pinned to another custodian ran"
-    );
     let pin = SpkiPin::from_certificate(&server.chain()[0]).unwrap().0;
     let classes = async |daemon: &Daemon| {
         completed(
@@ -1439,14 +1405,28 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         )
         .classes
     };
-    // A custodian that cannot be reached leaves the daemon running, with no S2.
+    // One that cannot be reached, a forwarder in front of one that is down, and one that has other
+    // keys than the pinned ones: the daemon runs all the same, with no S2.
     let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed = nobody.local_addr().unwrap().port();
     drop(nobody);
-    configure(closed, pin);
-    let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
-    assert_eq!(classes(&daemon).await.custodian, CustodianClass::Sc3);
-    daemon.stop().await;
+    let forwarder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hangs_up = forwarder.local_addr().unwrap().port();
+    let forwarding = tokio::spawn(async move {
+        loop {
+            drop(forwarder.accept().await);
+        }
+    });
+    for (port, pin) in [(closed, pin), (hangs_up, pin), (port, [23; 32])] {
+        configure(port, pin);
+        let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
+        let classes = classes(&daemon).await;
+        assert_eq!(classes.custodian, CustodianClass::Sc3);
+        let guidance = classes.s2_guidance.unwrap_or_default();
+        assert!(guidance.contains("has not answered"), "{guidance}");
+        daemon.stop().await;
+    }
+    forwarding.abort();
     configure(port, pin);
     // No custodian runs beside this daemon: its custodian is the remote one, at SC-1.
     let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;

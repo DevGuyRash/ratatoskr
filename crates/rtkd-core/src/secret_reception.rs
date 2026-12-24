@@ -124,6 +124,12 @@ fn waits(outcome: &Outcome) -> bool {
     )
 }
 
+/// Whether a custodian that stands apart from this user withholds its class now.
+async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool {
+    !matches!(custodian, CustodianPeer::Local(_))
+        && context.current_classes().await.custodian == CustodianClass::Sc3
+}
+
 async fn receive(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
@@ -146,10 +152,7 @@ async fn receive(
     // A custodian apart from this user withholds its class after a start until KT was seen to
     // carry its statement. Until then it refuses every S2 secret, which says nothing of the
     // secret: they wait.
-    if waiting.is_empty()
-        || !matches!(custodian, CustodianPeer::Local(_))
-            && context.current_classes().await.custodian == CustodianClass::Sc3
-    {
+    if waiting.is_empty() || withheld(context, custodian).await {
         return Ok(());
     }
     for given in waiting {
@@ -164,6 +167,14 @@ async fn receive(
                 continue;
             }
             Err(error) => {
+                // The class can go while the secret is handed over, as when the custodian started
+                // again with another build: that says nothing of the secret either.
+                if error.outcome() == Outcome::UnsupportedForRecipient
+                    && withheld(context, custodian).await
+                {
+                    tracing::info!(target: "rtk_service", %error, "a received secret waits for its custodian");
+                    return Ok(());
+                }
                 tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
                 // An acceptance that was cut off may have left it in custody.
                 let (handle, generation) = (given.gift.handle, given.gift.generation);

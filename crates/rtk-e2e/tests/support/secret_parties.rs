@@ -38,12 +38,8 @@ where
     }
 }
 
-/// A custodian behind mutually authenticated TLS whose statement earned SC-1, and how a daemon
-/// reaches it: `elsewhere`, or on the daemon's own machine.
-pub async fn separate_custodian(
-    directory: &std::path::Path,
-    elsewhere: bool,
-) -> (Custodian, RemoteCustodian) {
+/// The custodian in `directory`, whose statement earned SC-1 for the build `build`.
+async fn opened(directory: &std::path::Path, build: [u8; 32]) -> Custodian {
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
     let (file, unlock) = (
@@ -80,7 +76,7 @@ pub async fn separate_custodian(
                 key_build_binding: false,
                 attested_until: None,
             },
-            build_digest: [7; 32],
+            build_digest: build,
             constructions: vec![rtkd_core::custody::REMOTE.into()],
         },
         cells: CellBackend::Unavailable,
@@ -92,31 +88,93 @@ pub async fn separate_custodian(
     .unwrap();
     // As if somebody had verified whose keys its daemon names.
     custodian.vouch_for_recipients();
+    custodian
+}
+
+/// What serves a custodian, so that it can be ended and begun again.
+pub struct Serving {
+    directory: PathBuf,
+    ca: TestCa,
+    server: rtk_testkit::ServerCert,
+    client: rtk_testkit::ServerCert,
+    port: u16,
+    elsewhere: bool,
+    task: Option<tokio::task::JoinHandle<rtk_custodian::Result<()>>>,
+}
+impl Serving {
+    /// Serve `custodian` until the test's runtime ends, or the next build is installed.
+    async fn serve(&mut self, custodian: Custodian) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port))
+            .await
+            .unwrap();
+        self.port = listener.local_addr().unwrap().port();
+        let elsewhere = self.elsewhere;
+        self.task = Some(tokio::spawn(serve_remote(
+            custodian,
+            listener,
+            TlsIdentity::from_pkcs8(
+                self.server.chain(),
+                zeroize::Zeroizing::new(self.server.key_der().secret_der().to_vec()),
+            )
+            .unwrap(),
+            TrustRoots::Private(vec![self.ca.cert_der()]),
+            vec![SpkiPin::from_certificate(&self.client.chain()[0]).unwrap()],
+            // This process stands in for the other machine; `remote_custodian` runs a real one.
+            move |name| {
+                if elsewhere {
+                    rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+                } else {
+                    rtkd_core::second_device::host_mark(name)
+                }
+            },
+            std::future::pending::<()>(),
+        )));
+    }
+    /// The same custodian started again with the next build of its program, which states another
+    /// statement.
+    pub async fn update(&mut self) -> Custodian {
+        let task = self.task.take().unwrap();
+        task.abort();
+        let _ = task.await;
+        let custodian = opened(&self.directory, [8; 32]).await;
+        self.serve(custodian.clone()).await;
+        custodian
+    }
+}
+
+/// A custodian behind mutually authenticated TLS whose statement earned SC-1, and how a daemon
+/// reaches it: `elsewhere`, or on the daemon's own machine.
+pub async fn separate_custodian(
+    directory: &std::path::Path,
+    elsewhere: bool,
+) -> (Custodian, RemoteCustodian) {
+    let (custodian, remote, _) = served_custodian(directory, elsewhere).await;
+    (custodian, remote)
+}
+/// As [`separate_custodian`], with what serves it.
+pub async fn served_custodian(
+    directory: &std::path::Path,
+    elsewhere: bool,
+) -> (Custodian, RemoteCustodian, Serving) {
+    let custodian = opened(directory, [7; 32]).await;
     let ca = TestCa::new();
-    let (server, client) = (ca.issue_localhost(), ca.issue_client("rtkd.test"));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    // It serves until the test's runtime ends.
-    tokio::spawn(serve_remote(
-        custodian.clone(),
-        listener,
-        TlsIdentity::from_pkcs8(
-            server.chain(),
-            zeroize::Zeroizing::new(server.key_der().secret_der().to_vec()),
-        )
-        .unwrap(),
-        TrustRoots::Private(vec![ca.cert_der()]),
-        vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
-        // This process stands in for the other machine; `remote_custodian` runs a real one.
-        move |name| {
-            if elsewhere {
-                rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
-            } else {
-                rtkd_core::second_device::host_mark(name)
-            }
-        },
-        std::future::pending::<()>(),
-    ));
+    let mut serving = Serving {
+        directory: directory.to_owned(),
+        server: ca.issue_localhost(),
+        client: ca.issue_client("rtkd.test"),
+        ca,
+        port: 0,
+        elsewhere,
+        task: None,
+    };
+    serving.serve(custodian.clone()).await;
+    let Serving {
+        ca,
+        server,
+        client,
+        port,
+        ..
+    } = &serving;
     let file = |name: &str, bytes: &[u8]| -> PathBuf {
         let path = directory.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -138,7 +196,7 @@ pub async fn separate_custodian(
         client_key: file("client.key", client.key_der().secret_der()),
     };
     let remote = RemoteCustodian::connect(&config).await.unwrap();
-    (custodian, remote)
+    (custodian, remote, serving)
 }
 
 /// A backup of the custodian in `directory` as it is now: its database and its keys, for
@@ -275,7 +333,7 @@ pub async fn publish(world: &deployment::Deployment, parties: &mut [&mut Party])
         party.member.facts.kt.push(world.pki.kt_entry(entry));
         // A maintenance round of its daemon reads the entry back before SC-1 is in force.
         if let Some(CustodianPeer::Remote(remote)) = &party.daemon.context.custodian {
-            remote.publication(true);
+            remote.assume_published();
         }
         let facts = party.member.facts.clone();
         for other in parties.iter() {

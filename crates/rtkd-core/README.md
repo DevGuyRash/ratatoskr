@@ -299,7 +299,13 @@ rtk --json proposal get --args '{"proposal":"PROPOSAL"}'
 
 The value is the key's 32-byte seed. Give what the second command prints to `rtkd device confirm --state-dir DIR` on the device that decides for you, and its answer to `rtk confirm --args @FILE`. **Confirm only if it names the `custodian_key` that `rtkd remote-custodian status` prints on the custodian's machine.** Otherwise the secret goes to another device: the strongest custodian among your other devices in that space gets it.
 
-The daemon that has this custodian then uses the secret with [`rtk secret use`](#secrets-through-the-local-api), and `rtk secret revoke` on any of your devices ends it. `rtk run` and veiled uses need a custodian on the daemon's machine, and an agent with an identity of its own cannot be given a secret in this version. [The register](../../docs/FOLLOWUPS.md#rtk-secrets) has the rest.
+The daemon that has this custodian then uses the secret with [`rtk secret use`](#secrets-through-the-local-api), and `rtk secret revoke` on any of your devices ends it, as long as that daemon is yours alone. `rtk run` and veiled uses need a custodian on the daemon's machine, and an agent with an identity of its own cannot be given a secret in this version. [The register](../../docs/FOLLOWUPS.md#rtk-secrets) has the rest.
+
+### When the daemon's machine is stolen or taken over
+
+**Stop `rtkd remote-custodian serve` first, then replace the credential at the service that issued it.** Revoking alone is not enough: the custodian learns of a revocation only from the daemon it serves. Whoever holds that daemon's state directory can keep the news from it and go on using the secret, as its policy allows, until it expires. Instead of leaving `serve` off you can `admit` another daemon and start `serve` again, which shuts the old one out.
+
+The same holds on a machine that is still yours: every program of the daemon's account can read `remote-custodian/client.key` and the daemon's other keys, and call the custodian itself. It never gets the value. It can use the secret within its policy without the daemon's approvals or its stop, and it can delete what the custodian holds. So keep policies narrow and expiries short.
 
 ## Secrets through the local API
 
