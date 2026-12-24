@@ -1342,7 +1342,7 @@ impl Endpoint {
                     &held,
                     evidence.clone(),
                     set,
-                    ctx.now,
+                    crate::identity_journal::own_present(ctx)?,
                     None,
                     None,
                 )?;

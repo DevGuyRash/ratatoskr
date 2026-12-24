@@ -28,12 +28,38 @@ use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, Principa
 use std::time::Duration;
 use support::{Fixture, until};
 
-const REQUEST: Duration = Duration::from_secs(20);
+/// The tests below, each on threads with the stack that the daemon's have: that of a test thread is
+/// too small for the daemon's work in a debug build.
+macro_rules! on_daemon_stack {
+    ($($name:ident)*) => {
+        mod on_daemon_stack {
+            $(
+                #[test]
+                fn $name() {
+                    super::run(super::$name);
+                }
+            )*
+        }
+    };
+}
 
-/// Run `test` on threads with the stack that the daemon's have: that of a test's own threads is too
-/// small in a debug build for what the daemon does there.
-fn on_the_daemons_stack<T: Future<Output = ()> + 'static>(test: fn() -> T) {
-    let run = move || {
+on_daemon_stack! {
+    an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_once
+    a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once
+    a_new_device_recovers_with_the_recovery_code_once_in_an_objection_window
+    a_person_who_is_their_own_authority_recovers_with_their_code
+    a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it
+    a_persons_second_daemon_is_let_into_a_space_by_the_first
+    a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority
+    controllers_on_the_agents_own_machine_are_refused_on_either_device
+    an_organization_declares_a_member_whose_controllers_are_on_another_machine
+    nothing_an_agent_changes_in_a_carried_text_is_taken
+    a_key_an_agent_left_among_the_controllers_is_named
+    a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_journal
+}
+
+fn run<F: Future<Output = ()> + 'static>(test: fn() -> F) {
+    let test = move || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_stack_size(rtk_env::STACK)
@@ -44,11 +70,13 @@ fn on_the_daemons_stack<T: Future<Output = ()> + 'static>(test: fn() -> T) {
     };
     std::thread::Builder::new()
         .stack_size(rtk_env::STACK)
-        .spawn(run)
+        .spawn(test)
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
+
+const REQUEST: Duration = Duration::from_secs(20);
 
 /// The key of the native client that asks for a ticket or a recovery code.
 fn native_key() -> X25519Secret {
@@ -234,7 +262,6 @@ async fn kt_devices(f: &Fixture, principal: PrincipalId) -> Vec<DeviceCertificat
     current.entry.map(|entry| entry.devices).unwrap_or_default()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_once() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
@@ -373,7 +400,6 @@ async fn an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_o
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
@@ -616,12 +642,7 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
     f.close().await;
 }
 
-#[test]
-fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_window() {
-    on_the_daemons_stack(recovered_once);
-}
-
-async fn recovered_once() {
+async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_window() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
 
@@ -872,7 +893,6 @@ async fn recovered_once() {
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
@@ -1026,12 +1046,7 @@ async fn linked(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::Li
 /// A person whose own daemon is their identity authority recovers with their code (PRD §4.6): that
 /// daemon announces it with the authority's access, and another device of theirs, which has none,
 /// reads that the 72 hours have begun.
-#[test]
-fn a_person_who_is_their_own_authority_recovers_with_their_code() {
-    on_the_daemons_stack(recovered_by_their_own_authority);
-}
-
-async fn recovered_by_their_own_authority() {
+async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
     let f = Fixture::new().await;
     let first = &f.members[0];
     let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
@@ -1085,7 +1100,6 @@ async fn recovered_by_their_own_authority() {
 /// One person with two computers: the second is linked, asks to come into a space the first is in,
 /// and the first lets it in (PRD §13.9). Each daemon runs the exchange by itself, so the first
 /// polls for the answer before the second has given one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     let f = Fixture::community().await;
     f.publish_card().await;
@@ -1142,12 +1156,7 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     f.close().await;
 }
 
-#[test]
-fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority() {
-    on_the_daemons_stack(enrolled_without_an_org_key);
-}
-
-async fn enrolled_without_an_org_key() {
+async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
 
@@ -1795,7 +1804,6 @@ fn team(name: &str) -> SpaceCreateRequest {
 /// A daemon whose own machine holds its controller keys is refused a multi-party space and told
 /// what to do. A second device on the same machine changes nothing about the class, whatever the
 /// person says of it; the daemon keeps no controller key, also after a restart.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn controllers_on_the_agents_own_machine_are_refused_on_either_device() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
@@ -1864,7 +1872,6 @@ async fn controllers_on_the_agents_own_machine_are_refused_on_either_device() {
 /// A member of an organization whose identity authority is another daemon: once its controllers
 /// are keys made on another machine, the authority reads what the devices signed and declares the
 /// class, and only then does the member hold a multi-party space's high-authority rights.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_organization_declares_a_member_whose_controllers_are_on_another_machine() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
@@ -2060,7 +2067,6 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
 /// it. Each part of each of the three texts is swapped, one at a time, as it is and signed by the
 /// agent, and with the code that belongs to what the person read and one that fits the swap. Each is
 /// refused, and nothing changes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
     use rtk_crypto::KeyStore;
     use rtk_proto::{ControllerSetChange, ControllerStatementBody, KeyMaterial, Signed};
@@ -2313,7 +2319,6 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
 
 /// Moving the controllers replaces the keys the daemon holds. One that an agent put into the set
 /// before stays in force, so the person is told of it by name.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_an_agent_left_among_the_controllers_is_named() {
     use rtk_crypto::KeyStore;
     use rtk_proto::{
@@ -2378,7 +2383,6 @@ async fn a_key_an_agent_left_among_the_controllers_is_named() {
 
 /// The other member of a shared space reads the change of the set and the declaration from the
 /// principal's identity journal, and grants a high-authority right to it on their strength.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_journal() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

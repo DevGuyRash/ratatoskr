@@ -401,26 +401,21 @@ impl Clocked {
             .unwrap();
     }
 
-    /// Record the daemon's device as its org declares it: separated from any agent's host, so
-    /// it confirms ceremonies as a separate device (§20.1).
+    /// Record the daemon's device as its org declares it with the controllers it has now: separated
+    /// from any agent's host, so it confirms ceremonies as a separate device (§20.1).
     async fn declare_separated(&self) {
         let endpoint = self.runtime.endpoint();
         let now = endpoint.now();
-        let set = endpoint
-            .identity()
-            .await
-            .unwrap()
-            .credential
-            .statement
-            .controller_set
-            .unwrap();
+        let set = endpoint.controller_set().await.unwrap();
+        let held = endpoint.posture(self.runtime.device()).await.unwrap();
+        let generation = held.map_or(1, |held| held.statement.generation.0 + 1);
         endpoint
             .record_posture(
                 Signed::sign(
                     rtk_sdk::MemberPosture {
                         principal: self.runtime.principal(),
                         device: self.runtime.device(),
-                        generation: rtk_types::Generation(1),
+                        generation: rtk_types::Generation(generation),
                         at: now,
                         expires: now.saturating_add(DurationMs::from_days(30)),
                         declaration: rtk_policy::MemberDeclaration {
@@ -2859,6 +2854,7 @@ async fn a_device_carries_an_open_proposal_into_a_space_it_joins_later() {
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    f.list(&d_runtime).await;
     let controllers = f.members[0].endpoint().controller_set().await.unwrap();
     let now = d_runtime.endpoint().now();
     // The linked device and the third member hold each other's authenticated facts.
@@ -3090,7 +3086,14 @@ async fn a_linked_device_holds_and_keeps_publishing_a_binding_another_device_mad
             .any(|binding| binding.key().id().unwrap() == id.into()
                 && binding.revoked_at().is_some())
     );
-    assert!(recorded().await.unwrap().revoked_at.is_some());
+    // The first device publishes it, in its next round if another publication came first.
+    until(async || {
+        let _ = rtkd_core::identity::maintain(&f.members[0]).await;
+        recorded()
+            .await
+            .is_some_and(|binding| binding.revoked_at.is_some())
+    })
+    .await;
     d.close().await;
     a.close().await;
     drop(d_runtime);
@@ -4237,7 +4240,9 @@ async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
         )
         .await
         .unwrap();
+    // Only the revocations are ahead: bob holds a later head of the log than the fixture's first.
     let mut feeds = f.feeds.clone();
+    (feeds.kt_head, feeds.kt_at, feeds.burn_head) = (None, None, None);
     feeds.revocation_head = Some((
         rtk_proto::FeedHead {
             position: 1_000,
@@ -4279,6 +4284,7 @@ async fn a_linked_device_rotates_its_key_and_authenticates_with_it_through_kt() 
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    f.list(&d_runtime).await;
     let device = d_runtime.device();
     let controllers = f.members[0].endpoint().controller_set().await.unwrap();
     let now = d_runtime.endpoint().now();
@@ -4500,6 +4506,8 @@ async fn confirm_binding(
         a.call::<ops::KeyBind>(request).await,
         Outcome::CeremonyRequired,
     );
+    // A declaration counts for the controllers it names, and those may have changed since.
+    daemon.declare_separated().await;
     a.call::<ops::Confirm>(&ConfirmRequest {
         secret_grants: vec![],
         confirmation: Some(
@@ -4597,6 +4605,7 @@ async fn revoke_compromised(
         .await,
         Outcome::CeremonyRequired,
     );
+    daemon.declare_separated().await;
     reported(
         a.call::<ops::Confirm>(&ConfirmRequest {
             secret_grants: vec![],
@@ -5787,10 +5796,8 @@ async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
         .iter()
         .map(|witness| (witness.name.clone(), proof.checkpoint.clone()))
         .collect();
-    // This device has not been told of the controller set the log lists.
-    let mut known = proof.lookup.entry.clone();
-    assert!(known.controller_set.take().is_some());
-    endpoint.expect_kt_entry(known).await.unwrap();
+    // The log lists no controllers for this principal, and the device knows of its own two.
+    assert!(proof.lookup.entry.controller_set.is_none());
     let observe = async || {
         endpoint
             .monitor_transparency(
