@@ -45,6 +45,9 @@ const KEY: &str = "rtk-sdk.introduction";
 const OWN_KEY: &[u8] = b"introduction-key";
 /// The digest of the card the broker holds for this device, and when it was published.
 const PUBLISHED: &[u8] = b"introduction-card-published";
+/// The session it was published in. A broker that lost its disk ends every session, and what it was
+/// put back from may not hold the card (§19).
+const PUBLISHED_IN: &[u8] = b"introduction-card-session";
 const SENT: &str = "introduction-sent";
 const RECEIVED: &str = "introduction-received";
 const INFO: &[u8] = b"ratatoskr.introduction";
@@ -952,15 +955,20 @@ impl Endpoint {
     }
 
     async fn publish_introduction_card(&self, client: &BrokerClient) -> Result<()> {
+        let session = client.session();
         let due = self
-            .run(|ctx| {
+            .run(move |ctx| {
                 let card = rtk_codec::to_vec(&own_card(ctx)?)?;
                 let digest = rtk_crypto::sha256(&card);
                 let published: Option<([u8; 32], Timestamp)> =
                     ctx.tx.get(crate::store::kind::SINGLETON, PUBLISHED)?;
+                let published_in: Option<Option<rtk_proto::SessionId>> =
+                    ctx.tx.get(crate::store::kind::SINGLETON, PUBLISHED_IN)?;
                 Ok(published
                     .is_none_or(|(held, at)| {
-                        held != digest || ctx.now.saturating_since(at) >= REPUBLISH
+                        held != digest
+                            || published_in != Some(session)
+                            || ctx.now.saturating_since(at) >= REPUBLISH
                     })
                     .then_some((card, digest)))
             })
@@ -972,6 +980,8 @@ impl Endpoint {
             .request(&IntroductionCardPublish { card }, WAIT)
             .await?;
         self.run(move |ctx| {
+            ctx.tx
+                .put(crate::store::kind::SINGLETON, PUBLISHED_IN, &session)?;
             ctx.tx
                 .put(crate::store::kind::SINGLETON, PUBLISHED, &(digest, ctx.now))
         })

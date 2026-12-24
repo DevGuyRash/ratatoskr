@@ -388,6 +388,17 @@ impl EndpointRuntime {
     pub async fn open_at(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
         #[cfg(any(unix, windows))]
         crate::server::require_original(state_dir)?;
+        Self::open_any(state_dir, who, clock).await
+    }
+
+    /// Open the operator's state of a server that is about to go on from a copy (PRD §19), which
+    /// every other way in refuses.
+    #[cfg(any(unix, windows))]
+    pub(crate) async fn open_copy(state_dir: &Path) -> Result<Self> {
+        Self::open_any(state_dir, &EnrollAs::Agent, Arc::new(rtk_env::SystemClock)).await
+    }
+
+    async fn open_any(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;

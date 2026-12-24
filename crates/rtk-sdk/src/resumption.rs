@@ -37,8 +37,8 @@ impl Endpoint {
     }
 
     /// Look for the cards of the principals [`Self::resume_from_copy`] did not know. A device leaves
-    /// its card anew within a day of its broker's return, so whoever is still missing is looked for
-    /// again at the next call. Returns how many are.
+    /// its card anew once it has a session with the broker that was put back, so whoever is still
+    /// missing is looked for again at the next call. Returns how many are.
     pub async fn meet_logged(&self, client: &BrokerClient, source: &KtSource) -> Result<usize> {
         let unmet: Vec<PrincipalId> = self
             .run(|ctx| {
