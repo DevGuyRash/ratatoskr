@@ -745,11 +745,26 @@ impl EndpointRuntime {
         Ok(None)
     }
 
-    /// The remote broker that the present session goes to.
-    pub(crate) async fn attached_remote(&self) -> Option<String> {
-        let broker = self.broker.lock().await;
-        let route = broker.as_ref()?.remote.as_ref()?;
-        Some(route.endpoint.clone())
+    /// The remote broker of this installation for a further agent of it, whether `config` names it
+    /// or not: the one the present session goes to, or, before there is a session after a start,
+    /// the one this installation is provisioned for.
+    pub(crate) async fn installed_remote(
+        &self,
+        config: &crate::config::DaemonConfig,
+    ) -> Result<Option<String>> {
+        let session = self.broker.lock().await;
+        let attached = session.is_some();
+        let route = session.as_ref().and_then(|session| session.remote.as_ref());
+        if let Some(route) = route {
+            return Ok(Some(route.endpoint.clone()));
+        }
+        drop(session);
+        match self.remote_broker(config)? {
+            None if !attached => {
+                Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint))
+            }
+            configured => Ok(configured),
+        }
     }
 
     /// Attach an installed service to the remote broker its administrator provisioned, at every
