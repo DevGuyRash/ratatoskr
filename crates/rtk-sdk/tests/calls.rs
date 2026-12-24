@@ -1836,7 +1836,8 @@ async fn a_start_given_up_on_rings_nowhere_later() {
     let Ok(away) = std::sync::Arc::try_unwrap(away) else {
         panic!("nobody else holds B's client");
     };
-    away.stop().await.unwrap();
+    // Its driver has to be gone, or it can still hand the start to the sequencer.
+    away.close().await;
     let start = t.b.endpoint.call_command(space, thread, start_command());
     let start = start.await.unwrap();
     assert!(t.b.endpoint.withdraw_call_start(start).await.unwrap());
