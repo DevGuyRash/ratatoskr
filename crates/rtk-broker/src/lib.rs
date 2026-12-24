@@ -111,6 +111,7 @@ mod server;
 mod session;
 mod sink;
 mod space;
+mod tenure;
 pub mod wire;
 
 pub use broker::{Broker, BrokerBuilder, OperatorInclusion};

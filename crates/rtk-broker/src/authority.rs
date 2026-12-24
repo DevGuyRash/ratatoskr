@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use rtk_proto::{AuthorityEvent, CardSubject, RevocationTarget, Scope, VisibilityTarget};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
-use rtk_types::{Discoverability, DurationMs, Outcome, Timestamp};
+use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::context::{Caller, Shared};
@@ -35,7 +35,29 @@ where
         return Ok(lease);
     }
     let fenced = shared.journals.authority.head(scope).await?.generation;
+    if scope == crate::kt::scope(&shared.keys)? {
+        crate::tenure::require_last(&shared.state_directory, fenced)?;
+    }
+    take(shared, scope, fenced).await
+}
+
+/// Acquire `scope` above `fenced` and fence the authority journal.
+pub(crate) async fn take<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+    fenced: Generation,
+) -> BrokerResult<SequencerLease>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let lease = shared.leases.acquire(scope, fenced).await?;
+    if scope == crate::kt::scope(&shared.keys)?
+        && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation)
+    {
+        shared.leases.release(scope);
+        return Err(error);
+    }
     if let Err(error) = shared
         .journals
         .authority

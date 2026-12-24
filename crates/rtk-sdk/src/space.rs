@@ -1758,7 +1758,8 @@ impl Endpoint {
     /// The pair's most recent active direct space with `peer`, if one exists (`rtk dm` reuses
     /// it, §6.11), whichever of the two opened it. A re-issued principal is a different
     /// principal, so its old space is never found. Nor is one that no device of `peer` reads any
-    /// more: they lost every device in it and came back with another (§4.6).
+    /// more: they lost every device in it and came back with another (§4.6). Nor one that the broker
+    /// lost part of, once this device's human took that loss: it can't go on (§19).
     pub async fn direct_space(&self, peer: PrincipalId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
@@ -1774,6 +1775,9 @@ impl Endpoint {
             };
             let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             while let Some(record) = open.pop() {
+                if crate::contradiction::given_up(ctx.tx, record.space)? {
+                    continue;
+                }
                 let mut theirs = shown_roster(ctx, record.space)?
                     .into_iter()
                     .filter(|member| member.principal == peer)

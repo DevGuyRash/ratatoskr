@@ -3,6 +3,9 @@
 //! §19, §20.1): what `docs/operations.md` tells an operator to type, typed. Each machine is its own
 //! state directory and working directory. This test writes no state file itself: everything on a
 //! machine was made there by a command or carried to it as a person would carry it.
+#[cfg(target_os = "linux")]
+#[path = "support/lost_server.rs"]
+mod lost_server;
 #[path = "support/second_device.rs"]
 mod second_device;
 #[cfg(target_os = "linux")]
@@ -31,6 +34,12 @@ impl Service {
         self.terminate();
         let status = self.0.wait().unwrap();
         assert!(status.success(), "service ended with {status}");
+    }
+    /// End it as a power cut does.
+    #[cfg(target_os = "linux")]
+    fn lose(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
     }
     fn terminate(&self) {
         let _ = nix::sys::signal::kill(
@@ -240,19 +249,27 @@ impl Server {
     fn set_up_on(machine: Machine, port: u16) -> Self {
         Self::set_up_for(machine, port, "example.org")
     }
-    fn set_up_for(mut machine: Machine, port: u16, domain: &str) -> Self {
-        let directory = machine.disk.path().join("server");
-        let output = machine
+    fn set_up_for(machine: Machine, port: u16, domain: &str) -> Self {
+        Self::set_up_with(machine, port, domain, &[])
+    }
+    /// What `rtkd server init` answers on `machine`, with `more` arguments.
+    fn init(machine: &Machine, port: u16, domain: &str, more: &[&str]) -> std::process::Output {
+        machine
             .command(rtkd())
             .args(["server", "init", "--dir"])
-            .arg(&directory)
+            .arg(machine.disk.path().join("server"))
             .args(["--domain", domain, "--address"])
             .arg(format!("127.0.0.1:{port}"))
             .args(["--listen", &format!("127.0.0.1:{port}")])
             .args(["--member-address", "127.0.0.1", "--operator", "Example Org"])
             .args(["--jurisdiction", "NL", "--infrastructure", "our own rack"])
+            .args(more)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+    fn set_up_with(mut machine: Machine, port: u16, domain: &str, more: &[&str]) -> Self {
+        let directory = machine.disk.path().join("server");
+        let output = Self::init(&machine, port, domain, more);
         let said = String::from_utf8(output.stdout).unwrap();
         assert!(
             output.status.success(),

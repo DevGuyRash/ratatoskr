@@ -7,6 +7,9 @@ use rtk_api::dto::{
 use rtk_sdk::{Acknowledge, RecoveryAnswer, RecoveryInvitation, Welcome};
 use serde::{Serialize, de::DeserializeOwned};
 
+/// What a person does about a loss in the broker's record of this device, which holds everything.
+pub(crate) const DEVICE_LOSS: &str = "PRD §4.6, §19: the server's record of this device is older than the device itself, as after a restore from a backup. Nothing is sent in any space, and what you write waits here. If whoever runs the server says that it was restored, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\"}'`: it shows what was lost, and `rtk confirm` goes on.";
+
 /// The longest text one member hands another. An invitation carries the new space's policy and
 /// who goes on; a welcome carries the group's whole roster.
 const MAX_TEXT: usize = 768 * 1024;
@@ -96,9 +99,9 @@ async fn status(
                 guidance: match (of.space, acknowledged_at) {
                     // The server showed nothing of the space at all.
                     (Some(_), None) if of.broker == 0 => super::ONLY_THE_SERVER_SAYS,
-                    (Some(_), None) => "PRD §4.6, §19: the broker's record of this space is older than what this device holds. Nothing is sent in this space until the broker has its record again. Messages in other spaces go on, but no work with outside effects starts until then, or until a person confirms the step `acknowledge-regression`.",
-                    (None, None) => "PRD §4.6, §19: the broker's record of this device is older than the device's own state. Nothing is sent in any space and no work with outside effects starts until the broker has its record again, or a person confirms the step `acknowledge-regression`.",
-                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the broker has its record again. Other spaces go on. To go on without it, start a new space with its members.",
+                    (Some(_), None) => "PRD §4.6, §19: the server's record of this space ends before what this device holds, as after a restore from a backup. Nothing is sent in this space. Other spaces go on, but no work with outside effects starts. Ask whoever runs the server whether the record comes back. If it does, this space goes on by itself. If it is lost for good, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\",\"space\":\"SPACE\"}'` and go on with the members in a new space. What this device holds of this one stays readable here.",
+                    (None, None) => DEVICE_LOSS,
+                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the server has its record again. Other spaces go on. To go on without it, start a new space with its members: `rtk dm PRINCIPAL` for a conversation of two, `rtk space create` for a group. Then say again what the others may have missed.",
                     (None, Some(_)) => "PRD §4.6: the broker is told of this device's present state when it is attached again.",
                 }
                 .into(),
