@@ -5357,16 +5357,6 @@ pub(crate) fn check_admission_data(
     )?;
     facts::verify_with_one(&data.committer, &keys)?;
     let held = load(ctx.tx, space)?;
-    if let Some(intent) = &data.join_intent {
-        crate::join::verify_intent(
-            ctx.tx,
-            at,
-            &ctx.inner.trust,
-            intent,
-            space,
-            certificate.principal,
-        )?;
-    }
     if data.join_intent.is_some() {
         let right = held
             .policy
@@ -5418,6 +5408,17 @@ pub(crate) fn check_admission_data(
             return Err(Outcome::PolicyDenied.into());
         }
         card.clone().take_at(ctx, at)?;
+    }
+    // By now also a member that never met the newcomer knows the device that signed its request.
+    if let Some(intent) = &data.join_intent {
+        crate::join::verify_intent(
+            ctx.tx,
+            at,
+            &ctx.inner.trust,
+            intent,
+            space,
+            certificate.principal,
+        )?;
     }
     let candidate = facts::load(ctx.tx, certificate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;

@@ -644,7 +644,8 @@ async fn an_invitation_that_replaces_a_dead_device_ends_like_any_other() {
             .await;
         team.settled(ALICE, CAROL).await;
         let carol = team.members[CAROL].principal;
-        let rights = ["read", "send", "invite", "space:admin"];
+        // The sequencer asks for `remove` by itself; a role that administers brings both.
+        let rights = ["read", "send", "invite", "remove", "space:admin"];
         let rights = rights.map(|right| rtk_policy::Right::new(right).unwrap());
         let given = team.members[ALICE]
             .endpoint
