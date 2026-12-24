@@ -1060,7 +1060,7 @@ fn a_person_settles_a_contested_recovery_with_their_daemon_and_their_code() {
 
 /// The clocks of two machines never agree exactly (§3.9). Whoever joins the server with one that is
 /// 50 seconds behind or 400 ms ahead is enrolled at the first try, lets somebody into a space and
-/// begins what it is asked at the first try. Two minutes behind, the machine refuses
+/// begins what it is asked at the first try. Two minutes behind, or six ahead, the machine refuses
 /// to begin work and says why.
 #[test]
 fn a_member_whose_clock_is_a_little_off_does_everything_and_one_far_off_is_told() {
@@ -1104,7 +1104,7 @@ fn a_member_whose_clock_is_a_little_off_does_everything_and_one_far_off_is_told(
 
         let second = home.asks(&team, name, &who);
         member.holds(&second);
-        for wrong in [-120_000] {
+        for wrong in [-120_000, 360_000] {
             member.clock.set_off(wrong);
             let refused = member.begins(&second).unwrap_err();
             assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");

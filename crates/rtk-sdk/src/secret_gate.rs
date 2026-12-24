@@ -482,6 +482,11 @@ pub(crate) async fn refresh_authority(
     burns_replayed: bool,
 ) -> Result<bool> {
     let waiting = read_feeds_of(endpoint, client, None).await?;
+    // What was read a moment ago is not old: this device's clock is ahead. The news counts all the
+    // same, but nothing that needs it current goes on by this clock.
+    if endpoint.run(|ctx| crate::facts::read_too_old(ctx)).await? {
+        return Err(SdkError::ClocksApart);
+    }
     // The query above leaves out a space still waiting for its readmission: it has had none of
     // its feeds replayed, so the hold on E2/E3 work stays until the refresh after
     // its fresh leaf (§4.6 step 5).

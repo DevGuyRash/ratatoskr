@@ -642,3 +642,34 @@ async fn a_session_works_on_changes_and_once_a_second_and_not_on_every_answer() 
     left.expect("a queued message leaves without anyone asking");
     close_broker_client(a).await;
 }
+
+/// Bob's clock runs ahead while he is connected. What the server says is too old for him from the
+/// moment he reads it, and he is told that it is the clock (PRD §3.9, §5.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn news_too_old_from_the_start_names_the_clocks() {
+    let mut world = Deployment::start().await;
+    let his = sdk::OffClock::default();
+    let right = std::mem::replace(&mut world.pki.clock, std::sync::Arc::new(his.clone()));
+    let bob = member(&world, 7381).await;
+    // A log of one entry would be as long as the one the fixture's first feeds invent.
+    member(&world, 7382).await;
+    let b = world.client(&bob).await;
+    world.pki.clock = right;
+    solo(&world, &bob, &b).await;
+    for minutes in [0, 4] {
+        his.set(minutes * 60_000);
+        let read = b.refresh_authority().await;
+        assert!(read.is_ok(), "{minutes} minutes ahead: {read:?}");
+        bob.endpoint.require_fresh_authority().await.unwrap();
+    }
+    for minutes in [6, 24 * 60] {
+        his.set(minutes * 60_000);
+        let told = b.refresh_authority().await.unwrap_err();
+        assert!(matches!(told, rtk_sdk::SdkError::ClocksApart), "{told}");
+        assert_eq!(told.outcome(), Outcome::PolicyInputStale);
+    }
+    his.set(0);
+    b.refresh_authority().await.unwrap();
+    bob.endpoint.require_fresh_authority().await.unwrap();
+    close_broker_client(b).await;
+}
