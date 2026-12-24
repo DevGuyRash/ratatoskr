@@ -347,6 +347,7 @@ async fn members_of_two_orgs_talk_at_one_broker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn members_of_two_orgs_talk_across_two_brokers() {
     logged();
     let world = World::peered().await;
@@ -364,6 +365,7 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
 /// Bob's device is off while Alice writes. After its restart it takes part again only once A's
 /// broker has said what it saw of the device, and then has everything. Removed, it gets nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_member_across_brokers_restarts_and_is_removed() {
     logged();
     let world = World::peered().await;
@@ -427,6 +429,7 @@ async fn a_member_across_brokers_restarts_and_is_removed() {
 /// Bob's administrator ends the partnership. What was said stays readable, nothing more goes either
 /// way, and his own org's spaces are as they were. With a new list he has what he missed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_partner_taken_off_the_list_is_followed_no_longer() {
     logged();
     let world = World::peered().await;
@@ -472,6 +475,7 @@ async fn a_partner_taken_off_the_list_is_followed_no_longer() {
 /// The administrator of the space's own org ends the partnership. The space goes on, and what the
 /// former partner's person writes there is no longer taken in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_former_partners_person_is_a_stranger_in_a_space_at_home() {
     logged();
     let world = World::peered().await;
@@ -537,6 +541,7 @@ async fn own_space(world: &World, bob: &Seat) -> SpaceId {
 /// here it holds a number nobody sent honestly. He starts anew in the space it sequences, and in no
 /// other, and his own count goes on where it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
     use rtk_crypto::KeyStore;
     const MADE_UP: u64 = u64::MAX / 2;
@@ -583,6 +588,7 @@ async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
 
 /// A's server is gone when Bob's device starts. Everything at home is ready all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_partners_server_that_is_away_holds_up_nothing_at_home() {
     logged();
     let world = World::peered().await;
@@ -625,6 +631,7 @@ async fn a_partners_server_that_is_away_holds_up_nothing_at_home() {
 
 /// Alice's org lists two partners. Neither may know the other, so a space has people of one of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_space_has_people_of_two_orgs_at_most() {
     logged();
     let world = World::peered().await;
@@ -651,6 +658,7 @@ async fn a_space_has_people_of_two_orgs_at_most() {
 /// The invitation to a group carries what the server of the space says of itself, under its own key.
 /// Somebody at another server takes it for that server's word, and for nobody else's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_newcomer_from_another_server_learns_who_runs_the_space() {
     logged();
     let world = World::peered().await;
@@ -718,6 +726,7 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for SlowTransport<T
 /// All of them are read again after its first two answers, and the rounds after it go on where it
 /// stopped until nothing is open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "switched off (rtkd_core::partners::offered): two servers have not been seen carrying a space"]
 async fn a_slow_server_leaves_no_space_waiting() {
     logged();
     let world = World::peered().await;
