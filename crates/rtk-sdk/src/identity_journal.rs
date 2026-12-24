@@ -844,21 +844,28 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
 }
 
 /// Learn what a journal entry says about its principal's device set: the device a recovery
-/// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped.
-fn learn_device_set(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
-    crate::identity_recovery::learn(ctx, event)?;
+/// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped. Returns
+/// a recovery that does not count, with the reason.
+pub(crate) fn learn_device_set(
+    ctx: &Ctx<'_>,
+    event: &AuthorityEvent,
+) -> Result<Option<crate::identity_recovery::Ignored>> {
+    let ignored = crate::identity_recovery::learn(ctx, event)?;
     if let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(event) {
         apply_record(ctx, &record)?;
     }
-    Ok(())
+    Ok(ignored)
 }
 
 /// Take on every change of `principal`'s device set that the journal entries held here carry. One
-/// that did not check when it arrived, because what it builds on had not, counts once it can.
+/// that did not check when it arrived, because what it builds on had not, counts once it can. A
+/// recovery that does not count now either is ignored, and this device says so.
 fn settle_device_set(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     let own = principal == ctx.principal()?;
     for notice in entries_of(ctx.tx, principal, own)? {
-        learn_device_set(ctx, &notice.event)?;
+        if let Some(ignored) = learn_device_set(ctx, &notice.event)? {
+            ignored.say(ctx)?;
+        }
     }
     drop_void(ctx, principal)
 }

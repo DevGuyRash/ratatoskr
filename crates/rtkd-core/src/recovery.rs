@@ -60,9 +60,34 @@ pub(crate) const PERSON: Duration = Duration::from_secs(15 * 60);
 /// What a person reads where the code of their identity is not kept on this device.
 const CODE_EXISTS: &str = "This identity already has a recovery code: the one that was written down last. It is not kept on this device, so it cannot be shown here.";
 const NO_CODE: &str = "This identity has no recovery code, and none can be made any more. Keep at least one of its devices: if all are lost, only whoever runs its organization can issue it anew.";
+const FOREIGN_CODE: &str = "The recovery code that counts for this identity was not made on this device, and nobody accepted it here. Somebody else may have it and the key of this device. `rtk device alerts` says what you can do.";
+/// The proposal to hand over the recovery code of this device's principal, which is made now where
+/// there is none ([`rtk_sdk::Endpoint::prepare_recovery_handoff`]). The journal is read before one is
+/// made: a device restored from an older backup does not know the code it made since, and a second
+/// one would never count (§4.6).
+pub(crate) async fn prepare_handoff(
+    runtime: &EndpointRuntime,
+) -> Result<Option<rtk_types::ProposalId>> {
+    let endpoint = runtime.endpoint();
+    let facts = endpoint.identity_facts(runtime.principal()).await;
+    let facts = facts.map_err(domain)?;
+    if facts.recovery_key.is_none() && facts.chain.len() == 1 {
+        match runtime.sequencer().await {
+            Ok(client) => {
+                endpoint.sync_identity(&client).await.map_err(domain)?;
+            }
+            // A device that never read its journal has not been at a server yet, so there is none.
+            Err(_) if endpoint.identity_journal_through().await.map_err(domain)? == 0 => {}
+            Err(error) => return Err(error),
+        }
+    }
+    endpoint.prepare_recovery_handoff().await.map_err(domain)
+}
 /// Why this device has no recovery code to hand over.
 pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
-    Ok(if endpoint.is_recoverable().await.map_err(domain)? {
+    Ok(if endpoint.first_code_is_foreign().await.map_err(domain)? {
+        FOREIGN_CODE
+    } else if endpoint.is_recoverable().await.map_err(domain)? {
         CODE_EXISTS
     } else {
         NO_CODE

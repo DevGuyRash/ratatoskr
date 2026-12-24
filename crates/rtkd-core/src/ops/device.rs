@@ -60,7 +60,7 @@ pub(super) async fn dispatch(
                 );
             }
             runtime.set_display_name(input.display_name)?;
-            let proposal = endpoint.prepare_recovery_handoff().await.map_err(domain)?;
+            let proposal = crate::recovery::prepare_handoff(&runtime).await?;
             let note = match proposal {
                 None => Some(crate::recovery::no_handoff(endpoint).await?),
                 Some(_) => None,

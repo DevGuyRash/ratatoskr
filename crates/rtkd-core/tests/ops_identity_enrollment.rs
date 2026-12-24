@@ -1176,7 +1176,15 @@ async fn a_recovery_code_that_somebody_else_made_is_shown_to_the_person() {
         .submit_identity_record(&client, rtk_identity::IdentityRecord::DeviceSet(bound))
         .await
         .unwrap();
-    rtkd_core::identity::maintain(first).await.unwrap();
+    // This daemon reads the journal before it makes a code, so it makes none beside that one.
+    let plain = EnrollRequest {
+        link: None,
+        display_name: "Alice".into(),
+        ..enroll(EnrollLink::Invite)
+    };
+    let enrolled = api::completed(a.call::<ops::Enroll>(&plain).await);
+    assert!(enrolled.proposal.is_none());
+    assert!(enrolled.note.unwrap().contains("not made on this device"));
 
     let alerts = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
     assert_eq!(alerts.state, SelfMonitorState::Alert);
@@ -1190,9 +1198,30 @@ async fn a_recovery_code_that_somebody_else_made_is_shown_to_the_person() {
         |alert: &IdentityAlert| alert.id == shown.alert && alert.description == shown.description;
     assert!(alerts.alerts.iter().any(listed));
 
-    // This daemon goes by the journal like everybody, so it makes no code of its own beside that one.
-    let made = first.endpoint().prepare_recovery_handoff().await.unwrap();
-    assert!(made.is_none());
+    // No other device is let in before the person says that the code is theirs.
+    let (outcome, reason) = refused_link(&f, &a, &d).await;
+    assert_eq!(outcome, Outcome::PolicyDenied);
+    assert!(reason.contains("stands first in the journal"));
+    let accept = IdentityAlertsAcceptRequest {
+        alerts: vec![shown.alert.clone()],
+    };
+    let proposal = proposed(
+        a.call::<ops::DeviceAcceptAlerts>(&accept).await,
+        Outcome::CeremonyRequired,
+    );
+    let confirmed = confirmation(&a, first.endpoint(), &f.devices[0], proposal).await;
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmed),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let status = api::completed(a.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert!(status.foreign_codes.is_empty());
+    linked(&f, &a, &d).await;
     d.close().await;
     a.close().await;
     drop(d_runtime);

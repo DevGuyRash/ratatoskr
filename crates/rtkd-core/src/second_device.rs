@@ -552,12 +552,12 @@ pub async fn object_as_root(
 /// journal has it before every further device (§4.6). So this comes before one is let in; without it
 /// the principal would have no code that everybody accepts, and could never get one.
 pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> {
-    let endpoint = runtime.endpoint();
-    endpoint.prepare_recovery_handoff().await.map_err(domain)?;
-    crate::identity::register_recovery(runtime).await;
     let journaled = async {
+        crate::recovery::prepare_handoff(runtime).await?;
+        crate::identity::register_recovery(runtime).await;
         let client = runtime.sequencer().await?;
-        endpoint.journal_first_code(&client).await.map_err(domain)
+        let journaled = runtime.endpoint().journal_first_code(&client).await;
+        journaled.map_err(domain)
     };
     let outcome = match tokio::time::timeout(CODE_PATIENCE, journaled).await {
         Ok(Ok(true)) => return Ok(()),

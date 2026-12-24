@@ -163,7 +163,7 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
         MonitorAlert::UnexpectedRecoveryKey { key, counts } => {
             let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
             let then = if *counts {
-                "Whoever has it can recover this identity: that takes effect after 72 hours. If you made it, as before this device was restored from an older backup, accept this alert. If not, somebody else has the key of this identity's first device: object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
+                "Whoever has it can recover this identity: that takes effect after 72 hours. If you made it, as before this device was restored from an older backup, accept this alert: the code then takes the place of one that was made here since. If not, somebody else has the key of this identity's first device: object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
             } else {
                 "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none"
             };

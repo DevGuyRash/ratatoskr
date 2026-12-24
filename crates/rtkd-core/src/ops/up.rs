@@ -64,7 +64,7 @@ pub(super) async fn dispatch(
         Ok(own) => own,
         Err(error) => return super::space::guided(operation, Err(error), &endpoint).await,
     };
-    let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
+    let proposal = match crate::recovery::prepare_handoff(&endpoint).await {
         Ok(proposal) => proposal,
         Err(error) => {
             let error = super::super::endpoint::assembly(error, "recovery proposal");
