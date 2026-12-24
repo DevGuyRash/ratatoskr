@@ -1231,9 +1231,10 @@ where
 
 fn journal_error(error: StoreError) -> BrokerError {
     match error {
-        StoreError::Invalid(_) | StoreError::Forged(_) | StoreError::Backend(_) => {
-            BrokerError::refused(Outcome::JournalUnavailable)
-        }
+        StoreError::Invalid(_)
+        | StoreError::Newer(_)
+        | StoreError::Forged(_)
+        | StoreError::Backend(_) => BrokerError::refused(Outcome::JournalUnavailable),
         other => BrokerError::from(other),
     }
 }

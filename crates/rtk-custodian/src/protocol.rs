@@ -172,7 +172,7 @@ pub struct ExchangeSpec {
     pub ext_key: rtk_proto::ExtKey,
     /// The issuer's endpoint that closes this key, where it offers one ([`crate::settle`]). The
     /// exchange then carries the key in its `Idempotency-Key` header.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
 }
 
@@ -508,6 +508,7 @@ pub struct RevealCall {
     /// That device's key, from KT.
     pub device_key: VerifyingKey,
     /// Whose key that is, for a custodian that does not take it from its gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Box<crate::KeyEvidence>>,
 }
 

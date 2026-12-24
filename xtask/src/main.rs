@@ -49,6 +49,7 @@ commands:
            they use set default-features = false
   secrets  no tracked file holds a secret-shaped literal (token formats hosted
            scanners flag, PEM private keys)
+  layouts  what the last release stored or signed is still read: no type changed its encoding
   minimal  rtkd --no-default-features builds and carries no optional surface";
 
 type Step = Result<(), String>;
@@ -71,6 +72,7 @@ fn main() -> ExitCode {
         (Some("license"), None) => check_license(),
         (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
         (Some("sans-io"), None) => check_sans_io(),
+        (Some("layouts"), None) => check_layouts(),
         (Some("auditable"), None) => auditable(&package::programs()).map(|_| ()),
         (Some("run-program"), Some(names)) => run_program(names.as_ref(), args),
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
@@ -183,7 +185,7 @@ fn run(part: Part, results: &std::path::Path) -> Step {
 
 /// Every gate runs, so that one report has all that is wrong.
 fn gates() -> Step {
-    let gates: [fn() -> Step; 15] = [
+    let gates: [fn() -> Step; 16] = [
         || cargo(&["fmt", "--all", "--", "--check"]),
         check_tiers,
         check_unsafe,
@@ -192,6 +194,7 @@ fn gates() -> Step {
         check_license,
         check_dco_ci,
         check_sans_io,
+        check_layouts,
         check_src,
         check_minimal_identity,
         || supply::tools(&supply::cargo_path(), &workspace::root()),
@@ -408,6 +411,10 @@ fn check_dco_ci() -> Step {
 
 fn check_sans_io() -> Step {
     report("sans-io", sans_io::check(&workspace::packages()?)?)
+}
+
+fn check_layouts() -> Step {
+    report("layouts", layouts::check(&workspace::root())?)
 }
 
 fn auditable(programs: &[&package::Program]) -> Result<Vec<PathBuf>, String> {

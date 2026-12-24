@@ -156,9 +156,7 @@ pub(crate) mod enabled {
 
     pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
         match tokio::fs::read(context.state_dir.join("bridge/attachments.rce")).await {
-            Ok(bytes) => {
-                rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("bridge index"))
-            }
+            Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(Error::unreadable("bridge index")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }

@@ -154,14 +154,13 @@ fn unknown_and_missing_fields_are_refused() {
             found: 2
         })
     );
-    // A missing field, even one serde would default to None.
+    // A missing field.
     let only_a = to_vec(&OnlyA { a: 1 }).unwrap();
+    assert_eq!(from_slice::<Pair>(&only_a), Err(Error::MissingField("b")));
+    // One that serde reads as None, and that the type always writes.
     assert_eq!(
         from_slice::<WithOptional>(&only_a),
-        Err(Error::FieldCount {
-            expected: 2,
-            found: 1
-        })
+        Err(Error::NonCanonical)
     );
     // Right count, wrong name.
     let ac = to_vec(&AC { a: 1, c: 3 }).unwrap();

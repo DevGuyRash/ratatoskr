@@ -101,10 +101,7 @@ impl Store {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     optional_blob(&conn, "SELECT head FROM custodian_head WHERE id = 1")?
-                        .map(|bytes| {
-                            rtk_codec::from_slice(&bytes)
-                                .map_err(|_| Error::malformed("custodian head"))
-                        })
+                        .map(|bytes| rtk_codec::from_slice(&bytes).map_err(Error::unreadable))
                         .transpose()
                 })
                 .await
@@ -189,7 +186,7 @@ fn load_sqlite(conn: &rusqlite::Connection) -> Result<Loaded> {
     let head = head
         .map(|bytes| rtk_codec::from_slice::<HeadRecord>(&bytes))
         .transpose()
-        .map_err(|_| Error::malformed("custodian head"))?;
+        .map_err(Error::unreadable)?;
     let mut stmt = conn
         .prepare("SELECT key, sealed FROM custodian_records ORDER BY key")
         .map_err(store_error("read custodian records"))?;

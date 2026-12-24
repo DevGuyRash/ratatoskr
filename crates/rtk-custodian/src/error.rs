@@ -25,6 +25,14 @@ impl Error {
     pub(crate) fn malformed(reason: &'static str) -> Self {
         Self::new(Outcome::Malformed, reason)
     }
+    /// Why this custodian's own record does not decode.
+    pub(crate) fn unreadable(error: rtk_codec::Error) -> Self {
+        if error.is_from_newer() {
+            Self::new(Outcome::CapabilityAbsent, rtk_codec::WRITTEN_BY_NEWER)
+        } else {
+            Self::malformed("custodian record")
+        }
+    }
     pub(crate) fn failed(reason: &'static str) -> Self {
         Self::new(Outcome::Failed, reason)
     }

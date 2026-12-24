@@ -164,7 +164,7 @@ impl Custodian {
         }
         let keys = match &loaded.seeds {
             Some(wrapped) => {
-                let wrapped = rtk_codec::from_slice(wrapped)?;
+                let wrapped = rtk_codec::from_slice(wrapped).map_err(Error::unreadable)?;
                 let keys = CustodianKeys::unwrap(
                     &wrapped,
                     deployment_keys.as_deref().unwrap_or(key_store.as_ref()),

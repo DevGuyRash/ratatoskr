@@ -354,7 +354,7 @@ fn answered(state: &Path) -> Result<Option<Answer>> {
     match std::fs::read(state.join(ANSWERED)) {
         Ok(bytes) => rtk_codec::from_slice(&bytes)
             .map(Some)
-            .map_err(|_| Error::malformed("second device answer")),
+            .map_err(Error::unreadable("second device answer")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }

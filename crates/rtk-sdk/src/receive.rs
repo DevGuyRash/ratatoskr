@@ -1547,7 +1547,7 @@ pub(crate) fn verdict<T>(check: Result<T>) -> Result<std::result::Result<T, Outc
 pub(crate) fn permanent_fault(error: &SdkError) -> bool {
     matches!(
         error,
-        SdkError::Store(rtk_store::StoreError::Invalid(_))
+        SdkError::Store(rtk_store::StoreError::Invalid(_) | rtk_store::StoreError::Newer(_))
             | SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt))
     )
 }

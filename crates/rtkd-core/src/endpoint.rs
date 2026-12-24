@@ -2106,7 +2106,7 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
 
 pub(crate) fn decode_remote_provision(bytes: &[u8]) -> Result<RemoteBrokerProvision> {
     let provision: RemoteBrokerProvision =
-        rtk_codec::from_slice(bytes).map_err(|_| Error::malformed("remote broker provisioning"))?;
+        rtk_codec::from_slice(bytes).map_err(Error::unreadable("remote broker provisioning"))?;
     provision.validate().map_err(domain)?;
     Ok(provision)
 }
