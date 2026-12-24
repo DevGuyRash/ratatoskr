@@ -151,13 +151,6 @@ impl Endpoint {
             .await
     }
 
-    /// What the code this device made says its principal's backups are sealed to, for the
-    /// principal's other devices.
-    pub async fn made_backup_key(&self) -> Result<Option<Signed<BackupKeyBinding>>> {
-        self.run(|ctx| ctx.tx.get(kind::SINGLETON, BACKUP_KEY))
-            .await
-    }
-
     /// Seal this principal's backups from now on to the key its recovery code names (§7.9). Refused
     /// (`signature-invalid`) unless the code in force signed that, for this principal.
     pub async fn bind_backup_key(&self, binding: Signed<BackupKeyBinding>) -> Result<()> {
@@ -492,11 +485,19 @@ fn unwritten(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
     Ok(made.is_some() && made == in_force(ctx, principal)? && unreleased(ctx, principal)?)
 }
 
-/// Whether the recovery code in force signed `binding` for this principal.
+/// Whether the recovery code in force signed `binding` for this principal. While a recovery is
+/// contested the code it brought may be a thief's, and one that was thrown out stays the last in the
+/// chain (§4.6): neither says anything here.
 fn names(ctx: &Ctx<'_>, binding: &Signed<BackupKeyBinding>) -> Result<bool> {
     let principal = ctx.principal()?;
-    Ok(binding.statement.principal == principal
-        && in_force(ctx, principal)?.is_some_and(|signer| binding.verify(&signer).is_ok()))
+    let Some(signer) = in_force(ctx, principal)? else {
+        return Ok(false);
+    };
+    if binding.statement.principal != principal || binding.verify(&signer).is_err() {
+        return Ok(false);
+    }
+    let state = crate::identity_journal::state_of(ctx, principal)?;
+    Ok(state.contested_recovery().is_none() && !state.void_codes.contains(&signer))
 }
 
 /// Open and consume the sealed recovery code of `key`.

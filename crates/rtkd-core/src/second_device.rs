@@ -104,8 +104,6 @@ pub struct Answer {
     /// The recovery code made here, which takes the place of the one the daemon made and nobody
     /// wrote down (§4.6).
     pub recovery: rtk_crypto::VerifyingKey,
-    /// What that code says backups are sealed to, which the daemon makes them for (§7.9).
-    pub backup_key: Option<Signed<rtk_identity::BackupKeyBinding>>,
 }
 impl Answer {
     /// Its digest, which the hand-over names and whose beginning is the code.
@@ -428,7 +426,6 @@ pub async fn answer(
             .make_recovery_code(principal)
             .await
             .map_err(domain)?,
-        backup_key: endpoint.made_backup_key().await.map_err(domain)?,
     };
     // The hand-over is checked against what was answered here, not against what comes with it.
     runtime.save_public(ANSWERED, &rtk_codec::to_vec(&answer).map_err(domain)?)?;
@@ -629,12 +626,6 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
             .replace_unreleased_code(&client, answer.recovery)
             .await
             .map_err(domain)?;
-        // Only the code in force can say this, so it is refused where another one stayed.
-        if let Some(binding) = answer.backup_key.clone()
-            && let Err(error) = endpoint.bind_backup_key(binding).await
-        {
-            tracing::debug!(outcome = %error.outcome(), "backups are not sealed to the new device's code");
-        }
         if replaced {
             note.push_str(" The recovery code this machine made is destroyed. The new device shows you another in the next step: write it down.");
         }
@@ -814,7 +805,9 @@ pub async fn finish(state: &Path) -> Result<()> {
         );
         return Ok(());
     }
-    endpoint.recovery_code_saved().await.map_err(domain)
+    endpoint.recovery_code_saved().await.map_err(domain)?;
+    // Only now somebody has what opens a backup, so only now the daemon may learn what to seal to.
+    print(&crate::recovery::named_backup_key(principal, &code)?)
 }
 
 /// Take on the identity and the journal in `handover`, the text [`admit`] gave for this device's own

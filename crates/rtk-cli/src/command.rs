@@ -1478,8 +1478,8 @@ pub enum BackupCommand {
         /// Opt in to plaintext history: the newest 1024 messages of every space, or of --space.
         #[arg(long)]
         with_history: bool,
-        /// A file holding a passphrase that opens the backup too. It is needed where you have no
-        /// recovery code.
+        /// A file holding a passphrase that opens the backup, besides your recovery code or, where
+        /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
         /// How long the backup stays readable.

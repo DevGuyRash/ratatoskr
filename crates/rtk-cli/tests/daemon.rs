@@ -341,7 +341,7 @@ async fn binary_backs_up_restores_and_reads_history() {
     // Nobody wrote this installation's recovery code down, so it opens no backup.
     let (code, unwritten) = rtk(&["backup", "create", "--output-dir", &path("none")]).await;
     assert_ne!(code, Some(0));
-    assert_eq!(unwritten["reply"]["outcome"], "policy-denied");
+    assert_eq!(unwritten["reply"]["outcome"], "capability-absent");
     // The message is in the backup once the daemon's own broker sequenced it.
     let file = tokio::time::timeout(Duration::from_secs(60), async {
         for attempt in 0.. {
@@ -360,7 +360,7 @@ async fn binary_backs_up_restores_and_reads_history() {
             assert_eq!(made["schema"], "cli.json.backup.create/1");
             assert!(
                 made.to_string()
-                    .contains("without the passphrase nothing does")
+                    .contains("Only the passphrase opens this backup")
             );
             let mut entries = std::fs::read_dir(&directory).unwrap();
             let file = entries.next().unwrap().unwrap().path();

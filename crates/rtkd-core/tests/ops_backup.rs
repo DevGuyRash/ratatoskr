@@ -152,7 +152,7 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let refused = b
         .call::<ops::BackupCreate>(&create(BackupHistory::None, None, expires))
         .await;
-    assert_eq!(outcome(refused.reply), Outcome::PolicyDenied);
+    assert_eq!(outcome(refused.reply), Outcome::CapabilityAbsent);
     let code = bob.endpoint().unsaved_recovery_code().await.unwrap();
     let code = RecoveryCode::from_bytes(&code.unwrap()).unwrap();
     bob.endpoint().recovery_code_saved().await.unwrap();
