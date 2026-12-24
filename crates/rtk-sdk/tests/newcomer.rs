@@ -3544,6 +3544,7 @@ async fn garbage_and_a_false_word_lift_no_stop() {
         t.admit(&trudy).await;
         t.confirmed(&trudy).await;
         r.close().await;
+        t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
         for member in [&t.bob, &mallory] {
             common::confirm_growth(member, t.space).await;
         }
