@@ -410,7 +410,7 @@ fn key_of(state: &Path, name: &str) -> SigningKey {
         state.join("endpoint"),
         rtk_testkit::private_tempdir().unwrap(),
     );
-    for file in ["machine.key", "keys.rce"] {
+    for file in ["machine.key", "keys.rce", "keys.rce.params"] {
         std::fs::copy(from.join(file), copy.path().join(file)).unwrap();
     }
     let machine = rtk_crypto::MachineId::detect().unwrap();
