@@ -21,11 +21,13 @@ use tokio::time::Instant;
 
 /// How often it looks for calls nobody knows the end of.
 const TICK: Duration = Duration::from_secs(20);
-/// The wait after the first answer that settled nothing, which doubles with every further one, and
-/// after a call that nobody could be asked about, for example without the broker.
+/// The wait after the first pass that settled nothing. It doubles with every further one.
 const FIRST_WAIT: Duration = Duration::from_secs(30);
-/// How often one call is asked about while the daemon runs: for about two hours. Each question to
-/// a shortener spends a use of its key, and an answer that late rarely changes.
+/// The longest wait: a daemon that was offline goes on soon after it is back.
+const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
+/// How often a shortener or an issuer is asked about one call while the daemon runs, which takes
+/// about an hour. Each question to a shortener spends a use of its key, and an answer that late
+/// rarely changes. What the daemon can find out without them has no such end.
 const MOST_QUESTIONS: u32 = 8;
 
 /// The operation every use of a secret with an effect is journaled as, of the local API and of
@@ -35,37 +37,50 @@ const SECRET_USE: &str = "secret.use";
 /// What became of one unknown outcome in one pass.
 pub(crate) enum Pass {
     Settled,
-    /// Somebody was asked, and the answer settled nothing.
+    /// A shortener or an issuer was asked, and the answer settled nothing.
     Unanswered,
-    NotAsked,
+    /// It stays open, and neither was asked.
+    Open,
 }
 impl Pass {
-    fn asked(settled: bool) -> Self {
-        if settled {
-            Self::Settled
-        } else {
-            Self::Unanswered
-        }
+    fn of(settled: bool) -> Self {
+        if settled { Self::Settled } else { Self::Open }
     }
 }
 
-/// The calls that are still open: how often each was asked about, and when again.
+/// The calls that are still open.
 #[derive(Default)]
-struct Waits(BTreeMap<RequestId, (u32, Instant)>);
+struct Waits(BTreeMap<RequestId, Wait>);
+struct Wait {
+    /// The questions to a shortener or an issuer.
+    asked: u32,
+    passes: u32,
+    next: Instant,
+}
 impl Waits {
     fn due(&self, request: RequestId) -> bool {
         self.0
             .get(&request)
-            .is_none_or(|(asked, next)| *asked < MOST_QUESTIONS && Instant::now() >= *next)
+            .is_none_or(|wait| Instant::now() >= wait.next)
     }
-    fn unanswered(&mut self, request: RequestId) {
-        let (asked, next) = self.0.entry(request).or_insert((0, Instant::now()));
-        *next = Instant::now() + FIRST_WAIT * 2u32.pow(*asked);
-        *asked += 1;
+    /// Whether a shortener or an issuer may be asked about it once more.
+    fn may_ask(&self, request: RequestId) -> bool {
+        self.0
+            .get(&request)
+            .is_none_or(|wait| wait.asked < MOST_QUESTIONS)
     }
-    fn not_asked(&mut self, request: RequestId) {
-        let (_, next) = self.0.entry(request).or_insert((0, Instant::now()));
-        *next = Instant::now() + FIRST_WAIT;
+    fn again(&mut self, request: RequestId, asked: bool) {
+        let wait = self.0.entry(request).or_insert(Wait {
+            asked: 0,
+            passes: 0,
+            next: Instant::now(),
+        });
+        wait.next = Instant::now()
+            + FIRST_WAIT
+                .saturating_mul(2u32.saturating_pow(wait.passes))
+                .min(LONGEST_WAIT);
+        wait.passes = wait.passes.saturating_add(1);
+        wait.asked += u32::from(asked);
     }
 }
 
@@ -145,15 +160,15 @@ async fn secret_uses(
                 .await
                 .map_err(domain)?
             else {
-                return Ok(Pass::NotAsked);
+                return Ok(Pass::Open);
             };
             let AttemptReport::Done { .. } = custodian_report(context, &permit).await? else {
-                return Ok(Pass::Unanswered);
+                return Ok(Pass::Open);
             };
             runner
                 .settle_shown(&client, &permit, answered(None))
                 .await
-                .map(Pass::asked)
+                .map(Pass::of)
                 .map_err(domain)
         }
         .await;
@@ -182,17 +197,20 @@ async fn shortenings(
                 .await
                 .map_err(domain)?
             {
-                let Some(shown) = crate::link_duties::shortener_at(
+                let shortener = crate::link_duties::shortener_at(
                     context,
                     endpoint,
                     uses,
                     call.args.credential,
                     call.args.origin.clone(),
-                )
-                .ended(&call, &permit)
-                .await?
-                else {
-                    return Ok(Pass::Unanswered);
+                );
+                let shown = match shortener.recorded(&call, &permit).await? {
+                    Some(shown) => shown,
+                    None if !waits.may_ask(call.request) => return Ok(Pass::Open),
+                    None => match shortener.looked_up(&call, &permit).await? {
+                        Some(shown) => shown,
+                        None => return Ok(Pass::Unanswered),
+                    },
                 };
                 runner
                     .settle_shown(&client, &permit, shown)
@@ -200,13 +218,10 @@ async fn shortenings(
                     .map_err(domain)?;
             }
             // Also one that somebody else settled, or whose end was recorded just before a crash.
-            Ok(
-                if sdk.keep_settled_shortening(&call).await.map_err(domain)? {
-                    Pass::Settled
-                } else {
-                    Pass::NotAsked
-                },
-            )
+            sdk.keep_settled_shortening(&call)
+                .await
+                .map(Pass::of)
+                .map_err(domain)
         }
         .await;
         note(context, waits, call.request, settled);
@@ -223,7 +238,9 @@ async fn exchanges(
 ) -> Result<()> {
     for (handle, request) in crate::secret_state::all_exchanging(&context.state_dir)? {
         if waits.due(request) {
-            let settled = secret::finish_exchange(handle, request, context, endpoint).await;
+            let settled =
+                secret::finish_exchange(handle, request, waits.may_ask(request), context, endpoint)
+                    .await;
             note(context, waits, request, settled);
         }
     }
@@ -239,11 +256,11 @@ fn note(context: &DispatchContext, waits: &mut Waits, request: RequestId, settle
                 .send_modify(|value| *value = value.wrapping_add(1));
             tracing::info!(%request, "an unknown outcome was settled");
         }
-        Ok(Pass::Unanswered) => waits.unanswered(request),
-        Ok(Pass::NotAsked) => waits.not_asked(request),
+        Ok(Pass::Unanswered) => waits.again(request, true),
+        Ok(Pass::Open) => waits.again(request, false),
         Err(error) => {
             tracing::debug!(%request, outcome = %error.outcome(), "an unknown outcome stays open");
-            waits.not_asked(request);
+            waits.again(request, false);
         }
     }
 }

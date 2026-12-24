@@ -1061,8 +1061,9 @@ mod shortening {
                 .await
                 .unwrap()
                 .expect("the owner's daemon may settle it");
+            assert!(losing.recorded(call, &permit).await.unwrap().is_none());
             let shown = losing
-                .ended(call, &permit)
+                .looked_up(call, &permit)
                 .await
                 .unwrap()
                 .expect("the shortener shows how it ended");

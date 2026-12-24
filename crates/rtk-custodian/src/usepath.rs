@@ -261,7 +261,7 @@ impl Custodian {
         let _in_flight = if let Some(bound) = bound(&request) {
             Some(
                 crate::settle::InFlight::hold(&self.inner, bound.key)
-                    .ok_or_else(|| Error::from(Outcome::Overloaded))?,
+                    .map_err(|_| Error::from(Outcome::Overloaded))?,
             )
         } else {
             None

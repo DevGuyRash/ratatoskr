@@ -4524,6 +4524,15 @@ async fn an_unknown_effect_is_settled_by_its_own_key_and_never_called_again() {
     reconcile(&t.alice, &t.a, space, decided, Resolution::ConfirmedNotDone)
         .await
         .unwrap();
+    assert_eq!(
+        runner
+            .attempt_permit(space, decided)
+            .await
+            .unwrap()
+            .map(|permit| (permit.attempt, permit.ext_key)),
+        Some((asked.attempt, asked.ext_key)),
+        "whoever made the call is still asked by the key it was made with"
+    );
     assert!(
         !runner
             .settle_shown(&t.a, &asked, shown(Resolution::ConfirmedDone, None))

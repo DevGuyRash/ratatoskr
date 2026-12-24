@@ -526,9 +526,20 @@ async fn prepare_put(
                 ));
             }
             crate::secret_ends::require_givable(&context, &endpoint, &current).await?;
+            let pending = crate::secret_state::load_rotation(&context.state_dir, handle)?;
+            // Its record alone leads to a credential the issuer may have made for it.
+            if let Some(exchanging) = pending.as_ref().and_then(|p| p.exchanging.as_ref()) {
+                return Err(Error::Explained {
+                    outcome: Outcome::OutcomeUnknown { reason: None },
+                    reason: format!(
+                        "nobody knows yet how the exchange of the rotation before ended (request {}); see rtk reconcile",
+                        exchanging.request
+                    ),
+                });
+            }
             // One rotation at a time: a pending one is activated, or lapses with its proposal,
             // before another is prepared; it is never silently replaced.
-            if let Some(pending) = crate::secret_state::load_rotation(&context.state_dir, handle)?
+            if let Some(pending) = pending
                 && pending.proposal.expiry > endpoint.endpoint().now()
             {
                 return crate::api::reported(

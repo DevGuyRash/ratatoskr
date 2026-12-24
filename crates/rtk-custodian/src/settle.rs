@@ -22,20 +22,31 @@ pub(crate) struct InFlight {
     key: [u8; 32],
 }
 impl InFlight {
-    /// Hold `key` while its call runs. None where it runs already, or too many do.
-    pub(crate) fn hold(inner: &Arc<Inner>, key: [u8; 32]) -> Option<Self> {
+    /// Hold `key` while its call runs.
+    pub(crate) fn hold(inner: &Arc<Inner>, key: [u8; 32]) -> std::result::Result<Self, Busy> {
         let mut active = inner
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.len() >= crate::serve::MAX_CONNECTIONS || !active.insert(key) {
-            return None;
+        if active.contains(&key) {
+            return Err(Busy::Running);
         }
-        Some(Self {
+        if active.len() >= crate::serve::MAX_CONNECTIONS {
+            return Err(Busy::Full);
+        }
+        active.insert(key);
+        Ok(Self {
             inner: inner.clone(),
             key,
         })
     }
+}
+/// Why a call's key cannot be held.
+pub(crate) enum Busy {
+    /// The call runs already.
+    Running,
+    /// Too many calls run.
+    Full,
 }
 impl Drop for InFlight {
     fn drop(&mut self) {
@@ -123,7 +134,7 @@ impl Custodian {
         settlement_url: &str,
         client_id: &str,
     ) -> Result<ExchangeEnd> {
-        let Some(_in_flight) = InFlight::hold(&self.inner, ext_key.0) else {
+        let Ok(_in_flight) = InFlight::hold(&self.inner, ext_key.0) else {
             return Ok(ExchangeEnd::Unknown);
         };
         let open = self
