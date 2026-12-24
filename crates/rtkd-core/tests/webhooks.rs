@@ -735,6 +735,29 @@ fn verdicts(origin: &str) -> UseClause {
         EffectClass::E1,
     )
 }
+/// Cancelling runs of one repository, which the forge accepts with 202 and nothing else.
+#[cfg(feature = "test-support")]
+fn cancellations(origin: &str) -> UseClause {
+    let fixed = |value: &str| ParameterRule::Enumeration([value.to_owned()].into());
+    let mut clause = bound(
+        "github-actions",
+        "cancel_run",
+        origin,
+        &[
+            ("owner", fixed("north")),
+            ("repo", fixed("road")),
+            ("run_id", ParameterRule::Integer { min: 1, max: 100 }),
+        ],
+        EffectClass::E3,
+    );
+    clause.parameters.remove("content_sha256");
+    clause.form = UseForm::Bound {
+        adapter: "github-actions".into(),
+        operation: "cancel_run".into(),
+        domain: "ci".into(),
+    };
+    clause
+}
 fn json(delivery: &Delivery) -> serde_json::Value {
     serde_json::from_slice(&delivery.body).unwrap()
 }
@@ -1002,11 +1025,17 @@ async fn shared_ping() {
 /// an external effect answers its projection. One with an effect is journaled under the caller's
 /// request first: the same call again reads its outcome and the sink sees nothing new, and another
 /// call may not take its request. What the policy or the adapter does not allow is refused before
-/// anything is sent, and the value is in nothing the endpoint keeps.
+/// anything is sent, and the value is in nothing the endpoint keeps. A reply that the adapter
+/// rejects leaves the outcome unknown on the custodian's record as on the endpoint's, and a use
+/// that began is never answered as one that did not happen because the secret has ended since.
+/// SC-1 is in force only for a custodian that stands on another machine (§17.5): with the same one,
+/// that nobody has placed, nothing is used.
+#[cfg(feature = "test-support")]
 #[test]
 fn a_caller_uses_a_bound_secret_through_the_local_api() {
     world::on_large_stack(local_use);
 }
+#[cfg(feature = "test-support")]
 async fn local_use() {
     let _serial = SERIAL.lock().await;
     let r = Running::start("", None).await;
@@ -1030,7 +1059,10 @@ async fn local_use() {
         )
         .await;
     let mut context = (*r.alice.context).clone();
-    context.custodian = Some(custody.remote(&context.state_dir).await);
+    let peer = |remote| Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(remote)));
+    context.custodian = peer(custody.remote(&context.state_dir).await);
+    let unplaced = Arc::new(context.clone());
+    context.custodian = peer(custody.remote(&context.state_dir).await.assume_apart());
     let context = Arc::new(context);
     let fresh = || {
         r.base
@@ -1074,8 +1106,19 @@ async fn local_use() {
         within(fresh(), id, use_name, parameters, body).await
     };
 
-    // No external effect: the verdict on a signature made here, with the same secret.
     let body = br#"{"built":true}"#;
+    let refused = asked(
+        unplaced,
+        fresh(),
+        9,
+        "bound:webhook-v1:deliver_event",
+        serde_json::json!({"path": "/hook", "msg_id": "event-0", "repeat": false}),
+        body,
+    )
+    .await;
+    assert_eq!(outcome(refused), Outcome::UnsupportedForRecipient);
+
+    // No external effect: the verdict on a signature made here, with the same secret.
     let now = r.base.alice.endpoint.now().as_millis() / 1000;
     let signature = |id: &str| {
         let signed = [format!("{id}.{now}.").as_bytes(), body].concat();
@@ -1223,10 +1266,90 @@ async fn local_use() {
             "a use that began"
         );
     }
+
+    // The forge took a request and its answer is not the one the adapter knows; it refused another.
+    let token = data_encoding::HEXLOWER.encode(&random());
+    let forge = custody
+        .secret(
+            &context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::Token,
+            token.as_bytes(),
+            vec![cancellations(&origin)],
+        )
+        .await;
+    let cancel = async |id: u8, run: u8| {
+        let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
+            space: r.base.space,
+            request: rtk_types::RequestId::from_bytes([id; 16]),
+            handle: forge,
+            use_name: "bound:github-actions:cancel_run".into(),
+            args: serde_json::json!({
+                "parameters": {"owner": "north", "repo": "road", "run_id": run},
+            }),
+            deadline: fresh(),
+        });
+        let answer =
+            rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
+                .await
+                .unwrap();
+        outcome(
+            serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
+                .unwrap()
+                .reply,
+        )
+    };
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    assert_eq!(cancel(6, 1).await, unknown, "an answer it does not know");
+    assert_eq!(cancel(6, 1).await, unknown);
+    r.sink.queue_reply(Answer::Fail(404));
+    assert_eq!(cancel(7, 2).await, Outcome::Failed, "a refusal");
+    let recorded: Vec<_> = custody
+        .custodian
+        .ledger(forge, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.statement.event == rtk_custodian::LedgerEvent::Use)
+        .map(|entry| entry.statement.outcome)
+        .collect();
+    assert_eq!(
+        recorded,
+        [Some(unknown.clone()), Some(Outcome::Failed)],
+        "the custodian's own record says the same"
+    );
+
+    // The secrets end. What began before that is still answered by its record, and nothing else is.
+    for handle in [handle, forge] {
+        rtkd_core::ops::dispatch(
+            rtk_api::OperationId::SecretRevoke,
+            rtk_api::Request::SecretRevoke(rtk_api::dto::SecretRequest { handle }),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        outcome(deliver(2, body).await),
+        unknown,
+        "a use that happened"
+    );
+    assert_eq!(
+        outcome(deliver(2, br#"{"built":false}"#).await),
+        Outcome::CasConflict
+    );
+    assert_eq!(cancel(6, 1).await, unknown);
+    assert_eq!(cancel(7, 2).await, Outcome::Failed);
+    assert_eq!(
+        outcome(deliver(8, body).await),
+        Outcome::SecretUseDenied { reason: None },
+        "a use that never began"
+    );
     tokio::time::sleep(ROUND).await;
     assert_eq!(
         r.sink.deliveries().len(),
-        2,
+        4,
         "one delivery for each request"
     );
     assert!(!holds(&context.state_dir, shared_secret(&raw).as_bytes()));

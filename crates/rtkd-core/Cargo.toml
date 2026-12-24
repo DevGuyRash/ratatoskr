@@ -120,7 +120,7 @@ seccompiler.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-rtk-custodian = { workspace = true, features = ["remote-custodian"] }
+rtk-custodian = { workspace = true, features = ["adapter-ci", "remote-custodian"] }
 rtk-net.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true

@@ -180,6 +180,11 @@ pub enum ExternalResult {
     PreCallFailure,
     Ambiguous,
 }
+/// Whether an HTTP answer with this status says that the request it answers did nothing. Any other
+/// answer that is not a success leaves open what the request did.
+pub const fn definite_refusal(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 410 | 413 | 422)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum RecoveryAction {
     Lookup(ExtKey),
