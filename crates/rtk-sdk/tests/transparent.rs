@@ -44,27 +44,7 @@ async fn pair_with(template: SpaceTemplate, seed: u64, kind: PrincipalKind) -> P
     if kind == PrincipalKind::Agent {
         // No agent's standing allowance covers a transparent space (Appendix F3): its controller
         // is asked.
-        let ask = ConsentRule::new(
-            ConsentSubject::Anyone,
-            ConsentAction::Admission,
-            ConsentDecision::Ask,
-            None,
-            ConsentScope::Global,
-            // Within the allowance it replaces: a narrowing never outlives it.
-            Some(
-                pki.now()
-                    .saturating_add(rtk_types::DurationMs::from_days(29)),
-            ),
-            false,
-            None,
-            None,
-        );
-        let keep = [
-            ConsentAction::Contact,
-            ConsentAction::Dispatch,
-            ConsentAction::Wake,
-        ];
-        bob.narrow_consent(&pki, vec![ask.unwrap()], &keep).await;
+        ask_before_joining(&pki, &bob).await;
     }
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -87,6 +67,31 @@ async fn pair_with(template: SpaceTemplate, seed: u64, kind: PrincipalKind) -> P
         space,
         thread,
     }
+}
+
+/// `member`'s controller is asked before it joins any space.
+async fn ask_before_joining(pki: &Pki, member: &Member) {
+    let ask = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Admission,
+        ConsentDecision::Ask,
+        None,
+        ConsentScope::Global,
+        // Within the allowance it replaces: a narrowing never outlives it.
+        Some(
+            pki.now()
+                .saturating_add(rtk_types::DurationMs::from_days(29)),
+        ),
+        false,
+        None,
+        None,
+    );
+    let keep = [
+        ConsentAction::Contact,
+        ConsentAction::Dispatch,
+        ConsentAction::Wake,
+    ];
+    member.narrow_consent(pki, vec![ask.unwrap()], &keep).await;
 }
 
 fn text(text: &str) -> Payload {
@@ -919,6 +924,39 @@ async fn a_search_survives_a_key_it_does_not_know() {
     let forged = resigned(other.to_vec());
     let refused = found(vec![genuine.clone(), forged]).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+}
+
+/// Whoever is invited to a sealed space knows that it is sealed before they decide: what they search
+/// for there never reaches the broker, which would read it.
+#[tokio::test]
+async fn a_search_in_a_sealed_space_one_is_invited_to_stays_here() {
+    let pair = pair(SpaceTemplate::Team, 7761).await;
+    let carol = Member::enroll(&pair.pki, 7769, PrincipalKind::Human).await;
+    introduce(&pair.alice, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), pair.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    ask_before_joining(&pair.pki, &carol).await;
+    let search = || {
+        let newest = rtk_sdk::PostOrder::Newest;
+        c.search_posts(pair.space, "what I look for".into(), newest, None, 10)
+    };
+    // Nothing tells her yet what kind of space it is, so the broker is asked.
+    search().await.unwrap();
+    assert_eq!(pair.broker.searches(), 1);
+
+    let alice = &pair.alice.endpoint;
+    let invitation = alice.invite(pair.space, carol.principal).await.unwrap();
+    let held = carol.endpoint.consider_invitation(invitation).await;
+    assert!(matches!(held.unwrap(), JoinDecision::Held { .. }));
+    let refused = search().await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(pair.broker.searches(), 1, "the broker read the search");
+
+    // Nor once she accepted and waits to be let in.
+    accept_from_airlock(&carol, pair.space).await;
+    let refused = search().await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(pair.broker.searches(), 1, "the broker read the search");
 }
 
 /// Bob knows the space as sealed. An administrator who invites him back into a transparent group

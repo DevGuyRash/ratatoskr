@@ -136,6 +136,7 @@ struct Inner<P, J> {
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
+    searches: AtomicU64,
     receipts: AtomicU64,
     /// Whether receipts reach the sender of the message they are about, as a real broker has it.
     forward_receipts: AtomicBool,
@@ -241,6 +242,7 @@ where
                 after_attempt: StdMutex::new(None),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
+                searches: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
@@ -456,6 +458,11 @@ where
     /// What every search of a transparent space finds from now on, genuine or not.
     pub fn set_found(&self, posts: Vec<rtk_broker::wire::FoundPost>) {
         *self.inner.found.lock().unwrap() = posts;
+    }
+
+    /// How many searches reached it.
+    pub fn searches(&self) -> u64 {
+        self.inner.searches.load(Ordering::SeqCst)
     }
 
     /// The peers named in the directory this broker signs.
@@ -1156,6 +1163,7 @@ where
             }]);
         }
         if frame.is::<rtk_broker::wire::SpaceSearch>() {
+            self.inner.searches.fetch_add(1, Ordering::SeqCst);
             let results = rtk_broker::wire::SpaceSearchResults {
                 posts: self.inner.found.lock().unwrap().clone(),
                 continue_before: None,
