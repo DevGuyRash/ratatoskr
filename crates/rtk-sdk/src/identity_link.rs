@@ -313,15 +313,19 @@ impl Endpoint {
                 }
                 ctx.tx.delete_prefix(kind::TICKET_PRESENTED, &[])?;
                 crate::identity_recovery::installed(ctx, &approval)?;
-                Ok(Identity {
+                let identity = Identity {
                     certificate: approval.certificate,
                     certificate_signer: approval.certificate_signer,
                     credential: approval.credential,
                     authority: approval.authority,
-                })
+                };
+                // With what it answers, which is used up: a device that stopped in between would take
+                // the same approval no more.
+                crate::endpoint::install(ctx, &identity, None)?;
+                Ok(identity)
             })
             .await?;
-        self.install_identity(identity.clone()).await?;
+        self.enrolled();
         Ok(identity)
     }
 }

@@ -84,6 +84,8 @@ pub struct EndpointRuntime {
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
     installed: bool,
     pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
+    /// Held while a device is removed from this principal.
+    pub(crate) removals: Arc<Mutex<()>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -577,6 +579,7 @@ impl EndpointRuntime {
             monitor: Default::default(),
             kt_reader: Default::default(),
             identity_authority: Default::default(),
+            removals: Default::default(),
         })
     }
 

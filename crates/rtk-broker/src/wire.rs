@@ -1725,7 +1725,11 @@ pub enum RecoveryAppeal {
     Object(Signed<rtk_identity::DeviceControllerVeto>),
     /// Remove the device that a contested recovery brought, as a device that holds the controllers
     /// in force.
-    Remove(Signed<rtk_identity::DeviceSetRemoval>),
+    Remove {
+        removal: Signed<rtk_identity::DeviceSetRemoval>,
+        /// The principal's, by which this broker's peers know whose device they shut out (§18.6).
+        credential: Box<Signed<rtk_proto::PrincipalCredential>>,
+    },
 }
 
 /// The read of [`RecoveryAppeal`].

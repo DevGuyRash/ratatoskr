@@ -121,6 +121,56 @@ async fn a_device_its_owner_revokes_from_outside_the_space_is_removed_from_it() 
     a_stranger_joins(&alice, &alice, space).await;
 }
 
+/// The daemon that removes a device is killed once the broker took the revocation, before the other
+/// members have the signed removal. Its next start finishes that by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
+    let alice = Daemon::start().await;
+    done(&alice, &["up"]).await;
+    let place = tempfile::tempdir().unwrap();
+    let (mut bob, endpoint, _) = enrolled(&alice).await;
+    let phone = phone_of(&bob, &place.path().join("bob")).await;
+    done(&alice, &["up"]).await;
+    let laptop = another_daemon(&alice, &bob, &phone, &endpoint).await;
+    let device = attach(&laptop, &endpoint).await.device;
+    let space = team(&alice).await;
+    joins(&laptop, &alice, &json!(space)).await;
+    let (before, _) = roster(&alice, space).await;
+
+    bob.restart_with_failpoints("device.removal.revoked=crash")
+        .await;
+    attach(&bob, &endpoint).await;
+    let revoke = json!({ "device": device }).to_string();
+    let asked = reply(&bob, &["device", "revoke", "--args", &revoke]).await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+    let proposal = done(&bob, &["proposal", "get", "--args", &proposal]).await;
+    let (_, confirmation) = phone.confirm(bob.executable(), "confirm", &proposal.to_string());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        // The org's declaration of the phone may still be on its way.
+        let (_, said) = bob.cli_human(&["confirm", "--args", &confirmation]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let process = &mut bob.process.as_mut().unwrap();
+        if process.child.try_wait().unwrap().is_some() {
+            let log = String::from_utf8_lossy(&process.stderr()).into_owned();
+            assert!(
+                log.contains("rtk failpoint device.removal.revoked: crash"),
+                "{log}"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{said}");
+        attach(&bob, &endpoint).await;
+    }
+    // Alice reads Bob's journal every minute, and nothing in it takes the laptop out yet.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(roster(&alice, space).await.1.contains(&device));
+
+    bob.restart().await;
+    assert_eq!(removed(&alice, space, device).await, before + 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expelled_member_is_removed_once_where_two_may_do_it() {
     let alice = Daemon::start().await;
