@@ -218,25 +218,8 @@ async fn supervised_roles_stop_restart_and_report_observed_broker_liveness() {
             .await,
         Outcome::SignatureInvalid,
     );
-    signed_distribution(&daemon, false).await;
-    outcome(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-        Outcome::SignatureInvalid,
-    );
-    signed_distribution(&daemon, true).await;
-    completed(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-    );
-    assert!(daemon.state.path().join("bin/rtkd").is_file());
-    completed(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-    );
+    // This build came with no release channel, so nobody signed it and nothing is installed.
+    assert!(!daemon.state.path().join("bin/rtkd").exists());
     outcome(
         daemon
             .call::<ops::DaemonStart>(&DaemonRequest {
@@ -289,74 +272,7 @@ async fn native_startup_supplies_authority_for_holds_and_authorized_policy_chang
     );
 }
 
-/// §7.11 T-CELL, §20.1: the cell init ships beside `rtkd` under its own release-signed
-/// distribution artifact. Installation copies it beside `rtkd` only when that artifact covers
-/// its exact bytes, refuses an artifact that does not, and installs `rtkd` alone without one.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-async fn installation_carries_the_cell_init_only_under_its_signed_artifact() {
-    let (rtkd, init) = tokio::task::spawn_blocking(|| {
-        (
-            rtk_testkit::bin_path("rtkd", "rtkd"),
-            rtk_testkit::bin_path_with_features(
-                "rtk-custodian",
-                "rtk-cell-init",
-                &["cell-hypervisor"],
-            ),
-        )
-    })
-    .await
-    .unwrap();
-    // A distribution laid out as it ships: the cell init beside rtkd.
-    let distribution = rtk_testkit::private_tempdir().unwrap();
-    let binary = distribution.path().join("rtkd");
-    std::fs::copy(&rtkd, &binary).unwrap();
-    std::fs::copy(&init, distribution.path().join("rtk-cell-init")).unwrap();
-    let daemon = Daemon::start_binary(rtk_testkit::private_tempdir().unwrap(), binary, None).await;
-    let key = signed_distribution(&daemon, true).await;
-    let cell_init = |digest: [u8; 32]| {
-        use rtk_env::Clock;
-        let now = rtk_env::SystemClock.now();
-        let artifact = rtk_proto::Signed::sign(
-            rtk_sdk::installation::DistributionArtifact {
-                executable: "rtk-cell-init".into(),
-                sha256: digest,
-                not_before: now,
-                expires: now.saturating_add(DurationMs::from_days(1)),
-            },
-            &key,
-        )
-        .unwrap();
-        std::fs::write(
-            daemon.state.path().join("cell-init-distribution.rce"),
-            rtk_codec::to_vec(&artifact).unwrap(),
-        )
-        .unwrap();
-    };
-    let installed = daemon.state.path().join("bin/rtk-cell-init");
-    // An artifact that does not cover the cell init's bytes: nothing is installed.
-    cell_init([23; 32]);
-    outcome(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-        Outcome::SignatureInvalid,
-    );
-    assert!(!installed.exists());
-    assert!(!daemon.state.path().join("bin/rtkd").exists());
-    // Its signed bytes: installed beside rtkd, byte for byte.
-    let bytes = std::fs::read(distribution.path().join("rtk-cell-init")).unwrap();
-    cell_init(rtk_crypto::sha256(&bytes));
-    completed(
-        daemon
-            .call::<ops::Install>(&InstallRequest { system: false })
-            .await,
-    );
-    assert_eq!(std::fs::read(&installed).unwrap(), bytes);
-    assert!(daemon.state.path().join("bin/rtkd").is_file());
-}
-
-/// §7.11 T-CELL: a cell init without a valid signed distribution artifact constructs no T-CELL,
+/// §7.11 T-CELL: without a cell init that the release channel accepted there is no T-CELL,
 /// and the daemon says so in its typed status, not only in a log.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
@@ -372,44 +288,4 @@ async fn an_unverified_cell_init_reports_veiled_use_unavailable() {
         "{:?}",
         status.classes.unavailable
     );
-}
-
-async fn signed_distribution(daemon: &Daemon, correct_digest: bool) -> rtk_crypto::SigningKey {
-    let key = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::SeededRng::from_u64(8231),
-        rtk_crypto::KeyClass::ReleaseSigner,
-    );
-    let mut config: toml::Value =
-        toml::from_str(&completed(daemon.call::<ops::ConfigGet>(&Empty {}).await).toml).unwrap();
-    config["trust"]["release_signers"] = toml::Value::try_from(vec![key.verifying_key()]).unwrap();
-    completed(
-        daemon
-            .call::<ops::ConfigSet>(&ConfigDocument {
-                toml: toml::to_string(&config).unwrap(),
-            })
-            .await,
-    );
-    use rtk_env::Clock;
-    let now = rtk_env::SystemClock.now();
-    let digest = if correct_digest {
-        rtk_crypto::sha256(&std::fs::read(&daemon.binary).unwrap())
-    } else {
-        [17; 32]
-    };
-    let artifact = rtk_proto::Signed::sign(
-        rtk_sdk::installation::DistributionArtifact {
-            executable: "rtkd".into(),
-            sha256: digest,
-            not_before: now,
-            expires: now.saturating_add(DurationMs::from_days(1)),
-        },
-        &key,
-    )
-    .unwrap();
-    std::fs::write(
-        daemon.state.path().join("distribution.rce"),
-        rtk_codec::to_vec(&artifact).unwrap(),
-    )
-    .unwrap();
-    key
 }

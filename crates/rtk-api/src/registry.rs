@@ -287,6 +287,7 @@ impl OperationSpec {
                 | IdentityVeto
                 | Confirm
                 | SpaceClose
+                | SpaceInviteWithdraw
                 | ReportDeclare
         ) {
             result.push(F::DurablyQueued);
@@ -690,10 +691,10 @@ catalogue! {
     SpaceList: "space.list", 6, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
     SpaceGet: "space.get", 6, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
     SpaceUpdate: "space.update", 8, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
-    SpaceLeave: "space.leave", 3, SpaceRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody.";
+    SpaceLeave: "space.leave", 4, SpaceLeaveRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.";
     SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";
     SpaceInvite: "space.invite", 3, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.";
-    SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation this device sent that has admitted nobody yet.";
+    SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation that has admitted nobody yet: one this principal sent, or with space:admin anybody's.";
     SpaceRemove: "space.remove", 3, MemberRequest => Removal, Identity, false, "Remove a principal under membership policy. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
     SpaceFork: "space.fork", 8, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
     SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
@@ -720,7 +721,7 @@ catalogue! {
     JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Read one pending join request, as its approver or as its requester.";
     SpaceAutoAdmit: "space.auto_admit", 2, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";
     MessageRead: "message.read", 5, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates. For a view-once or after-n-reads message this takes one of its views; acknowledge it with ack.";
-    MessageEdit: "message.edit", 3, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
+    MessageEdit: "message.edit", 4, MessageEditRequest => SendResult, Send, false, "Supersede a text message without editing a typed request.";
     MessageCrossPost: "message.cross-post", 3, MessageCopyRequest => Vec<SendResult>, Send, false, "Re-encrypt messages into another space with provenance and consent.";
     MessageReshare: "message.reshare", 1, ReshareRequest => Vec<SendResult>, Send, false, "Share earlier messages of a space with members who joined after them, with provenance and author consent.";
     MessageSearch: "message.search", 5, SearchRequest => Page<MessageView>, Read, false, "Search the authorized local message index.";
@@ -757,7 +758,8 @@ catalogue! {
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
     RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
-    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Redrive an exhausted immutable send with its original idempotency key after reauthorization.";
+    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Send a message again that did not leave in time, after reauthorization and under its original idempotency key.";
+    OutboxDrop: "outbox.drop", 1, OutboxRedriveRequest => bool, Request, false, "Drop a message that did not leave in time, and erase its text here.";
     RequestRedrive: "request.redrive", 2, RequestRef => RequestView, Request, false, "Deliberately redrive dead-lettered work after reauthorization.";
     Claim: "claim", 2, ClaimRequest => ClaimResult, Request, false, "Claim work with a fenced generation and lease.";
     ClaimRenew: "claim.renew", 2, ClaimRequest => ClaimResult, Request, false, "Renew the current claim without reviving a stale holder.";
@@ -837,8 +839,8 @@ catalogue! {
     WebhookRotate: "webhook.rotate", 6, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
     BridgeAttach: "bridge.attach", 3, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
-    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";
-    BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
+    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first: one of your own, or any as a space administrator.";
+    BridgeList: "bridge.list", 3, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients, and your own that ended without being detached.";
     BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
     BridgeProposals: "bridge.proposals", 1, PageRequest => Page<BridgeProposalView>, Read, false, "List operations platform users proposed that wait for the caller's confirmation.";

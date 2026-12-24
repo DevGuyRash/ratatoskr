@@ -83,7 +83,7 @@ pub enum CellBackend {
     #[default]
     Unavailable,
     /// T-CELL was not constructed here, for the reason given: a host without what it needs,
-    /// or a cell init without a valid signed distribution artifact.
+    /// or a cell init that no release channel or conformance record accepted.
     Unconstructed(String),
     /// T-CELL: a fresh KVM virtual machine per run.
     #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
@@ -137,7 +137,7 @@ impl CellBackend {
     }
 
     /// As [`CellBackend::hypervisor`], for a cell init whose bytes must hash to `digest`, the
-    /// one its signed distribution artifact names; any other init constructs no T-CELL.
+    /// one the release channel or the conformance record names; any other init constructs no T-CELL.
     #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
     pub fn hypervisor_signed(
         init: &std::path::Path,

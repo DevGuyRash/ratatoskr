@@ -25,7 +25,7 @@ use rtk_proto::{
     ConsentSubject, Deliver, ReceiptKind, SendAccepted, StateChange,
 };
 use rtk_types::{
-    DurationMs, EffectClass, Generation, Kind, OpClass, Outcome, PrincipalId, QuietHours,
+    DeviceId, DurationMs, EffectClass, Generation, Kind, OpClass, Outcome, PrincipalId, QuietHours,
     RequestId, Seq, SpaceId, WakeLevel, WakeReason,
 };
 use rtk_wake::QuorumDecision;
@@ -54,6 +54,7 @@ on_both! {
     the_broker_enforces_header_claims_only => header_only;
     a_member_outside_the_audience_gets_the_header_alone => outside_audience;
     a_readmission_replaces_one_leaf_on_its_devices_request => readmission;
+    a_device_that_asked_to_leave_is_taken_out_by_any_member => leaving;
     a_private_space_answers_an_outsider_as_none_and_readmissions_have_their_own_rate => hidden_space;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
@@ -79,6 +80,28 @@ fn original_policy_layout_remains_readable_and_byte_stable() {
     assert_eq!(policy.generation, Generation(1));
     assert_eq!(policy.max_hops, 8);
     assert_eq!(rtk_codec::to_vec(&policy).unwrap(), bytes);
+
+    // What it does not say is what it always meant, and only something else is written.
+    assert!(policy.webhooks && !policy.awaiting_card);
+    let other = SpacePolicy {
+        webhooks: false,
+        awaiting_card: true,
+        ..policy.clone()
+    };
+    let written = rtk_codec::to_vec(&other).unwrap();
+    assert_eq!(
+        rtk_codec::from_slice::<SpacePolicy>(&written).unwrap(),
+        other
+    );
+    // Brokers wrote both fields for a day, whatever they said.
+    let mut spelled = serde_json::to_value(&policy).unwrap();
+    assert!(spelled.get("webhooks").is_none() && spelled.get("awaiting_card").is_none());
+    spelled["webhooks"] = true.into();
+    spelled["awaiting_card"] = false.into();
+    assert_eq!(
+        serde_json::from_value::<SpacePolicy>(spelled).unwrap(),
+        policy
+    );
 }
 
 /// A space created by `owner` with `policy` and `members` added at epoch 0 (so it is at epoch
@@ -778,19 +801,6 @@ async fn wakes(env: Env) {
     assert_eq!(deliver.header.statement.wake_requested, WakeLevel::Urgent);
     got[0].annotation().verify(&broker.key).unwrap();
 
-    // One target is no member: the sender is told, and the other one is woken all the same.
-    let outsider = PrincipalId::from_bytes([9; 16]);
-    let partly = Spec::text().wake(WakeLevel::Urgent, [member_id.principal, outsider]);
-    let accepted: SendAccepted =
-        open_or_refusal(&send(&mut owner, space, &partly, b"both of you").await).unwrap();
-    assert_eq!(
-        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
-        Some("wake-denied: not-in-space")
-    );
-    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
-    let got = items_through(&mut member, accepted.annotation.statement.seq.0, WAIT).await;
-    assert_eq!(wake_of(got.last().unwrap()), WakeLevel::Urgent);
-
     let up = Spec::text().wake(WakeLevel::Urgent, [owner_id.principal]);
     let accepted: SendAccepted =
         open_or_refusal(&send(&mut member, space, &up, b"urgent?").await).unwrap();
@@ -1098,13 +1108,29 @@ async fn quiet_hours(env: Env) {
         hours,
         tighten: false,
     };
-    let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
     let outcome = async |owner: &mut Client| {
+        // A message of its own each time: the same one again is answered as before.
+        let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
         let accepted: SendAccepted =
             open_or_refusal(&send(owner, space, &wake, b"wake").await).unwrap();
         accepted.wake.as_ref().map(ToString::to_string)
     };
     assert_eq!(outcome(&mut owner).await, None);
+
+    // Outside the window of the wake before.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // One target is no member: the sender is told, and the other one is woken all the same.
+    let outsider = PrincipalId::from_bytes([9; 16]);
+    let partly = Spec::text().wake(WakeLevel::Urgent, [member_id.principal, outsider]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &partly, b"both of you").await).unwrap();
+    assert_eq!(
+        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-denied: not-in-space")
+    );
+    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
+    let got = items_through(&mut member, accepted.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(wake_of(got.last().unwrap()), WakeLevel::Urgent);
 
     let mut malformed = hours(WakeLevel::None);
     malformed.until_minute = 1440;
@@ -1210,9 +1236,9 @@ async fn another_broker(env: Env) {
     let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
     member.close().await;
     let mut member = Client::connect(telling.addr, &env.ca, &member_id).await;
-    let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
     let mut outcome = async || {
-        // Each wake outside the window of the one before.
+        // Each wake is a message of its own, outside the window of the one before.
+        let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let reply = send(&mut owner, space, &wake, b"wake").await;
         let accepted: SendAccepted = open_or_refusal(&reply).unwrap();
@@ -1405,7 +1431,12 @@ async fn quorums(env: Env) {
         Outcome::PolicyDenied
     );
     state(&mut owner, &more(17)).await.unwrap();
+    // No session lasts that long.
+    owner.close().await;
+    second.close().await;
     clock.advance(DurationMs::from_days(2));
+    let mut owner = Client::connect(broker.addr, &env.ca, &ids[0]).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &ids[2]).await;
     let after = QuorumWatch {
         deadline: rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1)),
         ..more(18)
@@ -1738,7 +1769,8 @@ async fn readmission(env: Env) {
     let both = [owner_id, stranger_id];
     let smuggled = commit(bob_id, space, 1, Generation(1), &both, &[owner_id.device]);
     assert_eq!(refused(&bob.call(&smuggled).await), Outcome::PolicyDenied);
-    open_or_refusal::<SendAccepted>(&bob.call(&swap(bob_id, owner_id, 1, 1)).await).unwrap();
+    let swapped = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
+    let swapped: SendAccepted = open_or_refusal(&swapped).unwrap();
     let again = bob.call(&swap(bob_id, owner_id, 2, 1)).await;
     assert_eq!(
         refused(&again),
@@ -1758,6 +1790,26 @@ async fn readmission(env: Env) {
     let change = rtk_broker::wire::PolicyChange { space, policy };
     open_or_refusal::<AuthorityAck>(&owner.call(&change).await).unwrap();
     assert_eq!(named(&mut owner).await.unwrap(), [holder_id.principal]);
+    // One commit ended its old stay and began the new one. Asked from right before it, the space
+    // is the new stay: that commit, everything since, and where the record ends now.
+    let at = swapped.annotation.statement.seq;
+    let read = owner.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(at.0 - 1),
+        max: 64,
+    });
+    let corr = read.corr;
+    owner.send_frames(vec![read]).await;
+    let first = owner.response(corr).await.expect("an answer");
+    let welcome: rtk_broker::wire::WelcomeDeliver = open_or_refusal(&first).unwrap();
+    assert_eq!(welcome.annotation.statement.seq, at);
+    let end = loop {
+        let frame = owner.response(corr).await.expect("the read completes");
+        if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+            break end;
+        }
+    };
+    assert!(end.through > at, "not the end of the old stay");
     open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
     let denied = bob.call(&swap(bob_id, owner_id, 2, 2)).await;
     assert_eq!(refused(&denied), Outcome::PolicyDenied);
@@ -1766,6 +1818,69 @@ async fn readmission(env: Env) {
     let accepted = holder.call(&swap(holder_id, owner_id, 2, 2)).await;
     open_or_refusal::<SendAccepted>(&accepted).unwrap();
     for client in [owner, holder, bob, stranger] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+/// A device that asked to leave is taken out by any member, across a restart, for the stay it asked
+/// in and by a commit that does nothing else (§12.4). Nobody asks for somebody else, and a member
+/// that is only offline stays.
+async fn leaving(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let ids: Vec<Identity> = (0..4).map(|_| env.org.identity()).collect();
+    let [owner_id, bob_id, carol_id, stranger_id] = &ids[..] else {
+        unreachable!()
+    };
+    let mut owner = Client::connect(broker.addr, &env.ca, owner_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, carol_id).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, stranger_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut bob, &mut carol]).await;
+    let leave = rtk_broker::wire::SpaceLeave { space };
+    let takes_out = |by: &Identity, epoch, whom: &[DeviceId]| {
+        commit(by, space, epoch, Generation(1), &[], whom)
+    };
+
+    assert_eq!(refused(&stranger.call(&leave).await), Outcome::NotFound);
+    let unasked = bob.call(&takes_out(bob_id, 1, &[carol_id.device])).await;
+    assert_eq!(refused(&unasked), Outcome::PolicyDenied);
+    // Asking twice is one request.
+    for _ in 0..2 {
+        open_or_refusal::<Accepted>(&carol.call(&leave).await).unwrap();
+    }
+    for client in [owner, bob, carol, stranger] {
+        client.close().await;
+    }
+    broker.stop().await;
+
+    // Carol is away from here on, and so is the owner for a while.
+    let broker = env.start(Start::default()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, bob_id).await;
+    let both = [carol_id.device, owner_id.device];
+    let mut smuggled = vec![takes_out(bob_id, 1, &both)];
+    smuggled.push(takes_out(bob_id, 1, &[owner_id.device]));
+    let (adds, removes) = (&[stranger_id], &[carol_id.device]);
+    smuggled.push(commit(bob_id, space, 1, Generation(1), adds, removes));
+    for more in smuggled {
+        assert_eq!(refused(&bob.call(&more).await), Outcome::PolicyDenied);
+    }
+    let out = bob.call(&takes_out(bob_id, 1, &[carol_id.device])).await;
+    open_or_refusal::<SendAccepted>(&out).unwrap();
+
+    // She comes back, and what she asked in her last stay is over.
+    let mut owner = Client::connect(broker.addr, &env.ca, owner_id).await;
+    let back = commit(owner_id, space, 2, Generation(1), &[carol_id], &[]);
+    open_or_refusal::<SendAccepted>(&owner.call(&back).await).unwrap();
+    let again = bob.call(&takes_out(bob_id, 3, &[carol_id.device])).await;
+    assert_eq!(refused(&again), Outcome::PolicyDenied);
+
+    // The only administrator leaves the same way.
+    open_or_refusal::<Accepted>(&owner.call(&leave).await).unwrap();
+    let out = bob.call(&takes_out(bob_id, 3, &[owner_id.device])).await;
+    open_or_refusal::<SendAccepted>(&out).unwrap();
+    assert_eq!(refused(&owner.call(&leave).await), Outcome::NotFound);
+    for client in [owner, bob] {
         client.close().await;
     }
     broker.stop().await;

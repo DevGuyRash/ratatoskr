@@ -1,10 +1,12 @@
 # Security policy
 
-Ratatoskr has not been released. This policy applies from its first release (PRD §22.2).
+Ratatoskr has no signed release yet. The times below apply from the first one (PRD §22.2). Until then only the newest state of the `main` branch gets fixes, and nobody independent has reviewed the code. The [release notes](docs/RELEASE-NOTES.md) say what to expect of it.
 
 ## Report a vulnerability
 
-Use **Report a vulnerability** on the repository's Security page. It opens a private report. Do not open a public issue. Say which version you used and what an attacker gains. You will get an answer within three days.
+Use **Report a vulnerability** on the repository's Security page. It opens a private report. Say which version or commit you used and what an attacker gains. You will get an answer within three days.
+
+**If that button is missing, private reports are not switched on yet** (on 23 December 2026 they were not). Then open a public issue that says only that you have a security report and how to reach you. Put nothing about the fault in it.
 
 ## Patch window
 
@@ -22,7 +24,7 @@ Only the newest release gets fixes. An installation refuses to go back to an old
 
 ## How advisories are noticed
 
-`cargo xtask ci` fails on any RustSec advisory for the locked dependencies and for the built programs. It runs before every release. Between releases the maintainer runs `cargo deny fetch db && cargo deny --locked check advisories` once a week, and enables GitHub's Dependabot alerts for the GHSA database. No scheduled workflow does this, because automatic workflow runs are disabled in this repository.
+`cargo xtask ci` fails on any RustSec advisory for the locked dependencies and for the built programs. It runs before every release. Between releases the maintainer runs `cargo deny fetch db && cargo deny --locked check advisories` once a week, and watches GitHub's Dependabot alerts for the GHSA database, once [they are switched on](docs/RELEASING.md#what-the-owner-has-to-supply). No scheduled workflow does this: the check on GitHub starts by hand or by a push to a branch its workflow names.
 
 An advisory is never silenced to make a release pass. An exception needs an entry in `deny.toml` with the reason and the date it will be looked at again.
 

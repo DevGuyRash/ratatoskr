@@ -289,7 +289,7 @@ async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
         .await
         .unwrap();
     let endpoint = &alice.endpoint;
-    let standing = async || endpoint.standing_derivative_policy(space).await.unwrap();
+    let standing = async || endpoint.default_derivative_policy(space).await.unwrap();
     let renew = async || endpoint.renew_derivative_consent().await.unwrap();
     assert_eq!(standing().await, DerivativePolicy::default());
     assert!(!renew().await, "nothing was decided");

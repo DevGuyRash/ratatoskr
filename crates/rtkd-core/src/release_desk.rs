@@ -11,7 +11,9 @@ use crate::{
     release::{MAX_PACKAGE, ReleaseConfiguration, ReleasePackage, ReleaseRecord},
 };
 pub use rtk_broker::witnessing::WitnessNetwork;
-use rtk_crypto::{KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
+use rtk_crypto::{
+    KeyClass, KeyStore, OsRng, Passphrase, SeededRng, SigningKey, VerifyingKey, X25519Secret,
+};
 use rtk_env::Clock;
 use rtk_kt::{
     DowngradeStatement, LogHead, MemoryStore, NoteRole, RecordLog, ReleaseArtifact, ReleaseChannel,
@@ -22,9 +24,10 @@ use rtk_sdk::installation::{BuildConformance, ConformanceRecord};
 use rtk_types::{HasOutcome, Outcome, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use zeroize::Zeroizing;
 
 const SIGNER_KEY: &str = "rtkd.release.signer";
 const LOG_KEY: &str = "rtkd.release.log-seed";
@@ -94,28 +97,65 @@ fn signer(state: &Path) -> Result<SigningKey> {
         .ok_or_else(|| Error::refused(Outcome::NotFound, "release signer key"))
 }
 
-/// Sign the package at `artifact` as release `version`, and with `downgrade_from` also that an
-/// installation of that later version may go back to it.
+/// The part of `packages.json` (`cargo xtask package`) that a signer needs.
+#[derive(Deserialize)]
+struct PackageList {
+    packages: Vec<ListedPackage>,
+}
+#[derive(Deserialize)]
+struct ListedPackage {
+    name: String,
+    file: PathBuf,
+    version: u64,
+    sha256: String,
+}
+
+/// Sign the package `name` of the list at `packages`, whose files lie beside it, as a release of
+/// the line that `channel` pins. The version is the list's: a number typed by hand and one too
+/// high would make installations refuse every release up to it. With `downgrade_from`, sign also that an installation of that later version may go back to it. After a
+/// change of signers, `signers` is the set in force; the channel keeps naming the first.
 pub fn sign(
     state: &Path,
-    artifact: &Path,
-    version: u64,
+    channel: &Path,
+    signers: Option<ReleaseSignerSet>,
+    packages: &Path,
+    name: &str,
     downgrade_from: Option<u64>,
 ) -> Result<SignedRelease> {
+    let list: PackageList = serde_json::from_slice(&std::fs::read(packages)?)
+        .map_err(|_| Error::malformed("package list"))?;
+    let package = list
+        .packages
+        .into_iter()
+        .find(|package| package.name == name)
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "a package of that name in the list"))?;
+    let version = package.version;
     if downgrade_from.is_some_and(|from| from <= version) {
         return Err(Error::malformed(
             "a downgrade goes back from a later version",
         ));
     }
     let key = signer(state)?;
+    let trust = read::<ReleaseConfiguration>(channel)?.trust;
+    let signers = signers.unwrap_or(trust.signers);
+    if !signers.keys.contains(&key.verifying_key()) {
+        return Err(Error::denied("this key is not one of the signers in force"));
+    }
+    let (origin, generation) = (trust.origin.as_str(), signers.generation);
     let artifact = ReleaseArtifact {
         version,
-        digest: rtk_crypto::sha256(&std::fs::read(artifact)?),
+        digest: rtk_crypto::sha256(&std::fs::read(packages.with_file_name(&package.file))?),
     };
+    if data_encoding::HEXLOWER.encode(&artifact.digest) != package.sha256 {
+        return Err(Error::denied("the file is not the one in the list"));
+    }
     Ok(SignedRelease {
-        signature: rtk_kt::sign_release(&key, &artifact).map_err(domain)?,
+        signature: rtk_kt::sign_release(&key, origin, generation, &artifact).map_err(domain)?,
         downgrade: downgrade_from
-            .map(|from| Ok((from, rtk_kt::sign_downgrade(&key, from, &artifact)?)))
+            .map(|from| {
+                let signature = rtk_kt::sign_downgrade(&key, origin, generation, from, &artifact)?;
+                Ok((from, signature))
+            })
             .transpose()
             .map_err(|error: rtk_kt::KtError| domain(error))?,
         artifact,
@@ -128,6 +168,7 @@ pub fn sign_rotation(
     current: &ReleaseSignerSet,
     next: ReleaseSignerSet,
 ) -> Result<SignedRotation> {
+    signers(next.keys.clone(), next.threshold)?;
     let signature =
         rtk_kt::sign_release_signer_rotation(&signer(state)?, current, &next).map_err(domain)?;
     Ok(SignedRotation { next, signature })
@@ -199,10 +240,81 @@ pub fn conformance(parts: Vec<SignedConformance>) -> Result<Vec<u8>> {
     .map_err(domain)
 }
 
-/// The log's public key under `origin`, made on first use.
-pub fn log_key(state: &Path, origin: &str) -> Result<TransparencyPublicKey> {
+/// Binds an offline copy to its purpose.
+const COPY_CONTEXT: &[u8] = b"ratatoskr.release-log-key-copy/1";
+
+/// The log operator's public key for the log `origin`. One secret in the state directory gives
+/// every log a key pair of its own. It is made on first use, together with its only copy, at `copy`: an installation
+/// pins this key for good, and the key store cannot leave its machine (docs/RELEASING.md). The
+/// passphrase that opens the copy is returned that one time.
+pub fn log_key(
+    state: &Path,
+    origin: &str,
+    copy: Option<&Path>,
+) -> Result<(TransparencyPublicKey, Option<Passphrase>)> {
     LogHead::empty(origin).map_err(domain)?;
-    log_signer(state, origin).map(|key| key.public_key())
+    let keys = crate::custody::key_store(&state.join("release-log"))?;
+    let exists = keys.agreement_key(LOG_KEY).map_err(domain)?.is_some();
+    let passphrase = match (exists, copy) {
+        (true, None) => None,
+        (true, Some(_)) => {
+            return Err(Error::denied("the log key exists, and has its copy"));
+        }
+        (false, None) => return Err(Error::malformed("a new log key needs a place for its copy")),
+        (false, Some(copy)) => {
+            use rand_core::RngCore;
+            let mut seed = Zeroizing::new([0; 32]);
+            OsRng.fill_bytes(&mut *seed);
+            let passphrase = Passphrase::generate(&mut OsRng, 128).map_err(domain)?;
+            let wrapped = rtk_crypto::wrap_with_passphrase(
+                &mut OsRng,
+                &passphrase,
+                Default::default(),
+                COPY_CONTEXT,
+                &*seed,
+            )
+            .map_err(domain)?;
+            // The copy is on disk before the key can be used.
+            let mut file = rtk_crypto::private_fs::create(copy)?;
+            std::io::Write::write_all(&mut file, &rtk_codec::to_vec(&wrapped).map_err(domain)?)?;
+            file.sync_all()?;
+            store_log_secret(&*keys, &seed)?;
+            Some(passphrase)
+        }
+    };
+    drop(keys);
+    Ok((log_signer(state, origin)?.public_key(), passphrase))
+}
+
+/// Put the log key from its offline copy on a new machine, after the old one was lost.
+pub fn restore_log_key(state: &Path, copy: &Path, passphrase: &Passphrase) -> Result<()> {
+    let wrapped: rtk_crypto::PassphraseWrapped = read(copy)?;
+    let seed = rtk_crypto::unwrap_with_passphrase(&wrapped, passphrase, COPY_CONTEXT)
+        .map_err(|_| Error::denied("the passphrase does not open this copy"))?;
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+        seed.as_slice()
+            .try_into()
+            .map_err(|_| Error::malformed("log key copy"))?,
+    );
+    let keys = crate::custody::key_store(&state.join("release-log"))?;
+    if keys.agreement_key(LOG_KEY).map_err(domain)?.is_some() {
+        return Err(Error::denied("this machine has a log key already"));
+    }
+    store_log_secret(&*keys, &seed)
+}
+
+fn store_log_secret(keys: &impl KeyStore, seed: &[u8; 32]) -> Result<()> {
+    let secret = X25519Secret::generate(&mut SeededRng::from_seed(*seed));
+    keys.put_agreement_key(LOG_KEY, &secret).map_err(domain)
+}
+
+/// Where a log and the release it serves are kept. Everything there is public, and apart from the
+/// key, so that the operator can copy it.
+fn line(state: &Path, origin: &str) -> Result<PathBuf> {
+    let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())[..16]);
+    let directory = state.join("release-lines").join(name);
+    std::fs::create_dir_all(&directory)?;
+    Ok(directory)
 }
 
 fn log_signer(state: &Path, origin: &str) -> Result<TransparencySigningKey> {
@@ -216,12 +328,105 @@ fn log_signer(state: &Path, origin: &str) -> Result<TransparencySigningKey> {
     .map(|(_, key)| key)
 }
 
+/// A set of signers of whom no single one can release anything (§7.8).
+pub fn signers(keys: Vec<VerifyingKey>, threshold: u8) -> Result<ReleaseSignerSet> {
+    if threshold < 2 {
+        return Err(Error::denied("a release needs at least two signers"));
+    }
+    ReleaseSignerSet::new(keys, threshold).map_err(domain)
+}
+
 /// Encode a channel an installation can pin, after checking it as the installation will.
 pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
+    let set = &configuration.trust.signers;
+    signers(set.keys.clone(), set.threshold)?;
+    if configuration.trust.log_key.name() != configuration.trust.origin {
+        return Err(Error::denied("the log key belongs to another line"));
+    }
+    // With half of the witnesses or fewer, the log's operator could show each half another log.
+    let witnesses = &configuration.trust.witnesses;
+    if usize::from(witnesses.k) * 2 <= witnesses.witnesses.len() {
+        return Err(Error::denied("a release needs a majority of the witnesses"));
+    }
     let scratch = tempfile::tempdir()?;
     ReleaseChannel::open(scratch.path().join("check.db"), configuration.trust.clone())
         .map_err(domain)?;
     rtk_codec::to_vec(configuration).map_err(domain)
+}
+
+/// The trust in a channel file, or alone as `rtk install --system` pins it, in words: for a person
+/// to compare with the copy they keep. Who pins it trusts exactly these keys. Values that a party
+/// chose are quoted, so that none can imitate a line.
+fn describe_trust(trust: &rtk_kt::ReleaseTrust) -> String {
+    use std::fmt::Write;
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let mut text = String::new();
+    // Writing to a string cannot fail.
+    let _ = writeln!(text, "Log: {:?}", trust.origin);
+    let _ = writeln!(text, "Log key: {}", hex(&trust.log_key.to_bytes()));
+    let _ = writeln!(
+        text,
+        "Signers: {} of these {}, generation {}",
+        trust.signers.threshold,
+        trust.signers.keys.len(),
+        trust.signers.generation
+    );
+    for key in &trust.signers.keys {
+        let _ = writeln!(text, "  {}", hex(&key.to_bytes()));
+    }
+    let _ = writeln!(
+        text,
+        "Witnesses: {} of these {}, within {} hours",
+        trust.witnesses.k,
+        trust.witnesses.witnesses.len(),
+        trust.max_staleness.as_millis() / 3_600_000
+    );
+    for witness in &trust.witnesses.witnesses {
+        let _ = writeln!(
+            text,
+            "  {:?} {} at {:?}, operated by {:?}, {:?}",
+            witness.name,
+            hex(&witness.public_key.to_bytes()),
+            witness.cosigning_endpoint,
+            witness.declared_operator,
+            witness.independence,
+        );
+    }
+    let _ = writeln!(text, "Log operator: {:?}", trust.witnesses.host_operator);
+    text
+}
+
+/// A file that only holds a trust, in words.
+pub fn show_trust(trust: &Path) -> Result<String> {
+    Ok(describe_trust(&read(trust)?))
+}
+
+/// A channel file in words: its trust, and what it says about the download.
+pub fn show_channel(channel: &Path) -> Result<String> {
+    use std::fmt::Write;
+    let channel: ReleaseConfiguration = read(channel)?;
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let mut text = describe_trust(&channel.trust);
+    let _ = writeln!(text, "Served at: {:?}", channel.endpoint);
+    for address in &channel.addresses {
+        let _ = writeln!(text, "  at address {address}");
+    }
+    for ca in &channel.ca {
+        let _ = writeln!(
+            text,
+            "  under CA certificate {}",
+            hex(&rtk_crypto::sha256(ca))
+        );
+    }
+    let _ = match &channel.installer_artifact {
+        Some(artifact) => writeln!(
+            text,
+            "Accepts nothing older than: {}",
+            artifact.version.saturating_add(1)
+        ),
+        None => writeln!(text, "Accepts any version at first"),
+    };
+    Ok(text)
 }
 
 /// What a publication put in the output directory.
@@ -247,17 +452,18 @@ pub async fn publish(
     let pool = crate::custody::pool()?;
     let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
     let configuration: ReleaseConfiguration = read(configuration)?;
-    let directory = state.join("release-log");
     let trust = configuration.trust.clone();
+    let directory = line(state, &trust.origin)?;
     let now = clock.now();
     let (log, heads, checkpoint, index, current, rotations) = pool
         .submit({
             let (trust, state) = (trust.clone(), state.to_owned());
             move || -> Result<_> {
-                let key = log_signer(&state, &trust.origin)?;
-                if key.public_key() != trust.log_key {
+                let (public, _) = log_key(&state, &trust.origin, None)?;
+                if public != trust.log_key {
                     return Err(Error::denied("this log's key is not the channel's"));
                 }
+                let key = log_signer(&state, &trust.origin)?;
                 let (current, rotations) = accept(&directory, &trust, release, rotation)?;
                 let (log, heads, index) = append(&directory, &trust.origin, &current, now)?;
                 let checkpoint = log.checkpoint(&key).map_err(domain)?;
@@ -402,22 +608,28 @@ fn accept(
         Some((bytes, parts)) => current(bytes, parts)?,
     };
     signers
-        .verify_release(&current.artifact, &current.signatures)
+        .verify_release(&trust.origin, &current.artifact, &current.signatures)
         .map_err(domain)?;
     if let Some(statement) = &current.downgrade {
-        statement.verify(&signers).map_err(domain)?;
+        statement.verify(&signers, &trust.origin).map_err(domain)?;
     }
+    // As installations judge it: a downgrade withdrew every version up to the one it names.
     if let Some(previous) = &previous
         && current.artifact != previous.artifact
-        && current.artifact.version <= previous.artifact.version
-        && current
-            .downgrade
-            .as_ref()
-            .is_none_or(|statement| statement.from_version < previous.artifact.version)
     {
-        return Err(Error::denied(
-            "an older release needs a downgrade statement",
-        ));
+        let withdrawn = previous.downgrade.as_ref().map_or(0, |d| d.from_version);
+        let newest = previous.artifact.version.max(withdrawn);
+        if current.artifact.version == previous.artifact.version
+            || current.artifact.version <= newest
+                && current
+                    .downgrade
+                    .as_ref()
+                    .is_none_or(|statement| statement.from_version < newest)
+        {
+            return Err(Error::denied(
+                "a version up to the newest needs a downgrade statement from it",
+            ));
+        }
     }
     if changed {
         write(

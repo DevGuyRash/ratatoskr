@@ -90,6 +90,7 @@ where
             ),
             envelopes: Vec::new(),
             policy: Vec::new(),
+            authority: None,
         })
     };
     let id = alice
@@ -384,6 +385,8 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
         .unwrap(),
         authority: Some(pki.authority_cert.clone()),
         certificate: None,
+        controllers: None,
+        code: None,
     })
     .to_authority()
     .unwrap();

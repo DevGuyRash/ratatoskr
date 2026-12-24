@@ -18,8 +18,8 @@ use rtk_api::{
     dto::{SecretUseRequest, SecretUseResult},
 };
 use rtk_sdk::{
-    CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer, RequestSpec,
+    CallResult, EffectOutcome, EffectPermit, EffectRunner, EffectStanding, ExternalDeclaration,
+    ExternalResponse, ExternalSystem, LookupAnswer, RequestSpec,
 };
 use rtk_secrets::policy::{Destination, UseClause, UseForm};
 use rtk_types::{
@@ -211,15 +211,25 @@ pub(crate) async fn use_secret(
             .request_submission(record.space, request, call.intent)
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
-        // The same call, once its attempt is in the journal, reads how that ended: nothing that
-        // changed since, its deadline included, can make it one that did not happen.
+        // The same call, once it may have reached the destination, reads how that ended: nothing
+        // that changed since, its deadline included, can make it one that did not happen. Only
+        // this endpoint's own records can show that it did not.
         if earlier.is_some()
-            && let Ok(Some(attempt)) = runner.journaled_attempt(record.space, request).await
+            && !matches!(
+                runner.standing(record.space, request).await,
+                Ok(EffectStanding::NotDone)
+            )
         {
             let use_ = Journaled::new(&custody, handle, wanted, call);
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer().await.map_err(|_| {
+                unknown("the use began, and no broker is attached to read how it ended")
+            })?;
             let output = outcome(&runner, &client, record.space, request, &use_, true).await?;
-            return answer(output, Some(attempt.statement.attempt_id));
+            let attempts = runner.attempts(record.space, request).await;
+            return answer(
+                output,
+                attempts.ok().and_then(|attempts| attempts.last().copied()),
+            );
         }
     }
     if !separate {
@@ -428,10 +438,7 @@ impl ExternalSystem for Journaled<'_> {
             Used::Done(output) => {
                 CallResult::Done(response(serde_json::to_vec(&output).unwrap_or_default()))
             }
-            // Neither says whether the destination was reached.
-            Used::Unknown | Used::Refused(Outcome::Failed | Outcome::TimedOut) => {
-                CallResult::Ambiguous(response(Vec::new()))
-            }
+            Used::Unknown => CallResult::Ambiguous(response(Vec::new())),
             Used::Refused(outcome) => {
                 CallResult::Refused(response(outcome.to_string().into_bytes()))
             }

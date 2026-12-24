@@ -24,7 +24,8 @@ pub(super) async fn dispatch(
                         .map(|item| AirlockItemView {
                             space: item.space,
                             sender: item.inviter,
-                            org: item.org,
+                            org: item.who.credential.map(|(_, org)| org),
+                            who: item.who.to_string(),
                             introduction: item.introduction,
                             direct: item.direct,
                             name: item.name,
@@ -61,8 +62,15 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
             IntroductionStatus::Ended(outcome) => Some(outcome),
             _ => None,
         },
+        ended_by: sent.ended_by,
+        notice: sent.replaces.then(|| REPLACES.to_owned()),
     }
 }
+
+/// What an inviter is told before a member of whom nothing was heard is removed.
+const REPLACES: &str = "This member was added before and nothing was heard of it since. Unless \
+    something arrives while this device catches up, its device is removed now and invited anew. \
+    Until it answers it misses what is written in the space.";
 
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;
@@ -99,7 +107,8 @@ impl DispatchContext {
                     Some(local) => local.endpoint().airlock().await.map_err(domain)?,
                     None => Vec::new(),
                 };
-                if sent.status != IntroductionStatus::Pending
+                if sent.replaces
+                    || sent.status != IntroductionStatus::Pending
                     || held.iter().any(|item| item.space == space)
                 {
                     return Ok(sent);
@@ -150,20 +159,23 @@ impl DispatchContext {
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let pass = async |runtime: &EndpointRuntime| {
             let Ok(client) = runtime.sequencer().await else {
-                return;
+                return None;
             };
-            let kt = runtime.kt_source().await;
-            if let Err(error) = runtime
-                .endpoint()
-                .drive_introductions(&client, kt.as_ref())
-                .await
-            {
-                tracing::debug!(outcome = %error.outcome(), "an introduction waits for the next pass");
-            }
+            let kt = match runtime.kt_reader().await {
+                Ok(kt) => kt,
+                Err(error) => return Some(error.outcome()),
+            };
+            let endpoint = runtime.endpoint();
+            let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
+            let outcome = pass.err()?.outcome();
+            tracing::debug!(%outcome, "an introduction waits for the next pass");
+            Some(outcome)
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
         // does when a controller decides; what another principal did is looked for less often.
         let mut asked = std::collections::HashMap::new();
+        // Since when an endpoint's passes fail, until its operator was told once.
+        let mut failing = std::collections::HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -173,8 +185,9 @@ impl DispatchContext {
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
+                let device = runtime.device();
                 let (changes, idle) = asked
-                    .entry(runtime.device())
+                    .entry(device)
                     .or_insert_with(|| (runtime.endpoint().changes(), IDLE_BEATS));
                 *idle += 1;
                 if !changes.has_changed().unwrap_or(true) && *idle < IDLE_BEATS {
@@ -183,9 +196,20 @@ impl DispatchContext {
                 changes.mark_unchanged();
                 *idle = 0;
                 // A stop ends a pass midway: every step it interrupts is committed or not.
-                tokio::select! {
+                let failed = tokio::select! {
                     () = stop.cancelled() => return,
-                    () = pass(runtime) => {}
+                    failed = pass(runtime) => failed,
+                };
+                let Some(outcome) = failed else {
+                    failing.remove(&device);
+                    continue;
+                };
+                let since = failing
+                    .entry(device)
+                    .or_insert_with(|| Some(std::time::Instant::now()));
+                if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
+                    *since = None;
+                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, "an invitation or introduction makes no progress");
                 }
             }
         }

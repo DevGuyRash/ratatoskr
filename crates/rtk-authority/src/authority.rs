@@ -180,6 +180,9 @@ pub struct EnrollmentResult {
     pub certificate: Signed<DeviceCertificate>,
     pub admitted_by_label: Option<String>,
 }
+/// When this authority last renewed a principal's credential.
+const RENEWED_AT: &str = "credential-renewed-at";
+
 /// Authoritative state, retaining signed admission evidence and revocation tombstones.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalRecord {
@@ -213,6 +216,9 @@ pub struct Recovery {
     /// The device's announcement, for the journal its principal's devices read. A recovery this
     /// authority took over from another was announced there.
     pub announcement: Option<Signed<rtk_identity::RecoveryAnnouncement>>,
+    /// The controllers it brings, which go to that journal with the announcement (§12.9).
+    #[serde(default)]
+    pub controllers: Option<rtk_identity::RecoveredControllers>,
 }
 impl PrincipalRecord {
     /// The recovery signer the device set began with.
@@ -221,6 +227,29 @@ impl PrincipalRecord {
             .first()
             .map(|recovery| recovery.signer)
             .or(self.recovery_key)
+    }
+
+    /// The latest date a change to this principal's device set may carry at `now`. Its device dates
+    /// a change after everything in the history, and a clock that ran ahead may have written that.
+    /// Any later date is refused, so nobody signs a change that only begins to count in years.
+    pub(crate) fn latest_change(&self, now: Timestamp) -> Timestamp {
+        // The devices' clocks and this one differ by a little.
+        const SKEW: DurationMs = DurationMs::from_mins(1);
+        self.devices
+            .iter()
+            .map(|device| device.statement.issued_at)
+            .chain(
+                self.recovery_binding
+                    .iter()
+                    .map(|binding| binding.statement.bound_at),
+            )
+            .chain(
+                self.recoveries
+                    .iter()
+                    .map(|recovery| recovery.rotation.statement.rotated_at),
+            )
+            .fold(now, Timestamp::max)
+            .saturating_add(SKEW)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,7 +460,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 || old.namespace != config.namespace
                 || old.kt_vrf != config.kt_vrf
                 || old.kt_log != config.kt_log
-                || config.authority.issued_at < old.authority.issued_at)
+                // Only a certificate that has not begun is followed by one from before it: a clock
+                // that ran ahead made it (§4.1).
+                || config.authority.issued_at < old.authority.issued_at.min(clock.now()))
         {
             return Err(denied());
         }
@@ -1068,7 +1099,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 &admission,
                 &self.config.authority,
                 &self.root,
-                self.clock.now(),
                 plan.kind,
                 plan.recovery_key,
             )?;
@@ -1185,7 +1215,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let now = self.clock.now();
         let held = &record.enrollment.credential.statement;
-        if !rtk_identity::renewal_due(held.expiry, now) {
+        // What was issued first may last longer than a renewal. What this authority renewed while
+        // its clock ran ahead is recognized by the day it says it did.
+        let renewed: Option<Timestamp> = self.db.read(key(RENEWED_AT, &principal)?).await?;
+        if !rtk_identity::renewal_due(held.expiry, now)
+            && held.issued_at <= now
+            && renewed.is_none_or(|at| at <= now)
+        {
             return Ok(record);
         }
         let authority = &self.config.authority;
@@ -1220,6 +1256,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         record.enrollment.credential = renewal.credential;
         record.authority_certificate = renewal.authority;
         tx.changes.push(self.db.change(pk, &record).await?);
+        let renewed_at = self.clock.now();
+        tx.changes.push(
+            self.db
+                .change(key(RENEWED_AT, &principal)?, &renewed_at)
+                .await?,
+        );
         self.stage_kt(
             &mut tx,
             vec![(rtk_kt::LookupIdentifier::Principal(principal), entry)],
@@ -1260,7 +1302,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     proof,
                     self.root.certified(&record.authority_certificate),
                     &self.root,
-                    record.enrollment.credential.statement.issued_at,
                     record.enrollment.credential.statement.kind,
                     record.first_recovery_key(),
                 )?
@@ -1668,7 +1709,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || record.recovery_key.is_some_and(|key| key != bound.key)
             || bound.key == first.device_key
             || bound.bound_at < first.issued_at
-            || bound.bound_at > self.clock.now()
+            || bound.bound_at > record.latest_change(self.clock.now())
         {
             return Err(denied());
         }
@@ -1693,7 +1734,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked || now >= record.enrollment.credential.statement.expiry {
             return Err(missing());
         }
-        admission.announced(now)?;
+        admission.check(now)?;
         if record.recoveries.iter().any(|recovery| {
             recovery.certificate == admission.certificate && recovery.rotation == admission.rotation
         }) {
@@ -1708,6 +1749,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .certificate
             .verify(&signer)
             .map_err(|_| missing())?;
+        if let Some(controllers) = &admission.controllers {
+            controllers.named_by(&signer)?;
+            // The org manages these controllers, and a code never takes them over (§25 F1).
+            let managed: Option<rtk_proto::ControllerSet> = self
+                .db
+                .read(key("org-controller-set", &c.principal)?)
+                .await?;
+            if managed.is_some() {
+                return Err(denied());
+            }
+        }
         let rotation = &admission.rotation.statement;
         if c.admitted_by != Admitter::RecoverySigner(c.principal)
             || c.client_class != ClientClass::Native
@@ -1741,6 +1793,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             rotation: admission.rotation.clone(),
             device_signature: admission.device_signature,
             announcement: Some(admission.announcement.clone()),
+            controllers: admission.controllers.clone(),
         });
         // The chain checks both signatures of the rotation, and that no earlier code comes back.
         if self.device_set(&record).await?.is_none() {

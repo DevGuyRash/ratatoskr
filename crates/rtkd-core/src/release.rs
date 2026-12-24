@@ -3,7 +3,12 @@ use crate::{Error, Result};
 use rtk_env::Clock;
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::IpAddr, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Installer-delivered public trust, independent of the broker and its update surface.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,23 +45,67 @@ pub struct ReleaseRecord {
     pub consistency: BTreeMap<u64, Vec<u8>>,
 }
 
-/// The one rule for what may be installed (§7.8): the threshold of the signers in force, a fresh
-/// witnessed head of the release log that includes the release, and no version older than the
-/// accepted one without a signed downgrade. Accepting it moves the rollback floor. Exactly the
-/// artifact accepted last needs no new proof, so that an installation can be tried again.
-pub(crate) fn accept(
+/// A release that was installed, and what it was checked against.
+#[derive(Clone, Debug, Serialize)]
+pub struct Verified {
+    #[serde(flatten)]
+    pub artifact: rtk_kt::ReleaseArtifact,
+    pub evidence: rtk_kt::ReleaseEvidence,
+}
+impl Verified {
+    /// The same in words, as of `now`.
+    pub fn describe(&self, now: rtk_types::Timestamp) -> String {
+        let evidence = &self.evidence;
+        let keys: Vec<_> = evidence
+            .signers
+            .iter()
+            .map(|key| data_encoding::HEXLOWER.encode(&key.to_bytes()[..8]))
+            .collect();
+        format!(
+            "Release {}: signed by {} release signers ({}), {} required. Logged as entry {}, \
+             which {} confirmed at most {} minutes ago.",
+            self.artifact.version,
+            keys.len(),
+            keys.join(", "),
+            evidence.threshold,
+            evidence.log_size,
+            evidence.witnesses.join(" and "),
+            now.saturating_since(evidence.witnessed_at)
+                .as_millis()
+                .div_ceil(60_000),
+        )
+    }
+}
+
+/// [`accept`] for a release handed over as files. Exactly the artifact accepted last needs no new
+/// proof there, so that an installation can be tried again. A download gets no such leave: a
+/// server that keeps offering the installed release has to show that it still is the newest.
+#[cfg(target_os = "linux")]
+pub(crate) fn accept_file(
     channel: &mut rtk_kt::ReleaseChannel,
     record: &ReleaseRecord,
     artifact: &[u8],
     now: rtk_types::Timestamp,
 ) -> Result<()> {
-    if record.rotations.len() > 32 {
-        return Err(Error::malformed("release rotations"));
-    }
     if channel.accepted().map_err(domain)?.is_some_and(|accepted| {
         accepted == record.update.artifact && accepted.digest == rtk_crypto::sha256(artifact)
     }) {
         return Ok(());
+    }
+    accept(channel, record, artifact, now).map(|_| ())
+}
+
+/// The one rule for what may be installed (§7.8): the threshold of the signers in force, a fresh
+/// witnessed head of the release log whose last entry is the release, and no version older than
+/// the accepted one without a signed downgrade. Accepting it moves the rollback floor.
+pub(crate) fn accept(
+    channel: &mut rtk_kt::ReleaseChannel,
+    record: &ReleaseRecord,
+    artifact: &[u8],
+    now: rtk_types::Timestamp,
+) -> Result<rtk_kt::ReleaseEvidence> {
+    if record.rotations.len() > 32 {
+        return Err(Error::malformed("release rotations"));
     }
     for (next, signatures) in &record.rotations {
         channel.rotate(next, signatures).map_err(domain)?;
@@ -108,14 +157,49 @@ fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "release channel")
 }
 
+/// One installation's release records, held by the only process that may change it. Accepting a
+/// release, putting its program in place and running it are one step to every other update:
+/// otherwise an update that accepted an older release could put it over a newer one.
+pub(crate) struct Held {
+    state: PathBuf,
+    /// The lock ends when the last clone closes, or with the process.
+    lock: Arc<std::fs::File>,
+}
+
+/// Hold the records in `state`, or refuse because another process does.
+pub(crate) fn hold(state: &Path) -> Result<Held> {
+    #[cfg(windows)]
+    rtk_ipc::ensure_secure_socket_dir(state)?;
+    #[cfg(not(windows))]
+    std::fs::create_dir_all(state)?;
+    // The file stays: another process may be about to lock it, and a new one would be another lock.
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    // Whoever can open it can hold it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let lock = options.open(state.join("release.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Held {
+            state: state.to_owned(),
+            lock: Arc::new(lock),
+        }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::refused(
+            Outcome::Overloaded,
+            "another update of this installation is running",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 /// The package is fetched directly from the installer-pinned HTTPS channel through rtk-net.
 /// Acceptance commits before installation; a failed install can retry the exact accepted
 /// package without weakening the rollback floor. No code is loaded from the broker.
-pub async fn refresh(
-    state: &Path,
+pub(crate) async fn refresh(
+    held: &Held,
     configuration: &Path,
     destination: &Path,
-) -> Result<rtk_kt::ReleaseArtifact> {
+) -> Result<Verified> {
     let configuration = configuration.to_owned();
     let pool = crate::custody::pool()?;
     let config: ReleaseConfiguration = pool
@@ -184,10 +268,13 @@ pub async fn refresh(
             "release channel response",
         ));
     }
-    let state = state.to_owned();
+    let state = held.state.clone();
+    // The pool finishes this even when the caller goes away, so it keeps the lock as well.
+    let lock = held.lock.clone();
     let destination = destination.to_owned();
     let now = clock.now();
     pool.submit(move || -> Result<_> {
+        let _lock = lock;
         let package: ReleasePackage = rtk_codec::from_slice_with_limits(
             &response.body,
             rtk_codec::Limits {
@@ -197,10 +284,6 @@ pub async fn refresh(
             },
         )
         .map_err(|_| Error::malformed("release package"))?;
-        #[cfg(windows)]
-        rtk_ipc::ensure_secure_socket_dir(&state)?;
-        #[cfg(not(windows))]
-        std::fs::create_dir_all(&state)?;
         let mut channel =
             rtk_kt::ReleaseChannel::open(state.join("release.db"), config.trust).map_err(domain)?;
         if channel.accepted().map_err(domain)?.is_none() {
@@ -240,7 +323,7 @@ pub async fn refresh(
             rotations,
             consistency,
         };
-        accept(&mut channel, &record, &artifact, now)?;
+        let evidence = accept(&mut channel, &record, &artifact, now)?;
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -257,7 +340,10 @@ pub async fn refresh(
         pending.as_file().sync_all()?;
         pending.persist(&destination).map_err(|e| e.error)?;
         rtk_crypto::private_fs::sync_directory(parent)?;
-        Ok(record.update.artifact)
+        Ok(Verified {
+            artifact: record.update.artifact,
+            evidence,
+        })
     })
     .map_err(domain)?
     .await

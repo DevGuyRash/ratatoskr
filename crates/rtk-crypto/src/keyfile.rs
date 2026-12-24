@@ -264,6 +264,29 @@ impl FileKeyStore {
         unlock: Unlock<'_>,
         machine: &MachineId,
     ) -> Result<Self, KeyStoreError> {
+        Self::unlock(path, unlock, Some(machine))
+    }
+
+    /// Bind the key file at `path`, wrapped under `unlock`, to `machine` in place of the machine it
+    /// was made on. Only for moving a whole installation deliberately (§19): everywhere else a key
+    /// file from another machine is refused (§4.4).
+    pub fn rebind(
+        path: &Path,
+        unlock: Unlock<'_>,
+        machine: &MachineId,
+    ) -> Result<(), KeyStoreError> {
+        let mut store = Self::unlock(path, unlock, None)?;
+        store.machine_binding = machine.binding();
+        let state = lock(&store.state).clone();
+        store.persist(&state)
+    }
+
+    /// Open the key file at `path` as bound to `machine`, or as bound to whatever machine it names.
+    fn unlock(
+        path: &Path,
+        unlock: Unlock<'_>,
+        machine: Option<&MachineId>,
+    ) -> Result<Self, KeyStoreError> {
         private_files_supported(path)?;
         let lock = lock_file(path)?;
         let params: ParamsFile = decode(&read_small(&params_path(path))?)?;
@@ -272,8 +295,8 @@ impl FileKeyStore {
         if file.format != FORMAT {
             return Err(KeyStoreError::UnsupportedFormat(file.format));
         }
-        let machine_binding = machine.binding();
-        if file.machine_binding != machine_binding {
+        let machine_binding = file.machine_binding;
+        if machine.is_some_and(|machine| machine.binding() != machine_binding) {
             return Err(KeyStoreError::MachineBindingMismatch);
         }
         let wrap_key = params.argon2id.derive_key(unlock.secret(), &params.salt)?;

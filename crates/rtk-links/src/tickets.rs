@@ -54,6 +54,9 @@ const MAX_REFUSED: usize = 64;
 const MAX_WAITING: usize = 256;
 /// The most reservations one poll returns.
 const MAX_TASKS: usize = 8;
+/// How long an enrolled device can fetch its answer, whatever became of the link meanwhile. From
+/// the consumption on it is the only way to the principal made for it.
+pub const ANSWER_KEPT: DurationMs = DurationMs::from_days(7);
 
 /// The body of a redemption `POST`. Never logged: it carries the bearer credential.
 #[derive(Clone, Serialize, Deserialize)]
@@ -181,6 +184,7 @@ struct Holder {
     claim: Vec<u8>,
     ip: IpClass,
     consumed: bool,
+    consumed_at: Option<Timestamp>,
     #[serde(with = "serde_bytes")]
     reply: Option<Vec<u8>>,
 }
@@ -350,11 +354,16 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .filter(|_| state.holders.contains_key(&exchange))
         {
             // A consumed use still answers its own redeemer until the ticket would have expired,
-            // so that a lost answer can be fetched again. A revoked ticket answers nobody.
-            let answers = holder.redemption == submission.redemption
-                && now < row.declaration.expiry
+            // so that a lost answer can be fetched again. A revoked ticket answers nobody, but for
+            // the device an enrollment consumed it for: a principal may exist by then.
+            let served = now < row.declaration.expiry
                 && (row.check(facts, now).is_ok()
                     || holder.consumed && row.state(now) == State::Consumed);
+            let enrolled = !join
+                && holder
+                    .consumed_at
+                    .is_some_and(|at| now < at.saturating_add(ANSWER_KEPT));
+            let answers = holder.redemption == submission.redemption && (served || enrolled);
             return if answers {
                 Ok(holder.answer())
             } else {
@@ -399,6 +408,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             claim,
             ip,
             consumed: false,
+            consumed_at: None,
             reply: None,
         };
         state.holders.insert(exchange, false);
@@ -524,6 +534,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         let ip = holder.ip;
         holder.consumed = true;
+        holder.consumed_at = Some(now);
         holder.claim = Vec::new();
         holder.reply = reply;
         state.holders.insert(exchange, true);

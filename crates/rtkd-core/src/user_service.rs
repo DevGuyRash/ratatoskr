@@ -185,8 +185,16 @@ impl UserService {
     }
 
     /// Stop the service and remove its registration, its credential and the installed
-    /// executables. The state directory keeps the identity, its keys and its messages.
+    /// executables with the release trust they pinned. The state directory keeps the identity, its
+    /// keys and its messages.
     pub async fn remove(&self) -> Result<()> {
+        // No update may put a program back behind this.
+        let mut held = Vec::new();
+        for line in lines(&self.state) {
+            if line.records.is_dir() {
+                held.push(crate::release::hold(&line.records)?);
+            }
+        }
         // A shell without the user's session bus reaches no service manager. What is registered
         // there runs on, so nothing it needs may go.
         if manager::registered(self)? {
@@ -200,13 +208,15 @@ impl UserService {
             manager::unregister(self)?;
         }
         remove_file(&self.token_file())?;
-        remove_file(&self.executable())?;
-        remove_file(&self.executable().with_file_name(format!(
-            "{}{}",
-            crate::ops::daemon::CELL_INIT,
-            std::env::consts::EXE_SUFFIX
-        )))?;
-        Ok(())
+        // With each program goes what its channel pinned and accepted, and only that: the state
+        // directory is also where the identity, its keys and its messages are.
+        for line in lines(&self.state) {
+            remove_file(&line.program)?;
+            for suffix in ["", "-wal", "-shm"] {
+                remove_file(&line.records.join(format!("release.db{suffix}")))?;
+            }
+        }
+        crate::ops::gateway::forget_unused_channel(&self.state)
     }
 
     /// Whether this service, and no other daemon, answers on its socket.
@@ -239,33 +249,116 @@ impl UserService {
     }
 }
 
+/// A program that an installation takes from a release line of its own (§7.8).
+struct Line {
+    /// Its name, and that of its channel file.
+    name: &'static str,
+    /// Where `release.db` records what the channel pinned and accepted.
+    records: PathBuf,
+    program: PathBuf,
+}
+
+/// The programs of a user install. The cell init (§7.11) is a Linux program.
+fn lines(state: &Path) -> Vec<Line> {
+    let bin = state.join("bin");
+    let mut lines = vec![Line {
+        name: "rtkd",
+        records: state.to_owned(),
+        program: bin.join(format!("rtkd{}", std::env::consts::EXE_SUFFIX)),
+    }];
+    if cfg!(target_os = "linux") {
+        lines.push(Line {
+            name: crate::ops::daemon::CELL_INIT,
+            records: state.join("cell-init"),
+            program: bin.join(crate::ops::daemon::CELL_INIT),
+        });
+    }
+    lines
+}
+
+/// The channel file of `line` in the package this program was started from: `bin` and `share` lie
+/// side by side in every one. It is never taken from a caller, because whoever names the release
+/// signers chooses the program that runs.
+pub(crate) fn packaged_channel(line: &str) -> Result<Option<PathBuf>> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let channel = executable
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join(format!("share/ratatoskr/channels/{line}.rce")));
+    Ok(channel.filter(|path| path.is_file()))
+}
+
+/// Put the programs of a user install in place, each as its release channel accepts it: the check
+/// is the one every update passes (§7.8, §20.1). Returns what was newly verified. A program that
+/// is there and still is the accepted release stays as it is; `update` brings a newer one.
+pub async fn install(state: &Path) -> Result<Vec<(&'static str, crate::release::Verified)>> {
+    rtk_ipc::ensure_secure_socket_dir(state)?;
+    rtk_ipc::ensure_secure_socket_dir(&state.join("bin"))?;
+    let mut verified = Vec::new();
+    for line in lines(state) {
+        rtk_ipc::ensure_secure_socket_dir(&line.records)?;
+        let held = crate::release::hold(&line.records)?;
+        if line.program.try_exists()? {
+            crate::release::installed(&line.records, &line.program).await?;
+            continue;
+        }
+        match packaged_channel(line.name)? {
+            Some(channel) => {
+                let release = crate::release::refresh(&held, &channel, &line.program).await?;
+                verified.push((line.name, release));
+            }
+            None if line.name == "rtkd" => {
+                return Err(Error::refused(
+                    Outcome::SignatureInvalid,
+                    "nobody signed this build: it came with no release channel. Install a release, or use it without installing: `rtk --start-daemon up`",
+                ));
+            }
+            // A release without veiled uses.
+            None => {}
+        }
+    }
+    crate::ops::gateway::keep_channel(state)?;
+    Ok(verified)
+}
+
+/// The digest of the cell init that this installation's release channel accepted, for a custodian
+/// that has to check the bytes it starts (§7.11).
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+pub(crate) fn accepted_cell_init(state: &Path) -> Result<[u8; 32]> {
+    let database = state.join("cell-init").join("release.db");
+    if !database.is_file() {
+        return Err(Error::refused(Outcome::NotFound, "an installed cell init"));
+    }
+    rtk_kt::ReleaseChannel::accepted_at(&database)
+        .map_err(|error| Error::refused(error.outcome(), "the cell init's release record"))?
+        .map(|accepted| accepted.digest)
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "an installed cell init"))
+}
+
 /// Refresh the release channel (§7.8) into `destination`. When that is the executable of the
-/// service registered for `state`, the service runs the accepted release afterwards.
+/// service registered for `state`, the service runs the accepted release afterwards. Another
+/// update of the same installation is refused until then.
 pub async fn update(
     state: &Path,
     channel: &Path,
     destination: &Path,
-) -> Result<rtk_kt::ReleaseArtifact> {
-    let service = if state.is_dir() {
-        let service = UserService::new(state)?;
-        let runs = destination.canonicalize().is_ok_and(|path| {
-            service
-                .executable()
-                .canonicalize()
-                .is_ok_and(|own| own == path)
-        });
-        (runs && service.token_file().try_exists()?).then_some(service)
-    } else {
-        None
-    };
-    let Some(service) = service else {
-        return crate::release::refresh(state, channel, destination).await;
-    };
+) -> Result<crate::release::Verified> {
+    let held = crate::release::hold(state)?;
+    let service = UserService::new(state)?;
+    let runs = destination.canonicalize().is_ok_and(|path| {
+        service
+            .executable()
+            .canonicalize()
+            .is_ok_and(|own| own == path)
+    });
+    if !runs || !service.token_file().try_exists()? {
+        return crate::release::refresh(&held, channel, destination).await;
+    }
     // Windows does not replace the file of a running program.
     if cfg!(windows) {
         service.stop().await?;
     }
-    let accepted = crate::release::refresh(state, channel, destination).await;
+    let accepted = crate::release::refresh(&held, channel, destination).await;
     let restarted = if accepted.is_ok() {
         service.restart().await
     } else {
@@ -288,7 +381,7 @@ pub fn read_token(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     Ok(seed)
 }
 
-fn remove_file(path: &Path) -> Result<()> {
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),

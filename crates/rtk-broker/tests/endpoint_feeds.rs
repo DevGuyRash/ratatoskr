@@ -7,11 +7,11 @@ mod common;
 
 use common::*;
 use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot, RevokedSecret};
-use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit};
+use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit, SecretRevocationAck};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
 };
-use rtk_types::{MessageRef, Outcome, SecretHandleId, SpaceId};
+use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
@@ -107,11 +107,27 @@ async fn incremental(env: Env) {
     let first = send_text(&mut alice, space, 1, b"burned first").await;
     let second = send_text(&mut alice, space, 1, b"burned second").await;
     open_or_refusal::<AuthorityAck>(&alice.call(&burn(&alice_id, space, &first)).await).unwrap();
-    open_or_refusal::<AuthorityAck>(
+    open_or_refusal::<SecretRevocationAck>(
         &alice
             .call(&RevokeSubmit {
                 id: RevocationId::from_bytes(random16()),
                 target: RevocationTarget::Secret { space, handle },
+                compromised_since: None,
+                requested_at: now(),
+            })
+            .await,
+    )
+    .unwrap();
+    // The end of a generation is told apart from the end of the secret.
+    open_or_refusal::<SecretRevocationAck>(
+        &alice
+            .call(&RevokeSubmit {
+                id: RevocationId::from_bytes(random16()),
+                target: RevocationTarget::SecretThrough {
+                    space,
+                    handle,
+                    through: Generation(1),
+                },
                 compromised_since: None,
                 requested_at: now(),
             })
@@ -141,12 +157,17 @@ async fn incremental(env: Env) {
     // Whose secret it is, only its holders can read: the feed says who asked.
     assert_eq!(
         full.revoked_secrets,
-        vec![RevokedSecret {
+        [None, Some(Generation(1))].map(|through| RevokedSecret {
             space,
             handle,
             issuer: alice_id.principal,
-        }]
+            through,
+        })
     );
+    // How far the log goes, so that a reader knows whether it missed a removal.
+    let (named, head) = full.logs[0];
+    assert_eq!((full.logs.len(), named), (1, space));
+    assert!(head >= second.annotation.statement.seq);
     let cursor = space_cursor(&full, space);
     assert_eq!(full.after, Vec::new());
 

@@ -1,0 +1,218 @@
+//! What tells a server from a copy of it (PRD §19).
+//!
+//! A backup brings back whoever was removed since, and forgets which effects happened. Copies are
+//! also made by tools that know nothing of Ratatoskr, so nothing can rely on a mark that says
+//! "copy". It is the other way round: a state is a copy unless it holds a claim, the file `place`,
+//! that fits the machine, the path and the very file it lies in. A tool that copies the state makes
+//! another file.
+//!
+//! Only four things claim a place: `rtkd server init`, a broker's first start in a directory that
+//! never held one, `rtkd server restore` of an unused final backup, and a broker that found both of
+//! its journals complete. A claim that does not fit is left as it is, so a disk that comes back to
+//! its machine is whole again.
+//!
+//! The broker inside a person's own daemon makes no claim: nothing moves such an installation as a
+//! whole, so its owner could not avoid the closure (§5.1). There only a copy that somebody declared
+//! counts.
+//!
+//! What this cannot tell: a snapshot or an image of a whole system, which carries the machine's ID
+//! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
+//! the same machine; and files written back over the existing ones.
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
+};
+
+/// The claim, in the state directory it speaks of.
+pub const CLAIM: &str = "place";
+/// Held by the one process that runs the state.
+pub const LOCK: &str = "place.lock";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Claim {
+    /// The server itself, where this says.
+    Here(Place),
+    /// A copy, wherever it is.
+    Copy,
+    /// A final backup took the server away.
+    Moved(Move),
+}
+
+/// Where a claim holds. What a platform does not tell is absent, and compared as such.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Place {
+    machine: Option<String>,
+    path: String,
+    /// A file system gives a freed number out again, so the time goes with it.
+    inode: Option<u64>,
+    created: Option<Duration>,
+}
+
+/// Which final backup a server went into.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    pub to: PathBuf,
+    /// The backup's own name for itself.
+    pub id: String,
+}
+
+/// What a state directory is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The server itself.
+    Here,
+    /// A copy, or the server after its disk or machine was changed: nothing tells which.
+    Copy(Copied),
+    /// The server is elsewhere since a final backup.
+    Moved(Move),
+    /// No claim was ever made here.
+    Unclaimed,
+}
+
+/// What shows that a state is a copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Copied {
+    /// It was restored or started as one.
+    Declared,
+    OtherMachine,
+    /// It belongs at this path.
+    OtherPath(String),
+    OtherFile,
+    /// There is no claim, or none that can be read.
+    Unknown,
+}
+impl std::fmt::Display for Copied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declared => f.write_str("it was restored from a backup that may miss something"),
+            Self::OtherMachine => f.write_str("it was made on another machine"),
+            Self::OtherPath(path) => write!(f, "it was made in {path}"),
+            Self::OtherFile => f.write_str(
+                "its files were put here by a tool that copies files, or the disk was replaced",
+            ),
+            Self::Unknown => f.write_str("nothing shows that it is the original"),
+        }
+    }
+}
+
+impl Place {
+    fn of(file: &File, path: &Path) -> io::Result<Self> {
+        let about = file.metadata()?;
+        #[cfg(unix)]
+        let inode = Some(std::os::unix::fs::MetadataExt::ino(&about));
+        #[cfg(not(unix))]
+        let inode = None;
+        Ok(Self {
+            machine: rtk_crypto::MachineId::detect()
+                .ok()
+                .map(|machine| data_encoding::HEXLOWER.encode(&machine.binding())),
+            path: path.to_string_lossy().into_owned(),
+            inode,
+            created: about
+                .created()
+                .ok()
+                .and_then(|at| at.duration_since(UNIX_EPOCH).ok()),
+        })
+    }
+}
+
+/// What the state in `directory` is.
+pub fn standing(directory: &Path) -> io::Result<Standing> {
+    let file = match File::open(directory.join(CLAIM)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Standing::Unclaimed),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    (&file).take(64 * 1024).read_to_end(&mut bytes)?;
+    // Made, and the process ended before it was written.
+    if bytes.is_empty() {
+        return Ok(Standing::Unclaimed);
+    }
+    // A longer claim may have stood here before: only the first line counts.
+    let line = bytes
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    Ok(match serde_json::from_slice(line) {
+        Err(_) => Standing::Copy(Copied::Unknown),
+        Ok(Claim::Copy) => Standing::Copy(Copied::Declared),
+        Ok(Claim::Moved(moved)) => Standing::Moved(moved),
+        Ok(Claim::Here(claimed)) => {
+            let here = Place::of(&file, &directory.canonicalize()?)?;
+            if claimed == here {
+                Standing::Here
+            } else if claimed.machine != here.machine {
+                Standing::Copy(Copied::OtherMachine)
+            } else if claimed.path != here.path {
+                Standing::Copy(Copied::OtherPath(claimed.path))
+            } else {
+                Standing::Copy(Copied::OtherFile)
+            }
+        }
+    })
+}
+
+/// Claim that the server is the state in `directory`, which will lie at the canonical `path`.
+pub fn claim(directory: &Path, path: &Path) -> io::Result<()> {
+    write(directory, |file| Ok(Claim::Here(Place::of(file, path)?)))
+}
+
+/// Say that the state in `directory` is a copy.
+pub fn declare_copy(directory: &Path) -> io::Result<()> {
+    write(directory, |_| Ok(Claim::Copy))
+}
+
+/// Say that the server went into a final backup.
+pub fn declare_moved(directory: &Path, moved: &Move) -> io::Result<()> {
+    write(directory, |_| Ok(Claim::Moved(moved.clone())))
+}
+
+/// Say nothing about the state in `directory` any more.
+pub fn withdraw(directory: &Path) -> io::Result<()> {
+    std::fs::remove_file(directory.join(CLAIM))?;
+    rtk_crypto::private_fs::sync_directory(directory)
+}
+
+/// Write in place and never by rename, because the claim names its own file. One short write: an
+/// interrupted one leaves the old claim or the new one.
+fn write(directory: &Path, claim: impl FnOnce(&File) -> io::Result<Claim>) -> io::Result<()> {
+    let path = directory.join(CLAIM);
+    let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            rtk_crypto::private_fs::create(&path)?
+        }
+        Err(error) => return Err(error),
+    };
+    let mut text = serde_json::to_vec(&claim(&file)?).map_err(io::Error::other)?;
+    text.push(b'\n');
+    file.rewind()?;
+    file.write_all(&text)?;
+    file.sync_all()?;
+    file.set_len(text.len() as u64)?;
+    file.sync_all()?;
+    rtk_crypto::private_fs::sync_directory(directory)
+}
+
+/// The right to run the state in one directory, until this is dropped or the process ends.
+#[derive(Debug)]
+pub struct Held(#[allow(dead_code)] File);
+
+/// Take that right, or `None` while another process has it.
+pub fn hold(directory: &Path) -> io::Result<Option<Held>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(LOCK))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Held(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}

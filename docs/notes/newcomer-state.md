@@ -4,7 +4,7 @@ Owner: `crates/rtk-sdk/src/newcomer.rs`. Requirements: PRD §7.7 (verification s
 
 ## The problem
 
-The members of a space hold state that is a function of its sequenced log: the policy bundle with its authority snapshots, named roles, grants, revocations and issuer keys; policy changes waiting for their group commit; the andons in force; and, in a space that requires `call.sframe`, the call and the speaking policy. A device admitted later cannot read that log. It must be told the state, and whoever tells it can lie.
+The members of a space hold state that is a function of its sequenced log: the policy bundle with its authority snapshots, named roles, grants, revocations and issuer keys; policy changes waiting for their group commit; the andons in force; the bridges attached to it; and, in a space that requires `call.sframe`, the call and the speaking policy. A device admitted later cannot read that log. It must be told the state, and whoever tells it can lie.
 
 Three requirements pull against each other: the newcomer ends with the members' state although its committer is honest, slow or gone; it is never refused its work for good while it waits; and no single member can make it hold something else. With history `none` nobody can prove the past to it. Two things can be had: it can compare the word of one holder with that of another, and it can always say how sure it is.
 
@@ -74,6 +74,16 @@ A member that stopped with `missing-control` does not come back by itself: an an
 
 A committer that misses controls hands their positions over with the state, so a newcomer misses them too and holds no difference against it. The price is that a liar can name controls it did not miss, or hide behind ones that everybody misses: its newcomer then stays `unchecked` or stops, and nothing names the liar. That is no more than any member can do with a false anchor, and nobody honest is blamed.
 
+## Attached bridges
+
+Whether a bridge is attached decides who may post a space's words elsewhere, and whose account of what somebody outside said is believed. Every member has to know the same, those who join later too, so an attachment is an entry of the state (`rtk-sdk/src/bridge_approval.rs`): what was approved, the device that declared it, and the positions where it began and ended.
+
+- **It is judged once, where its announcement was sequenced.** The space's approvals travel in it. Each counts if a device in the group signed it with the key in its leaf and its principal is a named approver there and a human, and if a device of that human signed the confirmation. Members know different devices of a principal, so the announcement carries how the approver came to them, each step signed by one before it, back to the first device, which every member of the group holds. That an approver leaves or the threshold rises afterwards changes nothing. What no announcement can prove is judged by the attacher before it attaches and by the bridge before it carries anything: that the confirming device was not removed since, that no agent can use it, and that the person was shown the right words. Members do not compare those words, because the next build may say it differently.
+- **It ends in the sequence.** The attacher, or whoever else may attach or administer, says so in a control, which goes out even while a growth of the membership waits to be confirmed. It also ends at the commit after which the attacher, the attaching device or the bridge is not in the group, and at the control after which the attacher does not hold `bridge:attach`. A device readmitted in one commit ends nothing.
+- **An ended entry stays until its expiry**, so a second copy of the announcement does not revive it. It is compared like every other entry: a member that missed the announcement and read the end would otherwise be taken for complete, and alone believe the bridge again at a second copy. Then it leaves the state at the next commit or change of rights, and each member keeps it by itself to read old messages.
+- **A message is the bridge's if the entry stood at its position**, whenever it is read, and no revocation of the attacher or of the attaching device was in its identity journal by then. The entry ends only with the commit that takes the attacher out, which can come much later. Members read that journal at different times, so this is asked at each reading and is no part of the state. While a member's authority is stale, it takes nothing sequenced since it last heard of revocations for the bridge's.
+- **The bridge asks more than the state before each post:** whether its attacher or the attaching device is revoked, and whether the authority journal has removed the attachment. Those come before the space hears of them.
+
 ## Limits on resources
 
 - A limit refuses something new, never a tightening, and the limit on live state is the limit on handed state.
@@ -131,6 +141,7 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 | A member confers a right and admits somebody before it hears that the first was sequenced | Both count | `calls.rs` `a_right_conferred_while_the_same_member_admits_somebody_holds_nobody_back` |
 | A member loses `invite` while its admission is on the way | The sequencer refuses the commit; the space goes on | `rtkd-core` `ops_g_governance.rs` `an_admission_overtaken_by_a_tightening_is_refused_and_the_space_goes_on` |
 | An expelled member is invited back | It has default rights; its roles and grants do not return | `an_expelled_member_returns_without_what_it_held` |
+| A member's device is revoked, or its org expels it | A member that may remove it does so by itself, on the signed removal or expulsion in the principal's journal; then a stranger can join | `rtk-e2e` `revoked_members.rs` |
 | The host keeps one member from a control's content | That member vouches for nothing until a later anchor agrees; one that differs stops only that member | `a_member_kept_from_a_control_blames_nobody` |
 | The host reads, drops or alters the state | It is sealed; the Welcome is refused and the genuine one still works | `the_host_neither_reads_nor_alters_the_handed_state` |
 
@@ -140,7 +151,7 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 - **Principals, not people.** "Another holder" is another principal. A person who controls two principals in a space can be both sources. Nothing in a credential says so.
 - **Fork.** A committer can always put a newcomer in a group of its own (RFC 9420 §16.12). The epoch comparisons of §7.7 detect that, not this mechanism.
 - **Late truth.** Until an honest holder speaks, colluders can have a false state confirmed. The newcomer has acted on it by then. The evidence says who signed it.
-- **A revoked device until its Remove.** A state control that a dishonest or lagging sequencer takes from a revoked device applies at every member until a commit removes the device. What it issued counts for nothing at a member that knows of the revocation; a role it edited has to be edited again.
+- **A revoked device until its Remove.** A member that may remove the device commits the Remove by itself once it is online ([`departure.rs`](../../crates/rtk-sdk/src/departure.rs)). A state control that a dishonest or lagging sequencer takes from a revoked device applies at every member until a commit removes the device. What it issued counts for nothing at a member that knows of the revocation; a role it edited has to be edited again.
 - **An older posture.** A conferral may present an unexpired posture that a newer one has replaced, or that a root signed before it was rotated. It stays valid until it expires, and the operation boundary checks the current one.
 - **An editor can make members doubt themselves.** Who may confer rights can send a conferral with a posture that no root signed. It applies nowhere, and every member marks that it may be behind, because none can tell it from one signed by a root it does not know. Like any missed control, that costs nobody else anything.
 - **An inviter can make everybody wait.** One that puts a posture signed by a made-up root into its admission data stops every member at that position, and nothing names it. A member whose pin of a replaced root lags has to wait there too, until its operator pins the new one, and the two look alike. Going on after a while is no way out: whoever skipped the admission data would have to reject the commit behind it.

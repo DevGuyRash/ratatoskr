@@ -4,7 +4,7 @@
 fn main() -> std::process::ExitCode {
     #[cfg(unix)]
     {
-        rtk_calls::process::main_for(rtk_calls::process::Role::Media)
+        rtk_env::on_main_stack(|| rtk_calls::process::main_for(rtk_calls::process::Role::Media))
     }
     #[cfg(not(unix))]
     {

@@ -324,7 +324,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.list/2"
+    "schema": "cli.json.bridge.list/3"
   },
   "bridge.proposals": {
     "operation": "bridge.proposals",
@@ -737,7 +737,8 @@
             "older_than_30_days": false,
             "grows_with_membership": false
           }
-        ]
+        ],
+        "version": 1
       },
       "status": "completed"
     },
@@ -1031,7 +1032,9 @@
     "operation": "device.get",
     "reply": {
       "result": {
-        "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ=="
+        "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ==",
+        "device": "device:ambqgaydambqgaydambqgaydam",
+        "this_device": true
       },
       "status": "completed"
     },
@@ -1043,7 +1046,9 @@
       "result": {
         "items": [
           {
-            "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ=="
+            "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ==",
+            "device": "device:ambqgaydambqgaydambqgaydam",
+            "this_device": true
           }
         ],
         "next_cursor": "page-2"
@@ -1133,7 +1138,8 @@
             "infrastructure": "Example Cloud"
           }
         ],
-        "untrusted_note": "Please admit me"
+        "untrusted_note": "Please admit me",
+        "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
       },
       "status": "completed"
     },
@@ -1165,7 +1171,8 @@
                 "infrastructure": "Example Cloud"
               }
             ],
-            "untrusted_note": "Please admit me"
+            "untrusted_note": "Please admit me",
+            "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           }
         ],
         "next_cursor": "page-2"
@@ -1196,7 +1203,16 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ],
+        "leaving": [],
+        "closed": null
       },
       "status": "completed"
     },
@@ -1297,7 +1313,16 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ],
+        "closed": null,
+        "leaving": []
       },
       "status": "completed"
     },
@@ -7563,8 +7588,10 @@
         "wake": {
           "granted": "none",
           "requested": "normal",
-          "tier": "E"
-        }
+          "tier": "E",
+          "outcome": null
+        },
+        "receipts": []
       },
       "status": "completed"
     },
@@ -7779,7 +7806,9 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           },
           {
             "at": 1000,
@@ -7818,7 +7847,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           },
           {
             "at": 1000,
@@ -7843,7 +7874,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -7930,7 +7963,9 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           },
           {
             "at": 1000,
@@ -7969,7 +8004,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           },
           {
             "at": 1000,
@@ -7994,7 +8031,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           }
         ],
         "next_cursor": "page-2"
@@ -8051,7 +8090,8 @@
             "handle": "builder@example.org",
             "kind": "human",
             "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "who": "`builder@example.org` (principal:aaaaaaaaaaaaaaaaaaaaaaaaaa), a person of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           },
           "space_name": "Example"
         },
@@ -8213,7 +8253,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -8274,7 +8316,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -8346,7 +8390,9 @@
           "supersedes": null,
           "superseded_by": null,
           "host_readable": false,
-          "provenance": null
+          "provenance": null,
+          "burn_label": null,
+          "shared": null
         },
         "edited": null
       },
@@ -8432,7 +8478,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.edit/3"
+    "schema": "cli.json.message.edit/4"
   },
   "message.read": {
     "operation": "message.read",
@@ -8510,7 +8556,9 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "host_readable": true,
-        "provenance": "verified by the host, not by a member; forgeable by the host"
+        "provenance": "verified by the host, not by a member; forgeable by the host",
+        "shared": null,
+        "burn_label": null
       },
       "status": "completed"
     },
@@ -8557,7 +8605,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           },
           {
             "at": 1000,
@@ -8588,7 +8638,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": "asserted by the member that brought it in, not by its author"
+            "provenance": "asserted by the member that brought it in, not by its author",
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -8672,7 +8724,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next_cursor": "page-2"
@@ -9414,7 +9468,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         },
         "result": {
@@ -9795,7 +9851,16 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ],
+        "leaving": [],
+        "closed": null
       },
       "status": "completed"
     },
@@ -9823,7 +9888,16 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ],
+        "leaving": [],
+        "closed": null
       },
       "status": "completed"
     },
@@ -9851,7 +9925,16 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ],
+        "closed": null,
+        "leaving": []
       },
       "status": "completed"
     },
@@ -9883,7 +9966,9 @@
         "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "until": 5000,
         "accepted": true,
-        "outcome": null
+        "outcome": null,
+        "notice": null,
+        "ended_by": null
       },
       "status": "completed"
     },
@@ -9947,7 +10032,16 @@
               "verified_at": 1000,
               "required_within": 3600000,
               "content_held": false
-            }
+            },
+            "size_buckets": [
+              256,
+              1024,
+              4096,
+              16384,
+              65536
+            ],
+            "closed": null,
+            "leaving": []
           }
         ],
         "next_cursor": "page-2"
@@ -9999,7 +10093,9 @@
         ],
         "contradiction": {
           "acknowledged_at": 1000,
-          "disputed_with": ["principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"],
+          "disputed_with": [
+            "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
           "evidence": "authenticated-peer-comparison",
           "evidence_digest": "0000000000000000000000000000000000000000000000000000000000000000",
           "fault": {
@@ -10067,7 +10163,16 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ],
+        "leaving": [],
+        "closed": null
       },
       "status": "completed"
     },
@@ -10227,7 +10332,16 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ],
+        "leaving": [],
+        "closed": null
       },
       "status": "completed"
     },
@@ -10353,8 +10467,18 @@
             "verified_at": 1000,
             "required_within": 3600000,
             "content_held": false
-          }
-        }
+          },
+          "size_buckets": [
+            256,
+            1024,
+            4096,
+            16384,
+            65536
+          ],
+          "closed": null,
+          "leaving": []
+        },
+        "recovery_note": null
       },
       "status": "completed"
     },
@@ -10560,7 +10684,8 @@
             "label": "sealed",
             "history": "none",
             "without_separation": true,
-            "confidentiality": "sealed"
+            "confidentiality": "sealed",
+            "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           }
         ],
         "sent": [
@@ -10569,7 +10694,9 @@
             "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "until": 5000,
             "accepted": false,
-            "outcome": "declined-by-recipient-policy"
+            "outcome": "declined-by-recipient-policy",
+            "notice": null,
+            "ended_by": null
           }
         ]
       },
@@ -10636,7 +10763,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "shared": null,
+            "burn_label": null
           }
         ],
         "next": null
@@ -10667,6 +10796,19 @@
         "expires": 5000,
         "notices": [
           "notice"
+        ],
+        "spaces": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "build",
+            "messages": 1,
+            "omitted": [
+              {
+                "reason": "burn-class",
+                "messages": 2
+              }
+            ]
+          }
         ]
       },
       "status": "completed"
@@ -10680,7 +10822,20 @@
         "contacts": 2,
         "consent": true,
         "messages": 1,
-        "expires": 5000
+        "expires": 5000,
+        "spaces": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "build",
+            "messages": 1,
+            "omitted": [
+              {
+                "reason": "not-restored",
+                "messages": 1
+              }
+            ]
+          }
+        ]
       },
       "status": "completed"
     },
@@ -10727,7 +10882,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           }
         ],
         "next": null
@@ -10938,7 +11095,8 @@
               "directory": "/var/lib/agent/inbox",
               "messages": 0,
               "outcome": null,
-              "protection": "only this account writes here"
+              "protection": "only this account writes here",
+              "withheld": 1
             }
           }
         ]
@@ -10977,7 +11135,8 @@
             "seq": 7,
             "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
-        ]
+        ],
+        "named": []
       },
       "status": "completed"
     },

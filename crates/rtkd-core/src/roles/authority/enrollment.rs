@@ -57,6 +57,12 @@ fn announcements(record: &rtk_authority::PrincipalRecord) -> Vec<rtk_identity::I
                 announcement: recovery.announcement.clone()?,
                 authority: None,
                 certificate: Some(recovery.certificate.clone()),
+                controllers: recovery.controllers.clone(),
+                code: Some(rtk_identity::SpentCode {
+                    signer: recovery.signer,
+                    rotation: recovery.rotation.clone(),
+                    device_signature: recovery.device_signature,
+                }),
             })
         })
         .collect()
@@ -250,6 +256,9 @@ async fn recover<P: JournalApplier, J: JournalStore>(
     admission: rtk_identity::RecoveryAdmission,
 ) -> Result<AuthorityResponse, AuthorityFailure> {
     let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
+    if admission.controllers.is_some() {
+        crate::recovery::offered()?;
+    }
     let certificate = admission.certificate.clone();
     // The new device can check its principal's first signer only by the first device's own word.
     // Refused before the code is spent.
@@ -397,9 +406,8 @@ pub(crate) async fn recover_here(
     }
 }
 
-/// The org's declaration of a device it certified: where the keys of an org-managed set are, as
-/// this deployment set them up, and otherwise what the device itself states. Its custodian is
-/// published first, so that the declaration names the class KT carries.
+/// The credential of `principal` as the authority has it now, renewed first if that is due, with its
+/// KT entry for the broker to publish.
 async fn certified<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     principal: PrincipalId,
@@ -429,6 +437,9 @@ async fn certified<P: JournalApplier, J: JournalStore>(
     })
 }
 
+/// The org's declaration of a device it certified: where the keys of an org-managed set are, as
+/// this deployment set them up, and otherwise what the device itself states. Its custodian is
+/// published first, so that the declaration names the class KT carries.
 async fn declare<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     standing: Signed<rtk_identity::DeviceStanding>,
@@ -449,7 +460,7 @@ async fn declare<P: JournalApplier, J: JournalStore>(
             .map_err(|_| AuthorityFailure::of(Outcome::SignatureInvalid))?
             .clone();
     let mut records = rtk_identity::CustodyRecords::default();
-    records.standings.insert(device, vec![standing]);
+    records.state(standing);
     if let Some(custodian) = custodian {
         if custodian.statement.certificate.statement.device != device {
             return Err(denied());
@@ -797,7 +808,11 @@ pub(crate) async fn redeem_org_ticket(
     if result.certificate.statement.principal != principal
         || result.credential.statement.org != provision.anchor.org
         || result.credential.statement.kind != rtk_proto::PrincipalKind::Agent
-        || !provision.anchor.authorities.contains(&authority)
+        || !runtime.enrolls_as().accepts(
+            result.credential.statement.kind,
+            &result.certificate.statement.key_custody,
+        )
+        || !provision.anchor.names(&authority)
     {
         return Err(denied().into());
     }

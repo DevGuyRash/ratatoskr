@@ -71,7 +71,7 @@ pub(crate) enum Command {
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
-        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+        reply: oneshot::Sender<BrokerResult<crate::wire::SecretRevocationAck>>,
     },
     ForceClose {
         caller: Caller,
@@ -171,7 +171,7 @@ pub(crate) enum Command {
     Member {
         caller: Caller,
         after: Seq,
-        reply: oneshot::Sender<BrokerResult<(Recipient, Seq)>>,
+        reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
     GrantFence {
         caller: Caller,
@@ -210,6 +210,11 @@ pub(crate) enum Command {
     Readmitters {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<crate::wire::Readmitters>>,
+    },
+    /// The calling device asks to be taken out of the space (§12.4).
+    Leave {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
     /// A redeemed join ticket opens the exchange its redeemer and its creator use (§13.8).
     OpenJoinExchange {
@@ -514,10 +519,11 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. }
         | Command::Burn { reply, .. }
-        | Command::SecretRevocation { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
+        Command::SecretRevocation { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
+        Command::Leave { reply, .. } => drop(reply.send(Err(error))),
         Command::OpenJoinExchange { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinCard { reply } => drop(reply.send(Err(error))),
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
@@ -607,6 +613,13 @@ struct Readmission {
     request: RequestId,
 }
 
+/// A member device's own request to be taken out of the space (§12.4).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Leaving {
+    /// Where the stay it ends began: it says nothing about a later one.
+    joined_at: Seq,
+}
+
 /// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BridgeHandoffState {
@@ -656,6 +669,11 @@ fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
 /// `device`'s open request to be readmitted (§4.6).
 fn readmission_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("readmission", device.as_bytes())
+}
+
+/// `device`'s request to be taken out of the space (§12.4).
+fn leaving_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("leaving", device.as_bytes())
 }
 
 /// How long a device's request to be readmitted lets a member replace its old leaf: as long as the
@@ -1064,6 +1082,7 @@ where
             | Command::ModeratePost { caller, .. }
             | Command::JoinRequest { caller, .. }
             | Command::Readmitters { caller, .. }
+            | Command::Leave { caller, .. }
             | Command::BridgeHandoff { caller, .. }
             | Command::BridgeHandoffs { caller, .. }
             | Command::Evidence { caller, .. } => Some(caller),
@@ -1286,13 +1305,7 @@ where
                 after,
                 reply,
             } => {
-                let _ = reply.send(self.reader(&caller, after).map(|recipient| {
-                    let last = Seq(self.state.next_seq.0.saturating_sub(1));
-                    (
-                        recipient,
-                        recipient.until.map_or(last, |until| until.min(last)),
-                    )
-                }));
+                let _ = reply.send(self.reader(&caller, after));
             }
             Command::GrantFence {
                 caller,
@@ -1384,6 +1397,10 @@ where
             }
             Command::Readmitters { caller, reply } => {
                 let _ = reply.send(self.readmitters(&caller));
+            }
+            Command::Leave { caller, reply } => {
+                let result = self.leave(&caller).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::OpenJoinExchange {
                 request,
@@ -1532,7 +1549,9 @@ where
     /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
     /// from the space that its rotation landed. Nothing else is open to the previous key. A device
     /// that was removed since reads up to its removal and nothing later, also when it was added
-    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended.
+    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended. One
+    /// that was readmitted by the very commit that ended its old stay (§4.6 step 4), and asks from
+    /// right before that commit, follows the new stay: the commit is all that is left of the old.
     fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -1541,21 +1560,23 @@ where
             entry.principal == caller.principal
                 && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
         };
+        let member = self
+            .roster
+            .members
+            .get(&caller.device)
+            .filter(|entry| is_caller(entry));
         let left = self
             .roster
             .departed
             .get(&caller.device)
-            .filter(|left| after < left.until && is_caller(&left.entry));
+            .filter(|left| after < left.until && is_caller(&left.entry))
+            .filter(|left| {
+                after.0.saturating_add(1) != left.until.0
+                    || member.is_none_or(|entry| entry.joined_at != left.until)
+            });
         let (entry, until) = match left {
             Some(left) => (&left.entry, Some(left.until)),
-            None => (
-                self.roster
-                    .members
-                    .get(&caller.device)
-                    .filter(|entry| is_caller(entry))
-                    .ok_or_else(BrokerError::not_found)?,
-                None,
-            ),
+            None => (member.ok_or_else(BrokerError::not_found)?, None),
         };
         Ok(Recipient {
             device: caller.device,
@@ -2972,6 +2993,37 @@ where
         holders.iter().eq([&returning])
     }
 
+    /// Keep the caller's request to be taken out of the space until a commit does it (§12.4).
+    async fn leave(&mut self, caller: &Caller) -> BrokerResult<Accepted> {
+        self.member_write(caller).await?;
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        let joined_at = self.member(caller)?.joined_at;
+        if !self.leaves(&mut txn, caller.device, joined_at).await? {
+            let request = encode(&Leaving { joined_at })?;
+            txn.put(StateTable::Registers, leaving_key(caller.device), request)
+                .await?;
+            txn.commit().await?;
+        }
+        Ok(Accepted {
+            seq: None,
+            data: None,
+        })
+    }
+
+    /// Whether `device`, a member since `joined_at`, asked to be taken out of the space.
+    async fn leaves(
+        &self,
+        txn: &mut P::Txn,
+        device: DeviceId,
+        joined_at: Seq,
+    ) -> BrokerResult<bool> {
+        let request = txn.get(StateTable::Registers, leaving_key(device)).await?;
+        let request = request.map(|bytes| decode::<Leaving>(&bytes)).transpose()?;
+        Ok(request.is_some_and(|leaving| leaving.joined_at == joined_at))
+    }
+
     /// Whom a restored member device asks for its readmission: the `invite` holders, its own
     /// principal last; or, where that principal is the only one, its other devices and then
     /// every other member.
@@ -3032,7 +3084,7 @@ where
                 .federation
                 .as_ref()
                 .is_some_and(|federation| federation.home_of(org).is_some())
-                || self.shared.kt.entry(value.principal).is_some()
+                || self.shared.kt.entry(value.principal)?.is_some()
             {
                 validations.push(
                     self.validate_identity_permission(org, certificate.clone(), permission.clone())
@@ -3181,6 +3233,19 @@ where
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+            // Its principal removed the device, and the journal says so. Members that know refuse the
+            // Add and others accept it, which would split the space (§4.3, §7.7).
+            if shared
+                .journals
+                .authority_state(
+                    rtk_proto::Scope::Principal(statement.principal),
+                    crate::journal::removed_device_key(statement.device),
+                )
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
+            }
             // The broker checks what it can of the certificate (its signature, where the
             // admitting key is known to it); endpoints validate admission (§4.3).
             if let rtk_proto::Admitter::Device(admitter) = statement.admitted_by {
@@ -3255,8 +3320,16 @@ where
                 .as_ref()
                 .is_some_and(|guest| guest.creator == caller.principal)
                 && self.guest(caller.principal).is_none();
+            // Whoever asked to leave is taken out by any member, in a commit that does nothing else.
+            let leaves = commit.adds.is_empty()
+                && commit.removes.len() == 1
+                && self.leaves(&mut txn, *device, entry.joined_at).await?;
             // Replaced, and judged with its Add above.
-            if entry.principal != caller.principal && !added.contains(device) && !own_guest {
+            if entry.principal != caller.principal
+                && !added.contains(device)
+                && !own_guest
+                && !leaves
+            {
                 authorize(
                     registry,
                     caller.principal,
@@ -3393,8 +3466,9 @@ where
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
         for device in &removed {
-            txn.delete(StateTable::Registers, readmission_key(*device))
-                .await?;
+            for key in [readmission_key(*device), leaving_key(*device)] {
+                txn.delete(StateTable::Registers, key).await?;
+            }
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
@@ -4136,14 +4210,13 @@ where
         Ok((decision == Some(target)).then_some(rtk_retention::copy::CopyState::Delivered))
     }
 
-    /// Who can burn a sequenced item on request (§8.4): the author their own message, and holders
-    /// of `burn` the others'. A report is evidence, so of others only the moderators it was made to
-    /// can let go of it (§9.4). A commit or a control is how members got to where they are: one that
-    /// is gone is missing for whoever has yet to read it, so its author needs `burn`, too.
+    /// The one rule for who can burn a message on request (§8.4): the author their own, from any of
+    /// their devices, and holders of `burn` the others'. A report is evidence, so of others only the
+    /// moderators it was made to can let go of it (§9.4). A control is part of how members got to
+    /// where they are, so its author needs `burn`, too.
     fn may_burn(
         &self,
         caller: &Caller,
-        record: &LogRecord,
         header: &rtk_proto::PublicHeader,
         now: Timestamp,
     ) -> BrokerResult<()> {
@@ -4151,7 +4224,7 @@ where
             .roster
             .devices_of(caller.principal)
             .any(|device| device == header.sender_device);
-        if own && matches!(record, LogRecord::Message(_)) && header.kind != Kind::Control {
+        if own && header.kind != Kind::Control {
             return Ok(());
         }
         if let Some(moderators) = header.reports_to() {
@@ -4164,7 +4237,7 @@ where
         authorize(
             &self.shared.registry,
             caller.principal,
-            &self.policy.rights_of(caller.principal),
+            &self.rights_of(caller.principal),
             rights::BURN,
             self.space,
             None,
@@ -4196,29 +4269,6 @@ where
             .find(|item| item.seq == target.seq)
             .map(|item| LogRecord::decode(&item.ciphertext).map(|record| (item.generation, record)))
             .transpose()?;
-        // An author holds `burn` for its own messages, from any of its devices (§6.10).
-        let own = found
-            .as_ref()
-            .and_then(|(_, record)| record.sender())
-            .is_some_and(|sender| {
-                sender == caller.device
-                    || self
-                        .roster
-                        .members
-                        .get(&sender)
-                        .is_some_and(|entry| entry.principal == caller.principal)
-            });
-        if !own {
-            authorize(
-                &shared.registry,
-                caller.principal,
-                &self.rights_of(caller.principal),
-                rights::BURN,
-                self.space,
-                None,
-                now,
-            )?;
-        }
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
@@ -4236,7 +4286,7 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
-                self.may_burn(&caller, &record, &header.statement, now)?;
+                self.may_burn(&caller, &header.statement, now)?;
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -4572,7 +4622,7 @@ where
             let org = permission.statement.org;
             let once = crate::limits::Subject::Permission(rtk_crypto::sha256(&encode(permission)?));
             // A home answers only for principals that are its own.
-            let elsewhere = self.shared.kt.entry(principal).is_some_and(|entry| {
+            let elsewhere = self.shared.kt.entry(principal)?.is_some_and(|entry| {
                 entry
                     .credentials
                     .iter()

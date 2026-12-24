@@ -45,6 +45,8 @@ pub struct RejoinState {
 }
 
 const REJOIN: &[u8] = b"rejoin";
+/// The restore, by the time it was detected, whose attempt logs were brought up to the journal.
+const LOGS_RESTORED: &[u8] = b"attempt-logs-restored";
 pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
     Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
 }
@@ -250,6 +252,8 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     // A request from before the snapshot names a KeyPackage whose key was just erased.
     tx.delete_prefix(FLOW, &[])?;
     tx.delete_prefix(READMITTERS, &[])?;
+    // What this device permitted may have ended since.
+    crate::permission::forget(tx)?;
     for mut record in space::all(tx)? {
         if record.state == SpaceState::Active {
             record.state = SpaceState::Rejoining;
@@ -263,6 +267,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
                     outbox::store(tx, &entry)?;
                 }
                 (outbox::EntryKind::Message, EntryState::Prepared { .. }) => {
+                    outbox::left_out(tx, &entry)?;
                     entry.state = EntryState::Queued;
                     outbox::store(tx, &entry)?;
                 }
@@ -383,12 +388,19 @@ impl Endpoint {
                     }));
                 }
             }
-            // The execution-evidence journal cannot be read back from the broker by this
-            // library, so it cannot be shown complete: every effect this endpoint touched without
-            // a recorded outcome is an evidence gap (§4.6 rules 97–98, spec 02 §4.5 step 10). E3
-            // effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
-            // resolved by lookup only. Effects it never logged are gaps too when claimed again
-            // (a claim above the first generation without evidence is never re-executed).
+            // Every start synchronizes. Only a restore rolls the attempt logs back, so they take
+            // over what the journal shows once for each restore and not after a mere crash.
+            if let Some(at) = state.detected_at
+                && ctx.tx.get(kind::SINGLETON, LOGS_RESTORED)? != Some(at)
+            {
+                crate::effect::adopt_journaled_attempts(ctx)?;
+                ctx.tx.put(kind::SINGLETON, LOGS_RESTORED, &at)?;
+            }
+            // Every effect this endpoint touched without a recorded outcome is an evidence gap,
+            // unless the journal just replayed covers it (§4.6 rules 97–98, spec 02 §4.5 step 10).
+            // E3 effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
+            // resolved by lookup only. Effects it never logged are gaps too when claimed again (a
+            // claim above the first generation without evidence is never re-executed).
             crate::effect::mark_evidence_gaps(ctx)?;
             state.resync_pending = false;
             ctx.tx.put(kind::SINGLETON, REJOIN, &state)
@@ -675,16 +687,23 @@ impl Endpoint {
     /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to
     /// sign a leave with, so it gives up the readmission, and the space no longer holds E2/E3
     /// work in the others. It is the way out of a space that nobody is left to readmit it to.
-    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<()> {
+    ///
+    /// Returns whether it was alone there. Otherwise its old leaf stays until a member removes it,
+    /// and so does what it gave there after the backup it was restored from, which it knows nothing
+    /// of.
+    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<bool> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
             if record.state != SpaceState::Rejoining {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
+            let alone = stranded(ctx, &record)?;
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
+            crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
-            ctx.tx.delete(FLOW, space.as_bytes())
+            ctx.tx.delete(FLOW, space.as_bytes())?;
+            Ok(alone)
         })
         .await
     }
@@ -779,7 +798,7 @@ impl Endpoint {
             return Ok(false);
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
-        self.meet_members(&welcome, client).await?;
+        self.meet_members(&welcome, client, None).await?;
         self.accept_welcome(welcome).await?;
         Ok(true)
     }

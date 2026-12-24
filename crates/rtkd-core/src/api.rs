@@ -266,7 +266,24 @@ fn write_once(path: &FsPath, contents: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
-/// The local names of the agents of the installation in `state`.
+/// Tell the installation what its person calls `agent`: when it asks them something, they read that
+/// name. Without it they read that it is an agent of theirs, and its ID.
+async fn named(
+    installation: &crate::endpoint::EndpointRuntime,
+    agent: rtk_types::PrincipalId,
+    name: &str,
+) {
+    if valid_agent_name(name)
+        && let Err(error) = installation
+            .endpoint()
+            .name_own_agent(agent, name.to_owned())
+            .await
+    {
+        tracing::warn!(%agent, %error, "the name of an agent is not known to its person's endpoint");
+    }
+}
+/// The local names of the agents of the installation in `state`, by the principal each one's own
+/// identity names: a folder's name says nothing of who lives in it.
 pub(crate) fn agent_names(
     state: &FsPath,
 ) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
@@ -276,14 +293,10 @@ pub(crate) fn agent_names(
     agents
         .flatten()
         .filter_map(|entry| {
-            let directory = entry.file_name().into_string().ok()?;
-            let id = if cfg!(windows) {
-                directory.replacen('-', ":", 1)
-            } else {
-                directory
-            };
             let name = agent_name(&entry.path()).filter(|name| !name.is_empty())?;
-            Some((id.parse().ok()?, name))
+            let public = std::fs::read(entry.path().join("endpoint-bootstrap.rce")).ok()?;
+            let public: crate::endpoint::PublicBootstrap = rtk_codec::from_slice(&public).ok()?;
+            Some((public.identity.credential.statement.principal_id, name))
         })
         .collect()
 }
@@ -320,6 +333,7 @@ impl AgentState {
     /// | gone (keys, state or identity) | readable | no | closed: it had one | refuses that name |
     /// | gone | readable | yes | left alone: it never had one | goes on in that directory |
     /// | gone | missing | yes | left alone: making it stopped before its name | makes a new one |
+    /// | the directory is empty | | | left alone: nothing was begun | makes a new one |
     ///
     /// An empty `name` is an agent that was made without one. Two directories with one name are
     /// both opened, and the name is refused. A name file is on disk before any key is made, and the
@@ -331,6 +345,9 @@ impl AgentState {
         directory: &FsPath,
         installation: &Arc<crate::endpoint::EndpointRuntime>,
     ) {
+        if std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none()) {
+            return;
+        }
         let name = match std::fs::read_to_string(directory.join(AGENT_NAME)) {
             Ok(name) => Some(name),
             Err(error) => {
@@ -343,6 +360,7 @@ impl AgentState {
                 let principal = endpoint.principal();
                 match name {
                     Some(name) => {
+                        named(installation, principal, &name).await;
                         self.names.insert(principal, name);
                     }
                     None => self.unnamed.push(directory.to_owned()),
@@ -406,12 +424,15 @@ impl AgentState {
 /// Take the marker away: the agent in `directory` is complete. If this fails or does not reach the
 /// disk, the next start completes it again.
 fn finished(directory: &FsPath) {
-    let removed = match std::fs::remove_file(directory.join(UNFINISHED)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        removed => removed.and_then(|()| rtk_crypto::private_fs::sync_directory(directory)),
-    };
-    if let Err(error) = removed {
+    if let Err(error) = unmark(directory) {
         tracing::warn!(directory = %directory.display(), %error, "a complete agent is still marked as unfinished");
+    }
+}
+
+fn unmark(directory: &FsPath) -> std::io::Result<()> {
+    match std::fs::remove_file(directory.join(UNFINISHED)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed.and_then(|()| rtk_crypto::private_fs::sync_directory(directory)),
     }
 }
 
@@ -507,6 +528,8 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
+            rtk_env::failpoint!("agents.open")
+                .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
             state.reopen(tokens, &entry.path(), &installation).await;
         }
         drop(state);
@@ -649,6 +672,14 @@ impl AgentDirectory {
             .find(|entry| entry.0 == Some(token))
             .map(|entry| (entry.1.clone(), entry.2.clone()))
     }
+    /// The agent of this installation that its user calls `name`, if there is one.
+    pub(crate) async fn principal_named(
+        &self,
+        name: &str,
+    ) -> Result<Option<rtk_types::PrincipalId>> {
+        let held = self.0.lock().await.named(name)?;
+        Ok(held.map(|runtime| runtime.principal()))
+    }
     /// The endpoint this daemon runs for the agent `principal`, and its state directory.
     pub(crate) async fn runtime_of(
         &self,
@@ -698,7 +729,11 @@ impl AgentDirectory {
                     .map_err(|_| Error::malformed("agent invitation"))?;
                 Self::add(&mut state, context, Some(&name), ticket).await?
             }
-            None => return Err(Error::refused(Outcome::NotFound, "agent name")),
+            None => {
+                // One whose name cannot be read could be the one that is meant.
+                state.may_add()?;
+                return Err(Error::refused(Outcome::NotFound, "agent name"));
+            }
         };
         Ok(AgentCredential {
             principal: agent.principal,
@@ -736,8 +771,9 @@ impl AgentDirectory {
             crate::identity::require_founder(&owner).await?;
         }
         let root = context.state_dir.join("agents");
-        let begun = name.and_then(|name| state.unfinished.get(name).cloned());
-        let directory = match begun {
+        let earlier = name.and_then(|name| state.unfinished.get(name).cloned());
+        let begun = earlier.is_some();
+        let directory = match earlier {
             Some(directory) => directory,
             None => {
                 state.may_add()?;
@@ -763,7 +799,15 @@ impl AgentDirectory {
         if let Some(name) = name {
             state.unfinished.insert(name.to_owned(), directory.clone());
         }
-        let (endpoint, token) = Self::make(&directory, &owner, context, ticket).await?;
+        let made = Self::make(&directory, &owner, context, ticket).await;
+        let (endpoint, token) = made.map_err(|error| match (name, error.outcome()) {
+            // A power cut left a file of it half written. It has no identity to lose.
+            (Some(name), Outcome::Malformed) if begun => Error::Agents(format!(
+                "making the agent {name} stopped earlier and cannot go on: a file in {} is damaged. That agent never had an identity, so move the directory out of `agents` and repeat the command",
+                directory.display()
+            )),
+            _ => error,
+        })?;
         let principal = endpoint.principal();
         let device = endpoint.device();
         // Known here before anything else is awaited: a caller that hangs up from now on finds
@@ -775,6 +819,7 @@ impl AgentDirectory {
         state
             .agents
             .insert(principal, (Some(token.id()), endpoint.clone(), directory));
+        named(&owner, principal, name).await;
         // Without a broker session the agent works offline until the installation has one.
         if owner.sequencer().await.is_ok()
             && let Err(error) = endpoint.attach_with(&owner).await
@@ -815,7 +860,9 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        if let Some((token, endpoint, _)) = state.agents.get_mut(&principal) {
+        if let Some((token, endpoint, directory)) = state.agents.get_mut(&principal) {
+            // With the marker of an unfinished agent, the next start would issue it a new one.
+            unmark(directory)?;
             endpoint
                 .endpoint()
                 .store_local_api_credential(None)
@@ -891,7 +938,13 @@ pub async fn named_local_agent(
     if !valid_agent_name(name) {
         return Err(Error::malformed("agent name"));
     }
-    let (status, _, body) = local_post(
+    let deadline = if create {
+        crate::supervisor::START_PATIENCE
+    } else {
+        REQUEST_DEADLINE
+    };
+    let (status, _, body) = local_post_within(
+        deadline,
         socket,
         uid,
         token,
@@ -1028,7 +1081,31 @@ pub(crate) async fn local_post(
     payload: zeroize::Zeroizing<Vec<u8>>,
     limit: usize,
 ) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
-    tokio::time::timeout(REQUEST_DEADLINE, async {
+    let deadline = REQUEST_DEADLINE;
+    local_post_within(
+        deadline,
+        socket,
+        uid,
+        token,
+        path,
+        content_type,
+        payload,
+        limit,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn local_post_within(
+    deadline: Duration,
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    path: &str,
+    content_type: &'static str,
+    payload: zeroize::Zeroizing<Vec<u8>>,
+    limit: usize,
+) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
+    tokio::time::timeout(deadline, async {
         let socket = rtk_ipc::connect_stream(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
             return Err(Error::denied("local API server uid"));
@@ -1181,7 +1258,14 @@ impl crate::ops::DispatchContext {
                         let outcome = Outcome::CeremonyRequired;
                         reported(operation, outcome, Some(version), Some(&text))
                     }
-                    None => reported(operation, Outcome::DurablyQueued, None, None),
+                    None => reported(
+                        operation,
+                        Outcome::DurablyQueued,
+                        None,
+                        Some(
+                            "approved. The allowances renew themselves for 90 days, and what waited for this decision is decided now",
+                        ),
+                    ),
                 }
             }
             Step::Block { principal } => {
@@ -1211,7 +1295,16 @@ impl crate::ops::DispatchContext {
         let operation = rtk_api::OperationId::Confirm;
         let Some(code) = decision.code else {
             let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
-            let text = format!("{}Code: {code}", rendered.text);
+            // What is signed names these people by their IDs. The person reads beside it who they are.
+            let decision =
+                rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
+            let mut who = String::new();
+            for principal in crate::ceremony::people(&decision) {
+                let is = runtime.endpoint().who(principal).await;
+                let is = is.map_err(crate::ops::domain)?;
+                who.push_str(&format!("Who this is about: {is}.\n"));
+            }
+            let text = format!("{who}{}Code: {code}", rendered.text);
             return reported(
                 operation,
                 Outcome::CeremonyRequired,
@@ -1772,14 +1865,8 @@ fn shell_response(
     proposal: Option<rtk_types::ProposalId>,
     decided: Result<Value>,
 ) -> Response {
-    let decided = decided.or_else(|error| {
-        reported(
-            operation,
-            error.outcome(),
-            proposal,
-            error.agents().or(error.context()),
-        )
-    });
+    let decided =
+        decided.or_else(|error| reported(operation, error.outcome(), proposal, error.reason()));
     match decided {
         Ok(value) => json_response(value),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -2074,10 +2161,15 @@ async fn execute<E: ApiExecutor>(
             Asking::Delegate(live) => Box::pin(crate::ops::delegate::serve(live, request)).await,
         }
     };
-    let result = tokio::time::timeout(REQUEST_DEADLINE, answer).await;
+    // Founding an installation goes on as long as it gets on.
+    let deadline = match id {
+        rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
+        _ => REQUEST_DEADLINE,
+    };
+    let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.context())?,
+        Ok(Err(error)) => reported(id, error.outcome(), error.proposal(), error.reason())?,
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;

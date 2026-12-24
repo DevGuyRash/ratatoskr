@@ -33,6 +33,7 @@ on_both! {
     the_operators_moderator_hides_a_post_from_the_public => moderation;
     whether_a_space_is_transparent_never_changes => fixed;
     spam_that_is_gone_does_not_empty_the_feed => crowded;
+    large_posts_that_are_hidden_do_not_empty_the_feed => hidden_crowd;
     the_public_learns_no_member_from_a_post => names;
 }
 
@@ -429,10 +430,7 @@ async fn listing(env: Env) {
     let private = post(&mut alice, place, text("said among ourselves")).await;
     open_or_refusal::<AuthorityAck>(&alice.call(&set(2, Discoverability::Listed)).await).unwrap();
     add_members(&mut alice, place, 1, &[&carol_id]).await;
-    let say = |text: &str| {
-        let message = clear_message(&alice_id, place, 2, &Spec::text(), self::text(text));
-        message
-    };
+    let say = |text: &str| clear_message(&alice_id, place, 2, &Spec::text(), self::text(text));
     open_or_refusal::<SendAccepted>(&alice.call(&say("said to everyone")).await).unwrap();
     let all = query(place, "");
     let now_public = ["said to everyone"];
@@ -930,6 +928,45 @@ async fn crowded(env: Env) {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["content_text"], "worth reading");
     for client in [alice, bob] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+/// Hidden posts stay in the log with all their bytes. More of them than a feed may read in all, and
+/// than it keeps at hand, leave the older ones where they were.
+async fn hidden_crowd(env: Env) {
+    let [alice_id, bob_id, operator_id] = std::array::from_fn(|_| env.org.identity());
+    let broker = env
+        .start(Start {
+            moderators: vec![operator_id.principal],
+            ..Start::default()
+        })
+        .await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut operator = Client::connect(broker.addr, &env.ca, &operator_id).await;
+    let forum = space(
+        &mut alice,
+        Discoverability::Listed,
+        Confidentiality::Transparent,
+        &[&bob_id],
+    )
+    .await;
+    post(&mut alice, forum, text("worth reading")).await;
+    let padding = "buy now ".repeat(7_500);
+    for n in 0..101 {
+        let spam = post(&mut bob, forum, text(&format!("{n} {padding}"))).await;
+        let hide = PostModeration {
+            post: spam,
+            hidden: true,
+        };
+        open_or_refusal::<Accepted>(&operator.call(&hide).await).unwrap();
+    }
+    let items = feed_items(&env, &broker, forum).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["content_text"], "worth reading");
+    for client in [alice, bob, operator] {
         client.close().await;
     }
     broker.stop().await;

@@ -251,6 +251,21 @@ impl Custodian {
             ));
         }
         let entropy = crate::entropy::estimate_kind(value.expose(), policy.evidence.kind);
+        let lost = facts.held_before
+            && self
+                .read(|state, _| {
+                    Ok(state
+                        .handles
+                        .get(&policy.handle)
+                        .is_none_or(|held| policy.generation > held.bundle.policy.generation))
+                })
+                .await?;
+        if lost && !policy.budget.mode.backed_up() {
+            return Err(Error::new(
+                Outcome::SecretBudgetExhausted,
+                "this custodian held the secret before and lost what was spent of it",
+            ));
+        }
         // AF5 (§7.11): before a new credential, or a newer generation of one, can be used here,
         // the custodian lists the issuer authority each of its destinations can reach. That
         // inventory is the gate's own record of what existed before its first use.
@@ -315,6 +330,21 @@ impl Custodian {
                 )
             });
         let fingerprint = keys.fingerprint(value.expose());
+        // A rotation to a value its creator's custodian generated, or an issuer minted, starts a
+        // lineage of its own here as it did there (R-IND′).
+        let minted = matches!(
+            facts.origin,
+            IngestOrigin::Generate | IngestOrigin::Exchange
+        );
+        let independent = minted
+            && self
+                .read(|state, _| {
+                    Ok(state.handles.get(&policy.handle).is_some_and(|held| {
+                        policy.generation > held.bundle.policy.generation
+                            && policy.lineage != held.lineage
+                    }))
+                })
+                .await?;
         let registration = Registration {
             version: version_id(policy.handle, policy.generation),
             slot: policy.handle,
@@ -323,7 +353,7 @@ impl Custodian {
             origin: facts.origin,
             declared_entropy: value.entropy(),
             estimated_entropy: Some(entropy),
-            independent: false,
+            independent,
             replaces: None,
             issuer_expires: None,
             creator_authenticated: true,
@@ -461,7 +491,7 @@ impl Custodian {
                     if !held_generation {
                         apply_policy_cap(ledger, &policy, new_lineage)?;
                     }
-                    if restored && ledger.cap() > 0 {
+                    if (restored || lost) && ledger.cap() > 0 {
                         // A restore never re-mints leakage budget: the old custodian may
                         // already have spent this lineage's bits.
                         ledger.lower_cap(0)?;
@@ -522,6 +552,7 @@ impl Custodian {
                             }
                             old.state = state;
                             old.bundle = bundle.clone();
+                            old.authority = payload.authority.clone();
                             old.envelope = Some(envelope.clone());
                             old.version = version;
                             old.lineage = policy.lineage;
@@ -564,6 +595,7 @@ impl Custodian {
                             creator_root: facts.creator_root,
                             recipient_root: facts.recipient_root,
                             bundle: bundle.clone(),
+                            authority: payload.authority.clone(),
                             envelope: Some(envelope.clone()),
                             version,
                             lineage: policy.lineage,

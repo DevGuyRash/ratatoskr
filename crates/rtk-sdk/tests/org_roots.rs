@@ -194,7 +194,7 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
         for _ in 0..2 {
             member
                 .endpoint
-                .take_on_reissued(pki.authority_cert.clone(), again.clone())
+                .take_on_reissued(pki.authority_cert.clone(), again.clone(), Vec::new())
                 .await
                 .unwrap();
         }
@@ -248,4 +248,91 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
     join(&pki, &alice, &a, &carol, space).await;
     hears(&carol, &bob, "hello from a newcomer").await;
     hears(&bob, &carol, "welcome").await;
+}
+
+/// §18.6: what was signed again when a root was replaced runs out before some members come to pin it,
+/// their own credential or somebody else's. Each goes on all the same, and nobody comes back who was
+/// left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_pin_a_replaced_root_after_credentials_under_it_ran_out() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let mut pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let mut alice = Member::enroll(&pki, 9331, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 9332, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9333, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+
+    let mut rng = SeededRng::from_u64(9330);
+    let former = pki.authority_cert.clone();
+    pki.root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    pki.authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    pki.authority_cert = IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        former.issued_at,
+        pki.now().saturating_add(DurationMs::from_days(30)),
+        &pki.root,
+    )
+    .unwrap();
+    let mut short = bob.facts.credential.statement.clone();
+    short.expiry = pki.now().saturating_add(DurationMs::from_hours(1));
+    let short = Signed::sign(short, &pki.authority).unwrap();
+    let again = vec![
+        // Carol was left out: what she shows is still signed with the key the org gave up.
+        carol.facts.credential.clone(),
+        short.clone(),
+        Signed::sign(alice.facts.credential.statement.clone(), &pki.authority).unwrap(),
+    ];
+    let expelled = Signed::sign(
+        rtk_identity::Expulsion {
+            principal: carol.principal,
+            org: pki.org,
+            at: pki.now(),
+        },
+        &pki.authority,
+    )
+    .unwrap();
+
+    // Bob's credential is over when Alice pins the root, though the one she held of him was not.
+    clock.advance(DurationMs::from_days(1));
+    alice.reopen(&pki).await;
+    alice
+        .endpoint
+        .take_on_reissued(
+            pki.authority_cert.clone(),
+            again.clone(),
+            vec![expelled.clone()],
+        )
+        .await
+        .unwrap();
+    let own = alice.endpoint.identity().await.unwrap();
+    assert_eq!(own.authority, pki.authority_cert);
+    let of_bob = alice.endpoint.identity_facts(bob.principal).await.unwrap();
+    assert_eq!(of_bob.credential, short);
+    assert_eq!(of_bob.authority, pki.authority_cert);
+    let of_carol = alice
+        .endpoint
+        .identity_facts(carol.principal)
+        .await
+        .unwrap();
+    assert_eq!(of_carol.authority, former);
+
+    // Bob comes back when the authority's certificate is over as well, and is then renewed.
+    clock.advance(DurationMs::from_days(60));
+    bob.reopen(&pki).await;
+    bob.endpoint
+        .take_on_reissued(pki.authority_cert.clone(), again, vec![expelled])
+        .await
+        .unwrap();
+    assert!(bob.endpoint.credential_expiry().await.unwrap() < pki.now());
+    let renewal = rtk_identity::CredentialRenewal::sign(
+        &short.statement,
+        pki.authority_cert.renewed(&pki.root, pki.now()).unwrap(),
+        &pki.authority,
+        pki.now(),
+    )
+    .unwrap();
+    assert!(bob.endpoint.take_renewal(renewal).await.unwrap());
+    assert!(bob.endpoint.credential_expiry().await.unwrap() > pki.now());
 }

@@ -249,7 +249,7 @@ async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() 
         key.verifying_key(),
     )
     .unwrap();
-    let deposit = dropbox::Deposit::seal_external(&d, b"gateway post guard tests").unwrap();
+    let content = || zeroize::Zeroizing::new(b"gateway post guard tests".to_vec());
     let clock = rtk_env::ManualClock::new(NOW);
     let request = |method| ServeRequest {
         link: d.link,
@@ -259,8 +259,17 @@ async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() 
         ip: IpClass::Public,
     };
     let calls = Cell::new(0);
-    let authorize = |claim| {
+    let authorize = |claim: PostRequest, deposit: dropbox::Deposit| {
         calls.set(calls.get() + 1);
+        // What leaves the gateway is sealed to the receiver, and is what the claim names.
+        assert_eq!(claim.deposit_digest, deposit.digest().unwrap());
+        assert_eq!(
+            deposit
+                .open_external(&d, &drop_identity())
+                .unwrap()
+                .as_slice(),
+            content().as_slice()
+        );
         std::future::ready(Ok(Signed::sign(
             PostPermit {
                 request: claim,
@@ -292,7 +301,7 @@ async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() 
                 .deposit(
                     request(method),
                     rid,
-                    &deposit,
+                    content(),
                     ready_facts(&f),
                     &clock,
                     &pool(),
@@ -315,11 +324,11 @@ async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() 
             .deposit(
                 request(Method::Post),
                 rid,
-                &deposit,
+                content(),
                 ready_facts(&facts()),
                 &clock,
                 &pool(),
-                |claim| async {
+                |claim, _| async {
                     let mut permit = PostPermit {
                         request: claim,
                         redemption: 1,
@@ -334,14 +343,37 @@ async fn gateway_deposit_checks_method_current_facts_and_signed_permit_fields() 
                 },
             )
             .await;
-        assert_eq!(result.unwrap_err().outcome(), Outcome::NotFound);
+        // The broker redeemed the link for something, so this is no refusal.
+        assert_eq!(
+            result.unwrap_err().outcome(),
+            Outcome::OutcomeUnknown { reason: None }
+        );
+    }
+    // Without the credential a fault of the gateway looks like a link that is not there; with it,
+    // the poster is told that there is a fault.
+    let stranger = ServeRequest {
+        authorization: None,
+        ..request(Method::Post)
+    };
+    for (request, outcome) in [
+        (stranger, Outcome::NotFound),
+        (request(Method::Post), Outcome::PolicyInputStale),
+    ] {
+        let stale = std::future::ready(Err(rtk_links::Error::new(
+            Outcome::PolicyInputStale,
+            "stale facts",
+        )));
+        let result = gateway
+            .deposit(request, rid, content(), stale, &clock, &pool(), &authorize)
+            .await;
+        assert_eq!(result.unwrap_err().outcome(), outcome);
     }
     assert_eq!(
         gateway
             .deposit(
                 request(Method::Post),
                 rid,
-                &deposit,
+                content(),
                 ready_facts(&facts()),
                 &clock,
                 &pool(),

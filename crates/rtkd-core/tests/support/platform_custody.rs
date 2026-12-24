@@ -238,8 +238,10 @@ impl Custody {
             OsRng.fill_bytes(&mut bytes);
             bytes
         };
+        let nonce: [u8; 32] = rtk_crypto::sha256(&random());
         let policy = UsePolicy {
-            handle: SecretHandleId::from_bytes(random()),
+            // A handle holds its creator, as the statement signed below says it does.
+            handle: rtk_proto::secret_handle_id(owner.principal, &nonce).unwrap(),
             lineage: LineageId::from_bytes(random()),
             creator: owner.principal,
             generation: Generation(1),
@@ -297,6 +299,11 @@ impl Custody {
             source: ValueSource::Stdin,
             unconfined_same_user_agent: false,
         };
+        let recipients = vec![CustodianRecipient {
+            principal: owner.principal,
+            device: owner.device,
+            custodian_key: identity.custodian_key,
+        }];
         let holder = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
         let token = PolicyCredential::mint(
             policy.clone(),
@@ -325,17 +332,12 @@ impl Custody {
                         relays: vec![],
                         token,
                         grant: None,
-                        authority: None,
                         activation: None,
                         grants: Vec::new(),
                     }
                     .encode()
                     .unwrap(),
-                    recipients: vec![CustodianRecipient {
-                        principal: owner.principal,
-                        device: owner.device,
-                        custodian_key: identity.custodian_key,
-                    }],
+                    recipients: recipients.clone(),
                     value_len: value.len() as u64,
                 },
                 Zeroizing::new(value.to_vec()),
@@ -375,6 +377,17 @@ impl Custody {
             IngestAnswer::Sealed { payload, .. } => payload,
             other => panic!("activation: {other:?}"),
         };
+        let statement = owner
+            .endpoint
+            .sign_secret_authority(
+                nonce,
+                policy.generation,
+                space,
+                IngestOrigin::Import,
+                *creator.root.as_bytes(),
+            )
+            .await
+            .unwrap();
         record(
             state,
             space,
@@ -384,6 +397,8 @@ impl Custody {
             payload,
             confirmation,
             grants,
+            recipients,
+            statement,
         );
         policy.handle
     }
@@ -481,6 +496,8 @@ fn record(
     payload: SecretPayload,
     confirmation: Signed<CeremonyConfirmation>,
     grants: Vec<GrantFacts>,
+    recipients: Vec<CustodianRecipient>,
+    statement: Signed<rtk_proto::SecretAuthority>,
 ) {
     #[derive(serde::Serialize)]
     struct Record<'a> {
@@ -496,6 +513,14 @@ fn record(
         revealed: Option<SecretEnvelope>,
         pending_ledger: Option<Signed<rtk_custodian::UseLedgerEntry>>,
         revealed_at: Option<rtk_types::Seq>,
+        // A record is read only as it is written, so every field of it is here, the empty ones too.
+        signers: Vec<()>,
+        recipients: Vec<CustodianRecipient>,
+        authority: Option<Signed<rtk_proto::SecretAuthority>>,
+        replaces: Option<()>,
+        replaced: bool,
+        outbox: Option<()>,
+        held: bool,
     }
     const WRAP: &str = "rtkd.secret-policy-wrap";
     let authority = state.join("secret-authority");
@@ -545,6 +570,14 @@ fn record(
         revealed: None,
         pending_ledger: None,
         revealed_at: None,
+        signers: Vec::new(),
+        recipients,
+        authority: Some(statement),
+        replaces: None,
+        replaced: false,
+        outbox: None,
+        // The custodian activated it above.
+        held: true,
     };
     let directory = state.join("secret-policies");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();

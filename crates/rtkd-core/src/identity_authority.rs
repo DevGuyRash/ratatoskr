@@ -222,10 +222,7 @@ async fn open_local(
     };
     // The root renewed the certificate of the key this authority signs with (§4.1).
     let named = &config.statement.authority;
-    let config = if named != &identity.authority
-        && named.key == identity.authority.key
-        && named.issued_at == identity.authority.issued_at
-    {
+    let config = if named != &identity.authority && named.key == identity.authority.key {
         let renewed = Signed::sign(
             OrgConfiguration {
                 version: config.statement.version.saturating_add(1),
@@ -281,9 +278,7 @@ async fn open_local(
         Ok(record) => {
             let held = &record.enrollment.credential.statement;
             let now = runtime.endpoint().now();
-            if rtk_identity::replaces(held, &identity.credential.statement, now)
-                && held.expiry != identity.credential.statement.expiry
-            {
+            if rtk_identity::replaces(held, &identity.credential.statement, now) {
                 // The handle lives here alone, so the renewal is said again with it.
                 let mut next = identity.credential.statement.clone();
                 next.handle.clone_from(&held.handle);
@@ -329,6 +324,7 @@ async fn open_local(
                 rotation: change.rotation.clone(),
                 device_signature: change.device_signature,
                 announcement: None,
+                controllers: None,
             })
             .collect::<Vec<_>>();
         authority
@@ -489,16 +485,68 @@ pub(crate) async fn handle(
         .ok_or_else(|| Error::refused(Outcome::HandleRetired, "handle"))
 }
 
+/// Finish the removals of own devices that were cut off, by a stop of this program or because the
+/// broker could not be reached (§4.7).
+pub(crate) async fn resume_removals(runtime: &EndpointRuntime) -> Result<()> {
+    for device in runtime
+        .endpoint()
+        .unfinished_removals()
+        .await
+        .map_err(domain)?
+    {
+        let resumed = async {
+            let client = runtime.sequencer().await?;
+            let settled = runtime.endpoint().resume_settlement(&client, device).await;
+            unless_refused(runtime, device, settled).await?;
+            revoke(runtime, runtime.state_directory(), device).await
+        };
+        match resumed.await {
+            Ok(_) => {
+                tracing::info!(target: "rtk_service", %device, "finished the removal of a device")
+            }
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "the removal of a device is not finished");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The result of a step before the broker took the removal of `device`. A refusal ends the removal, so
+/// that it is not carried out later, when nobody asks for it any more.
+async fn unless_refused<T>(
+    runtime: &EndpointRuntime,
+    device: rtk_types::DeviceId,
+    step: rtk_sdk::Result<T>,
+) -> Result<T> {
+    if let Err(error) = &step
+        && matches!(
+            rtk_types::HasOutcome::outcome(error),
+            Outcome::PolicyDenied | Outcome::SeparationRequired | Outcome::NotFound
+        )
+    {
+        runtime
+            .endpoint()
+            .abandon_device_removal(device)
+            .await
+            .map_err(domain)?;
+    }
+    step.map_err(domain)
+}
+
+/// Remove `device` from this principal everywhere: its revocation at the broker, which ends its
+/// sessions, the signed removal in the principal's journal, on which every member puts it out, and
+/// its place in this device's own spaces. What is cut off in between goes on in
+/// [`resume_removals`]; what is refused does not.
 pub(crate) async fn revoke(
     runtime: &EndpointRuntime,
     state_dir: &Path,
     device: rtk_types::DeviceId,
 ) -> Result<rtk_api::dto::Committed> {
-    let removal = runtime
-        .endpoint()
-        .sign_device_removal(device)
-        .await
-        .map_err(domain)?;
+    // A command and the maintenance round may be at the same removal.
+    let _one = runtime.removals.lock().await;
+    let signed = runtime.endpoint().sign_device_removal(device).await;
+    let removal = unless_refused(runtime, device, signed).await?;
     // Where somebody else's broker holds the journal, that is the one place it is recorded.
     let authority = match state_dir.join("remote-broker.rce").try_exists()? {
         true => None,
@@ -529,7 +577,8 @@ pub(crate) async fn revoke(
                     principal: runtime.principal(),
                     device,
                 },
-                at: removal.statement.removed_at,
+                // The broker takes a request of now, and the removal may be dated later.
+                at: removal.statement.removed_at.min(runtime.endpoint().now()),
                 compromised_since: None,
             }
         }
@@ -537,8 +586,8 @@ pub(crate) async fn revoke(
     let rtk_proto::AuthorityEvent::Revocation {
         id,
         target,
-        at,
         compromised_since,
+        ..
     } = event
     else {
         return Err(Error::malformed("device authority event"));
@@ -547,15 +596,18 @@ pub(crate) async fn revoke(
     let mut record = rtk_identity::RevocationRecord {
         id,
         target,
-        sequenced_at: at,
+        // When it is asked for, not when the removal was signed: the first attempt may have found
+        // no broker, and one that arrives much later is refused as a replay.
+        sequenced_at: runtime.endpoint().now(),
         compromised_since,
         journal_position: None,
     };
-    let acknowledged = runtime
+    let published = runtime
         .endpoint()
         .publish_device_revocation(&client, &record)
-        .await
-        .map_err(domain)?;
+        .await;
+    let acknowledged = unless_refused(runtime, device, published).await?;
+    rtk_env::failpoint!("device.removal.revoked").map_err(domain)?;
     let position = match &authority {
         Some(authority) => authority.journal_head().await.map_err(domain)?.position,
         None => acknowledged.position,
@@ -574,16 +626,19 @@ pub(crate) async fn revoke(
         .map_err(domain)?;
     let mut seq = rtk_types::Seq(position);
     for space in spaces {
-        let outbox = runtime
-            .endpoint()
-            .queue_native_removal(space, device)
-            .await
-            .map_err(domain)?;
-        seq = runtime
-            .endpoint()
-            .commit_native_change(&client, outbox)
-            .await
-            .map_err(domain)?;
+        let removed = async {
+            let endpoint = runtime.endpoint();
+            let outbox = endpoint.queue_native_removal(space, device).await?;
+            endpoint.commit_native_change(&client, outbox).await
+        };
+        match removed.await {
+            Ok(at) => seq = at,
+            // The revocation stands. Another member knows of it by now and may have committed
+            // first, and what is left is removed by the next round of maintenance (§4.7).
+            Err(error) => {
+                tracing::info!(target: "rtk_service", %space, %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a revoked device was not removed now");
+            }
+        }
     }
     Ok(rtk_api::dto::Committed {
         generation: Generation(1),

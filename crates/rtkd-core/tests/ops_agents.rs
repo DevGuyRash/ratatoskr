@@ -455,6 +455,32 @@ async fn an_agent_that_fails_or_never_finishes_is_reported_and_tried_again() {
     assert_eq!(inbox.messages[0].message, message);
 }
 
+/// PRD §10.1, §11.7: what counts against a wake is an agent that ran and failed. Five failures put
+/// a wake aside for good; five times the daemon itself could not start the agent do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_of_the_daemon_costs_a_wake_nothing() {
+    let mut w = World::new().await;
+    // Something else is in the way of the directory that holds the runs.
+    let runs = w.state.as_ref().unwrap().path().join("activations");
+    std::fs::write(&runs, "").unwrap();
+    let config = w.tier_d("cat > briefing", "confined = false");
+    w.start(&config, None).await;
+    let message = w.send("work", WakeLevel::Normal).await;
+    for started in 1..=5 {
+        until(async || w.last_run().await.is_some()).await;
+        let fault = w.last_run().await.unwrap();
+        assert_eq!(fault.outcome, Some(Outcome::Failed));
+        assert!(fault.detail.contains("are tried again"), "{}", fault.detail);
+        if started == 5 {
+            std::fs::remove_file(&runs).unwrap();
+        }
+        w.restart().await;
+    }
+    until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
+    assert!(w.read("briefing").contains("  | work\n"));
+    assert_eq!(w.sender.endpoint().denial(message).await.unwrap(), None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_is_confined_unless_the_operator_says_otherwise() {
     let mut w = World::new().await;
@@ -537,6 +563,11 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
 async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
     let mut w = World::new().await;
     let drop = w.file("inbox");
+    // The folder is one its owner already uses.
+    std::fs::create_dir(&drop).unwrap();
+    std::fs::set_permissions(&drop, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let foreign = drop.join("package.json");
+    std::fs::write(&foreign, "{\"name\": \"mine\"}").unwrap();
     w.start(
         &format!("[agent]\nwake_tier = \"F\"\nwake = \"none\"\nfile_drop = {drop:?}\n"),
         None,
@@ -548,7 +579,10 @@ async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
             .map(|entries| {
                 entries
                     .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .filter(|path| {
+                        path.extension().is_some_and(|ext| ext == "json")
+                            && !path.ends_with("package.json")
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -606,6 +640,10 @@ async fn the_file_drop_follows_the_inbox_and_says_when_it_is_not_protected() {
     assert!(files(&drop).is_empty());
     std::fs::set_permissions(&drop, std::fs::Permissions::from_mode(0o700)).unwrap();
     until(async || files(&drop).len() == 1).await;
+    assert_eq!(
+        std::fs::read_to_string(&foreign).unwrap(),
+        "{\"name\": \"mine\"}"
+    );
 }
 
 /// A harness as both supported ones behave: it reads its settings and runs each handler of an
@@ -838,6 +876,41 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
             .unwrap()
             .contains("may be read only a limited number of times")
     );
+
+    // A wake that may be read once is named and not opened, however long it is: the agent reads
+    // all of it, and is not woken for it a second time (PRD §8.4).
+    let long = format!("once {}", "and more ".repeat(2_000));
+    let once = w.send_burning(&long, WakeLevel::Normal, true).await;
+    until(async || !w.not_arrived_entry(once).await).await;
+    let (status, output) = agent.fire("Stop", json!({}));
+    assert_eq!(status, Some(0));
+    let answer: Value = serde_json::from_str(&output).unwrap();
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("- wake, text from "), "{reason}");
+    assert!(!reason.contains("and more"));
+    assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
+    let read = w
+        .cli(&[
+            "--json",
+            "message",
+            "read",
+            "--args",
+            &json!({"message": once}).to_string(),
+        ])
+        .output()
+        .unwrap();
+    let read: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(read["reply"]["result"]["text"], json!(long));
+
+    // However many lines a text has, the agent is shown its beginning and goes on once for it.
+    let lines = w.send(&"x\n".repeat(3_000), WakeLevel::Normal).await;
+    until(async || !w.not_arrived(lines).await).await;
+    let (_, output) = agent.fire("Stop", json!({}));
+    let answer: Value = serde_json::from_str(&output).unwrap();
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("  | x\n  | x\n"), "{reason}");
+    assert!(reason.contains(" of 6000 bytes)"), "{reason}");
+    assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
 }
 
 /// A command that never looks at its briefing did not take it: the wake is tried again and its
@@ -878,6 +951,21 @@ async fn completed_or_queued(w: &World, message: MessageRef) {
 }
 
 impl World {
+    /// As [`Self::not_arrived`], for a message whose one view reading it here would take.
+    async fn not_arrived_entry(&self, message: MessageRef) -> bool {
+        let page = completed(
+            self.daemon()
+                .call::<ops::Inbox>(&InboxRequest {
+                    page: daemon::page(Some(self.space), 100),
+                    wait: rtk_types::DurationMs::ZERO,
+                    mentioned: false,
+                    replied_to: false,
+                })
+                .await,
+        );
+        !page.messages.iter().any(|held| held.message == message)
+    }
+
     /// Whether the daemon does not hold `message` yet.
     async fn not_arrived(&self, message: MessageRef) -> bool {
         !matches!(

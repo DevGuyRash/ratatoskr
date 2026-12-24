@@ -18,6 +18,8 @@ mod user_service;
 struct Channel {
     served: Arc<Mutex<Vec<u8>>>,
     configuration: ReleaseConfiguration,
+    /// Until somebody asks for a package. That first download is slow.
+    first_download: Arc<std::sync::atomic::AtomicBool>,
     cancel: tokio_util::sync::CancellationToken,
     server: tokio::task::JoinHandle<()>,
 }
@@ -40,6 +42,7 @@ impl Channel {
         let cancel = tokio_util::sync::CancellationToken::new();
         let shutdown = cancel.clone();
         let first_download = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let unasked = first_download.clone();
         let server = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
@@ -72,6 +75,7 @@ impl Channel {
         Self {
             served,
             configuration,
+            first_download: unasked,
             cancel,
             server,
         }
@@ -111,7 +115,27 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
             .arg(&installed);
         cmd
     };
-    let accepted = run().output().await.unwrap();
+    let update = tokio::spawn(run().output());
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while channel
+            .first_download
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first update asks for its package");
+    // Two updates of one installation could put an older release over a newer one, so the second
+    // is refused while the first is anywhere between its download and its end.
+    let second = run().output().await.unwrap();
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second.status.success() && said.contains("another update of this installation"),
+        "{said}"
+    );
+    assert!(!installed.exists());
+    let accepted = update.await.unwrap().unwrap();
     assert!(
         accepted.status.success(),
         "{}",
@@ -138,12 +162,16 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         signatures: vec![
             sign_downgrade(
                 &key(7, KeyClass::ReleaseSigner),
+                support::ORIGIN,
+                0,
                 2,
                 &offered.update.artifact,
             )
             .unwrap(),
             sign_downgrade(
                 &key(8, KeyClass::ReleaseSigner),
+                support::ORIGIN,
+                0,
                 2,
                 &offered.update.artifact,
             )
@@ -241,16 +269,25 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &["release", "signer-key", "--state-dir", &path(party)],
         );
     }
-    let log_key = save(
-        "log.key",
-        &[
-            "release",
-            "log-key",
-            "--state-dir",
-            &path("log"),
-            "--origin",
-            origin,
-        ],
+    // The log key exists only together with its copy, whose passphrase is shown once.
+    let log_state = path("log");
+    let key_of_log = ["release", "log-key", "--state-dir", &log_state, "--origin"];
+    assert!(run(&[&key_of_log[..], &[origin]].concat()).is_err());
+    let made = std::process::Command::new(&binary)
+        .args([&key_of_log[..], &[origin, "--copy", &path("log.copy")]].concat())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let passphrase = String::from_utf8(made.stderr).unwrap();
+    let passphrase = passphrase.lines().last().unwrap().to_owned();
+    let log_key = save("log.key", &[&key_of_log[..], &[origin]].concat());
+    assert_eq!(std::fs::read(&log_key).unwrap(), made.stdout);
+    // The same secret gives the next line another public key.
+    let other_origin = "release.example/rtk-gateway/test";
+    let other_key = save("other.key", &[&key_of_log[..], &[other_origin]].concat());
+    assert_ne!(
+        std::fs::read(&log_key).unwrap(),
+        std::fs::read(&other_key).unwrap()
     );
     let ca = rtk_testkit::TestCa::new();
     let certificate = ca.issue_localhost();
@@ -296,12 +333,24 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             origin,
             "--log-key",
             &log_key,
+            "--log-origin",
+            other_origin,
+            "--log-key",
+            &other_key,
             "--listen",
             &address,
         ];
         for link in &chain {
             arguments.extend(["--certificate", link]);
         }
+        let mistaken: Vec<&str> = arguments
+            .iter()
+            .map(|argument| match *argument {
+                key if key == other_key => log_key.as_str(),
+                other => other,
+            })
+            .collect();
+        assert!(run(&mistaken).is_err(), "one key given for both lines");
         save(&format!("{name}.record"), &arguments);
         let key = std::path::Path::new(&state).join("witness/tls-key.der");
         std::fs::write(&key, certificate.key_der().secret_der()).unwrap();
@@ -328,7 +377,21 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &path("s3.key"),
         ],
     );
-    let channel = |package: &str, output: &str| {
+    assert!(
+        run(&[
+            "release",
+            "signers",
+            "--threshold",
+            "1",
+            "--signer",
+            &path("s1.key"),
+            "--signer",
+            &path("s2.key"),
+        ])
+        .is_err(),
+        "no single person releases"
+    );
+    let channel = |origin: &str, key: &str, package: &str, output: &str| {
         run(&[
             "release",
             "channel",
@@ -337,7 +400,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--origin",
             origin,
             "--log-key",
-            &log_key,
+            key,
             "--witness",
             &path("w1.record"),
             "--witness",
@@ -355,27 +418,127 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--output",
             output,
         ])
-        .unwrap();
     };
-    channel("1", &path("channel.rce"));
-    channel("3", &path("later.rce"));
+    channel(origin, &log_key, "1", &path("channel.rce")).unwrap();
+    channel(origin, &log_key, "3", &path("later.rce")).unwrap();
+    channel(other_origin, &other_key, "1", &path("gateway.rce")).unwrap();
+    assert!(channel(other_origin, &log_key, "1", &path("mistaken.rce")).is_err());
+    // Two of four witnesses are no majority: two pairs could confirm two different logs.
+    let four: Vec<String> = ["w3", "w4"]
+        .iter()
+        .map(|name| {
+            let declaration = path(&format!("{name}.declaration"));
+            let facts = serde_json::json!({
+                "name": name, "operator": name, "infrastructure": name,
+                "endpoint": format!("https://{name}.example/witness"), "independence": facts(name)
+            });
+            std::fs::write(&declaration, facts.to_string()).unwrap();
+            save(
+                &format!("{name}.record"),
+                &[
+                    "witness-configure",
+                    "--state-dir",
+                    &path(name),
+                    "--declaration",
+                    &declaration,
+                    "--log-origin",
+                    origin,
+                    "--log-key",
+                    &log_key,
+                    "--listen",
+                    "127.0.0.1:443",
+                    "--certificate",
+                    &chain[0],
+                ],
+            )
+        })
+        .collect();
+    let with_four = |required: &str| {
+        run(&[
+            "release",
+            "channel",
+            "--signers",
+            &signers,
+            "--origin",
+            origin,
+            "--log-key",
+            &log_key,
+            "--witness",
+            &path("w1.record"),
+            "--witness",
+            &path("w2.record"),
+            "--witness",
+            &four[0],
+            "--witness",
+            &four[1],
+            "--required-witnesses",
+            required,
+            "--operator",
+            &path("operator.json"),
+            "--endpoint",
+            &endpoint,
+            "--ca",
+            &path("ca.der"),
+            "--output",
+            &path("four.rce"),
+        ])
+    };
+    assert!(with_four("2").is_err());
+    with_four("3").unwrap();
 
+    // A signer can see in a channel file whom it makes an installation trust.
+    let shown = |channel: &str| {
+        String::from_utf8(run(&["release", "show", "--channel", &path(channel)]).unwrap()).unwrap()
+    };
+    let words = shown("channel.rce");
+    for party in ["s1", "s2", "s3"] {
+        let key: rtk_crypto::VerifyingKey =
+            serde_json::from_slice(&std::fs::read(path(&format!("{party}.key"))).unwrap()).unwrap();
+        assert!(words.contains(&data_encoding::HEXLOWER.encode(&key.to_bytes())));
+    }
+    for part in [
+        origin,
+        &endpoint,
+        "Signers: 2 of these 3",
+        "\"w1\"",
+        "\"w2\"",
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert_ne!(words, shown("gateway.rce"));
+
+    let sign_in = |party: &str, version: &str, channel: &str, signers: &str| {
+        let bytes = format!("package bytes {version}");
+        let list = serde_json::json!({"packages": [{
+            "name": "ratatoskr", "file": format!("package{version}"),
+            "version": version.parse::<u64>().unwrap(),
+            "sha256": data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(bytes.as_bytes())),
+        }]});
+        std::fs::write(path(&format!("package{version}")), bytes).unwrap();
+        std::fs::write(path("packages.json"), list.to_string()).unwrap();
+        run(&[
+            "release",
+            "sign",
+            "--state-dir",
+            &path(party),
+            "--channel",
+            &path(channel),
+            "--signers",
+            signers,
+            "--packages",
+            &path("packages.json"),
+            "--name",
+            "ratatoskr",
+        ])
+        .map(|printed| {
+            let file = path(&format!("{party}.sig{version}"));
+            std::fs::write(&file, printed).unwrap();
+            file
+        })
+    };
+    let signers_in_force = std::cell::RefCell::new(signers.clone());
     let sign = |party: &str, version: &str| {
-        let artifact = path(&format!("package{version}"));
-        std::fs::write(&artifact, format!("package bytes {version}")).unwrap();
-        save(
-            &format!("{party}.sig{version}"),
-            &[
-                "release",
-                "sign",
-                "--state-dir",
-                &path(party),
-                "--artifact",
-                &artifact,
-                "--version",
-                version,
-            ],
-        )
+        sign_in(party, version, "channel.rce", &signers_in_force.borrow()).unwrap()
     };
     let publish = |extra: &[&str]| {
         let mut arguments = vec!["release", "publish"];
@@ -414,12 +577,47 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     };
 
     assert!(publish(&[]).unwrap_err().contains("not-found"));
-    for parties in [&["s1"][..], &["s1", "s1"], &["s1", "s4"]] {
+    for parties in [&["s1"][..], &["s1", "s1"]] {
         assert!(
             release("1", parties).is_err(),
             "{parties:?} are not two of the three signers"
         );
     }
+    let publish_two = |first: &str, second: &str| {
+        let artifact = path("package1");
+        publish(&[
+            "--artifact",
+            &artifact,
+            "--signature",
+            first,
+            "--signature",
+            second,
+        ])
+    };
+    // A stranger can sign only as a member of a set of their own.
+    assert!(sign_in("s4", "1", "channel.rce", &signers).is_err());
+    let own_set = save(
+        "own.json",
+        &[
+            "release",
+            "signers",
+            "--threshold",
+            "2",
+            "--signer",
+            &path("s1.key"),
+            "--signer",
+            &path("s4.key"),
+        ],
+    );
+    let stranger = sign_in("s4", "1", "channel.rce", &own_set).unwrap();
+    assert!(publish_two(&sign("s1", "1"), &stranger).is_err());
+    // What both signed for another line is not a release of this one, though the log's operator
+    // holds both logs.
+    let gateway = [
+        sign_in("s1", "1", "gateway.rce", &signers).unwrap(),
+        sign_in("s2", "1", "gateway.rce", &signers).unwrap(),
+    ];
+    assert!(publish_two(&gateway[0], &gateway[1]).is_err());
     assert!(!std::path::Path::new(&path("out/package.rce")).exists());
 
     let log_size = |printed: Vec<u8>| {
@@ -460,44 +658,46 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "a package of version 3 accepts nothing older"
     );
 
-    // A program that is already installed is updated only if it is the one the channel names.
-    let existing = |program: &str| {
-        std::fs::write(path("existing.package"), "package bytes 1").unwrap();
-        run(&[
-            "release",
-            "channel",
-            "--signers",
-            &signers,
-            "--origin",
-            origin,
-            "--log-key",
-            &log_key,
-            "--witness",
-            &path("w1.record"),
-            "--witness",
-            &path("w2.record"),
-            "--operator",
-            &path("operator.json"),
-            "--endpoint",
-            &endpoint,
-            "--ca",
-            &path("ca.der"),
-            "--address",
-            "127.0.0.1",
-            "--package-version",
-            "1",
-            "--installed-program",
-            &path(program),
-            "--output",
-            &path("existing.rce"),
-            "--trust-output",
-            &path("trust.rce"),
-        ])
-        .unwrap();
+    // The trust alone, which a system install pins, reads like the channel it belongs to.
+    run(&[
+        "release",
+        "channel",
+        "--signers",
+        &signers,
+        "--origin",
+        origin,
+        "--log-key",
+        &log_key,
+        "--witness",
+        &path("w1.record"),
+        "--witness",
+        &path("w2.record"),
+        "--operator",
+        &path("operator.json"),
+        "--endpoint",
+        &endpoint,
+        "--ca",
+        &path("ca.der"),
+        "--address",
+        "127.0.0.1",
+        "--package-version",
+        "1",
+        "--output",
+        &path("again.rce"),
+        "--trust-output",
+        &path("trust.rce"),
+    ])
+    .unwrap();
+
+    let packed = || -> ReleasePackage {
+        rtk_codec::from_slice(&std::fs::read(path("out/package.rce")).unwrap()).unwrap()
     };
+    let mut kept = vec![packed()];
 
     // Two releases later, the installation that skipped one still has its proof.
+    assert_eq!(update("channel.rce", "victim").unwrap(), "package bytes 1");
     release("2", &["s2", "s3"]).unwrap();
+    kept.push(packed());
     assert!(
         release("1", &["s1", "s2"]).is_err(),
         "an older release needs its downgrade"
@@ -510,13 +710,60 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     );
     assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 3");
     assert_eq!(update("later.rce", "newer").unwrap(), "package bytes 3");
-    existing("package2");
-    assert!(update("existing.rce", "existing").is_err());
-    existing("package1");
+    let printed = run(&[
+        "release-update",
+        "--state-dir",
+        &path("home"),
+        "--channel",
+        &path("channel.rce"),
+        "--install",
+        &path("home.package"),
+    ])
+    .unwrap();
+    let printed: serde_json::Value = serde_json::from_slice(&printed).unwrap();
+    assert_eq!(printed["version"], 3);
     assert_eq!(
-        update("existing.rce", "existing").unwrap(),
-        "package bytes 3"
+        printed["evidence"]["witnesses"],
+        serde_json::json!(["w1", "w2"])
     );
+    assert_eq!(
+        printed["evidence"]["signers"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    // What a download server can try with everything it ever served. Release 2 under today's head,
+    // to an installation that has not seen release 3:
+    kept.push(packed());
+    let genuine = std::fs::read(path("out/package.rce")).unwrap();
+    let offer = |package: &ReleasePackage| {
+        std::fs::write(path("out/package.rce"), rtk_codec::to_vec(package).unwrap()).unwrap();
+    };
+    let mut log = RecordLog::open(origin.into(), MemoryStore::new()).unwrap();
+    for package in &kept {
+        log.append(package.update.log_leaf.clone()).unwrap();
+    }
+    let mut replaced = kept[1].clone();
+    replaced.update.checkpoint = kept[2].update.checkpoint.clone();
+    replaced.update.inclusion_proof = log.inclusion(1).unwrap();
+    replaced.consistency = kept[2].consistency.clone();
+    offer(&replaced);
+    assert!(update("channel.rce", "victim").is_err());
+    // The installed release again, under a head that no witness vouches for:
+    let mut unwitnessed = kept[2].clone();
+    let note = unwitnessed.update.checkpoint.as_bytes().to_vec();
+    let note = String::from_utf8(note).unwrap();
+    let (text, signatures) = note.split_once("\n\n").unwrap();
+    let own = signatures.lines().next().unwrap();
+    unwitnessed.update.checkpoint =
+        CheckpointNote::from_note(format!("{text}\n\n{own}\n").into_bytes()).unwrap();
+    offer(&unwitnessed);
+    assert!(update("channel.rce", "home").is_err());
+    std::fs::write(path("out/package.rce"), genuine).unwrap();
+    assert_eq!(update("channel.rce", "victim").unwrap(), "package bytes 3");
+
+    let alone = run(&["release", "show", "--trust", &path("trust.rce")]).unwrap();
+    let alone = String::from_utf8(alone).unwrap();
+    assert!(shown("channel.rce").starts_with(&alone), "{alone}");
     let trust: rtk_kt::ReleaseTrust =
         rtk_codec::from_slice(&std::fs::read(path("trust.rce")).unwrap()).unwrap();
     assert_eq!(trust.origin, origin);
@@ -540,7 +787,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--proof",
             &proof,
         ];
-        arguments.extend(issued_at.into_iter().flat_map(|time| ["--issued-at", time]));
+        if let Some(time) = issued_at {
+            arguments.extend(["--issued-at", time, "--own-proof", &proof]);
+        }
         run(&arguments).map(|printed| {
             std::fs::write(path(&format!("{party}.conformance")), &printed).unwrap();
             serde_json::from_slice::<serde_json::Value>(&printed).unwrap()
@@ -612,6 +861,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             )
         })
         .collect();
+    signers_in_force.replace(next.clone());
     let (package, first, second) = (path("package4"), sign("s2", "4"), sign("s4", "4"));
     let rotated = [
         "--artifact",
@@ -640,9 +890,38 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "repeating the interrupted command adds nothing"
     );
     assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 4");
+
+    // The log's machine dies. What is left is the copy of the key and one of the public log.
+    std::fs::rename(path("log"), path("dead")).unwrap();
+    let restore = |passphrase: &str| {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&binary)
+            .args(["release", "restore-log-key", "--state-dir", &path("log")])
+            .args(["--copy", &path("log.copy")])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{passphrase}").unwrap();
+        child.wait().unwrap().success()
+    };
+    assert!(!restore("not the passphrase"));
+    assert!(restore(&passphrase));
+    assert!(!restore(&passphrase), "it replaces no key");
+    for line in std::fs::read_dir(path("dead/release-lines")).unwrap() {
+        let line = line.unwrap();
+        let copy = std::path::PathBuf::from(path("log/release-lines")).join(line.file_name());
+        std::fs::create_dir_all(&copy).unwrap();
+        for file in std::fs::read_dir(line.path()).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+        }
+    }
+    assert_eq!(log_size(publish(&[]).unwrap()), 4);
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 4");
+    signers_in_force.replace(signers.clone());
     assert!(
         release("5", &["s2", "s3"]).is_err(),
-        "a removed signer no longer counts"
+        "a removed signer no longer counts, nor does the old set"
     );
 }
 

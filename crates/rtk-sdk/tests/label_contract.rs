@@ -285,6 +285,14 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         alice.endpoint.space_info(space).await.unwrap().label,
         ConfidentialityLabel::HostConfidential
     );
+    // The daemon reads the broker's feeds again every few minutes. The log head in them has no
+    // witness, and takes nothing from the one that has.
+    let feeds = pki.feeds(1_000);
+    alice.endpoint.apply_feeds(feeds).await.unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().label,
+        ConfidentialityLabel::HostConfidential
+    );
     let inventory_space = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)

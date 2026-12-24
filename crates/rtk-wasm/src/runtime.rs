@@ -23,6 +23,11 @@ pub trait ExtensionHost: Send + Sync {
         pin: [u8; 32],
         placement: crate::Placement,
     ) -> Result<CompiledExtension>;
+    /// Whether this runtime loads the package, for an operator who adds it to a catalog. It gives
+    /// back nothing that could run, so it does not say where the module may
+    /// ([`crate::Placement`]).
+    fn check(&self, package: &ExtensionPackage, signer: &VerifyingKey, pin: [u8; 32])
+    -> Result<()>;
 }
 #[derive(Clone)]
 pub struct CompiledExtension {
@@ -107,6 +112,24 @@ impl ExtensionHost for WasmiHost {
         placement: crate::Placement,
     ) -> Result<CompiledExtension> {
         placement.check(&package.manifest)?;
+        self.load(package, signer, pin)
+    }
+    fn check(
+        &self,
+        package: &ExtensionPackage,
+        signer: &VerifyingKey,
+        pin: [u8; 32],
+    ) -> Result<()> {
+        self.load(package, signer, pin).map(drop)
+    }
+}
+impl WasmiHost {
+    fn load(
+        &self,
+        package: &ExtensionPackage,
+        signer: &VerifyingKey,
+        pin: [u8; 32],
+    ) -> Result<CompiledExtension> {
         package.verify(signer, pin)?;
         let imports = validate_inner(&package.wasm, &package.manifest)?;
         let module = wasmi::Module::new(&self.engine, &package.wasm)
@@ -397,6 +420,25 @@ impl ExtensionHost for WasmtimeHost {
         placement: crate::Placement,
     ) -> Result<CompiledExtension> {
         placement.check(&package.manifest)?;
+        self.load(package, signer, pin)
+    }
+    fn check(
+        &self,
+        package: &ExtensionPackage,
+        signer: &VerifyingKey,
+        pin: [u8; 32],
+    ) -> Result<()> {
+        self.load(package, signer, pin).map(drop)
+    }
+}
+#[cfg(feature = "wasmtime")]
+impl WasmtimeHost {
+    fn load(
+        &self,
+        package: &ExtensionPackage,
+        signer: &VerifyingKey,
+        pin: [u8; 32],
+    ) -> Result<CompiledExtension> {
         package.verify(signer, pin)?;
         let imports = validate_inner(&package.wasm, &package.manifest)?;
         let module = wasmtime::Module::new(&self.engine.engine, &package.wasm)

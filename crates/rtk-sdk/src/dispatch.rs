@@ -24,6 +24,7 @@ use rtk_wake::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::activation::WokenMessage;
 use crate::endpoint::{Ctx, Endpoint};
 use crate::error::{Result, SdkError};
 use crate::facts;
@@ -532,15 +533,23 @@ fn revalidate_at(
         Err(outcome) => return Ok(Err(outcome)),
     };
     let damaged = || crate::store::undecodable("held message");
+    let plaintext = receive::as_sent(&held.header.statement, &plaintext).ok_or_else(damaged)?;
     // Every validated or own message is stored with its sender's certificate.
     let sender = held.sender_certificate.clone().ok_or_else(damaged)?;
     let aad = held.header.aad().map_err(|_| damaged())?;
-    let opened = UnvalidatedMessage::new(
+    let unopened = UnvalidatedMessage::new(
         held.annotation.clone(),
         held.header.clone(),
         held.mls.clone(),
-    )
-    .open(
+    );
+    // Where the message it quotes burned, this endpoint took the excerpt out of its own copy.
+    let open = if crate::burn::redacted(ctx.tx, message)? {
+        UnvalidatedMessage::open_redacted
+    } else {
+        UnvalidatedMessage::open
+    };
+    let opened = open(
+        unopened,
         &ctx.inner.trust.broker,
         &sender.device_key,
         &aad,
@@ -642,6 +651,9 @@ pub(crate) fn retention_gate(
         receive::burn_copy(ctx, message.space, message.seq)?;
         return Ok(Err(Outcome::TargetBurned));
     }
+    if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
+        return Ok(Err(Outcome::NotVisible));
+    }
     let Some(record) = space::find(ctx.tx, message.space)? else {
         return Ok(Err(Outcome::NotVisible));
     };
@@ -739,12 +751,15 @@ const LOCAL_WAKE_CEILING: WakeLevel = WakeLevel::Urgent;
 
 enum Gate {
     Dispatch(Box<Dispatched>),
+    /// What a tier outside this process asked for: the wake, with nothing opened.
+    Wake(Box<WokenMessage>),
     Settled(InboxState),
 }
 
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
-/// `tier` is the wake tier the dispatch goes through, where the caller has one to report.
+/// `tier` is the wake tier of an agent outside this process. It is given the wake alone: whether
+/// there is room for the content is known only later, so no limited view is spent on it (§8.4).
 fn gate(
     ctx: &mut Ctx<'_>,
     entry: &InboxEntry,
@@ -843,6 +858,9 @@ fn gate(
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
         receive::burn_copy(ctx, message.space, message.seq)?;
         return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
+    }
+    if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
+        return Ok(Gate::Settled(InboxState::Pending));
     }
     let mut copy: RecipientCopy = ctx
         .tx
@@ -1010,7 +1028,13 @@ fn gate(
     if validated.requires_dispatch_record() && parts.contains(&part) {
         return Err(Outcome::PolicyDenied.into());
     }
-    let recorded = if validated.requires_dispatch_record() && active {
+    let limited = validated.requires_dispatch_record();
+    if tier.is_some() && limited && !view_available(ctx, message)? {
+        return Ok(Gate::Settled(InboxState::ViewConsumedUnconfirmed));
+    }
+    let recorded = if tier.is_some() && limited {
+        None
+    } else if validated.requires_dispatch_record() && active {
         // Text and attachments are components of the same unacknowledged view. The
         // durable claim belongs to this device; each component is handed out once.
         Some(DispatchRecorded::attest(&validated))
@@ -1039,7 +1063,7 @@ fn gate(
                         ctx,
                         ReceiptKind::DispatchAttempted,
                         message,
-                        tier,
+                        None,
                     )?,
                 )
             }
@@ -1103,6 +1127,22 @@ fn gate(
         return Ok(Gate::Settled(InboxState::Pending));
     }
     let gates = GatesPassed::attest(&validated, level);
+    let inherited_constraints = if header.kind == Kind::Request {
+        crate::safety::constraints(ctx, message.space, header.request_id)?
+    } else {
+        rtk_policy::InheritedConstraints::default()
+    };
+    if tier.is_some() {
+        crate::handling::dispatch_succeeded(ctx, message)?;
+        return Ok(Gate::Wake(Box::new(WokenMessage {
+            message,
+            sender: entry.sender,
+            trust: validated.body().lineage.trust_floor,
+            limited_views: limited,
+            evidence: rtk_proto::WakeCleared::new(&validated, &gates)?,
+            inherited_constraints,
+        })));
+    }
     let sender_device = header.sender_device;
     let thread = header.thread;
     let value = DispatchableMessage::new(validated, gates, handle, recorded)?;
@@ -1115,11 +1155,7 @@ fn gate(
         level: value.level(),
         reply,
         reply_meta,
-        inherited_constraints: if header.kind == Kind::Request {
-            crate::safety::constraints(ctx, message.space, header.request_id)?
-        } else {
-            rtk_policy::InheritedConstraints::default()
-        },
+        inherited_constraints,
         active_notices: crate::ops::active_notices(ctx, message.space)?,
         message_value: value,
     })))
@@ -1163,6 +1199,8 @@ const DISPATCH_BATCH: usize = 64;
 pub(crate) enum Pass {
     /// A message cleared every gate.
     Dispatched(Box<Dispatched>),
+    /// A wake cleared every gate for the tier that asked.
+    Woken(Box<WokenMessage>),
     /// No pending entry is left behind `after`.
     Exhausted,
     /// The pass gated its batch; the next continues behind `after`.
@@ -1237,6 +1275,11 @@ pub(crate) fn next(
                     store_entry(ctx.tx, &entry)?;
                     return Ok(Pass::Dispatched(dispatched));
                 }
+                Gate::Wake(woken) => {
+                    entry.state = InboxState::Dispatched(woken.evidence.level());
+                    store_entry(ctx.tx, &entry)?;
+                    return Ok(Pass::Woken(woken));
+                }
                 Gate::Settled(state) => {
                     entry.state = state;
                     store_entry(ctx.tx, &entry)?;
@@ -1286,6 +1329,8 @@ pub(crate) fn component(
             store_entry(ctx.tx, &entry)?;
             Ok(Ok(*dispatched))
         }
+        // Only a tier outside this process is given a wake alone.
+        Gate::Wake(_) => Err(Outcome::Failed.into()),
         Gate::Settled(state) => {
             entry.state = state.clone();
             store_entry(ctx.tx, &entry)?;
@@ -1339,6 +1384,8 @@ impl Endpoint {
             let from = after.take();
             match self.run_changed(move |ctx| next(ctx, from, None)).await? {
                 Pass::Dispatched(dispatched) => return Ok(Some(*dispatched)),
+                // Only a tier outside this process is given a wake alone.
+                Pass::Woken(_) => return Err(Outcome::Failed.into()),
                 Pass::Exhausted => return Ok(None),
                 Pass::More(key) => after = Some(key),
             }
@@ -1467,8 +1514,10 @@ impl Endpoint {
     /// Report that a dispatched message was injected into the context of the agent this SDK runs
     /// in: the `injected-into-context` claim (§9.2), through tier A (§17.1).
     pub async fn injected(&self, message: MessageRef) -> Result<()> {
-        self.run(move |ctx| crate::activation::injected(ctx, message, rtk_types::WakeTier::A))
-            .await
+        self.run_changed(move |ctx| {
+            crate::activation::injected(ctx, message, rtk_types::WakeTier::A)
+        })
+        .await
     }
 
     /// The agent acknowledged a dispatched message. For a per-principal trigger this closes the
@@ -1639,6 +1688,7 @@ impl SealedBodyView {
                 handle: secret.handle.clone(),
                 envelopes: Vec::new(),
                 policy: Vec::new(),
+                authority: None,
             }),
             other => other.clone(),
         };
@@ -1676,18 +1726,20 @@ pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The view of `message` was claimed for an agent that failed before confirming it (§8.4): it
-/// is `view-consumed-unconfirmed`, as after a restart.
-pub(crate) fn view_unconfirmed(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
+/// If an agent took a view of `message` and failed before confirming it (§8.4), the view is
+/// `view-consumed-unconfirmed`, as after a restart. `false` when no view is out.
+pub(crate) fn view_unconfirmed(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
     let key = seq_key(message.space, message.seq);
-    if let Some(mut claim) = tx.get::<ReadClaims>(kind::CLAIM, &key)?
-        && claim.recover_unconfirmed().is_some()
-    {
-        tx.delete(VIEW_PARTS, &key)?;
-        tx.put(kind::CLAIM, &key, &claim)?;
-        unconfirmed(tx, &key)?;
+    let Some(mut claim) = tx.get::<ReadClaims>(kind::CLAIM, &key)? else {
+        return Ok(false);
+    };
+    if claim.recover_unconfirmed().is_none() {
+        return Ok(false);
     }
-    Ok(())
+    tx.delete(VIEW_PARTS, &key)?;
+    tx.put(kind::CLAIM, &key, &claim)?;
+    unconfirmed(tx, &key)?;
+    Ok(true)
 }
 
 fn unconfirmed(tx: &Tx<'_>, key: &[u8]) -> Result<()> {

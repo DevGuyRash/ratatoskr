@@ -205,9 +205,6 @@ impl Group {
         let cs = v.profiles.require(policy.profile)?;
         policy.check(v.supported)?;
         policy.membership.check(cert)?;
-        if cert.issued_at > v.now.saturating_add(DurationMs::from_secs(60)) {
-            return Err(Error::Credential);
-        }
         (v.verify_certificate)(cert)?;
         let handle = Self { space };
         if MlsGroup::load(p.storage(), &handle.id())?.is_some()
@@ -430,6 +427,25 @@ impl Group {
         admit: impl FnOnce(&DeviceCertificate) -> Result<(), Error>,
     ) -> Result<AddMessages, Error> {
         self.admit(p, signer, header, consent, v, true, admit)
+    }
+    /// The commit of a member that does not keep to the protocol: it adds whoever `package` is of,
+    /// whatever the group's membership lock says. No Welcome comes of it.
+    #[cfg(feature = "test-support")]
+    pub fn add_against_the_lock<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        package: &crate::KeyPackage,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut group = self.operational(p, v)?;
+        let own = self.own(&group, signer, v)?;
+        group.set_aad(self.header(header, &own)?);
+        let (commit, _, _) = group
+            .add_members(p, signer, std::slice::from_ref(&package.inner))
+            .map_err(|_| Error::Protocol("add member"))?;
+        commit.to_bytes().map_err(|_| Error::Malformed)
     }
     #[allow(clippy::too_many_arguments)]
     fn admit<K: MlsKv>(

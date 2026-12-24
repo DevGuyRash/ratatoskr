@@ -241,7 +241,7 @@ impl Organization {
     }
 
     /// The messages of `space` that hold the words of `text`.
-    fn found(&self, space: SpaceId, text: &str) -> Vec<Value> {
+    pub fn found(&self, space: SpaceId, text: &str) -> Vec<Value> {
         let page = self.operation(
             "message.search",
             &json!({"space": space, "query": text,

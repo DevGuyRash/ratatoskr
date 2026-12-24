@@ -334,9 +334,9 @@ impl<T: PlatformTransport> Sender<T> {
             crate::principal::attachments(&self.endpoint, &self.client, space)
                 .await?
                 .into_iter()
-                .any(|(attachment, live)| {
-                    live && attachment.bridge == record.sender
-                        && attachment.declaration.registration == dialogue.registration()
+                .any(|attachment| {
+                    attachment.bridge == record.sender
+                        && attachment.registration == dialogue.registration()
                 }),
         )
     }

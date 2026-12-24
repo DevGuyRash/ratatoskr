@@ -283,8 +283,8 @@ where
         self
     }
 
-    /// Run inside a member's own daemon (§5.1): restored over `LocalOnly` journals, it keeps
-    /// messages flowing for its owner and refuses effects and authority changes.
+    /// Run inside a member's own daemon (§5.1): restored over journals without an independent store,
+    /// it keeps messages flowing for its owner and refuses effects and authority changes.
     pub fn embedded(mut self, embedded: bool) -> Self {
         self.embedded = embedded;
         self
@@ -353,7 +353,7 @@ where
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
-            .await;
+            .await?;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
@@ -521,6 +521,7 @@ where
             ),
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
+        crate::org_root::check(&shared).await?;
         #[cfg(feature = "gateway-links")]
         {
             gateway.attach(&shared)?;
@@ -549,6 +550,7 @@ where
             shared.clone(),
             sessions.clone(),
         ));
+        shared.tracker.spawn(crate::blob::run(shared.clone()));
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
         for _ in 0..PUSH_WORKERS.get() {
             shared
@@ -909,7 +911,10 @@ where
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.
-    pub fn kt_entry(&self, principal: rtk_types::PrincipalId) -> Option<rtk_kt::KtEntry> {
+    pub fn kt_entry(
+        &self,
+        principal: rtk_types::PrincipalId,
+    ) -> BrokerResult<Option<rtk_kt::KtEntry>> {
         self.shared.kt.entry(principal)
     }
 

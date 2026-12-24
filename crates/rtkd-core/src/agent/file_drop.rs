@@ -9,7 +9,7 @@ use crate::ops::DispatchContext;
 use crate::{Error, Result};
 use rtk_adapters::AdapterError;
 use rtk_adapters::file_drop::{FileDrop, Shown};
-use rtk_sdk::InboxState;
+use rtk_sdk::{InboxState, Unread};
 use rtk_types::{HasOutcome, Outcome, WakeTier};
 use rtk_wake::NotificationFlags;
 use std::collections::BTreeSet;
@@ -33,11 +33,19 @@ pub(super) async fn run(
     let Some(directory) = agent.config.file_drop.clone() else {
         return;
     };
-    let mut changes = agent.runtime.endpoint().changes();
+    let endpoint = agent.runtime.endpoint();
+    let mut changes = endpoint.changes();
     let principal = agent.runtime.principal();
     loop {
-        changes.mark_unchanged();
-        let (written, outcome) = match pass(&agent, &directory, activates).await {
+        let unread = endpoint.unacknowledged(MAX_CONSIDERED).await;
+        let known = unread.as_ref().ok().cloned();
+        let passed = match unread {
+            Ok(unread) => pass(&agent, &directory, activates, unread).await,
+            Err(error) => Err(domain(error)),
+        };
+        // After a failure only time helps.
+        let known = known.filter(|_| passed.is_ok());
+        let (written, outcome) = match passed {
             Ok(written) => (written, None),
             Err(error) => {
                 tracing::warn!(outcome = %error.outcome(), "file drop is behind its inbox");
@@ -56,10 +64,25 @@ pub(super) async fn run(
             .lifecycle
             .adapters
             .update(principal, |adapter| adapter.file_drop = Some(view));
-        tokio::select! {
-            () = stop.cancelled() => return,
-            _ = changes.changed() => {}
-            () = tokio::time::sleep(TICK) => {}
+        // The endpoint signals every change, and most have nothing to do with the inbox. A pass
+        // reads the whole directory, so only other unread messages start one before its time.
+        let tick = tokio::time::sleep(TICK);
+        tokio::pin!(tick);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = &mut tick => break,
+                Ok(()) = changes.changed() => {
+                    if let Some(known) = &known
+                        && endpoint
+                            .unacknowledged(MAX_CONSIDERED)
+                            .await
+                            .is_ok_and(|unread| unread != *known)
+                    {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -72,31 +95,30 @@ struct Written {
     withheld: usize,
 }
 
-/// Bring the directory in step. It ends early only for the directory or the store; what concerns
-/// one message leaves out that message alone.
-async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Written> {
+/// Bring the directory in step with `unread`. It ends early only for the directory or the store;
+/// what concerns one message leaves out that message alone.
+async fn pass(
+    agent: &Agent,
+    directory: &Path,
+    activates: bool,
+    unread: Vec<Unread>,
+) -> Result<Written> {
     let endpoint = agent.runtime.endpoint();
     let path = directory.to_owned();
-    let drop = blocking(move || FileDrop::open(&path)).await?;
-    let unread = endpoint
-        .unacknowledged(MAX_CONSIDERED)
-        .await
-        .map_err(domain)?;
+    let principal = agent.runtime.principal();
+    let drop = blocking(move || Ok(FileDrop::open(&path)?.for_agent(principal))).await?;
     let wanted: BTreeSet<_> = unread.iter().map(|unread| unread.entry.message).collect();
     let (mut drop, held) = blocking(move || {
         let mut held = BTreeSet::new();
         for path in drop.records()? {
-            match FileDrop::read(&path) {
-                Ok(record) if wanted.contains(&record.message) => {
-                    held.insert(record.message);
-                }
-                Ok(record) => {
-                    drop.remove(&record.message)?;
-                }
-                Err(AdapterError::InvalidInput(_) | AdapterError::RecordTooLarge) => {
-                    drop.discard(&path)?;
-                }
-                Err(error) => return Err(error),
+            // Whatever is not this agent's own record stays as it is.
+            let Some(record) = drop.own_record(&path)? else {
+                continue;
+            };
+            if wanted.contains(&record.message) {
+                held.insert(record.message);
+            } else {
+                drop.remove(&record.message)?;
             }
         }
         Ok((drop, held))
@@ -115,7 +137,12 @@ async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Writte
         if written.messages >= MAX_FILES {
             break;
         }
-        if unread.limited_views {
+        // What a gate holds is not asked for again: it says so once.
+        let open = matches!(
+            entry.state,
+            InboxState::Pending | InboxState::InboxOnly | InboxState::Dispatched(_)
+        );
+        if unread.limited_views || !open {
             written.withheld += 1;
             continue;
         }
@@ -145,14 +172,27 @@ async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Writte
         };
         let shown = Shown {
             text: content.text,
+            on_behalf_of: content.on_behalf_of,
+            shared: content.shared,
             origin: content.origin,
             host_readable: content.host_readable,
         };
-        drop = blocking(move || {
-            drop.write_as(&dispatched.message_value, dispatched.sender, shown, flags)?;
-            Ok(drop)
+        let (kept, wrote) = blocking(move || {
+            let wrote =
+                match drop.write_as(&dispatched.message_value, dispatched.sender, shown, flags) {
+                    Ok(_) => true,
+                    // Another file has the name of this one. It is not this writer's to replace.
+                    Err(AdapterError::InvalidInput(_)) => false,
+                    Err(error) => return Err(error),
+                };
+            Ok((drop, wrote))
         })
         .await?;
+        drop = kept;
+        if !wrote {
+            written.withheld += 1;
+            continue;
+        }
         endpoint
             .dispatch_attempted(entry.message, WakeTier::F)
             .await

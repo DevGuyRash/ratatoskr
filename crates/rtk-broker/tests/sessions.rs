@@ -25,6 +25,7 @@ on_both! {
     a_nonce_is_remembered_while_its_proof_is_valid => nonce_memory;
     each_path_binds_the_session_its_own_way => channel_bindings;
     a_device_key_is_authenticated_by_its_principals_device_set => device_authentication;
+    a_linked_device_outlives_the_key_and_the_device_that_linked_it => linked;
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
@@ -784,6 +785,91 @@ async fn device_authentication(env: Env) {
         "a device the current device set dropped"
     );
     member.close().await;
+    broker.stop().await;
+}
+
+/// A computer links two others, changes its key and is removed (§4.3, §4.5, §4.7). Those it linked
+/// still connect after each step, until they are removed themselves.
+async fn linked(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let first = env.org.identity();
+    let link = || {
+        let mut device = env.org.device_of(first.principal);
+        device.certificate = certificate(
+            first.principal,
+            device.device,
+            &device.key,
+            rtk_proto::Admitter::Device(first.device),
+            &first.key,
+        );
+        device.credential = first.credential.clone();
+        device
+    };
+    let (second, third) = (link(), link());
+    let list = async |devices: &[&Identity]| {
+        let certificates: Vec<_> = devices.iter().map(|device| &device.certificate).collect();
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(first.principal),
+                kt_entry_of(first.principal, &first.credential, &certificates),
+            )
+            .await;
+    };
+    let connects = async |device: &Identity| {
+        let session = Client::connect(broker.addr, &env.ca, device).await;
+        session.close().await;
+    };
+    let refused_now = async |device: &Identity| {
+        Client::establish(broker.addr, &env.ca, device, Binding::Exporter)
+            .await
+            .err()
+    };
+    list(&[&first, &second, &third]).await;
+    connects(&second).await;
+
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let rotated = Identity {
+        certificate: certificate(
+            first.principal,
+            first.device,
+            &key,
+            rtk_proto::Admitter::Device(first.device),
+            &key,
+        ),
+        key: key.clone(),
+        ..first.clone()
+    };
+    list(&[&rotated, &second, &third]).await;
+    connects(&rotated).await;
+    connects(&second).await;
+
+    // Gone from the log is not yet removed: nothing then says that the signer was ever a device here.
+    list(&[&second, &third]).await;
+    assert_eq!(refused_now(&second).await, Some(Outcome::NotAdmitted));
+    list(&[&rotated, &second, &third]).await;
+    let mut session = Client::connect(broker.addr, &env.ca, &second).await;
+    let mut remove = async |device: &Identity| {
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: first.principal,
+                device: device.device,
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        let _: AuthorityAck = open_or_refusal(&session.call(&revoke).await).unwrap();
+    };
+    remove(&rotated).await;
+    list(&[&second, &third]).await;
+    connects(&third).await;
+    assert_eq!(refused_now(&rotated).await, Some(Outcome::NotAdmitted));
+    // The log may name a removed device a little longer. It is out all the same.
+    remove(&third).await;
+    assert_eq!(refused_now(&third).await, Some(Outcome::PolicyDenied));
+    session.close().await;
+    connects(&second).await;
     broker.stop().await;
 }
 
