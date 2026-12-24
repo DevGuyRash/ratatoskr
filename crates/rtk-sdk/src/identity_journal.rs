@@ -247,13 +247,14 @@ pub(crate) fn recovery_state(
         facts.credential.statement.org,
     ))?
     .ok();
+    let entries = entries(tx, principal, own)?;
     Ok(rtk_identity::replay_recoveries(
-        &entries(tx, principal, own)?,
+        &entries,
         principal,
         &device_set,
         root.as_ref(),
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        now,
+        present(&entries, now),
     )?
     .into_iter()
     .filter(|record| record.announcement == *announcement)
@@ -282,6 +283,20 @@ fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<Journal
     }
     entries.sort_by_key(|entry| entry.position);
     Ok(entries)
+}
+
+/// How far the clock of the broker that dates a journal may be ahead of this device's.
+const JOURNAL_LEAD: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
+
+/// The time to judge `entries` at: `now`, or a little later where the journal already came further.
+/// The broker dates each entry after the one before it and by its own clock. What this device just
+/// journaled there would otherwise not have happened yet.
+fn present(entries: &[JournaledIdentity], now: Timestamp) -> Timestamp {
+    entries
+        .iter()
+        .map(|entry| entry.sequenced_at)
+        .filter(|at| *at <= now.saturating_add(JOURNAL_LEAD))
+        .fold(now, Timestamp::max)
 }
 
 /// The entries of `principal`'s identity journal held here, each authenticated by its receipt
@@ -401,7 +416,7 @@ pub(crate) fn held_recoveries(
         &device_set,
         root.as_ref(),
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        now,
+        present(&held, now),
     )?)
 }
 
@@ -641,13 +656,14 @@ pub(crate) fn custody(
     let device_set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let root =
         crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
+    let entries = entries(ctx.tx, principal, own)?;
     let records = rtk_identity::replay_custody(
-        &entries(ctx.tx, principal, own)?,
+        &entries,
         principal,
         &device_set,
         root.as_ref(),
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        ctx.now,
+        present(&entries, ctx.now),
     )?;
     Ok((records, device_set.active_devices().collect()))
 }
@@ -1132,6 +1148,7 @@ fn replay(
             event: event.clone(),
         });
     }
+    let now = present(&entries, ctx.now);
     // A principal whose credential carries no controller set (§4.1 attaches one for agents and
     // services) has no controller statement in effect: its recovery events, their vetoes and
     // its device-set changes are what its journal decides, by the recovery evaluator alone.
@@ -1146,7 +1163,7 @@ fn replay(
                 &device_set,
                 root.as_ref(),
                 rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-                ctx.now,
+                now,
             )?,
             revocations: Vec::new(),
             contests: Vec::new(),
@@ -1172,7 +1189,7 @@ fn replay(
         recorded: &recorded,
         verifier: ctx.inner.webauthn(),
     };
-    Ok(rtk_identity::replay_identity(&entries, &cx, ctx.now)?)
+    Ok(rtk_identity::replay_identity(&entries, &cx, now)?)
 }
 
 /// Dry-run a candidate event at `ctx.now` against this principal's journal, so a statement the

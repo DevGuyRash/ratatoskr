@@ -2179,7 +2179,7 @@ pub(crate) async fn veto(
             Err(error) if crate::appeal::may_be_removed(&error.outcome()) => {
                 let read = crate::appeal::read(runtime).await;
                 require_objector(runtime, proposal).await?;
-                crate::appeal::object(runtime, proposal, read).await?;
+                crate::appeal::object(runtime, proposal, read, error).await?;
             }
             Err(error) => return Err(error),
         }

@@ -163,7 +163,7 @@ pub async fn install(
     d.close().await;
     drop(runtime);
     let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
-    runtime.start_remote_broker(&f.address).await.unwrap();
+    support::connect(&runtime, &f.address).await;
     let d = api::Api::start(dir.path(), runtime.clone()).await;
     (runtime, d)
 }
