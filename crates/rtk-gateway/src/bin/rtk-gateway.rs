@@ -24,10 +24,11 @@ configuration values. Nothing is served before the operator's declaration is rec
 
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_sdk::services::env::STACK)
         .enable_all()
         .build()
         .expect("gateway runtime");
-    runtime.block_on(run());
+    rtk_sdk::services::env::on_main_stack(|| runtime.block_on(run()));
     // An inherited Windows control pipe can remain open during shutdown.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
 }

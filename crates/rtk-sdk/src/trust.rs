@@ -421,8 +421,10 @@ impl Endpoint {
     }
 
     /// Follow what the broker holds about the roots pinned here. Each statement proves itself;
-    /// one that does not apply to a root as it is pinned here is passed over.
-    pub async fn sync_org_roots(&self, client: &BrokerClient) -> Result<()> {
+    /// one that does not apply to a root as it is pinned here is passed over. Returns the orgs the
+    /// broker says it does not serve: nothing was learned about their roots.
+    pub async fn sync_org_roots(&self, client: &BrokerClient) -> Result<Vec<OrgId>> {
+        let mut unserved = Vec::new();
         let orgs: Vec<OrgId> = self
             .inner
             .trust
@@ -434,7 +436,10 @@ impl Endpoint {
             let held: OrgRoots = match client.request(&OrgRootRead { org }, REQUEST_TIMEOUT).await {
                 Ok(held) => held,
                 // Another broker's org.
-                Err(SdkError::Outcome(Outcome::NotAdmitted)) => continue,
+                Err(SdkError::Outcome(Outcome::NotAdmitted)) => {
+                    unserved.push(org);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             for statement in held.statements {
@@ -446,7 +451,7 @@ impl Endpoint {
                 }
             }
         }
-        Ok(())
+        Ok(unserved)
     }
 
     /// The live pinned root of `org`: its key, generation and whether it is compromised.

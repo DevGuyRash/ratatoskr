@@ -693,7 +693,7 @@ catalogue! {
     SpaceLeave: "space.leave", 3, SpaceRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody.";
     SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";
     SpaceInvite: "space.invite", 3, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.";
-    SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation this device sent that has admitted nobody yet.";
+    SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation that has admitted nobody yet: one this principal sent, or with space:admin anybody's.";
     SpaceRemove: "space.remove", 3, MemberRequest => Removal, Identity, false, "Remove a principal under membership policy. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
     SpaceFork: "space.fork", 8, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
     SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
@@ -837,8 +837,8 @@ catalogue! {
     WebhookRotate: "webhook.rotate", 6, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
     BridgeAttach: "bridge.attach", 3, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
-    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";
-    BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
+    BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first: one of your own, or any as a space administrator.";
+    BridgeList: "bridge.list", 3, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients, and your own that ended without being detached.";
     BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
     BridgeProposals: "bridge.proposals", 1, PageRequest => Page<BridgeProposalView>, Read, false, "List operations platform users proposed that wait for the caller's confirmation.";

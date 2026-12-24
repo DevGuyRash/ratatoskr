@@ -16,12 +16,7 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let items = devices
                 .iter()
-                .map(|certificate| {
-                    Ok(rtk_api::dto::DeviceView {
-                        certificate: rtk_api::dto::Rce::new(certificate)
-                            .map_err(|_| Error::malformed("device certificate"))?,
-                    })
-                })
+                .map(|certificate| view(endpoint, certificate))
                 .collect::<Result<Vec<_>>>()?;
             crate::api::completed(
                 operation,
@@ -40,13 +35,7 @@ pub(super) async fn dispatch(
                 .identity_certificate(input.device)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(
-                operation,
-                rtk_api::dto::DeviceView {
-                    certificate: rtk_api::dto::Rce::new(&certificate)
-                        .map_err(|_| Error::malformed("device certificate"))?,
-                },
-            )
+            crate::api::completed(operation, view(endpoint, &certificate)?)
         }
         (OperationId::Enroll, Request::Enroll(input)) => {
             if let Some(link) = input.link {
@@ -96,6 +85,26 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::DeviceRevoke, Request::DeviceRevoke(input)) => {
+            // Root on an installed service is the person who installed it, and nobody's agent.
+            if crate::api::by_administrator() {
+                endpoint
+                    .removal_decided_by_administrator(input.device)
+                    .await
+                    .map_err(domain)?;
+            } else if endpoint
+                .removal_needs_decision(input.device)
+                .await
+                .map_err(domain)?
+            {
+                return prepare(
+                    operation,
+                    endpoint,
+                    IdentityDecision::RemoveDevice {
+                        device: input.device,
+                    },
+                )
+                .await;
+            }
             let committed =
                 crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
                     .await?;
@@ -180,6 +189,19 @@ pub(super) async fn dispatch(
         }
         _ => Err(Error::malformed("device operation mismatch")),
     }
+}
+
+fn view(
+    endpoint: &rtk_sdk::Endpoint,
+    certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+) -> Result<rtk_api::dto::DeviceView> {
+    let device = certificate.statement.device;
+    Ok(rtk_api::dto::DeviceView {
+        device,
+        this_device: device == endpoint.device(),
+        certificate: rtk_api::dto::Rce::new(certificate)
+            .map_err(|_| Error::malformed("device certificate"))?,
+    })
 }
 
 pub(super) async fn prepare(

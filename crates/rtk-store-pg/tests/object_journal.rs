@@ -24,6 +24,7 @@ async fn qualified_object_journal_restores_a_real_postgres_primary() {
     let journal = rtk_store::ObjectJournalStore::new_independent(
         &endpoint,
         client,
+        server::key(),
         server::deployment(),
         std::sync::Arc::new(rtk_env::SystemClock),
     )

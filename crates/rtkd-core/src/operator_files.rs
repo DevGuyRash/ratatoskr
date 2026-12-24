@@ -62,8 +62,12 @@ pub(crate) struct Writer {
     _lock: std::fs::File,
 }
 impl Writer {
-    /// Wait for the file at `path`, whose directory exists.
+    /// Wait for the file at `path`, whose directory exists. A link is refused: replacing it would
+    /// put a file in its place and leave what it leads to as it was.
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        if std::fs::symlink_metadata(path).is_ok_and(|held| !held.is_file()) {
+            return Err(Error::denied("an operator file must be a regular file"));
+        }
         let mut name = path
             .file_name()
             .ok_or_else(|| Error::malformed("operator file name"))?
@@ -188,9 +192,6 @@ impl OperatorFile {
     pub fn write(self, path: &Path, shown: Shown) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.require_own(path)?;
-        if std::fs::symlink_metadata(path).is_ok_and(|held| !held.is_file()) {
-            return Err(Error::denied("an operator file must be a regular file"));
-        }
         let mut value = shown.value;
         text_to_bytes(&mut value)?;
         let bytes = match self {

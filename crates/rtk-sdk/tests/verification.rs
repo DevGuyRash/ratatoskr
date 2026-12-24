@@ -373,3 +373,72 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         client.close().await;
     }
 }
+
+/// PRD §4.5, §7.7: a statement counts with the key it was signed with. A member that rotates its
+/// key still agrees with what it said before, and cannot take a lie back by rotating.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_rotation_neither_spoils_an_honest_view_nor_hides_a_lie() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4321, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4322, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let level = || async {
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        info.cursor == bob.endpoint.space_info(space).await.unwrap().cursor
+    };
+    eventually(&alice.endpoint, level).await;
+    let first = bob.endpoint.comparison(space).await.unwrap();
+    assert!(matches!(
+        alice.endpoint.compare_peer(first.clone()).await.unwrap(),
+        rtk_kt::VerificationState::Verified { .. }
+    ));
+
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    let rotate = rtk_sdk::identity_ops::IdentityDecision::RotateDevice { device: bob.device };
+    let proposal = bob
+        .endpoint
+        .prepare_identity_decision(rotate)
+        .await
+        .unwrap();
+    let confirmation = common::confirmed(&bob, proposal).await;
+    let rotated = || async { alice.endpoint.space_info(space).await.unwrap().epoch > epoch };
+    // This broker keeps no identity journal, so the rotation gets as far as the space.
+    tokio::select! {
+        _ = bob.endpoint.confirm_identity(&b, proposal, confirmation) => {}
+        () = eventually(&alice.endpoint, rotated) => {}
+    }
+    eventually(&alice.endpoint, rotated).await;
+    eventually(&alice.endpoint, level).await;
+    let next = bob
+        .keystore
+        .signing_key("rtk-sdk.device.next")
+        .unwrap()
+        .expect("the new key");
+
+    let later = bob.endpoint.comparison(space).await.unwrap();
+    let signed = |statement| rtk_kt::ComparisonArtifacts {
+        checkpoint: Signed::sign(statement, &next).unwrap(),
+        kt_checkpoint: later.kt_checkpoint.clone(),
+    };
+    for view in [later.clone(), signed(later.checkpoint.statement.clone())] {
+        assert!(matches!(
+            alice.endpoint.compare_peer(view).await.unwrap(),
+            rtk_kt::VerificationState::Verified { .. }
+        ));
+    }
+    let mut lie = first.checkpoint.statement;
+    lie.epoch_authenticator[0] ^= 1;
+    alice.endpoint.compare_peer(signed(lie)).await.unwrap();
+    assert!(matches!(
+        alice.endpoint.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::MemberReinitialize { member, .. } if member == bob.principal
+    ));
+    a.close().await;
+    b.close().await;
+}

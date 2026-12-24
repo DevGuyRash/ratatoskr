@@ -6,7 +6,7 @@
 //! a bridge the space was told of and approved, and a webhook's provenance only from the member
 //! that declared the webhook. The same bytes from anyone else are that member's own claim.
 use rtk_proto::ExternalPayload;
-use rtk_types::{PrincipalId, RegistrationId, SpaceId, Timestamp};
+use rtk_types::{MessageRef, PrincipalId, RegistrationId, SpaceId, Timestamp};
 use rtk_webhooks::ingest::{Forgeability, Provenance, Sealed, Sender};
 use serde::{Deserialize, Serialize};
 
@@ -203,10 +203,10 @@ fn claimed(payload: &ExternalPayload) -> (Vec<u8>, Voucher) {
     (payload.content.clone(), Voucher::Sender)
 }
 
-/// An external message this endpoint holds, sealed by `author` in `space` and sequenced `at`.
+/// An external message this endpoint holds: `message`, sealed by `author` and sequenced `at`.
 pub(crate) fn read(
     ctx: &Ctx<'_>,
-    space: SpaceId,
+    message: MessageRef,
     author: PrincipalId,
     at: Timestamp,
     payload: &ExternalPayload,
@@ -216,7 +216,7 @@ pub(crate) fn read(
         Voucher::Webhook { .. } => match Sender::registration(&payload.source) {
             Some(registration) => {
                 ctx.tx
-                    .get::<PrincipalId>(INGEST, &ingest_key(space, registration))?
+                    .get::<PrincipalId>(INGEST, &ingest_key(message.space, registration))?
                     == Some(author)
             }
             None => false,
@@ -228,7 +228,7 @@ pub(crate) fn read(
                 .source
                 .split_once('/')
                 .map_or(payload.source.as_str(), |(platform, _)| platform);
-            crate::bridge_approval::is_bridge(ctx, space, author, platform, at)?
+            crate::bridge_approval::is_bridge(ctx, message, author, platform, at)?
         }
         Voucher::Deposit | Voucher::Sender | Voucher::Copy => true,
     };
@@ -253,16 +253,16 @@ pub fn copied(payload: &ExternalPayload) -> External {
 }
 
 impl Endpoint {
-    /// Who vouches for an external message `author` sealed in `space`, sequenced `at`, and what it
-    /// says.
+    /// Who vouches for the external message `message`, sealed by `author` and sequenced `at`, and
+    /// what it says.
     pub async fn external(
         &self,
-        space: SpaceId,
+        message: MessageRef,
         author: PrincipalId,
         at: Timestamp,
         payload: ExternalPayload,
     ) -> Result<External> {
-        self.run(move |ctx| read(ctx, space, author, at, &payload))
+        self.run(move |ctx| read(ctx, message, author, at, &payload))
             .await
     }
 }

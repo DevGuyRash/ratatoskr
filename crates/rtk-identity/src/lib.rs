@@ -29,6 +29,7 @@
 
 mod admission;
 mod controller;
+mod controller_recovery;
 mod core;
 mod enrollment;
 mod error;
@@ -45,6 +46,7 @@ mod recovery;
 mod renewal;
 mod rotation;
 mod separation;
+mod settlement;
 mod successor;
 mod workspace;
 
@@ -64,6 +66,7 @@ pub use controller::{
     objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
     valid_controller_signature_count, valid_controller_signers,
 };
+pub use controller_recovery::{CONTROLLER_RECOVERY, ControllerRecovery, RecoveredControllers};
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
@@ -89,11 +92,11 @@ pub use handles::{
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use journal::{
-    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, IdentityContext, IdentityEvent,
-    IdentityRecord, IdentityState, JournaledIdentity, RECOVERY_ANNOUNCEMENT_AUTHORITY,
-    RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement, RecoveryRecord, RecoveryState,
-    RevocationState, StatementRecord, StatementState, replay_custody, replay_identity,
-    replay_recoveries,
+    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
+    IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
+    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
+    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, StatementRecord,
+    StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
@@ -112,6 +115,7 @@ pub use recovery::{
 };
 pub use renewal::{
     CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
+    to_renew,
 };
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,
@@ -122,8 +126,9 @@ pub use separation::{
     CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
     DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian, DeviceStanding, HostMark,
     KeyCustodyClass, ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SignedOrgCustody,
-    controller_custody,
+    controller_custody, render_device_removal,
 };
+pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
 
@@ -162,6 +167,7 @@ mod invariants {
             crate::handles::IDENTITY_ATTESTATION,
             crate::journal::RECOVERY_ANNOUNCEMENT_DEVICE,
             crate::journal::RECOVERY_ANNOUNCEMENT_AUTHORITY,
+            crate::journal::EXPULSION,
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,

@@ -962,7 +962,7 @@ async fn said_as(
     })
     .await
 }
-const NOBODY: &str = "asserted by the member that brought it in, not by its author";
+const NOBODY: &str = world::MEMBERS_WORD;
 /// A reader is told how the bridge knows who said something, and only a bridge the space approved
 /// for the platform is believed: the same content from a member is that member's own claim.
 async fn vouched(r: &Running) {
@@ -1183,7 +1183,7 @@ async fn github() {
     r.bob_says("still here").await;
     r.shows("still here").await;
     vouched(&r).await;
-    // Someone who joins now never saw the attachment announced, and is told of it again.
+    // Someone who joins now never saw the attachment announced, and is handed it with the space.
     let (late, _late_client) = r.base.late_member(r.base.space).await;
     let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});
     let told = said_as(&r, &r.base.member, &r.base.m, "github", "43", &signed).await;
@@ -1197,6 +1197,151 @@ async fn github() {
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
+    r.close().await;
+}
+
+/// What a member's daemon lists as attached.
+async fn listed(daemon: &Daemon) -> Vec<rtk_types::RegistrationId> {
+    completed(
+        daemon
+            .call::<ops::BridgeList>(&Default::default())
+            .await
+            .reply,
+    )
+    .items
+    .iter()
+    .map(|view| view.registration)
+    .collect()
+}
+
+#[test]
+fn a_later_member_opts_in_through_their_own_daemon() {
+    world::on_large_stack(later_member);
+}
+/// Bob approved the attachment and is gone when Dora joins. Her daemon finds it by itself, publishes
+/// the opt-in of her manifest, and her message is posted.
+async fn later_member() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&GITHUB).await;
+    let (base, space) = (&r.base, r.base.space);
+    let removal = base.alice.endpoint.remove_device(space, base.bob.device);
+    base.a
+        .wait_accepted(removal.await.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    let (dora, client) = base.joins_late(space, 9206, &[]).await;
+    world::acknowledge_pending(&base.alice, space).await;
+    world::acknowledge_growth(&base.carol, space, dora.principal).await;
+    let daemon = Daemon::start_for(base, &dora, client.clone()).await;
+    let worker = BridgeWorker::start(daemon.context.clone());
+    assert_eq!(listed(&daemon).await, [r.view.registration]);
+    awaited("Dora's opt-in at the bridge", || async {
+        base.member
+            .endpoint
+            .consent_projections(space, [dora.principal].into())
+            .await
+            .is_ok_and(|projections| {
+                projections
+                    .fresh(
+                        dora.principal,
+                        space,
+                        base.member.endpoint.now(),
+                        rtk_types::defaults::CONSENT_FRESHNESS,
+                    )
+                    .is_some_and(|p| p.bridge_attachments.contains(&r.view.registration))
+            })
+    })
+    .await;
+    base.says(&dora, &client, "hello from Dora").await;
+    r.shows("hello from Dora").await;
+    // The threshold rises, too: what was approved once stays approved.
+    base.set_threshold_at(2, &[&base.carol, &dora]).await;
+    assert_eq!(listed(&daemon).await, [r.view.registration]);
+    world::seals_as_bridge(&base.member, &base.m, space, base.platform, "from outside").await;
+    let bridges = world::bridges_word(base.platform);
+    for reader in [&dora, &base.carol] {
+        world::vouched_as(reader, space, "from outside", &bridges).await;
+    }
+    worker.shutdown().await;
+    daemon.close().await;
+    r.close().await;
+}
+
+/// How the one who attached the bridge loses their standing.
+#[derive(Clone, Copy, PartialEq)]
+enum Gone {
+    Removed,
+    Revoked,
+    DeviceRevoked,
+}
+#[test]
+fn the_bridge_stops_when_its_attacher_is_removed() {
+    world::on_large_stack(|| attacher_goes(Gone::Removed));
+}
+#[test]
+fn the_bridge_stops_when_its_attacher_is_revoked() {
+    world::on_large_stack(|| attacher_goes(Gone::Revoked));
+}
+#[test]
+fn the_bridge_stops_when_the_attaching_device_is_revoked() {
+    world::on_large_stack(|| attacher_goes(Gone::DeviceRevoked));
+}
+/// Nobody detaches anything: the attachment ends with the standing of whoever made it. A revocation
+/// stops the bridge before any commit has removed Alice from the space.
+async fn attacher_goes(how: Gone) {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&GITHUB).await;
+    let (base, space) = (&r.base, r.base.space);
+    r.bob_says("while it stands").await;
+    r.shows("while it stands").await;
+    let before = r.fake.posts().len();
+    if how == Gone::Removed {
+        base.grant(&base.carol, |rights| {
+            rights.insert(rtk_policy::Right::new("space:admin").unwrap());
+        })
+        .await;
+        let removal = base.carol.endpoint.remove_device(space, base.alice.device);
+        base.c
+            .wait_accepted(removal.await.unwrap(), sdk::WAIT)
+            .await
+            .unwrap();
+        for member in [&base.bob, &base.member] {
+            sdk::eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(space).await.unwrap();
+                !info.members.contains(&base.alice.principal)
+            })
+            .await;
+        }
+    } else {
+        let principal = base.alice.principal;
+        let revoke = rtk_broker::wire::RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes([77; 16]),
+            target: match how {
+                Gone::DeviceRevoked => rtk_proto::RevocationTarget::Device {
+                    principal,
+                    device: base.alice.device,
+                },
+                _ => rtk_proto::RevocationTarget::Principal(principal),
+            },
+            compromised_since: None,
+            requested_at: base.alice.endpoint.now(),
+        };
+        // The broker ends her session as it takes the revocation, so the answer may not arrive.
+        let _ = base
+            .a
+            .request::<_, rtk_broker::wire::AuthorityAck>(&revoke, Duration::from_secs(5))
+            .await;
+    }
+    r.bob_says("after Alice is gone").await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.fake.posts().len(), before, "nothing is posted any more");
+    assert!(listed(&r.bob).await.is_empty());
+    if how == Gone::Removed {
+        world::seals_as_bridge(&base.member, &base.m, space, base.platform, "an echo").await;
+        for reader in [&base.bob, &base.carol] {
+            world::vouched_as(reader, space, "an echo", NOBODY).await;
+        }
+    }
     r.close().await;
 }
 
@@ -1624,6 +1769,36 @@ async fn teams() {
     r.close().await;
 }
 
+/// The owner of `daemon` writes `text` in `space` and says nothing of where it may go.
+async fn writes(daemon: &Daemon, space: SpaceId, text: &str) {
+    let mut key = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+    let mut request: serde_json::Value = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../rtk-api/tests/golden/requests.json"
+    ))
+    .unwrap()["message.send"]
+        .take();
+    request["space"] = serde_json::json!(space);
+    request["text"] = text.into();
+    request["idempotency_key"] = serde_json::json!(rtk_types::RequestId::from_bytes(key));
+    assert!(request["derivative_policy"].is_null());
+    let sent = daemon
+        .call::<ops::MessageSend>(&serde_json::from_value(request).unwrap())
+        .await
+        .reply;
+    assert!(
+        matches!(
+            sent,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
+        ),
+        "{sent:?}"
+    );
+}
+
 /// A person texts the bridge's number to talk to Bob: a bridged pair opens, and what the two say
 /// goes only between them, while the bridge's other conversation goes on (PRD §17.6 "Start
 /// talking").
@@ -1679,6 +1854,138 @@ async fn start_talking() {
         false
     })
     .await;
+    // Bob opted in to every bridge of this operator there, so his plain answer reaches the caller.
+    let texted = |to: &'static str, text: &'static str| {
+        let fake = &r.fake;
+        move || async move {
+            fake.posts()
+                .iter()
+                .any(|post| post.to == to && post.text.contains(text))
+        }
+    };
+    writes(&r.bob, pair, "yes, it is").await;
+    awaited(
+        "the caller to read Bob's answer",
+        texted(caller, "yes, it is"),
+    )
+    .await;
+
+    // Carol opted in to nothing, and asks about whoever contacts her. The bridged conversation she is
+    // offered says where her words would go, and to accept it is her opt-in, for it alone.
+    let (carol, pki) = (&r.base.carol, &r.base.world.pki);
+    let asks = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Contact,
+        rtk_proto::ConsentDecision::Ask,
+        None,
+        rtk_proto::ConsentScope::Global,
+        Some(
+            pki.now()
+                .saturating_add(rtk_types::DurationMs::from_days(29)),
+        ),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let kept = [
+        rtk_proto::ConsentAction::Admission,
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentAction::Wake,
+    ];
+    carol.narrow_consent(pki, vec![asks], &kept).await;
+    let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
+    let carols_worker = BridgeWorker::start(carols.context.clone());
+    let other = "+15550100066";
+    let ask = format!("talk {}", world::CAROL_HANDLE);
+    let ask = r
+        .fake
+        .text_message(&r.url, "TALK3", other, &ask, &[], seconds());
+    assert_eq!(r.delivers(&ask).await, 200);
+    let held = world::until(&carol.endpoint, || async {
+        let held = completed(
+            carols
+                .call::<ops::AirlockList>(&Default::default())
+                .await
+                .reply,
+        );
+        held.held.into_iter().next()
+    })
+    .await;
+    let proposal = completed(
+        carols
+            .call::<ops::ProposalGet>(&rtk_api::dto::ProposalRequest {
+                proposal: held.proposal,
+            })
+            .await
+            .reply,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    let shown = rtk_sdk::render_proposal(&proposal).unwrap().text;
+    for part in [
+        other,
+        "SMS",
+        "What you write there is sent to",
+        "can stay there after a burn",
+        "for this conversation alone",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    confirm(&carols, carol, held.proposal).await;
+    let theirs = held.space;
+    awaited("Carol to join", || async {
+        carol.endpoint.space_info(theirs).await.is_ok()
+    })
+    .await;
+    writes(&carols, theirs, "Carol here").await;
+    awaited("the other caller to read it", texted(other, "Carol here")).await;
+    // She takes it back, and what she writes afterwards does not reach the phone.
+    let version = completed(
+        carols
+            .call::<ops::ConsentList>(&Default::default())
+            .await
+            .reply,
+    )
+    .version;
+    let withdrawn = carols
+        .call::<ops::ConsentWithdraw>(&rtk_api::dto::ConsentNarrowRequest {
+            base_version: version,
+            changes: vec![rtk_api::dto::ConsentNarrowChange::WithdrawBridge {
+                target: rtk_proto::BridgeTarget::Platform {
+                    platform: Platform::Sms.name().into(),
+                    operator: OPERATOR.into(),
+                },
+                scope: rtk_proto::ConsentScope::Space(theirs),
+            }],
+        })
+        .await
+        .reply;
+    assert!(
+        matches!(
+            withdrawn,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{withdrawn:?}"
+    );
+    writes(&carols, theirs, "for nobody's phone").await;
+    awaited(
+        "the placeholder",
+        texted(other, rtk_bridges::outbound::WITHHELD_PLACEHOLDER),
+    )
+    .await;
+    assert!(
+        !r.posted()
+            .iter()
+            .any(|text| text.contains("nobody's phone"))
+    );
+    carols_worker.shutdown().await;
+    carols.close().await;
+
     // Nothing of it reached the space the bridge mirrors.
     assert!(r.heard().await.is_empty());
     let there = r
@@ -1835,7 +2142,7 @@ async fn notices() {
         let _ = base.bridge.serve_handoffs(base.space).await;
         rtk_bridges::principal::attachments(&base.bob.endpoint, &base.b, base.space)
             .await
-            .is_ok_and(|held| held.iter().any(|(_, live)| *live))
+            .is_ok_and(|held| !held.is_empty())
     };
     awaited("the bridge to be announced", attached).await;
     let now = base.alice.endpoint.now();
@@ -2042,6 +2349,47 @@ mod person {
                 shown["rendered"].as_str().unwrap().to_owned(),
                 format!("@{}", file.display()),
             )
+        }
+
+        /// The person signs `statement` with the controller keys on their second device: what they
+        /// read, and a file with the signed statement.
+        fn signs(&self, statement: &rtk_proto::ControllerStatementBody) -> (String, String) {
+            let line = serde_json::to_string(statement).unwrap();
+            let (shown, answer) = self.second.confirm(&self.rtkd, "sign", &line);
+            let file = self.directory.path().join("statement.json");
+            std::fs::write(&file, answer).unwrap();
+            (
+                shown["rendered"].as_str().unwrap().to_owned(),
+                format!("@{}", file.display()),
+            )
+        }
+        /// `rtk send` of nothing but words, or of the whole request where `policy` states one.
+        async fn writes(&self, r: &Running, text: &str, policy: Option<Value>) {
+            let space = r.base.space.to_string();
+            let sent = match policy {
+                None => {
+                    self.rtk(&r.bob, &["send", "--space", &space, "--text", text])
+                        .await
+                }
+                Some(policy) => {
+                    let golden: Value = serde_json::from_str(include_str!(
+                        "../../rtk-api/tests/golden/requests.json"
+                    ))
+                    .unwrap();
+                    let mut request = golden["message.send"].clone();
+                    request["space"] = space.into();
+                    request["text"] = text.into();
+                    request["idempotency_key"] = json!(rtk_types::RequestId::from_bytes([61; 16]));
+                    request["derivative_policy"] = policy;
+                    self.rtk(&r.bob, &["send", "--args", &request.to_string()])
+                        .await
+                }
+            }
+            .0;
+            assert!(
+                sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+                "{sent}"
+            );
         }
 
         async fn links_a_second_device(&self, base: &Base, member: &sdk::Member, daemon: &Daemon) {
@@ -2288,6 +2636,86 @@ mod person {
         r.shows("deployed").await;
         assert_eq!(r.requests().await, ran);
         carols.close().await;
+        r.close().await;
+    }
+
+    /// Whether a plain `rtk send` stands on the platform follows from what its author decided for that
+    /// bridge, and from nothing they would have to know of (PRD §8.8, §12.9). Opted in, it does. Opted
+    /// out again, or sent with a restriction, the platform learns only that there is something.
+    #[test]
+    fn a_plain_message_crosses_while_its_author_opted_in() {
+        world::on_large_stack(plain_messages);
+    }
+    async fn plain_messages() {
+        let _serial = SERIAL.lock().await;
+        let r = Running::start_for(&DISCORD, true).await;
+        let bob = r.person.as_ref().unwrap();
+        awaited("the bridge to identify at the gateway", || async {
+            r.fake.sessions().0 == 1
+        })
+        .await;
+        let target = rtk_proto::BridgeTarget::Platform {
+            platform: r.base.platform.name().into(),
+            operator: OPERATOR.into(),
+        };
+        // Each message in turn: what of it stands on the platform.
+        r.bob_says("the bridge is open").await;
+        r.shows("the bridge is open").await;
+        let mut posts = r.fake.posts().len();
+        let mut stands = async |text: &str, policy: Option<Value>| {
+            bob.writes(&r, text, policy).await;
+            posts += 1;
+            awaited("the bridge to post", || async {
+                r.fake.posts().len() >= posts
+            })
+            .await;
+            let posted = r.fake.posts().last().unwrap().text.clone();
+            assert_eq!(r.fake.posts().len(), posts, "one post for {text:?}");
+            let withheld = posted.starts_with(rtk_bridges::outbound::WITHHELD_PLACEHOLDER);
+            assert_eq!(posted.contains(text), !withheld, "{posted}");
+            !withheld
+        };
+        // Bob opted in before the bridge came.
+        assert!(stands("opted in", None).await);
+        // His own word on one message is stricter than his default.
+        let restricted = json!({
+            "quote": "within-space", "cross_post": "within-space", "snapshot": "within-space",
+            "webhook": "within-space", "project": "within-space", "bridge_platforms": [],
+        });
+        assert!(!stands("for the space alone", Some(restricted)).await);
+
+        let (consent, _) = bob.done(&r.bob, &["consent", "list"]).await;
+        let withdraw = json!({
+            "base_version": consent["version"],
+            "changes": [{"kind": "withdraw-bridge", "target": target, "scope": "global"}],
+        })
+        .to_string();
+        let (withdrawn, _) = bob
+            .rtk(&r.bob, &["consent", "withdraw", "--args", &withdraw])
+            .await;
+        assert_eq!(withdrawn["outcome"], "durably-queued", "{withdrawn}");
+        assert!(!stands("opted out again", None).await);
+        // It stays so once his daemon has published what his manifest says anew.
+        tokio::time::sleep(ROUND).await;
+        assert!(!stands("still opted out", None).await);
+
+        // The first message after a new opt-in crosses, however soon it is written.
+        let (shown, signed) = bob.signs(&rtk_proto::ControllerStatementBody::BridgeOptIn {
+            target,
+            space: None,
+            expiry: r
+                .base
+                .bob
+                .endpoint
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_days(7)),
+        });
+        assert!(shown.contains(OPERATOR), "{shown}");
+        let (opted, _) = bob
+            .rtk(&r.bob, &["consent", "bridge-opt-in", "--args", &signed])
+            .await;
+        assert_eq!(opted["outcome"], "durably-queued", "{opted}");
+        assert!(stands("opted in once more", None).await);
         r.close().await;
     }
 }

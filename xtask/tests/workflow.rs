@@ -132,5 +132,9 @@ fn release_packages_are_built_only_when_requested_and_without_any_key() {
     let gates = position("cargo xtask ci");
     let compared = position("cargo xtask reproduce target/xtask-auditable/release");
     let packaged = position("cargo xtask package target/xtask-auditable/release");
+    let kept = steps.last().unwrap()["with"]["path"].as_str().unwrap();
+    for file in ["packages/*", "-evidence.json", "inventory.json"] {
+        assert!(kept.contains(file), "{file}");
+    }
     assert!(gates < compared && compared < packaged && packaged < steps.len() - 1);
 }

@@ -150,6 +150,21 @@ impl Endpoint {
 
     /// Compare authenticated broker, hardware and peer evidence before using a reopened MLS
     /// database. A whole-machine rollback is detected even when its keystore rolled back too.
+    ///
+    /// The first row that applies decides (§4.6 step 1). *Record* is the generation the broker has
+    /// of this device, *own* the one in this database, *confirmed* the highest the broker ever
+    /// confirmed to it. *Behind* is by how many epochs the broker's group is ahead in a space, and
+    /// *waiting* how many commits after the last acknowledged message it holds there.
+    ///
+    /// | Evidence | It means | The device |
+    /// |---|---|---|
+    /// | record > own | an older copy; the newer state sent something | gives its groups up and is readmitted |
+    /// | hardware counter > own | an older copy beside the current key store | the same |
+    /// | behind > waiting, in any space | an older copy; the newer state had read those commits | the same |
+    /// | record < confirmed, or < what a peer saw | the broker lost what it had | holds its work until its human acknowledges the loss |
+    /// | record < own, nothing confirmed on file | the same, as far as a database of an earlier build shows | the same |
+    /// | record < own | it worked offline: an admission, a backup | goes on, and registers its generation |
+    /// | record = own | it was off, whatever waits for it | goes on |
     pub async fn synchronize_startup(
         &self,
         evidence: Signed<StartupEvidence>,
@@ -232,9 +247,15 @@ impl Endpoint {
                         rtk_identity::KeyAdmissionStatus::Revoked
                     },
                 })?;
-                if next != rtk_identity::SafeRejoinDecision::Normal {
-                    decision = next;
-                    break;
+                match next {
+                    rtk_identity::SafeRejoinDecision::Normal => {}
+                    // The same in every space, unless one of them shows an older copy.
+                    rtk_identity::SafeRejoinDecision::BrokerRegressed => decision = next,
+                    rtk_identity::SafeRejoinDecision::Restored
+                    | rtk_identity::SafeRejoinDecision::ReadmissionRequired => {
+                        decision = next;
+                        break;
+                    }
                 }
             }
             // The device's own counter also runs ahead of the broker's record by what it did since

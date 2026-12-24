@@ -1,8 +1,9 @@
 //! The attaching principal's background work for bridges (PRD §17.6, §4.3, §12.9).
 //!
 //! A bounded task visits the endpoint's attachments: it admits a bridge that has answered its
-//! invitation, announces the attachment once the bridge can read it, and keeps every author's
-//! published consent in line with the bridges their own manifest opts into. A fault in one
+//! invitation, announces the attachment once the bridge can read it, brings the authority journal
+//! and the space's state together where one of them ended the attachment and the other does not know
+//! it, and keeps every author's published consent in line with the bridges their own manifest opts into. A fault in one
 //! attachment or space is logged and never stops the pass, the daemon or another attachment.
 use crate::{Error, Result, ops::DispatchContext, ops::bridge::enabled};
 use rtk_bridges::{attach, principal, registration::Registration};
@@ -52,83 +53,20 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
     let client = runtime.sequencer().await?;
     let endpoint = runtime.endpoint();
     let store = enabled::store(context)?;
-    {
-        let _changes = enabled::CHANGES.lock().await;
-        let mut records = enabled::records(context).await?;
-        let mut changed = false;
-        for record in records
-            .iter_mut()
-            .filter(|record| record.owner == runtime.principal() && !record.removed)
-        {
-            if stop.is_cancelled() {
-                break;
-            }
-            let id = record.view.registration;
-            if !record.admitted {
-                match attach::admit_offers(endpoint, &client, &store, record.view.space).await {
-                    Ok(admitted) if admitted.contains(&id) => {
-                        record.admitted = true;
-                        changed = true;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(outcome = %error.0, "bridge admission pass failed");
-                    }
-                }
-            }
-            if record.admitted && !record.announced {
-                let announced = async {
-                    let registration = Registration::open(store.clone(), id).await?;
-                    // Read first: whoever joins while it goes out is told again.
-                    let told = endpoint
-                        .member_devices(record.view.space)
-                        .await
-                        .map_err(|error| rtk_bridges::Error(error.outcome()))?;
-                    attach::publish(endpoint, &client, &registration).await?;
-                    Ok::<_, rtk_bridges::Error>(told)
-                }
+    let kt = runtime.kt_reader().await?;
+    let announcing = visit(context, &runtime, &client, &kt, &store, stop).await?;
+    if !announcing.is_empty() {
+        // Usually one is sequenced at once. Nobody else waits for it: a person can detach meanwhile.
+        let deadline = tokio::time::Instant::now() + TICK;
+        for id in announcing {
+            let _ = client
+                .wait_accepted(
+                    id,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
                 .await;
-                match announced {
-                    Ok(told) => {
-                        record.announced = true;
-                        record.told = told;
-                        changed = true;
-                    }
-                    Err(error) => {
-                        tracing::warn!(outcome = %error.0, "bridge announcement failed");
-                    }
-                }
-            }
-            // Who joined since cannot read it, and would take the bridge for a member that
-            // imitates one.
-            if record.announced {
-                let said = async {
-                    let space = record.view.space;
-                    let members = endpoint.member_devices(space).await?;
-                    if members.is_subset(&record.told) {
-                        return Ok(None);
-                    }
-                    endpoint.repeat_bridge_announcement(space, id).await?;
-                    Ok::<_, rtk_sdk::SdkError>(Some(members))
-                };
-                match said.await {
-                    Ok(None) => {}
-                    Ok(Some(members)) => {
-                        record.told = members;
-                        changed = true;
-                    }
-                    Err(error) => {
-                        tracing::debug!(outcome = %error.outcome(), "bridge announcement not repeated");
-                    }
-                }
-            }
         }
-        if changed {
-            enabled::save(context, &records).await?;
-            context
-                .changes
-                .send_modify(|value| *value = value.wrapping_add(1));
-        }
+        visit(context, &runtime, &client, &kt, &store, stop).await?;
     }
     // Every author, attached or not, publishes what their own manifest opts into.
     for space in endpoint.spaces().await.map_err(domain)? {
@@ -172,6 +110,123 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
             }
         }
     }
+    Ok(())
+}
+
+/// Bring every attachment of this principal as far as it gets now. Returns the announcements that are
+/// on their way.
+async fn visit(
+    context: &Arc<DispatchContext>,
+    runtime: &crate::endpoint::EndpointRuntime,
+    client: &rtk_sdk::BrokerClient,
+    kt: &rtk_sdk::KtSource,
+    store: &rtk_bridges::store::BridgeStore,
+    stop: &CancellationToken,
+) -> Result<Vec<rtk_sdk::OutboxId>> {
+    let _changes = enabled::CHANGES.lock().await;
+    let mut records = enabled::records(context).await?;
+    let mut changed = false;
+    let mut announcing = Vec::new();
+    for record in records
+        .iter_mut()
+        .filter(|record| record.owner == runtime.principal())
+    {
+        if stop.is_cancelled() {
+            break;
+        }
+        let before = record.clone();
+        if let Err(error) = keep(runtime.endpoint(), client, kt, store, record).await {
+            tracing::warn!(outcome = %error.0, "bridge attachment pass failed");
+        }
+        // What was done before a fault is kept too.
+        changed |= *record != before;
+        if !record.announced && !record.removed {
+            announcing.extend(record.announcing);
+        }
+    }
+    if changed {
+        enabled::save(context, &records).await?;
+        context
+            .changes
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+    Ok(announcing)
+}
+
+/// Bring one attachment of this principal as far as it gets now, noting each step in `record`.
+async fn keep(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    kt: &rtk_sdk::KtSource,
+    store: &rtk_bridges::store::BridgeStore,
+    record: &mut enabled::Record,
+) -> rtk_bridges::Result<()> {
+    let refused = |error: rtk_sdk::SdkError| rtk_bridges::Error(error.outcome());
+    let (space, id) = (record.space, record.id());
+    let info = endpoint.space_info(space).await.map_err(refused)?;
+    if info.state != rtk_sdk::SpaceState::Active {
+        return Ok(());
+    }
+    // An administrator can remove it in the journal too, and this daemon may have stopped between
+    // the journal and its own record.
+    if !record.removed {
+        let attacher = (record.owner, endpoint.device());
+        record.removed = rtk_bridges::bridge::journal_ended(client, space, id, attacher).await?;
+    }
+    if record.removed {
+        if enabled::end_in_space(endpoint, record)
+            .await
+            .map_err(refused)?
+        {
+            client.flush();
+        }
+        return Ok(());
+    }
+    let registration = Registration::open(store.clone(), id).await?;
+    if !record.admitted {
+        // One call admits every bridge that has answered in the space.
+        attach::admit_offers(endpoint, client, Some(kt), store, space).await?;
+        record.admitted = registration.admitted().await?;
+        if !record.admitted {
+            return Ok(());
+        }
+    }
+    if !record.announced {
+        use rtk_sdk::OutboxStatus::{Accepted, Failed, Held, Queued};
+        let status = match record.announcing {
+            Some(queued) => endpoint.outbox_status(queued).await.ok(),
+            None => None,
+        };
+        match status {
+            Some(Queued | Held(_)) => return Ok(()),
+            // The members took it, or judged it void: the space's state says which.
+            Some(Accepted { .. }) => record.announced = true,
+            Some(Failed(outcome)) if !rtk_bridges::bridge::transient(&outcome) => {
+                record.announced = true;
+            }
+            Some(Failed(_)) | None => {
+                record.announcing = Some(attach::announce(endpoint, &registration).await?);
+                client.flush();
+                return Ok(());
+            }
+        }
+    }
+    if enabled::stands(endpoint, record).await.map_err(refused)? {
+        record.stood = true;
+        return Ok(());
+    }
+    // The journal does not go on naming an attachment that nobody else has. Whoever made it reads
+    // why in their list, and attaches anew.
+    attach::detach(endpoint, client, &registration).await?;
+    record.removed = true;
+    record.withdrawn = Some(
+        if record.stood {
+            "This attachment ended by itself: it ran out, you lost the right to attach bridges, or the bridge left the space. Attach the bridge again to go on using it."
+        } else {
+            "The space did not take this attachment, and nothing was ever carried over it. Its approval was no longer good when the bridge had joined: an approval counts for ten minutes, and an approver who left does not count. Ask for it again with the bridge's service running."
+        }
+        .into(),
+    );
     Ok(())
 }
 

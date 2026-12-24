@@ -190,7 +190,7 @@ impl Route {
 }
 
 /// The device a forwarded request is made for, as its home broker authenticated it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Origin {
     /// Its device certificate.
     pub certificate: Signed<DeviceCertificate>,
@@ -199,9 +199,31 @@ pub struct Origin {
     /// Enrollment restrictions authenticated by the home broker, preserved by relays.
     pub probationary: bool,
     /// The org's identity-authority certificates as the home broker holds them, which may renew
-    /// those the peer pinned (§4.1).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// those the peer pinned (§4.1). Omitted where there are none, as by peers from before it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
+}
+
+impl<'de> Deserialize<'de> for Origin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            certificate: Signed<DeviceCertificate>,
+            credential: Signed<PrincipalCredential>,
+            probationary: bool,
+            #[serde(default)]
+            authorities:
+                rtk_proto::compat::Newer<Vec<rtk_identity::IdentityAuthorityKeyCertificate>>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            certificate: fields.certificate,
+            credential: fields.credential,
+            probationary: fields.probationary,
+            authorities: fields.authorities.0,
+        })
+    }
 }
 
 /// What travels on a link.

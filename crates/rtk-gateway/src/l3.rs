@@ -1,22 +1,23 @@
 //! L3 generated-header-credential path. No web-session or chosen-password substitute exists.
-use crate::{Error, Gateway, Result, classification::Assistant};
+use crate::{Error, Gateway, Result, classification::Assistant, server::random_request};
 use http::{HeaderMap, Method, Response};
+use hyper::body::Incoming;
 use rtk_sdk::services::{
+    crypto,
     links::{
-        self,
+        self, LinkVerb,
         gateway::GatewayStore,
         machine::{Declaration, IpClass, NewLink},
         serving::{Method as LinkMethod, ServeRequest},
     },
     store::EndpointStore,
-    types::{HasOutcome, LinkId, Outcome},
+    types::{HasOutcome, LinkId, Outcome, RequestId},
 };
-use rtk_sdk::{DelegateContext, DelegatedEndpoint};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 pub(crate) struct InstalledLink {
     store: GatewayStore,
     declaration: Declaration,
-    delegated: DelegatedEndpoint,
     assistant: Option<Assistant>,
     services: Vec<crate::DelegateService>,
 }
@@ -26,7 +27,6 @@ impl Gateway {
     pub async fn install_link(
         &self,
         link: NewLink,
-        context: DelegateContext,
         assistant: Option<Assistant>,
         services: Vec<crate::DelegateService>,
         private: EndpointStore,
@@ -64,7 +64,6 @@ impl Gateway {
             Arc::new(InstalledLink {
                 store,
                 declaration,
-                delegated: self.endpoint.delegate(context),
                 assistant,
                 services,
             }),
@@ -76,10 +75,13 @@ impl Gateway {
         path: &str,
         method: &Method,
         headers: &HeaderMap,
+        body: Incoming,
     ) -> Result<Response<crate::server::Body>> {
         let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
         let result: Result<Response<crate::server::Body>> = async {
-            self.custodian.conformance().await?;
+            if self.custodian.conformance().await.is_err() {
+                return Ok(told(503, "busy", None));
+            }
             let url = links::urls::PublicLinkUrl::parse(&format!("{}{path}", self.origin))
                 .map_err(|_| Error::from(Outcome::NotFound))?;
             let binding = self
@@ -89,15 +91,6 @@ impl Gateway {
                 .get(&url.id())
                 .cloned()
                 .ok_or(Outcome::NotFound)?;
-            if let Some(assistant) = &binding.assistant
-                && !self
-                    .auth
-                    .classification(assistant.clone())
-                    .await?
-                    .permits_delegate(self.clock.now())
-            {
-                return Err(Outcome::NotFound.into());
-            }
             if headers.get_all(http::header::AUTHORIZATION).iter().count() > 1 {
                 return Err(Outcome::NotFound.into());
             }
@@ -114,22 +107,46 @@ impl Gateway {
                 gateway: None,
                 ip: IpClass::Public,
             };
+            // Without the link's credential nobody has a body read, or learns more than how to use
+            // a link that is there.
+            let instructs = binding.store.instructs(request.method);
+            if !instructs {
+                binding
+                    .store
+                    .authenticate(&request)
+                    .map_err(|e| Error::from(e.outcome()))?;
+            }
+            if let Some(assistant) = &binding.assistant {
+                let permitted = match self.auth.classification(assistant.clone()).await {
+                    Ok(record) => record.permits_delegate(self.clock.now()),
+                    Err(_) if instructs => false,
+                    Err(error) => return Err(error),
+                };
+                if !permitted {
+                    return Err(Outcome::NotFound.into());
+                }
+            }
+            if method == Method::POST && binding.declaration.verb == LinkVerb::Post {
+                return self.deposit(&binding, request, headers, body).await;
+            }
             let d = binding.declaration.clone();
-            let recipient = self.disclosure(&binding.services).await?;
             let answer =
                 binding
                     .store
                     .serve(
                         request,
                         async {
-                            binding.delegated.link_facts(d.clone()).await.map_err(|e| {
+                            self.endpoint.link_facts(d.clone()).await.map_err(|e| {
                                 links::Error::new(e.outcome(), "current gateway facts")
                             })
                         },
                         || async {
-                            binding
-                                .delegated
-                                .prepare_l3_read(d.clone(), recipient)
+                            let recipient =
+                                self.disclosure(&binding.services).await.map_err(|e| {
+                                    links::Error::new(e.outcome(), "gateway recipients")
+                                })?;
+                            self.endpoint
+                                .prepare_l3_read(d.clone(), random_request(), recipient)
                                 .await
                                 .map_err(|e| {
                                     links::Error::new(e.outcome(), "gateway disclosure refused")
@@ -172,5 +189,151 @@ impl Gateway {
             }
             other => other,
         }
+    }
+
+    /// An R1 deposit in a drop box (§13.5) by somebody who showed its credential: the body is the
+    /// content, in the clear to this gateway, which seals it to the box's receiver. The answer comes
+    /// once the receiver took it, or says what is known and how to ask again.
+    async fn deposit(
+        &self,
+        binding: &InstalledLink,
+        request: ServeRequest<'_>,
+        headers: &HeaderMap,
+        body: Incoming,
+    ) -> Result<Response<crate::server::Body>> {
+        let key = match headers.get("idempotency-key") {
+            Some(key) => match key.to_str() {
+                Ok(key) if !key.is_empty() && key.len() <= 256 => key.to_owned(),
+                _ => return Ok(told(400, "malformed", None)),
+            },
+            // Named in every answer that leaves something open, so that asking again is safe.
+            None => random_request().to_string(),
+        };
+        let content = match crate::server::read_at_most(body, MAX_CONTENT).await {
+            Ok(content) if content.is_empty() => return Ok(told(400, "empty", None)),
+            Ok(content) => content,
+            Err(error) if error.outcome == Outcome::TimedOut => {
+                return Ok(told(408, "incomplete", Some(&key)));
+            }
+            Err(_) => return Ok(told(413, "too-large", None)),
+        };
+        let id = request_id(&key, request.authorization, &content)?;
+        let posted = binding
+            .store
+            .deposit(
+                request,
+                id,
+                Zeroizing::new(content.to_vec()),
+                async {
+                    self.endpoint
+                        .link_facts(binding.declaration.clone())
+                        .await
+                        .map_err(|e| links::Error::new(e.outcome(), "current gateway facts"))
+                },
+                self.clock.as_ref(),
+                &self.pool,
+                |claim, deposit| async {
+                    self.broker
+                        .gateway_post(claim, deposit)
+                        .await
+                        .map_err(|e| links::Error::new(e.outcome(), "broker gateway deposit"))
+                },
+            )
+            .await;
+        match posted {
+            Ok(redemption) => Ok(json(
+                200,
+                serde_json::json!({"status": "accepted", "redemption": redemption}),
+            )),
+            Err(error) => not_taken(error.outcome(), &key),
+        }
+    }
+}
+
+/// What a poster with the credential is told of a deposit that was not taken for `outcome`.
+fn not_taken(outcome: Outcome, key: &str) -> Result<Response<crate::server::Body>> {
+    match outcome {
+        // A verdict on the deposit or its box: nothing was or will be left there.
+        Outcome::NotFound
+        | Outcome::NotVisible
+        | Outcome::PolicyDenied
+        | Outcome::Malformed
+        | Outcome::SignatureInvalid => Err(Outcome::NotFound.into()),
+        Outcome::OutcomeUnknown { .. } => Ok(told(202, "pending", Some(key))),
+        // Nothing was queued.
+        _ => {
+            let mut answer = told(503, "busy", Some(key));
+            answer.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_static("5"),
+            );
+            Ok(answer)
+        }
+    }
+}
+
+/// The most content of one deposit: its ciphertext has to fit one broker frame.
+const MAX_CONTENT: usize = 690 * 1024;
+
+/// What a poster is told when its deposit was not taken yet. With `key`, the same request may be
+/// made again without leaving anything twice.
+fn told(status: u16, what: &str, key: Option<&str>) -> Response<crate::server::Body> {
+    let mut answer = serde_json::json!({"status": what});
+    if let Some(key) = key {
+        answer["idempotency_key"] = key.into();
+        answer["retry"] =
+            "Send the same body again with this value in the Idempotency-Key header. Without it, \
+             the content may be left twice."
+                .into();
+    }
+    json(status, answer)
+}
+
+fn json(status: u16, body: serde_json::Value) -> Response<crate::server::Body> {
+    crate::server::response(status, "application/json", body.to_string().into_bytes())
+}
+
+/// The deposit a request names: the same key and content under the same credential are the same
+/// deposit.
+fn request_id(key: &str, authorization: Option<&str>, body: &[u8]) -> Result<RequestId> {
+    let credential = authorization.ok_or(Outcome::NotFound)?;
+    let mut named = crypto::sha256(key.as_bytes()).to_vec();
+    named.extend_from_slice(&crypto::sha256(body));
+    let mut id = [0; 16];
+    id.copy_from_slice(&crypto::hmac_sha256(credential.as_bytes(), &named)[..16]);
+    Ok(RequestId::from_bytes(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poster_is_told_not_found_only_on_a_verdict() {
+        let status = |outcome| not_taken(outcome, "key").map(|answer| answer.status().as_u16());
+        for verdict in [Outcome::NotFound, Outcome::PolicyDenied, Outcome::Malformed] {
+            assert_eq!(status(verdict).unwrap_err().outcome, Outcome::NotFound);
+        }
+        for fault in [
+            Outcome::Overloaded,
+            Outcome::JournalUnavailable,
+            Outcome::PolicyInputStale,
+        ] {
+            assert_eq!(status(fault).unwrap(), 503);
+        }
+        assert_eq!(
+            status(Outcome::OutcomeUnknown { reason: None }).unwrap(),
+            202
+        );
+    }
+
+    #[test]
+    fn a_second_try_is_the_same_deposit_only_with_the_same_key_content_and_credential() {
+        let id = |key, credential, body: &[u8]| request_id(key, Some(credential), body).unwrap();
+        let first = id("a", "Bearer x", b"content");
+        assert_eq!(id("a", "Bearer x", b"content"), first);
+        assert_ne!(id("b", "Bearer x", b"content"), first);
+        assert_ne!(id("a", "Bearer y", b"content"), first);
+        assert_ne!(id("a", "Bearer x", b"other"), first);
     }
 }

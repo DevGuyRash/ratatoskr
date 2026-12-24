@@ -12,8 +12,9 @@ pub struct SpaceRecoveryView {
     pub space: SpaceId,
     pub contradiction: Option<ContradictionView>,
     /// Where the broker's record is older than what this device holds. While one is not
-    /// acknowledged, nothing leaves this device's outbox and it starts no E2 or E3 work. In the
-    /// space itself that stays so until the broker has its record again.
+    /// acknowledged, this device starts no E2 or E3 work. In the space itself nothing is sent
+    /// until the broker has its record again. While a loss of scope `device` is not acknowledged,
+    /// nothing is sent in any space.
     pub broker_regressions: Vec<BrokerRegressionView>,
     /// Requests that are `outcome-unknown: evidence-gap`. They are never run again.
     pub evidence_gaps: Vec<EvidenceGapView>,

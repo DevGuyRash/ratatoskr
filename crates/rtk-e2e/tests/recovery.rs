@@ -3,68 +3,18 @@
 #![cfg(target_os = "linux")]
 #[path = "support/org_daemons.rs"]
 mod org_daemons;
+#[path = "support/recovery_client.rs"]
+mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
 mod support;
 
 use org_daemons::{attach, blank, done, enrolled, phone_of, reply, take_on, text};
+use recovery_client::Client;
 use rtk_api::{dto::UpRequest, ops};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
-use std::time::Duration;
 use support::{Daemon, completed};
-
-/// `rtkd recovery` as a person drives it: one line in, one line out.
-struct Client {
-    child: std::process::Child,
-    input: ChildStdin,
-    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
-}
-impl Client {
-    fn start(mut command: Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Self {
-            input: child.stdin.take().unwrap(),
-            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
-            child,
-        }
-    }
-    /// The recovery client on a machine that holds nothing of the principal.
-    fn bare(rtkd: &std::path::Path) -> Self {
-        let mut command = Command::new(rtkd);
-        command.args(["recovery", "use"]).env_clear();
-        Self::start(command)
-    }
-    fn say(&mut self, line: &str) {
-        writeln!(self.input, "{line}").unwrap();
-    }
-    fn next(&mut self) -> Value {
-        match self.lines.next() {
-            Some(line) => serde_json::from_str(&line.unwrap()).unwrap(),
-            None => panic!("the client ended: {}", self.refusal()),
-        }
-    }
-    /// What it said when it ended without an answer.
-    fn refusal(&mut self) -> String {
-        use std::io::Read;
-        let mut said = String::new();
-        self.child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut said)
-            .unwrap();
-        assert!(!self.child.wait().unwrap().success());
-        said
-    }
-}
 
 /// The admission of `daemon`'s device with `code`, and the code that replaces it. Nothing signed
 /// with the old code is out before the new one was shown.
@@ -78,13 +28,8 @@ async fn authorize(
     let mut client = Client::bare(rtkd);
     client.say(text(&request["handover"]));
     assert!(text(&client.next()["rendered"]).contains(text(&request["device"])));
-    client.say(code);
-    let sheet = client.next();
+    let (sheet, proof) = client.spend(code);
     assert_eq!(sheet["principal"], principal);
-    let confirm = client.next();
-    client.say(&format!("CONFIRM {}", text(&confirm["code"])));
-    let proof = client.next();
-    assert!(client.child.wait().unwrap().success());
     let admission = done(
         daemon,
         &["enroll", "--recovery-proof", text(&proof["handover"])],
@@ -109,7 +54,7 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     let (first, endpoint, up) = enrolled(&issuer).await;
     let principal = up.principal.to_string();
 
-    // Their second device takes the controllers over, and then the recovery code.
+    // Their second device takes the controllers over, and shows the recovery code.
     let place = tempfile::tempdir().unwrap();
     let phone = phone_of(&first, &place.path().join("device")).await;
     // The org declares where the devices are once it has read of the second one.
@@ -123,53 +68,8 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     );
     attach(&first, &endpoint).await;
 
-    let state = phone.state.to_str().unwrap().to_owned();
-    let mut keeper =
-        Client::start(phone.command(&rtkd, &["recovery", "save", "--state-dir", &state]));
-    let recipient = keeper.next();
-    let asked = reply(
-        &first,
-        &["enroll", "--recovery-setup", text(&recipient["recipient"])],
-    )
-    .await;
-    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
-    let proposal = json!({ "proposal": asked["proposal_id"] }).to_string();
-    let (_, shown) = first
-        .cli(&["proposal", "get", "--args", &proposal], None)
-        .await;
-    keeper.say(&shown.to_string());
-    let rendered = keeper.next();
-    assert!(text(&rendered["rendered"]).contains("recovery code"));
-    keeper.say(&format!("CONFIRM {}", text(&rendered["code"])));
-    let confirmation = keeper.next();
-    // The org's declaration of the second device may still be on its way.
-    let released = tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            let (_, value) = first
-                .cli(
-                    &[
-                        "enroll",
-                        "--recovery-code",
-                        text(&confirmation["confirmation"]),
-                    ],
-                    None,
-                )
-                .await;
-            if value["reply"]["status"] == "completed" {
-                break value;
-            }
-            attach(&first, &endpoint).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
-    .await
-    .expect("the confirmed code is released");
-    keeper.say(&released.to_string());
-    let sheet = keeper.next();
-    assert_eq!(sheet["principal"], principal.as_str());
-    let written = text(&sheet["code"]).to_owned();
-    assert!(keeper.child.wait().unwrap().success());
-    assert!(!released.to_string().contains(&written));
+    // The code was made on that device and shown there, and the daemon never had it.
+    let written = phone.code().to_owned();
 
     // Every device is gone.
     drop(first);

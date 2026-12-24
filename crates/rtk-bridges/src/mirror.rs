@@ -99,31 +99,8 @@ impl BoundaryChecks for MirrorBoundary {
             .require_fresh_authority()
             .await
             .map_err(mapped)?;
-        if !matches!(
-            self.endpoint
-                .space_info(config.space)
-                .await
-                .map_err(mapped)?
-                .state,
-            rtk_sdk::SpaceState::Active
-        ) {
+        if !crate::bridge::stands(&self.endpoint, &self.client, registration).await? {
             return Err(Outcome::PolicyDenied.into());
-        }
-        if !registration.is_pair().await? {
-            let status: rtk_broker::wire::BridgeStatus = self
-                .client
-                .request(
-                    &rtk_broker::wire::BridgeGet {
-                        space: config.space,
-                        registration: config.id,
-                    },
-                    crate::bridge::WAIT,
-                )
-                .await
-                .map_err(mapped)?;
-            if status.removed {
-                return Err(Outcome::PolicyDenied.into());
-            }
         }
         if kind == OutboundKind::BurnDeletion {
             return Ok(());

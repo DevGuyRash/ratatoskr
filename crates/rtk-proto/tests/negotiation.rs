@@ -249,3 +249,18 @@ fn the_tls_exporter_must_match_the_connection() {
             .is_err()
     );
 }
+
+/// PRD §19: a client from before the proof could carry its authority's certificate leaves it out,
+/// and is read as it always was.
+#[test]
+fn a_proof_reads_with_and_without_an_authority_certificate() {
+    let mut prove = handshake(&keys(), None).prove;
+    for authority in [None, Some(vec![1, 2, 3])] {
+        prove.authority = authority;
+        let bytes = rtk_codec::to_vec(&prove).unwrap();
+        assert_eq!(
+            rtk_codec::from_slice::<SessionProve>(&bytes).unwrap(),
+            prove
+        );
+    }
+}

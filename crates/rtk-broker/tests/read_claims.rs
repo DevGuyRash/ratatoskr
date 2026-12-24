@@ -81,8 +81,7 @@ async fn shared(env: Env) {
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
     let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
-    let space = create_space(&mut owner).await;
-    add_members(&mut owner, space, 0, &[&laptop_id, &phone_id]).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut laptop, &mut phone]).await;
 
     // Of two devices that ask at once, exactly one may show it.
     let once = sent(
@@ -161,8 +160,7 @@ async fn overtaken(env: Env) {
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
     let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
-    let space = create_space(&mut owner).await;
-    add_members(&mut owner, space, 0, &[&laptop_id, &phone_id]).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut laptop, &mut phone]).await;
     let message = sent(
         &mut owner,
         space,
@@ -211,8 +209,7 @@ async fn refusals(env: Env) {
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
     let mut outsider = Client::connect(broker.addr, &env.ca, &outsider_id).await;
-    let space = create_space(&mut owner).await;
-    add_members(&mut owner, space, 0, &[&reader_id]).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut reader]).await;
     let message = sent(
         &mut owner,
         space,

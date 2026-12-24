@@ -4,9 +4,13 @@
 //! broker is a standalone one whose operator never touches it again: its pinned trust holds the
 //! authority certificate of the first day throughout, and it is restarted with that same file.
 
+use rtk_broker::wire::{KtCurrent, KtRead};
+use rtk_crypto::{KeyClass, SigningKey};
 use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_identity::{RecoveryAdmission, RecoveryAnnouncement, RecoveryCode, RecoveryKeyRotation};
+use rtk_proto::{Admitter, DeviceCertificate, Signed};
 use rtk_sdk::local_broker::{self, LocalSequencer};
-use rtk_types::{DurationMs, PrincipalId, Timestamp};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, PrincipalId, Timestamp};
 use rtkd_core::config::ConsentConfig;
 use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
 use std::path::{Path, PathBuf};
@@ -73,8 +77,12 @@ async fn serve(directory: &Path, clock: &ManualClock, port: u16) -> LocalSequenc
 
 impl Installation {
     async fn new() -> Self {
+        Self::founded_at(SystemClock.now()).await
+    }
+
+    async fn founded_at(now: Timestamp) -> Self {
         let state = rtk_testkit::private_tempdir().unwrap();
-        let clock = ManualClock::new(SystemClock.now());
+        let clock = ManualClock::new(now);
         let founder = open(state.path(), &clock).await;
         let directory = state.path().join("broker");
         let anchor = founder.broker_anchor().await.unwrap();
@@ -172,6 +180,27 @@ impl Installation {
             let expiry = runtime.endpoint().credential_expiry().await.unwrap();
             assert!(expiry > now, "certified until {expiry:?}, now {now:?}");
         }
+    }
+
+    /// After the clock was put right: what certifies both begins in the past and lasts no longer
+    /// than a renewal, wherever it is read.
+    async fn corrected(&self) {
+        until("both are certified as of now", async || {
+            let _ = maintain(&self.founder, &self.founder).await;
+            let _ = maintain(&self.agent, &self.founder).await;
+            let now = self.clock.now();
+            let mut right = true;
+            for runtime in [&self.founder, &self.agent] {
+                let endpoint = runtime.endpoint();
+                let ends = endpoint.credential_expiry().await.unwrap();
+                right &= endpoint.credential_begins().await.unwrap() <= now
+                    && ends <= now.saturating_add(days(31))
+                    && self.expiry_of(runtime.principal()).await == ends;
+            }
+            right
+        })
+        .await;
+        self.works().await;
     }
 
     async fn expiry_of(&self, principal: PrincipalId) -> Timestamp {
@@ -291,23 +320,234 @@ async fn a_revoked_principal_is_left_to_lapse() {
     home.close().await;
 }
 
-/// A clock set years ahead certifies until then, and once it is right again that is taken back:
-/// nobody stays certified for longer than a renewal gives.
+/// A clock set years ahead certifies until then, and once it is right again that is taken back: by
+/// the founder, and by the agent that had taken it on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clock_that_ran_ahead_leaves_nothing_certified_for_years() {
     let home = Installation::new().await;
     let now = home.clock.now();
     home.clock.advance(days(4 * 365));
-    // Only what needs no broker is certain to work with such a clock.
-    let _ = maintain(&home.founder, &home.founder).await;
-    assert!(home.expiry_of(home.founder.principal()).await > now.saturating_add(days(4 * 365)));
-    home.clock.set(now);
     let home = home.off(DurationMs::from_mins(1)).await;
     home.round().await;
-    for principal in [home.founder.principal(), home.agent.principal()] {
-        let expiry = home.expiry_of(principal).await;
-        assert!(expiry <= home.clock.now().saturating_add(days(31)));
+    let ahead = now.saturating_add(days(4 * 365));
+    assert!(home.agent.endpoint().credential_expiry().await.unwrap() > ahead);
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.corrected().await;
+    home.close().await;
+}
+
+/// An installation founded, and an agent enrolled, while the clock was more than a month ahead:
+/// both work once it is right, and not only when that day comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_right() {
+    let now = SystemClock.now();
+    let home = Installation::founded_at(now.saturating_add(days(40))).await;
+    // `rtk up` has the founder's device bind its recovery signer at once.
+    home.founder
+        .endpoint()
+        .prepare_recovery_handoff()
+        .await
+        .unwrap();
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.corrected().await;
+    let space = home
+        .agent
+        .endpoint()
+        .create_space(
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await;
+    assert!(space.is_ok(), "{space:?}");
+    home.close().await;
+}
+
+/// The recovery signer is bound after everything the device's history holds, so a founder whose clock
+/// ran ahead when the device was certified gets one as well once the clock is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_founder_certified_ahead_binds_its_recovery_signer_once_the_clock_is_right() {
+    let now = SystemClock.now();
+    let home = Installation::founded_at(now.saturating_add(days(40))).await;
+    home.clock.set(now);
+    let home = home.off(DurationMs::from_mins(1)).await;
+    home.corrected().await;
+    home.founder
+        .endpoint()
+        .prepare_recovery_handoff()
+        .await
+        .unwrap();
+    home.corrected().await;
+    home.close().await;
+}
+
+/// Whoever runs this machine is told that its clock is wrong, because the broker refuses whom it
+/// adds to a space then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_ahead_of_the_brokers_is_noticed() {
+    let mut home = Installation::new().await;
+    assert_eq!(home.founder.endpoint().clock_difference(), None);
+    let port = home.broker.local_addr().port();
+    home.broker.shutdown().await;
+    let behind = ManualClock::new(home.clock.now());
+    home.clock.advance(DurationMs::from_mins(10));
+    home.broker = serve(&home.state.path().join("broker"), &behind, port).await;
+    until("the new session", async || {
+        let _ = home.founder.start_remote_broker(&home.address).await;
+        home.founder.endpoint().clock_difference().is_some()
+    })
+    .await;
+    let (by, ahead) = home.founder.endpoint().clock_difference().unwrap();
+    assert!(ahead && by >= DurationMs::from_mins(9) && by <= DurationMs::from_mins(11));
+    home.close().await;
+}
+
+/// A key the running daemon in `state` holds, read from a copy of its key store: the store itself
+/// admits one process.
+fn key_of(state: &Path, name: &str) -> SigningKey {
+    let (from, copy) = (
+        state.join("endpoint"),
+        rtk_testkit::private_tempdir().unwrap(),
+    );
+    for file in ["machine.key", "keys.rce"] {
+        std::fs::copy(from.join(file), copy.path().join(file)).unwrap();
     }
-    home.works().await;
+    let machine = rtk_crypto::MachineId::detect().unwrap();
+    let wrapping =
+        rtk_crypto::MachineKey::load_or_create(&copy.path().join("machine.key")).unwrap();
+    let keys = rtk_crypto::FileKeyStore::open(
+        &copy.path().join("keys.rce"),
+        rtk_crypto::Unlock::MachineKey(&wrapping),
+        &machine,
+    )
+    .unwrap();
+    rtk_crypto::KeyStore::signing_key(&keys, name)
+        .unwrap()
+        .unwrap()
+}
+
+/// The founder's recovery code, as the native client gets it that confirmed the ceremony. The org's
+/// root declares the device separate from its agents, as it would a person's own.
+async fn recovery_code(home: &Installation) -> RecoveryCode {
+    let endpoint = home.founder.endpoint();
+    let now = home.clock.now();
+    let id = endpoint.prepare_recovery_handoff().await.unwrap();
+    let proposal = endpoint.proposal(id).await.unwrap();
+    let separation = rtk_types::ControllerSeparation::Cc1;
+    let identity = endpoint.identity().await.unwrap();
+    let controllers = identity.credential.statement.controller_set.unwrap();
+    let posture = rtk_sdk::MemberPosture {
+        principal: home.founder.principal(),
+        device: home.founder.device(),
+        generation: rtk_types::Generation(now.as_millis()),
+        at: now,
+        expires: now.saturating_add(days(1)),
+        declaration: rtk_policy::MemberDeclaration {
+            controller_separation: separation,
+            ..Default::default()
+        },
+        controllers: controllers
+            .keys()
+            .iter()
+            .cloned()
+            .map(|key| rtk_sdk::ControllerLocation {
+                key,
+                separation,
+                on_agent_host: false,
+            })
+            .collect(),
+        issued: None,
+    };
+    let root = key_of(home.state.path(), "daemon-org-root");
+    endpoint
+        .record_posture(Signed::sign(posture, &root).unwrap())
+        .await
+        .unwrap();
+    let confirmation = rtk_proto::CeremonyConfirmation {
+        proposal: id,
+        class: proposal.proposal.class,
+        decision: rtk_proto::CeremonyDecision::Confirm,
+        rendered: proposal.digest,
+        channel: rtk_proto::CeremonyChannel::SeparateDevice,
+        device: home.founder.device(),
+        confirmed_at: now,
+    };
+    let device = key_of(home.state.path(), rtk_sdk::DEVICE_KEY);
+    let code = endpoint
+        .take_recovery_handoff(Signed::sign(confirmation, &device).unwrap())
+        .await
+        .unwrap();
+    RecoveryCode::from_bytes(&code).unwrap()
+}
+
+/// A device was admitted with the recovery code while the clock was two months ahead. No reader
+/// accepts what it announces, and it stays out of the log (§4.6). Everything else the authority has
+/// to say of its own principal and of the others is published all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_that_is_refused_for_good_holds_up_nothing_else() {
+    let home = Installation::new().await;
+    let code = recovery_code(&home).await;
+    let principal = home.founder.principal();
+    let endpoint = home.founder.endpoint();
+    let start = home.clock.now();
+
+    home.clock.advance(days(60));
+    let key = SigningKey::generate(&mut rand_core::OsRng, KeyClass::Device);
+    let recovered = DeviceCertificate {
+        device: DeviceId::from_bytes([84; 16]),
+        principal,
+        device_key: key.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(principal),
+        issued_at: home.clock.now(),
+    };
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
+        rotated_at: home.clock.now(),
+    };
+    let admission = RecoveryAdmission {
+        controllers: None,
+        announcement: Signed::sign(RecoveryAnnouncement::recovered(&recovered), &key).unwrap(),
+        device_signature: key
+            .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        rotation: Signed {
+            signature: code.sign(&rotation).unwrap(),
+            statement: rotation,
+        },
+        certificate: Signed {
+            signature: code.sign(&recovered).unwrap(),
+            statement: recovered,
+        },
+    };
+    let authority = endpoint.identity().await.unwrap().authority.key;
+    endpoint
+        .admit_recovered_device(admission, authority)
+        .await
+        .unwrap();
+
+    // The clock is right again, and three weeks later both credentials are due.
+    home.clock.set(start.saturating_add(days(21)));
+    let entry = async |principal: PrincipalId| -> Option<rtk_kt::KtEntry> {
+        let client = home.founder.sequencer().await.ok()?;
+        let current: KtCurrent = client.request(&KtRead { principal }, WAIT).await.ok()?;
+        current.entry
+    };
+    for principal in [home.founder.principal(), home.agent.principal()] {
+        until("the log has the renewed credential", async || {
+            let _ = maintain(&home.founder, &home.founder).await;
+            let _ = maintain(&home.agent, &home.founder).await;
+            entry(principal)
+                .await
+                .is_some_and(|entry| entry.credentials[0].expiry > start.saturating_add(days(31)))
+        })
+        .await;
+    }
+    let devices = entry(principal).await.unwrap().devices;
+    let devices: Vec<_> = devices.iter().map(|device| device.device).collect();
+    assert_eq!(devices, [home.founder.device()]);
     home.close().await;
 }

@@ -85,7 +85,7 @@ mod acceptance;
 mod acknowledgment;
 mod activation;
 pub use activation::{
-    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage, WokenMessage,
 };
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
@@ -109,9 +109,9 @@ mod burn;
 mod capability;
 pub use bridge_approval::{
     ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
-    BridgeAttachment, BridgeDeclaration, EgressWebhook, MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP,
-    RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of, platform_display,
-    platform_effect,
+    BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment, MIRROR_APPROVAL,
+    OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of,
+    platform_display, platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -129,6 +129,7 @@ mod credential_renewal;
 mod custodian_kt;
 mod declaration;
 mod delegate;
+mod departure;
 mod derivation;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
@@ -181,7 +182,7 @@ mod join;
 mod join_flow;
 mod join_packages;
 mod space_archive;
-pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
+pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction, Withdrawn};
 mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
@@ -192,6 +193,7 @@ mod lineage;
 mod link_enroll;
 mod link_join;
 pub mod links;
+mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod local_delegate;
@@ -215,6 +217,7 @@ pub use reminder::{Reminder, ReminderId};
 pub use security_answers::{CheckedConditions, HeldVisibility};
 mod outbound;
 mod outbox;
+mod permission;
 mod posts;
 mod posture;
 mod preflight;
@@ -256,6 +259,7 @@ pub mod space_management;
 mod store;
 mod trust;
 mod verification;
+mod who;
 mod withdrawal;
 pub use broker_consent::BrokerConsentDisclosure;
 mod wss;
@@ -278,6 +282,7 @@ pub use backup::{
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
+pub use who::{Name, Who};
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
     EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,
@@ -295,6 +300,7 @@ pub use declaration::IssuedPosture;
 pub use delegate::{
     DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,
 };
+pub use departure::{Departure, DepartureReason};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
@@ -321,7 +327,7 @@ pub use governance::{
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
-pub use identity_card::{IdentityCard, StoredIntroductions};
+pub use identity_card::{HoldReason, IdentityCard, StoredIntroductions};
 pub use identity_confirm::IdentityOutcome;
 pub use identity_journal::{IdentityNotice, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};

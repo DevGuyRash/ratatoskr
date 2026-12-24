@@ -62,7 +62,14 @@ pub async fn connect(
     let Some(agent) = agent else {
         return Ok((client, lease));
     };
-    match act_as(&client, agent).await {
+    let acting = act_as(&client, agent);
+    let acting = async {
+        match agent.create {
+            true => crate::patiently("The agent is being added", acting).await,
+            false => acting.await,
+        }
+    };
+    match acting.await {
         Ok(client) => Ok((client, lease)),
         Err(error) => {
             if let Some(lease) = lease {

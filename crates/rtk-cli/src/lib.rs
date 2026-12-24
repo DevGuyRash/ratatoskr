@@ -14,6 +14,7 @@ use hyper_util::rt::TokioIo;
 use rtk_api::{Operation, OperationId, OperationSpec, SseDecoder};
 use rtk_types::{HasOutcome, Outcome, Param};
 use rtkd_core::delegates::{DelegateCredential, DelegateRoute, DelegateSigner};
+use rtkd_core::supervisor::START_PATIENCE;
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use std::{
@@ -28,7 +29,6 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SECRET_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STDIN_TOKEN_BYTES: usize = 4096;
 
@@ -79,6 +79,13 @@ pub(crate) struct NativeOpen {
     pub url: rtk_links::urls::OpenUrl,
     pub redeem: bool,
     pub passphrase: Option<rtk_crypto::Passphrase>,
+}
+
+/// A deposit this process seals to a drop box before the daemon posts it.
+pub(crate) struct Deposit {
+    pub url: Zeroizing<String>,
+    pub passphrase: Option<Zeroizing<Vec<u8>>>,
+    pub content: Zeroizing<Vec<u8>>,
 }
 
 mod adapter;
@@ -773,7 +780,7 @@ impl DaemonLease {
         }
         let socket = state_dir.join("api").join("rtkd.sock");
         let client = SurfaceClient::new(&socket, rtk_ipc::current_user_id(), authorization);
-        let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + START_PATIENCE;
         let startup = async {
             loop {
                 if child
@@ -801,12 +808,12 @@ impl DaemonLease {
         };
         #[cfg(windows)]
         let ready = tokio::select! {
-            ready = startup => ready,
+            ready = patiently("The daemon is starting", startup) => ready,
             _ = tokio::signal::ctrl_c() => Err(SurfaceError::Startup),
         };
         #[cfg(unix)]
         let ready = tokio::select! {
-            ready = startup => ready,
+            ready = patiently("The daemon is starting", startup) => ready,
             _ = interrupt.recv() => Err(SurfaceError::Startup),
             _ = terminate.recv() => Err(SurfaceError::Startup),
         };
@@ -848,6 +855,25 @@ impl DaemonLease {
     }
 }
 
+/// Say on stderr what is waited for when it takes longer than anybody expects of a command, and
+/// again every minute.
+pub(crate) async fn patiently<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::pin!(wait);
+    let begun = tokio::time::Instant::now();
+    let mut next = begun + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut wait => return done,
+            () = tokio::time::sleep_until(next) => {
+                let seconds = begun.elapsed().as_secs();
+                eprintln!("{what}, for {seconds} s now. A slow or busy computer takes longer; it is still at work.");
+                next += Duration::from_secs(60);
+            }
+        }
+    }
+}
+
 pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
@@ -880,6 +906,7 @@ pub struct Invocation {
     pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
+    pub(crate) deposit: Option<Deposit>,
     pub(crate) ticket: Option<ticket::Pending>,
     pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
@@ -900,6 +927,7 @@ impl Invocation {
             trust_bundle: None,
             native_open: None,
             native_public_open: None,
+            deposit: None,
             ticket: None,
             decision: None,
             uploads: Vec::new(),

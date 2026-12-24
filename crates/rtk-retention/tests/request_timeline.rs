@@ -1,10 +1,10 @@
 //! When a request's closure fires its burns, from the sequenced state changes alone (PRD §6.5,
 //! §8.4).
 use rtk_proto::StateChange::{self, *};
-use rtk_retention::request::RequestTimeline;
+use rtk_retention::request::{Author, RequestParties, RequestTimeline};
 use rtk_types::{
     BurnTrigger::{OnDisputeClose, OnOperationalClose},
-    HeaderDigest, Timestamp, defaults,
+    DeviceId, Generation, HeaderDigest, PrincipalId, Timestamp, defaults,
 };
 
 const DAY: u64 = 86_400_000;
@@ -65,5 +65,112 @@ fn a_dispute_closes_after_its_window_and_never_while_it_is_open() {
             OnDisputeClose
         ),
         Some(51 * DAY + window)
+    );
+}
+
+const REQUESTER: u8 = 1;
+const WORKER: u8 = 2;
+const STRANGER: u8 = 3;
+const LEASE: u64 = 60_000;
+
+fn author(n: u8) -> Author {
+    Author {
+        device: DeviceId::from_bytes([n; 16]),
+        principal: PrincipalId::from_bytes([n; 16]),
+        may_claim: n != STRANGER,
+    }
+}
+
+/// What counts, of statements by `(who, change, generation, time)` in order.
+fn counted(statements: &[(u8, StateChange, u64, u64)]) -> Vec<bool> {
+    let mut parties = RequestParties::new(author(REQUESTER));
+    statements
+        .iter()
+        .map(|(who, change, generation, at)| {
+            parties.take(
+                *change,
+                author(*who),
+                Generation(*generation),
+                Timestamp::from_millis(*at),
+            )
+        })
+        .collect()
+}
+
+/// PRD §6.5, §8.6, §12.4: nobody but its parties changes a request's state for others.
+#[test]
+fn a_change_counts_only_from_whom_it_belongs_to() {
+    let claim = (
+        WORKER,
+        ClaimFor(rtk_types::DurationMs::from_millis(LEASE)),
+        1,
+        10,
+    );
+    for change in [
+        Complete,
+        Cancel,
+        DeadLetter,
+        Accept,
+        ResolveDispute,
+        Renew,
+        Decline,
+    ] {
+        assert_eq!(
+            counted(&[claim, (STRANGER, change, 1, 20)]),
+            [true, false],
+            "{change:?} by a stranger"
+        );
+    }
+    for change in [Complete, Cancel, DeadLetter] {
+        assert_eq!(counted(&[claim, (WORKER, change, 1, 20)]), [true, true]);
+        assert_eq!(
+            counted(&[claim, (WORKER, change, 2, 20)]),
+            [true, false],
+            "{change:?} at another generation"
+        );
+        assert_eq!(
+            counted(&[claim, (WORKER, change, 1, 10 + LEASE)]),
+            [true, false],
+            "{change:?} after the lease"
+        );
+    }
+    for change in [Cancel, Accept, ResolveDispute] {
+        assert_eq!(counted(&[claim, (REQUESTER, change, 0, 20)]), [true, true]);
+    }
+    for change in [Accept, ResolveDispute] {
+        assert_eq!(counted(&[claim, (WORKER, change, 1, 20)]), [true, false]);
+    }
+    assert_eq!(counted(&[(REQUESTER, Complete, 0, 20)]), [false]);
+    assert_eq!(counted(&[(STRANGER, Dispute, 0, 20)]), [true]);
+}
+
+#[test]
+fn a_claim_counts_while_no_other_runs_and_the_request_is_open() {
+    let lease = ClaimFor(rtk_types::DurationMs::from_millis(LEASE));
+    assert_eq!(counted(&[(STRANGER, lease, 1, 10)]), [false]);
+    assert_eq!(
+        counted(&[(WORKER, lease, 1, 10), (REQUESTER, lease, 2, 20)]),
+        [true, false]
+    );
+    assert_eq!(
+        counted(&[(WORKER, lease, 1, 10), (REQUESTER, lease, 2, 10 + LEASE)]),
+        [true, true]
+    );
+    assert_eq!(
+        counted(&[
+            (WORKER, lease, 1, 10),
+            (WORKER, Decline, 1, 20),
+            (REQUESTER, lease, 2, 30),
+            (WORKER, Complete, 1, 40),
+        ]),
+        [true, true, true, false]
+    );
+    assert_eq!(
+        counted(&[
+            (WORKER, lease, 1, 10),
+            (WORKER, Complete, 1, 20),
+            (REQUESTER, lease, 2, 10 + LEASE),
+        ]),
+        [true, true, false]
     );
 }

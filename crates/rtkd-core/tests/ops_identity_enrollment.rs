@@ -685,31 +685,48 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
     };
-    reported(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
-            admission: Rce::new(&rtk_identity::RecoveryAdmission {
-                announcement: Signed::sign(
-                    rtk_identity::RecoveryAnnouncement::recovered(&stolen),
-                    &thief,
-                )
-                .unwrap(),
-                certificate: Signed {
-                    signature: code.sign(&stolen).unwrap(),
-                    statement: stolen,
-                },
-                device_signature: thief
-                    .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &again)
-                    .unwrap(),
-                rotation: Signed {
-                    signature: code.sign(&again).unwrap(),
-                    statement: again,
-                },
-            })
+    let admission = |code: &RecoveryCode, rotation: &RecoveryKeyRotation| {
+        let admission = rtk_identity::RecoveryAdmission {
+            announcement: Signed::sign(
+                rtk_identity::RecoveryAnnouncement::recovered(&stolen),
+                &thief,
+            )
             .unwrap(),
-        }))
-        .await,
+            controllers: None,
+            certificate: Signed {
+                signature: code.sign(&stolen).unwrap(),
+                statement: stolen.clone(),
+            },
+            device_signature: thief
+                .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, rotation)
+                .unwrap(),
+            rotation: Signed {
+                signature: code.sign(rotation).unwrap(),
+                statement: rotation.clone(),
+            },
+        };
+        enroll(EnrollLink::AdmitRecovery {
+            admission: Rce::new(&admission).unwrap(),
+        })
+    };
+    reported(
+        a.call::<ops::Enroll>(&admission(&code, &again)).await,
         Outcome::NotAdmitted,
     );
+    // The code in force admits nobody either where it cannot be replaced in the same step, as with
+    // a change dated before the last one. Nothing of it is announced, and that code stays good.
+    let backdated = RecoveryKeyRotation {
+        rotated_at: rtk_types::Timestamp::from_millis(now.as_millis() - 1),
+        ..again
+    };
+    reported(
+        a.call::<ops::Enroll>(&admission(&next, &backdated)).await,
+        Outcome::PolicyInputStale,
+    );
+    assert!(!kt_devices(&f, principal).await.contains(&stolen));
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let after = d_runtime.endpoint().identity_state().await.unwrap();
+    assert_eq!(after.recoveries.len(), state.recoveries.len());
 
     // The new device takes on the recovered identity. Until its announcement reaches the
     // sequencer, and then until the objection window closes, its high-risk rights are withheld.
@@ -1789,8 +1806,8 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     drop(second);
     let persons = key(second_dir.path().to_owned()).await;
     let second = support::open_runtime(second_dir.path()).await;
-    let (third_dir, third) = new_device(&f).await;
-    let e = api::Api::start(third_dir.path(), third).await;
+    let (third_dir, third, thirds) = new_device_with_key(&f).await;
+    let e = api::Api::start(third_dir.path(), third.clone()).await;
     let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
         .invitation
         .unwrap();
@@ -1802,9 +1819,9 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     )
     .offer
     .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
     let proposal = proposed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::Approve { invitation, offer }))
-            .await,
+        d.call::<ops::Enroll>(&approve).await,
         Outcome::CeremonyRequired,
     );
     for (endpoint, key, outcome) in [
@@ -1822,6 +1839,75 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
             outcome,
         );
     }
+
+    // The person let that further daemon in. Agents run there too, and one of them can use its key
+    // before the daemon has said anything of itself: it states a machine of its own, which serves no
+    // agent, and is declared CC-1 like every device whose controllers are elsewhere. It still
+    // confirms nothing in the person's name.
+    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap();
+    // The authority publishes the grown device set, so that the new device can attach.
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let (third, _e) = install(&f, &third_dir, e, third, linked).await;
+    let lie = third
+        .endpoint()
+        .standing_for(
+            principal,
+            rtk_identity::HostMark::new(principal, Some(b"a third machine"), Some(b"its kernel")),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    third
+        .endpoint()
+        .submit_identity_record(
+            &third.sequencer().await.unwrap(),
+            rtk_identity::IdentityRecord::DeviceStanding(lie),
+        )
+        .await
+        .unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    let declared = runtime
+        .endpoint()
+        .posture(third.device())
+        .await
+        .unwrap()
+        .expect("the authority declares it");
+    assert_eq!(
+        declared.statement.declaration.controller_separation,
+        rtk_types::ControllerSeparation::Cc1
+    );
+    let (fourth_dir, fourth) = new_device(&f).await;
+    let g = api::Api::start(fourth_dir.path(), fourth).await;
+    let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        g.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let proposal = proposed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Approve { invitation, offer }))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    let confirmation = Some(confirmation(&d, third.endpoint(), &thirds, proposal).await);
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation,
+            proposal,
+        })
+        .await,
+        Outcome::SeparationRequired,
+    );
 }
 
 /// Everything a person carries between the daemon and their device passes where an agent can change
@@ -1929,7 +2015,9 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         swapped.statement.link.approving_key = other;
         let forged = Signed::sign(swapped.statement, &agent).unwrap();
         let forged = second_device::invitation(&text(&forged).unwrap()).unwrap();
-        let (answer, code) = second_device::answer(&person, forged, elsewhere(principal))
+        // A device answers one invitation in its life.
+        let (_fooled_dir, fooled) = new_device(&f).await;
+        let (answer, code) = second_device::answer(&fooled, forged, elsewhere(principal))
             .await
             .unwrap();
         reported(admit(answer, code).await, Outcome::PolicyDenied);
@@ -2051,6 +2139,17 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         }
         assert!(person.endpoint().identity().await.is_err(), "{part}");
     }
+    // The daemon's controllers are destroyed by now. A spoiled or withheld result leaves nobody
+    // without control: the device keeps to its answer, whatever else it is asked, and the same
+    // admission gives the result again.
+    let again = second_device::answer(&person, later, elsewhere(principal))
+        .await
+        .unwrap();
+    assert_eq!(again, (answered.clone(), code.clone()));
+    let handover = api::completed(admit(answered.clone(), code.clone()).await)
+        .handover
+        .unwrap();
+    assert_eq!(state().await.0, after.0);
     // What the daemon signed for this answer is no other device's.
     assert_eq!(
         second_device::take_on(&agents_device, &handover)
@@ -2059,8 +2158,76 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
             .outcome(),
         Outcome::PolicyDenied
     );
-    second_device::take_on(&person, &handover).await.unwrap();
+    // A device that was cut off while it took the result on takes it on again.
+    for _ in 0..2 {
+        second_device::take_on(&person, &handover).await.unwrap();
+    }
     assert_eq!(person.endpoint().controller_set().await.unwrap(), after.0);
+}
+
+/// Moving the controllers replaces the keys the daemon holds. One that an agent put into the set
+/// before stays in force, so the person is told of it by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_an_agent_left_among_the_controllers_is_named() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{
+        ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial,
+        SignedControllerStatement,
+    };
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (dir, runtime, d) = enroll_by_ticket(&f, &a).await;
+    let principal = runtime.principal();
+    d.close().await;
+    drop(runtime);
+    let controllers = {
+        let keys = support::keys(dir.path()).await;
+        ["daemon-working-controller", "daemon-recovery-controller"]
+            .map(|name| keys.signing_key(name).unwrap().unwrap())
+    };
+    let runtime = std::sync::Arc::new(support::open_runtime(dir.path()).await);
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let left = KeyMaterial::Ed25519(
+        rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(77),
+            rtk_crypto::KeyClass::Controller,
+        )
+        .verifying_key(),
+    );
+    let endpoint = runtime.endpoint();
+    let now = endpoint.now();
+    let added = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: endpoint.controller_set().await.unwrap().version(),
+                change: ControllerSetChange::AddKey(left.clone()),
+                proposed_at: now,
+            },
+            signed_at: now,
+        },
+        &controllers.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    endpoint
+        .submit_controller_statement(&runtime.sequencer().await.unwrap(), added)
+        .await
+        .unwrap();
+    assert_eq!(endpoint.controller_set().await.unwrap().keys().len(), 3);
+    let (_second_dir, _second, admitted) = move_controllers(&f, &d, elsewhere(principal)).await;
+    let note = admitted.note.unwrap();
+    let named = rtk_policy::render_key(&left).unwrap();
+    assert!(
+        note.contains("stay in force") && note.contains(&named),
+        "{note}"
+    );
+    // Nothing is said where nothing is left.
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let member = f.members[1].principal();
+    let (_third_dir, _third, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
+    let note = admitted.note.unwrap();
+    assert!(!note.contains("stay in force"), "{note}");
 }
 
 /// The other member of a shared space reads the change of the set and the declaration from the
@@ -2091,7 +2258,7 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await
             .unwrap();
     }
-    let (_second_dir, second, _) = move_controllers(&f, &b, elsewhere(member)).await;
+    let (second_dir, second, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
     rtkd_core::identity::maintain(&f.members[1]).await.unwrap();
     let peer = f.members[0].endpoint();
     let known = async |device| {
@@ -2138,19 +2305,50 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
     })
     .await;
 
-    // The separate device confirms secrets. Whoever holds this daemon's token can remove it, and
-    // still cannot link one of their own in the shell instead (§20.1).
+    // The separate device confirms secrets. Whoever holds this daemon's token can ask to remove it,
+    // and only it can agree (§4.6): an agent could otherwise take away the one device that decides.
     f.members[1]
         .endpoint()
         .secret_confirming_device(second.device())
         .await
         .unwrap();
-    api::completed(
-        b.call::<ops::DeviceRevoke>(&DeviceRequest {
-            device: second.device(),
-        })
-        .await,
+    let removal = DeviceRequest {
+        device: second.device(),
+    };
+    let asked = proposed(
+        b.call::<ops::DeviceRevoke>(&removal).await,
+        Outcome::CeremonyRequired,
     );
+    let agree = async |endpoint: &rtk_sdk::Endpoint, key: &rtk_crypto::SigningKey| {
+        let confirmation = Some(confirmation(&b, endpoint, key, asked).await);
+        b.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation,
+            proposal: asked,
+        })
+        .await
+    };
+    reported(
+        agree(f.members[1].endpoint(), &f.devices[1]).await,
+        Outcome::SeparationRequired,
+    );
+    f.members[1]
+        .endpoint()
+        .secret_confirming_device(second.device())
+        .await
+        .unwrap();
+    rtkd_core::second_device::take_on(&second, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    drop(second);
+    let key = rtk_crypto::KeyStore::signing_key(
+        support::keys(second_dir.path()).await.as_ref(),
+        rtk_sdk::DEVICE_KEY,
+    )
+    .unwrap()
+    .unwrap();
+    let second = support::open_runtime(second_dir.path()).await;
+    reported(agree(second.endpoint(), &key).await, Outcome::DurablyQueued);
     assert!(
         f.members[1]
             .endpoint()
@@ -2158,6 +2356,7 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await
             .is_err()
     );
+    // Nor does its absence let anybody link one of their own in the shell instead (§20.1).
     reported(
         b.call::<ops::Enroll>(&enroll(EnrollLink::InviteDevice))
             .await,

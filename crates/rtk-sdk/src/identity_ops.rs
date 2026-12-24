@@ -1,7 +1,7 @@
 //! Public identity reads and value-free, operation-bound ceremony preparation (§4, §20.1).
 use crate::{Endpoint, Result, SdkError, TypedDecision};
 use rtk_proto::{CeremonyClass, DeviceCertificate, Signed};
-use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId};
+use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// An identity decision contains exactly the requested target, never a recovery code or key.
@@ -17,6 +17,8 @@ pub enum IdentityDecision {
     /// Rotate the key of this device (§4.5): only the device holding the key signs over its
     /// replacement.
     RotateDevice { device: DeviceId },
+    /// Remove a device of this principal (§4.6, §4.7), where one of its devices decides.
+    RemoveDevice { device: DeviceId },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -41,9 +43,10 @@ pub enum IdentityDecision {
 impl IdentityDecision {
     pub(crate) fn class(&self) -> CeremonyClass {
         match self {
-            Self::LinkDevice { .. } | Self::RotateDevice { .. } | Self::AcceptAlerts { .. } => {
-                CeremonyClass::DeviceLinking
-            }
+            Self::LinkDevice { .. }
+            | Self::RotateDevice { .. }
+            | Self::AcceptAlerts { .. }
+            | Self::RemoveDevice { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
@@ -60,6 +63,7 @@ impl IdentityDecision {
             Self::RotateDevice { device } => format!(
                 "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
             ),
+            Self::RemoveDevice { device } => rtk_identity::render_device_removal(owner, *device),
             Self::Recover {
                 principal,
                 lost_devices,
@@ -110,15 +114,30 @@ impl Endpoint {
         client: &crate::BrokerClient,
         record: &rtk_identity::RevocationRecord,
     ) -> Result<rtk_broker::wire::AuthorityAck> {
-        let request = rtk_broker::wire::RevokeSubmit {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let revocation = rtk_broker::wire::RevokeSubmit {
             id: record.id,
             target: record.target.clone(),
             compromised_since: record.compromised_since,
             requested_at: record.sequenced_at,
         };
-        client
-            .request(&request, std::time::Duration::from_secs(20))
-            .await
+        let ground = match record.target {
+            rtk_proto::RevocationTarget::Device { device, .. } => {
+                self.run(move |ctx| {
+                    ctx.tx
+                        .get(crate::identity_confirm::REMOVAL_DECIDED, device.as_bytes())
+                })
+                .await?
+            }
+            _ => None,
+        };
+        match ground {
+            None => client.request(&revocation, WAIT).await,
+            Some(ground) => {
+                let decided = rtk_broker::wire::DecidedRemoval { revocation, ground };
+                client.request(&decided, WAIT).await
+            }
+        }
     }
     /// Private, keystore-sealed KT seeds for the embedded local identity authority.
     pub async fn local_authority_seeds(
@@ -163,6 +182,45 @@ impl Endpoint {
         .await
     }
 
+    /// Whether removing `device` is for a person to decide (§4.6): where some device of this
+    /// principal decides, and always for the one its controllers are on. An agent could
+    /// otherwise remove the only device that decides about it. A removal the person confirmed
+    /// waits for nothing any more, so one that was cut off is finished by asking again.
+    pub async fn removal_needs_decision(&self, device: DeviceId) -> Result<bool> {
+        self.run(move |ctx| {
+            if ctx
+                .tx
+                .exists(crate::identity_confirm::REMOVAL_DECIDED, device.as_bytes())?
+            {
+                return Ok(false);
+            }
+            let principal = ctx.principal()?;
+            let Some(set) = crate::identity_journal::state_of(ctx, principal)?.controller_set
+            else {
+                return Ok(false);
+            };
+            let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+            Ok(records.holds_controllers(device, &set)
+                || active
+                    .iter()
+                    .any(|other| records.decides(*other, &set, &active)))
+        })
+        .await
+    }
+
+    /// The administrator of the installed service this endpoint serves removes `device`: the word
+    /// of whoever installed it stands for the confirmation (§17.5).
+    pub async fn removal_decided_by_administrator(&self, device: DeviceId) -> Result<()> {
+        self.run(move |ctx| {
+            ctx.tx.put(
+                crate::identity_confirm::REMOVAL_DECIDED,
+                device.as_bytes(),
+                &rtk_broker::wire::RemovalGround::Administrator,
+            )
+        })
+        .await
+    }
+
     /// A surviving device signs the exact self-principal removal. Removing this signing
     /// device requires the recovery-signer route (§4.3 rule 13).
     pub async fn sign_device_removal(
@@ -178,7 +236,16 @@ impl Endpoint {
                 if removal.statement.principal != principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                return Ok(removal);
+                // One that waited while the history went on is signed anew, dated after it.
+                let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
+                let applied = facts
+                    .removals
+                    .iter()
+                    .any(|held| held.removal.statement.device == device);
+                let at = removal.statement.removed_at;
+                if applied || at >= facts.next_change_at(Timestamp::from_millis(0)) {
+                    return Ok(removal);
+                }
             }
             if device == ctx.inner.device
                 || crate::facts::principal_of(ctx.tx, device)? != Some(principal)
@@ -197,7 +264,7 @@ impl Endpoint {
                 rtk_identity::DeviceSetRemoval {
                     principal,
                     device,
-                    removed_at: ctx.now,
+                    removed_at: facts.next_change_at(ctx.now),
                 },
                 ctx.inner.keys().signing(),
             )?;
@@ -453,6 +520,10 @@ impl Endpoint {
                         all &= crate::facts::principal_of(ctx.tx, *device)? == Some(principal);
                     }
                     all
+                }
+                IdentityDecision::RemoveDevice { device } => {
+                    *device != ctx.inner.device
+                        && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
                 }
                 IdentityDecision::RotateDevice { device } => {
                     *device == ctx.inner.device

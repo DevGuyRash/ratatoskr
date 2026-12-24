@@ -11,17 +11,22 @@ use rtk_broker::wire::{
     KtPublish, KtPublished, KtRead, kt_entry_digest,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
+use rtk_env::Clock;
 use rtk_proto::{
     AuthorityEvent, ControllerSetChange, ControllerStatement, ControllerStatementBody,
     PrincipalKind, SendAccepted, Signed, SignedControllerStatement,
 };
 use rtk_types::{ClientClass, DurationMs, Generation, Outcome, PrincipalId};
+use std::sync::Arc;
 
 on_both! {
     identity_events_are_journaled_at_the_sequencers_time_for_the_principals_devices => identity_journal;
     kt_publications_need_the_org_authority_and_the_entry_they_replace => kt_publications;
     the_org_authority_reads_and_writes_its_records_in_a_principals_journal => authority_journal;
     frames_sent_before_authority_access_and_journal_positions_are_served => earlier_frames;
+    an_add_made_by_a_clock_that_is_ahead_is_refused_before_it_is_sequenced => clock_ahead;
+    a_device_its_principal_removed_is_added_to_no_space => removed_device;
+    a_clock_set_back_leaves_the_identity_journal_in_order => clock_set_back;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -607,6 +612,7 @@ async fn authority_journal(env: Env) {
                 announcement,
                 authority: Some(env.org.anchor.authorities[0].clone()),
                 certificate: None,
+                controllers: None,
             }
             .encode()
             .unwrap(),
@@ -785,5 +791,129 @@ async fn earlier_frames(env: Env) {
         refused(&client.call(&publish(&entry)).await),
         Outcome::CasConflict
     );
+    broker.stop().await;
+}
+
+/// Every computer's clock is set back by a little now and then. The principal's devices take its
+/// journal in order, so an entry made after that is not dated before the last one. A clock that was
+/// days ahead is another matter: going on from its last entry would date the journal in the future.
+async fn clock_set_back(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let alice = env.org.identity();
+    let mut laptop = Client::connect(broker.addr, &env.ca, &alice).await;
+    let mut times = Vec::new();
+    let start = clock.now();
+    let days = DurationMs::from_days(40);
+    for (byte, at) in [
+        (1, start),
+        (
+            2,
+            rtk_types::Timestamp::from_millis(start.as_millis() - 2_000),
+        ),
+        (
+            3,
+            rtk_types::Timestamp::from_millis(start.as_millis() - 1_000),
+        ),
+        (4, start.saturating_add(DurationMs::from_secs(5))),
+        (5, start.saturating_add(days)),
+        (6, start.saturating_add(DurationMs::from_secs(6))),
+    ] {
+        clock.set(at);
+        let receipt: IdentityReceipt = open_or_refusal(
+            &laptop
+                .call(&IdentitySubmit {
+                    event: statement(
+                        alice.principal,
+                        ControllerStatementBody::Veto { change: [byte; 32] },
+                    ),
+                    authority: None,
+                })
+                .await,
+        )
+        .unwrap();
+        times.push(
+            receipt
+                .receipt
+                .verify(&broker.key)
+                .unwrap()
+                .sequenced_at
+                .as_millis()
+                - start.as_millis(),
+        );
+    }
+    assert_eq!(times, [0, 1, 2, 5_000, days.as_millis(), 6_000]);
+    laptop.close().await;
+    broker.stop().await;
+}
+
+/// Members judge an Add at the time it is sequenced, and one they refuse ends the space for them
+/// (§4.3). So the broker takes none that is dated later than they accept, and the space goes on.
+async fn clock_ahead(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (owner, guest) = (env.org.identity(), env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut owner).await;
+    let valid = commit(&owner.id, space, 0, Generation(1), &[&guest], &[]);
+    let made_ahead = |ahead: DurationMs| {
+        let mut commit = valid.clone();
+        let mut consent = commit.consents[0].statement.clone();
+        consent.expiry = now()
+            .saturating_add(DurationMs::from_hours(1))
+            .saturating_add(ahead);
+        commit.consents[0] = Signed::sign(consent, &guest.key).unwrap();
+        commit
+    };
+    let late = made_ahead(DurationMs::from_mins(3));
+    assert_eq!(refused(&owner.call(&late).await), Outcome::PolicyInputStale);
+    // Clocks differ a little everywhere.
+    let close = made_ahead(DurationMs::from_secs(20));
+    open_or_refusal::<SendAccepted>(&owner.call(&close).await).unwrap();
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// Members that heard of a removal refuse the device and others would take it, so the broker, whose
+/// journal has the removal, sequences no Add of it (§4.3, §4.6). The date the removal gives itself
+/// decides nothing.
+async fn removed_device(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (owner, guest) = (env.org.identity(), env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut guest = Client::connect(broker.addr, &env.ca, &guest).await;
+    let space = create_space(&mut owner).await;
+    let removal = Signed::sign(
+        rtk_identity::DeviceSetRemoval {
+            principal: guest.id.principal,
+            device: guest.id.device,
+            removed_at: rtk_types::Timestamp::from_millis(1),
+        },
+        &guest.id.key,
+    )
+    .unwrap();
+    let record = rtk_identity::IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Removed {
+        removal,
+        signer: guest.id.key.verifying_key(),
+    });
+    let submit = IdentitySubmit {
+        event: rtk_identity::IdentityEvent::Record(record)
+            .to_authority()
+            .unwrap(),
+        authority: None,
+    };
+    open_or_refusal::<IdentityReceipt>(&guest.call(&submit).await).unwrap();
+    let add = commit(&owner.id, space, 0, Generation(1), &[&guest.id], &[]);
+    assert_eq!(refused(&owner.call(&add).await), Outcome::NotAdmitted);
+    // The principal's other device is none the worse for it.
+    let other = env.org.device_of(guest.id.principal);
+    let add = commit(&owner.id, space, 0, Generation(1), &[&other], &[]);
+    open_or_refusal::<SendAccepted>(&owner.call(&add).await).unwrap();
+    owner.close().await;
+    guest.close().await;
     broker.stop().await;
 }

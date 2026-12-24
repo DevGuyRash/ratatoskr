@@ -241,29 +241,6 @@ impl Gateway {
         Ok(())
     }
 
-    /// Leave every space that keeps out a gateway which runs where this one does now (§3.4 path 4,
-    /// §13.6). A gateway that its operator moved to the host's side, or whose host changed hands,
-    /// goes before it serves and does not wait to be removed.
-    pub(crate) async fn leave_unfit_spaces(&self) -> Result<()> {
-        let host = self.endpoint.broker_operating_parties().await?;
-        for space in self.spaces().await? {
-            let placement = self.declaration.placement();
-            if self
-                .endpoint
-                .must_leave_for_placement(space, placement, host.clone())
-                .await?
-            {
-                self.endpoint.request_space_leave(space).await?;
-                self.broker.flush();
-                crate::session::report(
-                    "left a space that keeps out a gateway on the host's side",
-                    &Outcome::NotAdmitted,
-                );
-            }
-        }
-        Ok(())
-    }
-
     /// End the delegates of every space this gateway no longer belongs to. The SDK refuses their
     /// operations from the moment the gateway is removed; this takes their credentials away too,
     /// so that a later stay in the space starts without them.
@@ -291,19 +268,53 @@ impl Gateway {
         Ok(())
     }
 
-    /// The spaces this gateway is a member of now.
-    pub(crate) async fn spaces(&self) -> Result<Vec<SpaceId>> {
-        let mut joined = Vec::new();
-        for space in self.endpoint.spaces().await? {
-            match self.endpoint.space_info(space).await {
-                Ok(info) if info.state == rtk_sdk::SpaceState::Active => joined.push(space),
-                Ok(_) => {}
-                Err(error) if error.outcome() == Outcome::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(joined)
+    async fn spaces(&self) -> Result<Vec<SpaceId>> {
+        joined(&self.endpoint).await
     }
+}
+
+/// The spaces this gateway is a member of now.
+async fn joined(endpoint: &rtk_sdk::Endpoint) -> Result<Vec<SpaceId>> {
+    let mut joined = Vec::new();
+    for space in endpoint.spaces().await? {
+        match endpoint.space_info(space).await {
+            Ok(info) if info.state == rtk_sdk::SpaceState::Active => joined.push(space),
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(joined)
+}
+
+/// Leave every space that keeps out a gateway which runs at `placement` (§3.4 path 4, §13.6). A
+/// gateway that its operator moved to the host's side, or whose host changed hands, goes by itself
+/// and does not wait to be removed. One space that cannot be left holds up no other; the first
+/// failure is returned. The leave goes out with the session's next flush.
+pub(crate) async fn leave_unfit_spaces(
+    endpoint: &rtk_sdk::Endpoint,
+    placement: &Placement,
+) -> Result<()> {
+    let mut failure = None;
+    for space in joined(endpoint).await? {
+        let left = async {
+            if endpoint
+                .must_leave_for_placement(space, placement.clone())
+                .await?
+            {
+                endpoint.request_space_leave(space).await?;
+                crate::session::report(
+                    "left a space that keeps out a gateway on the host's side",
+                    &Outcome::NotAdmitted,
+                );
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = left.await {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

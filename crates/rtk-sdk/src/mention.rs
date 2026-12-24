@@ -443,19 +443,11 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
-            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            crate::ceremony::separated_device(
+            crate::ceremony::complete_own(
                 ctx,
-                proposal.principal,
-                confirmation.statement.device,
-            )?;
-            crate::ceremony::complete(
                 &proposal,
                 &confirmation,
-                &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
                 crate::ceremony::Separation::Required,
-                ctx.now,
             )?;
             ctx.tx.put(PULL, &key, &true)?;
             ctx.tx.put(PULL_APPROVAL, &key, &(expires, confirmation))?;

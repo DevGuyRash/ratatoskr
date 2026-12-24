@@ -318,6 +318,7 @@ fn link_view(
             guests: Vec::new(),
         }),
         enrolling: None,
+        enroll_problem: None,
     }
 }
 
@@ -343,6 +344,10 @@ async fn add_redeemers(
             .await
             .map_err(domain)?
             .map(redeemer_view);
+        view.enroll_problem = endpoint
+            .enrollment_link_problem(view.link)
+            .await
+            .map_err(domain)?;
     }
     Ok(())
 }
@@ -351,6 +356,7 @@ pub(super) fn party_view(party: rtk_sdk::LinkParty) -> rtk_api::dto::LinkPartyVi
     rtk_api::dto::LinkPartyView {
         principal: party.principal,
         handle: party.handle,
+        who: party.who.to_string(),
         org: party.org,
         kind: super::governance::requester_kind(party.kind),
     }
@@ -495,10 +501,10 @@ async fn create(
                 ));
             }
             let org_ticket = match &enroll.org_ticket {
-                Some(input) => Some(hold_org_ticket(input, &endpoint, context).await?),
+                Some(input) => Some(hold_org_ticket(input, endpoint, context).await?),
                 None => {
                     // Only who keeps the org's identity authority can enroll whoever redeems it.
-                    crate::identity::org_authority(&endpoint).await?;
+                    crate::identity::org_authority(endpoint).await?;
                     None
                 }
             };

@@ -286,16 +286,16 @@ impl Delegates {
 
     /// Delegates live in memory only. Those of an earlier daemon ended with it, whether or not
     /// it could write that down.
-    pub async fn open(&self, context: &DispatchContext) -> Result<()> {
-        let _ = self.0.root.set(context.state_dir.clone());
-        for endpoint in context
-            .agents
-            .endpoints()
-            .await
-            .iter()
-            .chain(&context.endpoint)
-        {
-            Self::recover(endpoint).await?;
+    pub async fn open(
+        &self,
+        state_dir: &Path,
+        owner: &EndpointRuntime,
+        agents: &crate::api::AgentDirectory,
+    ) -> Result<()> {
+        let _ = self.0.root.set(state_dir.to_owned());
+        Self::recover(owner).await?;
+        for agent in agents.endpoints().await {
+            Self::recover(&agent).await?;
         }
         Ok(())
     }
