@@ -651,16 +651,31 @@ async fn faults() {
     line.let_go(&telephone, "hangup").await;
 
     // Callers who give up at once are no fault of the provider's: it is still trusted with the
-    // person's call.
-    for stranger in ["hasty-1", "hasty-2", "hasty-3"] {
-        let dialed = r.fake.dials(stranger, "+15550100042", seconds());
+    // person's call. The bridge turns away few at once and lets the others ring, so on a slow
+    // machine more than three have to call before three were turned away too late.
+    let mut callers: Vec<String> = Vec::new();
+    while callers
+        .iter()
+        .filter(|leg| r.fake.leg(leg).late > 0)
+        .count()
+        < 3
+    {
+        assert!(
+            callers.len() < 12,
+            "three hasty callers to be turned away too late"
+        );
+        let stranger = format!("hasty-{}", callers.len());
+        let dialed = r.fake.dials(&stranger, "+15550100042", seconds());
         let leg = format!("v3:{stranger}");
         r.fake.hangs_up(&leg);
         assert_eq!(r.delivers(&dialed).await, 200);
-        awaited("the hasty caller to be turned away too late", || async {
-            r.fake.leg(&leg).late > 0
+        let _ = tokio::time::timeout(ROUND, async {
+            while r.fake.leg(&leg).late == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         })
         .await;
+        callers.push(leg);
     }
 
     // A provider that only talks nonsense is not listened to for long.
