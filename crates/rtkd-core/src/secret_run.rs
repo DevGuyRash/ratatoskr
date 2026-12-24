@@ -774,9 +774,7 @@ mod implementation {
             }
             match answer.result {
                 UseResult::Done { .. } => Ok(()),
-                UseResult::Refused(outcome) => {
-                    Err(Error::refused(outcome, "custodian refused the secret use"))
-                }
+                UseResult::Refused(outcome) => Err(binding.peer.refusal(outcome)),
             }
         }
         .await;
@@ -910,9 +908,7 @@ mod implementation {
                     rtk_codec::from_slice(&response.body)
                         .map_err(|_| Error::malformed("secret effect answer"))?;
                 match answer.result {
-                    UseResult::Refused(outcome) => {
-                        Err(Error::refused(outcome, "custodian refused the secret use"))
-                    }
+                    UseResult::Refused(outcome) => Err(binding.peer.refusal(outcome)),
                     UseResult::Done { .. } => Err(Error::malformed("secret effect answer")),
                 }
             }
@@ -998,12 +994,7 @@ mod implementation {
             .filter(pass_through)
             .all(|clause| record.grant(&clause.name).is_some())
         {
-            return crate::api::reported(
-                OperationId::Run,
-                Outcome::CeremonyRequired,
-                record.proposal,
-                Some("creator pass-through grant"),
-            );
+            return crate::custody::ungranted(OperationId::Run, record.proposal);
         }
         let peer = context
             .custodian
@@ -1111,7 +1102,7 @@ mod implementation {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
                 match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                     GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
-                    GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
+                    GateAnswer::Refused(outcome) => return Err(peer.refusal(outcome)),
                     _ => return Err(Error::malformed("controller grant ledger")),
                 }
             }

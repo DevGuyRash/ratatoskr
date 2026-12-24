@@ -126,6 +126,25 @@ impl StagedCodes {
     }
 }
 
+/// Refuse `operation` because a use lacks the creator's grant. `ceremony-required` names the
+/// `proposal` that somebody can confirm (§20.1); where none waits, the use is denied.
+pub(crate) fn ungranted(
+    operation: rtk_api::OperationId,
+    proposal: Option<rtk_types::ProposalId>,
+) -> Result<serde_json::Value> {
+    if proposal.is_none() {
+        return Err(no_grant());
+    }
+    let reason = Some("creator pass-through grant");
+    crate::api::reported(operation, Outcome::CeremonyRequired, proposal, reason)
+}
+fn no_grant() -> Error {
+    Error::refused(
+        Outcome::SecretUseDenied { reason: None },
+        "the secret's creator has not granted this use, or the custodian does not take the grant",
+    )
+}
+
 /// Where a custody backup opened with its own key waits for the custodian's next start.
 const RESTORE_FILE: &str = "restore.rce";
 /// Written once the original store is wholly set aside for a restore.
@@ -364,6 +383,37 @@ fn put_back(directory: &Path) -> Result<()> {
     remove_if_present(&directory.join(RESTORE_STARTED))?;
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod refusals {
+    use super::*;
+    use rtk_api::OperationId;
+
+    /// The answer the caller gets, as the API makes it of an error.
+    fn told(answer: Result<serde_json::Value>) -> serde_json::Value {
+        answer
+            .or_else(|error| {
+                let (outcome, proposal) = (error.outcome(), error.proposal());
+                crate::api::reported(OperationId::Run, outcome, proposal, error.reason())
+            })
+            .unwrap()["reply"]
+            .take()
+    }
+
+    /// `ceremony-required` names what somebody can confirm; without that, a missing grant is still
+    /// called one and not a malformed answer.
+    #[test]
+    fn a_missing_grant_is_named_with_and_without_a_proposal() {
+        let proposal = rtk_types::ProposalId::from_bytes([7; 16]);
+        let waits = told(ungranted(OperationId::Run, Some(proposal)));
+        assert_eq!(waits["outcome"], "ceremony-required", "{waits}");
+        assert_eq!(waits["proposal_id"], serde_json::json!(proposal));
+        let missing = told(ungranted(OperationId::Run, None));
+        assert_eq!(missing["outcome"], "secret-use-denied", "{missing}");
+        let reason = missing["reason"].as_str().unwrap();
+        assert!(reason.contains("has not granted this use"), "{missing}");
+    }
 }
 
 #[cfg(test)]
@@ -724,6 +774,13 @@ impl CustodianPeer {
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) => remote.shortfall(),
+        }
+    }
+    /// What the person is told when this custodian refused a use with `outcome`.
+    pub(crate) fn refusal(&self, outcome: Outcome) -> Error {
+        match outcome {
+            Outcome::CeremonyRequired => no_grant(),
+            outcome => Error::refused(outcome, "custodian refused the secret use"),
         }
     }
     /// Whether this custodian stands apart from this daemon and so takes no key on its word
