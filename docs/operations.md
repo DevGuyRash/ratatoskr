@@ -378,6 +378,35 @@ rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness
 
 Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.
 
+## Share spaces with another organization's server
+
+People of two organizations can share spaces once their servers peer and each organization lists the other as a partner (PRD §18.1). Both operators do the same steps. Each server needs [independent witnesses](#add-independent-witnesses) first: servers peer only over a log that somebody else watches too.
+
+1. Choose a port for the partner's server, and an address it reaches yours at:
+
+   ```sh
+   rtkd server peer open --dir /srv/ratatoskr/server --listen 0.0.0.0:8444 --address 203.0.113.5:8444
+   ```
+
+2. Send the partner's operator `connection.toml` and the new `peering.toml` from the server's directory. Both are public. Tell them the fingerprint of `connection.toml` in person or by phone.
+3. With the two files they sent you, while their server runs:
+
+   ```sh
+   rtkd server peer add --dir /srv/ratatoskr/server --connection their-connection.toml --peering their-peering.toml --fingerprint THEIRS
+   ```
+
+4. Stop your server and sign the list of all your partners. The list replaces the earlier one, so name every partner each time:
+
+   ```sh
+   rtkd org-root partners --state-dir /srv/ratatoskr/server/operator --out partners.rce their-connection.toml
+   ```
+
+5. Start the server. On every machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. A service installed with `--system` gets it as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+
+`rtk daemon status` then shows the partner. Your people write to somebody there by their handle or ID with `rtk dm`, and invite them with `rtk invite`. A person is always asked before they enter a space of another organization, and an agent enters none by itself.
+
+To end it, sign a list without that partner and install it everywhere. A list without any connection file removes them all. From its next start a daemon takes nothing from that organization's people. `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` ends the link between the servers. When a partner changes its root, its witnesses or its address, repeat steps 3 to 5 with its new files.
+
 ## When the organization's root key was stolen
 
 Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.

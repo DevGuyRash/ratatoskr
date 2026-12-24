@@ -237,13 +237,16 @@ impl Server {
     fn set_up(port: u16) -> Self {
         Self::set_up_on(Machine::new(), port)
     }
-    fn set_up_on(mut machine: Machine, port: u16) -> Self {
+    fn set_up_on(machine: Machine, port: u16) -> Self {
+        Self::set_up_for(machine, port, "example.org")
+    }
+    fn set_up_for(mut machine: Machine, port: u16, domain: &str) -> Self {
         let directory = machine.disk.path().join("server");
         let output = machine
             .command(rtkd())
             .args(["server", "init", "--dir"])
             .arg(&directory)
-            .args(["--domain", "example.org", "--address"])
+            .args(["--domain", domain, "--address"])
             .arg(format!("127.0.0.1:{port}"))
             .args(["--listen", &format!("127.0.0.1:{port}")])
             .args(["--member-address", "127.0.0.1", "--operator", "Example Org"])
@@ -1471,12 +1474,10 @@ fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
     running.stop();
 }
 
-/// Two independent parties watch the server's log on machines of their own (§7.6). Members who
-/// connect with the new file require both of them.
-#[test]
-fn independent_witnesses_watch_a_server() {
+/// Have two independent parties, on machines of their own, watch the log of `server`, whose
+/// connection file is another one from then on. It has to stand still meanwhile.
+fn watched(server: &mut Server) -> Vec<(Machine, Service)> {
     use std::os::unix::fs::PermissionsExt;
-    let mut server = Server::set_up(rtk_testkit::free_port());
     let ca = rtk_testkit::TestCa::new();
     let certificate = ca.issue_localhost();
     let mut running = Vec::new();
@@ -1549,6 +1550,15 @@ fn independent_witnesses_watch_a_server() {
     let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
     assert_ne!(fingerprint, server.fingerprint);
     server.fingerprint = fingerprint.to_owned();
+    running
+}
+
+/// Two independent parties watch the server's log on machines of their own (§7.6). Members who
+/// connect with the new file require both of them.
+#[test]
+fn independent_witnesses_watch_a_server() {
+    let mut server = Server::set_up(rtk_testkit::free_port());
+    let mut running = watched(&mut server);
     let service = server.run();
     // Enrollment and an introduction rest on a log that both witnesses signed.
     let (ada, ada_daemon, _) = server.enroll_agent();
@@ -1576,5 +1586,113 @@ fn independent_witnesses_watch_a_server() {
     assert!(said.contains("Too few witnesses signed"), "{said}");
     for daemon in [ada_daemon, bob_daemon, service] {
         daemon.stop();
+    }
+}
+
+/// One offline step of `rtkd` on `machine`, which has to succeed. A code it shows is typed back.
+fn step(machine: &Machine, args: &[&str]) {
+    let mut child = machine
+        .command(rtkd())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = child.stdin.take().unwrap();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        let shown = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        if let Some(code) = shown["code"].as_str() {
+            writeln!(typed, "CONFIRM {code}").unwrap();
+        }
+    }
+    assert!(child.wait().unwrap().success(), "rtkd {args:?}");
+}
+
+/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
+/// the commands and the files they send each other. Then a person of one writes to a person of the
+/// other by their name there.
+#[test]
+fn people_of_two_servers_talk_once_their_operators_peered() {
+    let mut here = Server::set_up(rtk_testkit::free_port());
+    let there = Machine::new();
+    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
+    let _watching = [watched(&mut here), watched(&mut there)];
+    let running = [here.run(), there.run()];
+    for server in [&here, &there] {
+        let dir = server.directory.to_str().unwrap();
+        let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
+        let open = ["server", "peer", "open", "--dir", dir];
+        let at = ["--listen", &place, "--address", &place];
+        step(&server.machine, &[&open[..], &at].concat());
+    }
+    for (server, partner) in [(&here, &there), (&there, &here)] {
+        let dir = server.directory.to_str().unwrap();
+        let sent = |file: &str| {
+            let name = format!("their-{file}");
+            server.machine.receive(&partner.directory.join(file), &name)
+        };
+        let (connection, peering) = (sent("connection.toml"), sent("peering.toml"));
+        let add = ["server", "peer", "add", "--dir", dir];
+        let files = ["--connection", &connection, "--peering", &peering];
+        let told = ["--fingerprint", &partner.fingerprint];
+        step(&server.machine, &[&add[..], &files, &told].concat());
+    }
+    for service in running {
+        service.stop();
+    }
+    let list = |server: &Server| server.machine.disk.path().join("partners.rce");
+    for server in [&here, &there] {
+        let theirs = server.machine.disk.path().join("their-connection.toml");
+        let (state, out) = (server.machine.state.to_str().unwrap(), list(server));
+        let sign = ["org-root", "partners", "--state-dir", state, "--out"];
+        let files = [out.to_str().unwrap(), theirs.to_str().unwrap()];
+        step(&server.machine, &[&sign[..], &files].concat());
+        let install = ["install", "--partner-orgs", files[0]];
+        server.machine.done(&install);
+    }
+    let running = [here.run(), there.run()];
+
+    let person = |server: &Server| {
+        let (machine, daemon, principal, _) = server.enroll_person();
+        daemon.stop();
+        let list = machine.receive(&list(server), "partners.rce");
+        machine.done(&["install", "--partner-orgs", &list]);
+        let (daemon, _) = machine.up();
+        (machine, daemon, principal)
+    };
+    let (petra, petra_daemon, petra_id) = person(&here);
+    let (nils, nils_daemon, nils_id) = person(&there);
+    let status = petra.done(&["daemon", "status"]);
+    assert_eq!(status["partners"][0]["domain"], "example.net", "{status}");
+    assert_eq!(status["partners"][0]["witnesses"], 2, "{status}");
+
+    let give = json!({ "principal": nils_id, "handle": "nils@example.net" }).to_string();
+    there.machine.done(&["handle", "issue", "--args", &give]);
+    let ask = json!({ "handle": "nils@example.net" }).to_string();
+    petra.wait_for(&["handle", "resolve", "--args", &ask], |found| {
+        (found["principal"] == *nils_id).then_some(())
+    });
+    let asked = petra.rtk(&["dm", "nils@example.net"]);
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    let proposal = nils.wait_for(&["airlock", "list"], |airlock| {
+        let mut held = airlock["held"].as_array()?.iter();
+        let hers = held.find(|held| held["sender"] == *petra_id)?;
+        hers["proposal"].as_str().map(str::to_owned)
+    });
+    let shown = nils.rtk(&["confirm", &proposal]);
+    let decision = shown["reply"]["reason"].as_str().unwrap();
+    let (_, code) = decision.rsplit_once("Code: ").unwrap();
+    let said = nils.rtk(&["confirm", &proposal, "--code", code]);
+    assert_eq!(said["reply"]["outcome"], "durably-queued", "{said}");
+    let space = petra.wait_for(&["dm", "nils@example.net"], |opened| {
+        opened["space"].as_str().map(str::to_owned)
+    });
+    say(&petra, &space, "greetings from example.org");
+    hears(&nils, "greetings from example.org");
+    say(&nils, &space, "greetings from example.net");
+    hears(&petra, "greetings from example.net");
+    for service in [petra_daemon, nils_daemon].into_iter().chain(running) {
+        service.stop();
     }
 }
