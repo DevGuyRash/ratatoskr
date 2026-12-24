@@ -102,6 +102,8 @@ The PRD left these open, or a choice had to be made before the owner could be as
 - **`introduction.send` and `rtk dm` stay two operations** (PRD §6.11, §12.9). The first introduces somebody known to a member of a space you name. The second reaches somebody you share no space with. *Change:* `rtk-sdk/src/introduction.rs`, `contact.rs`.
 - **With SQLite, messages wait for a slow object store,** against the wording of PRD §19 ([why](#broker-and-storage)).
 - **The 5 milliseconds of PRD §15.3 for a use of a secret cannot be reached as built.** Both readings of "the same request without a secret" are to be shown when it is measured. One request for a whole `rtk run` is the way there ([how](#not-proven-yet)). *To confirm:* which reading counts.
+- **Linking a further daemon** (PRD §4.3) works only through the JSON steps `invite`, `offer`, `approve` and `install` of `rtk enroll --args`: give them flags, say at each step what comes next, and describe the way in the README.
+- **Counted views** (PRD §8.4): the broker keeps the count in its primary store and not in the authority journal, so restoring an older primary can forget a view.
 
 ## What the owner deferred
 
