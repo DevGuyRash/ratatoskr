@@ -105,8 +105,8 @@ pub use rtk_sdk::provision::RemoteBrokerProvision;
 const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// How often it reads the logs of the partner orgs it shares a space with.
-const PARTNER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often it asks the servers and the logs of the partner orgs it shares a space with.
+const PARTNER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often it looks for messages that time alone made due.
 const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -163,7 +163,8 @@ struct BrokerSession {
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
     _links: tokio_util::task::AbortOnDropHandle<()>,
-    /// Reads the logs of partner orgs (§18.1). A partner that answers slowly holds up nothing else.
+    /// Follows the servers and the logs of partner orgs (§18.1). One that is slow or away holds up
+    /// its own spaces and nothing else.
     _partners: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl BrokerSession {
@@ -237,11 +238,21 @@ impl BrokerSession {
             }
         });
         let follow = endpoint.clone();
+        let worker = Arc::downgrade(&client);
         let partners = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(PARTNER_LOG_INTERVAL);
+            let mut tick = tokio::time::interval(PARTNER_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
+                let Some(client) = worker.upgrade() else {
+                    break;
+                };
+                // The home server relays the questions, so the first ones wait for its session.
+                if client.connected(PARTNER_INTERVAL).await.is_ok()
+                    && let Err(error) = client.follow_partners().await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "the partners' servers were not followed");
+                }
                 if let Err(error) = follow.refresh_partner_logs().await {
                     tracing::debug!(outcome = %error.outcome(), "the partners' logs were not read");
                 }
@@ -418,7 +429,7 @@ impl EndpointRuntime {
                 }
             }
         }
-        let partners = crate::partners::installed(state_dir)?;
+        let partners = crate::partners::installed(state_dir);
         crate::partners::trust(&endpoint, partners.clone()).await?;
         // A device brings controller keys to its first enrollment. Afterwards it makes none: those
         // its principal's set names may be on another device (§12.9).

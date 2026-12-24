@@ -1536,3 +1536,59 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
         service.stop();
     }
 }
+
+/// Whoever sets up a server says which domain is theirs. An organization that says ours is refused
+/// as a partner, or `rtk dm` to a name of ours could lead to its people (§13.9, §18.1).
+#[test]
+fn a_partner_that_claims_our_domain_is_refused() {
+    let ours = Server::set_up(rtk_testkit::free_port());
+    let theirs = Server::set_up(rtk_testkit::free_port());
+    let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
+    for server in [&ours, &theirs] {
+        let dir = server.directory.to_str().unwrap();
+        let open = ["server", "peer", "open", "--dir", dir];
+        let at = ["--listen", &place, "--address", &place];
+        step(&server.machine, &[&open[..], &at].concat());
+    }
+    let sent = |name: &str| ours.machine.receive(&theirs.directory.join(name), name);
+    let (connection, peering) = (sent("connection.toml"), sent("peering.toml"));
+    let list = ours.machine.disk.path().join("partners.rce");
+    let (dir, state) = (&ours.directory, &ours.machine.state);
+    let sign = [
+        "org-root",
+        "partners",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--out",
+        list.to_str().unwrap(),
+        &connection,
+    ];
+    let add = [
+        "server",
+        "peer",
+        "add",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--connection",
+        &connection,
+        "--peering",
+        &peering,
+        "--fingerprint",
+        &theirs.fingerprint,
+    ];
+    let before = std::fs::read(dir.join("broker/broker.toml")).unwrap();
+    for refused in [&sign[..], &add] {
+        let output = ours.machine.command(rtkd()).args(refused).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "rtkd {refused:?}");
+        assert!(
+            said.contains("the domain of your own organization"),
+            "{said}"
+        );
+    }
+    assert!(!list.exists());
+    assert_eq!(
+        std::fs::read(dir.join("broker/broker.toml")).unwrap(),
+        before
+    );
+}

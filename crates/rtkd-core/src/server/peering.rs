@@ -136,6 +136,9 @@ pub async fn add(
             "this is your own organization's connection file",
         ));
     }
+    let others = partners(layout)?;
+    let others = others.iter().map(|(_, other)| other);
+    crate::partners::require_own_domain(&partner, own.domain(), others)?;
     if partner.kt.witnesses.is_member_operated() {
         return Err(Error::refused(
             Outcome::PolicyDenied,

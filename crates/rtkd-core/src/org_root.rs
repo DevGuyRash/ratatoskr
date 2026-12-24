@@ -570,9 +570,9 @@ pub async fn cosign(directory: &Path) -> Result<()> {
 /// Declare the root in `directory` compromised since `since`.
 pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let (org, root) = present(&mut input, directory).await?;
+    let (anchor, root) = present(&mut input, directory).await?;
     let statement = RootCompromiseStatement {
-        org,
+        org: anchor.org,
         root: root.verifying_key(),
         compromised_since: since,
     };
@@ -583,12 +583,14 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
 #[cfg(any(unix, windows))]
 pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let (org, root) = present(&mut input, directory).await?;
-    crate::partners::sign(&mut input, org, &root, files, out).await
+    let (anchor, root) = present(&mut input, directory).await?;
+    let own = anchor.namespace.as_ref();
+    let own = own.map(|namespace| namespace.statement.domain.as_str());
+    crate::partners::sign(&mut input, anchor.org, own, &root, files, out).await
 }
 
-/// The org whose trust a person hands in, and its present root from `directory`.
-async fn present(input: &mut DeviceInput, directory: &Path) -> Result<(OrgId, SigningKey)> {
+/// The anchor of the org whose trust a person hands in, and its present root from `directory`.
+async fn present(input: &mut DeviceInput, directory: &Path) -> Result<(TrustAnchor, SigningKey)> {
     let current: OrgTrust = carried(input, "trust", "org trust").await?;
     let root = held(key_store(directory)?.as_ref(), ROOT)?;
     if root.verifying_key() != current.anchor.root {
@@ -597,7 +599,7 @@ async fn present(input: &mut DeviceInput, directory: &Path) -> Result<(OrgId, Si
             "the root in this directory is not the org's present root",
         ));
     }
-    Ok((current.anchor.org, root))
+    Ok((current.anchor, root))
 }
 
 /// Sign and print that `root` is compromised, once a person confirmed it.
