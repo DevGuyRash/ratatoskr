@@ -108,8 +108,9 @@ async fn create(input: dto::DelegateCreateRequest, context: Arc<DispatchContext>
                 &context.state_dir,
                 *handle,
                 endpoint.principal(),
-                endpoint.endpoint().secret_sequencer_key(),
-            )?;
+                endpoint.endpoint(),
+            )
+            .await?;
             if record.space != input.space {
                 return Err(Error::refused(
                     Outcome::NotFound,

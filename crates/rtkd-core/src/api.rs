@@ -1914,6 +1914,7 @@ async fn consent_step<E: ApiExecutor>(
     let operation = match &request.step {
         crate::consent::Step::Review { .. } => rtk_api::OperationId::ConsentReplace,
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
+        crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
     };
     let taken = state.shared.executor.consent_step(caller, request).await;
     shell_response(operation, None, taken)
