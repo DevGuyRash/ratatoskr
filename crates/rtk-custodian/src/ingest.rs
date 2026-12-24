@@ -803,6 +803,16 @@ impl Custodian {
         if let Err(error) = self.check_creation(creator, &request, &bundle, &value) {
             return Ok(IngestAnswer::Refused(error.outcome));
         }
+        // A value too weak for the ceiling its box declares stays so (§7.11 "Q_L"). Judged by the
+        // value alone: what the register holds of others is no verdict a depositor may learn.
+        let entropy =
+            rtk_secrets::ledger::import_entropy(request.declared_entropy_bits, Some(estimated));
+        let margin = rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS;
+        if let Some(cap) = bundle.policy.q_l
+            && let Err(outcome) = rtk_types::defaults::check_q_l(cap, None, entropy, margin)
+        {
+            return Ok(IngestAnswer::Refused(outcome));
+        }
         self.create_from(
             creator,
             depositor,

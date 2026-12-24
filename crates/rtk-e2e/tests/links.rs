@@ -571,10 +571,12 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     fixture
         .restart(Some("custodian.commit.after_v_authorization=error"))
         .await;
-    for value in [b"the first of two".as_slice(), b"the second of two"] {
-        boxed.post_and_leave(&fixture, value).await;
+    // As strong as the box declares: a weaker value is refused for good.
+    let value = || Canary::generate(&mut rand_core::OsRng);
+    for _ in 0..2 {
+        boxed.post_and_leave(&fixture, value().value()).await;
     }
-    ended.post_and_leave(&fixture, b"for a box that ends").await;
+    ended.post_and_leave(&fixture, value().value()).await;
     // Time for several passes of the daemon over them.
     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     assert_eq!(records(&fixture), 3, "{}", diagnostics_of(&fixture.daemon));
@@ -671,12 +673,17 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
     );
     assert_eq!(fixture.api.authorized(), 1);
 
+    // A value too weak for the ceiling the box declares (§7.11 "Q_L") is refused at once. Its
+    // poster is told, nothing of it stays, and it takes no use of the box.
+    let before = records(&fixture);
+    let weak = boxed.post(&fixture, b"correct horse battery staple").await;
+    assert!(matches!(weak, Err(Outcome::NotFound) | Ok(404)), "{weak:?}");
+    assert_eq!(records(&fixture), before);
+
     // A poster that hangs up before the daemon took its deposit leaves it to the receiver, and
     // keeps nothing of the creator's waiting.
-    let before = records(&fixture);
-    boxed
-        .post_and_leave(&fixture, b"left behind by a poster that hung up")
-        .await;
+    let left = Canary::generate(&mut rand_core::OsRng);
+    boxed.post_and_leave(&fixture, left.value()).await;
     let sent = MessageSendRequest {
         automatic: None,
         role_mentions: Vec::new(),
