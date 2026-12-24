@@ -1582,8 +1582,10 @@ async fn an_abandoned_policy_change_keeps_no_newcomer_out() {
     let before = t.broker.log(t.space).await.len();
     let e = BrokerClient::start(deputy.endpoint.clone(), t.broker.connector());
     e.connected(WAIT).await.unwrap();
+    // The change, and then the epoch of its own that the deputy starts in place of the lost commit.
+    // A removal made before that one is sequenced is refused as stale.
     eventually(&deputy.endpoint, || async {
-        t.broker.log(t.space).await.len() > before
+        t.broker.log(t.space).await.len() > before + 1
     })
     .await;
     t.caught_up(&all).await;
