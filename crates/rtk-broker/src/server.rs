@@ -464,7 +464,7 @@ where
     let started = tokio::time::Instant::now();
     let response = route_inner(server, request, conn).await;
     if response.status() == StatusCode::NOT_FOUND {
-        tokio::time::sleep_until(started + crate::session::NOT_FOUND_FLOOR).await;
+        crate::session::hold_refusal(started + crate::session::NOT_FOUND_FLOOR).await;
     }
     response
 }

@@ -138,7 +138,7 @@ pub use router::{
     Listing, Pending, Router, SecretRevocations, ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
-pub use session::{refusal, refusal_floor};
+pub use session::{hold_refusal, refusal, refusal_floor};
 pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 

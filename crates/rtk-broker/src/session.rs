@@ -1621,7 +1621,7 @@ where
     {
         // The uniform not-found also takes uniform time (§13.9): an identifier that does not
         // exist, one that is private, and one the caller may not see are answered alike.
-        tokio::time::sleep_until(started + deadline).await;
+        hold_refusal(started + deadline).await;
     }
     let mut frames = match result {
         Ok(frames) => frames,
@@ -1643,6 +1643,25 @@ pub fn refusal_floor(
     elapsed: std::time::Duration,
 ) -> Option<std::time::Duration> {
     matches!(error, BrokerError::Refused(Outcome::NotFound)).then_some(elapsed.max(NOT_FOUND_FLOOR))
+}
+
+/// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
+const REFUSAL_ALIGNMENT: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Hold a not-found answer until a fixed instant after `floor` (§13.9).
+///
+/// A Tokio timer alone does not hide the work before it. The runtime parks for whole
+/// milliseconds counted from when it went idle, so the timer fires at the sub-millisecond phase
+/// at which the lookup ended: loading an unknown space and asking the actor of a private one
+/// stay apart. The last stretch therefore sleeps on a blocking thread, to the exact instant.
+pub async fn hold_refusal(floor: tokio::time::Instant) {
+    tokio::time::sleep_until(floor).await;
+    let release = floor + REFUSAL_ALIGNMENT;
+    // This fails only when the runtime is shutting down, and then no answer leaves.
+    let _ = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(release.saturating_duration_since(tokio::time::Instant::now()));
+    })
+    .await;
 }
 
 /// The frame refusing a request with `error`'s outcome (`overloaded` carries its retry delay).
