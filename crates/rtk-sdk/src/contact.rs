@@ -233,15 +233,16 @@ impl Sent {
         }
     }
     /// What its sender is told; `None` once it withdrew it. Whether the recipient is in the space
-    /// its roster says, where this device has it.
-    fn status(&self, ctx: &mut Ctx<'_>) -> Result<Option<IntroductionStatus>> {
+    /// its roster says, where this device has it. `stays` says whether the device to remove is in it
+    /// still.
+    fn status(&self, ctx: &mut Ctx<'_>, stays: bool) -> Result<Option<IntroductionStatus>> {
         let (space, recipient) = (self.space, self.recipient);
         let own = recipient == ctx.principal()?;
         match &self.phase {
             Phase::Close(Next::Forget) => return Ok(None),
             Phase::Remove(_, Next::Forget) => {
                 let ended = IntroductionStatus::Ended(Outcome::NotAdmitted);
-                return Ok(self.stays(ctx)?.then_some(ended));
+                return Ok(stays.then_some(ended));
             }
             Phase::Done(status @ IntroductionStatus::Ended(_))
             | Phase::Close(Next::Report(status @ IntroductionStatus::Ended(_)))
@@ -909,12 +910,14 @@ impl Endpoint {
     /// The introductions and invitations this device sent, until their window lapses and whoever
     /// they brought into the space without joining it is out.
     pub async fn sent_introductions(&self) -> Result<Vec<SentIntroduction>> {
-        self.run(|ctx| {
+        let read = self.read_to_end().clone();
+        self.run(move |ctx| {
             let mut items = Vec::new();
             for (_, sent) in ctx.tx.scan::<Sent>(SENT, &[])? {
-                let stays = sent.stays(ctx)?;
+                // Before this device has read the space, it may have joined and written unheard.
+                let stays = read.contains(&sent.space) && sent.stays(ctx)?;
                 if (sent.until > ctx.now || stays)
-                    && let Some(status) = sent.status(ctx)?
+                    && let Some(status) = sent.status(ctx, stays)?
                 {
                     items.push(SentIntroduction {
                         space: sent.space,
@@ -1008,16 +1011,21 @@ impl Endpoint {
                 match self.advance_introduction(client, kt, sent.clone()).await {
                     Ok(next) => current = next.filter(Sent::open),
                     Err(error) => {
-                        if !waits(&error)
-                            && !matches!(sent.phase, Phase::Close(_) | Phase::Remove(..))
-                        {
-                            let over = sent.ended(error.outcome());
-                            current = self
-                                .settle_introduction(sent.at(Phase::Close(Next::Report(over))))
-                                .await?
-                                .filter(Sent::open);
-                        }
+                        let over = sent.ended(error.outcome());
+                        let ends = !waits(&error)
+                            && !matches!(sent.phase, Phase::Close(_) | Phase::Remove(..));
                         failure.get_or_insert(error);
+                        if ends {
+                            let over = sent.at(Phase::Close(Next::Report(over)));
+                            match self.settle_introduction(over).await {
+                                Ok(next) => current = next.filter(Sent::open),
+                                // Its admission may have been taken after all: it goes on as it is
+                                // the next time, and keeps no other waiting.
+                                Err(error) => {
+                                    failure.get_or_insert(error);
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -79,7 +79,9 @@ const REPLACES: &str = "This member was added before and nothing was heard of it
 /// What an inviter is told while a device that never joined could not be removed.
 const STAYS: &str = "This invitation is over, but a device of the recipient was added to the space \
     and is still a member there. This daemon goes on trying to remove it. If you may not remove \
-    members, ask whoever administers the space to do it with `rtk space remove`.";
+    members, ask whoever administers the space to do it with `rtk space remove`. That command takes \
+    out every device of the recipient. If the recipient uses the space on another one, invite them \
+    again afterwards.";
 
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;
