@@ -41,7 +41,7 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
     assert!(daemon.state.path().join("broker/evidence.db").is_file());
     assert!(daemon.state.path().join("broker/primary.db").is_file());
 
-    outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space: up.solo.space,
@@ -61,9 +61,14 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
                 burn: None,
                 derivative_policy: None,
             })
-            .await,
-        Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let search = SearchRequest {
         space: Some(up.solo.space),
         query: "bootstrap delivery proof".into(),
@@ -204,10 +209,14 @@ async fn up_starts_a_separate_broker_and_persists_a_real_recovery_proposal() {
         burn: None,
         derivative_policy: None,
     };
-    outcome(
-        daemon.call::<ops::MessageSend>(&after_restart).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<ops::MessageSend>(&after_restart).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let second = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let result = completed(

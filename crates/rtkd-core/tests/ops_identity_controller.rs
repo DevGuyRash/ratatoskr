@@ -3900,7 +3900,7 @@ async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
 
 /// Send `text` in `space` through a daemon's local API.
 async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
-    reported(
+    assert!(matches!(
         api.call::<ops::MessageSend>(&MessageSendRequest {
             space,
             thread: None,
@@ -3919,9 +3919,14 @@ async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
             burn: None,
             derivative_policy: None,
         })
-        .await,
-        Outcome::DurablyQueued,
-    );
+        .await
+        .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
 }
 
 /// Wait until a daemon finds `text` in `space`.

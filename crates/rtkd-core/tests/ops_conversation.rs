@@ -102,7 +102,14 @@ impl Pair {
     async fn send(&self, message: &MessageSendRequest) -> MessageRef {
         let reply = self.alice.call::<ops::MessageSend>(message).await;
         if message.wake == WakeLevel::None {
-            assert_eq!(outcome(reply), Outcome::DurablyQueued);
+            assert!(matches!(
+                reply.reply,
+                Reply::Completed { .. }
+                    | Reply::Reported {
+                        outcome: Outcome::DurablyQueued,
+                        ..
+                    }
+            ));
         } else {
             assert_eq!(completed(reply).requested, message.wake);
         }

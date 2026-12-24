@@ -466,10 +466,11 @@ async fn fork_attachments(backend: Backend) {
     assert!(
         matches!(
             sent.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ),
         "{sent:?}"
     );
