@@ -1151,12 +1151,12 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
 }
 
 /// The broker's word for a position this device passed. It must be the item it was shown there,
-/// whatever kind that was: two broker-signed items at one position are sequencer equivocation,
-/// detected here, not prevented (§18.5, §7.7).
+/// whatever kind that was, with the time it had then: two broker-signed items at one position, or
+/// two times of one item, are sequencer equivocation, detected here, not prevented (§18.5, §7.7).
 pub(crate) fn again(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<()> {
     let statement = annotation.verify(&ctx.inner.trust.broker)?;
     if let Some(held) = shown(ctx.tx, statement.space, statement.seq)?
-        && held.statement.header_digest != statement.header_digest
+        && !held.statement.same_item(statement)
     {
         equivocation(ctx, &held, annotation)?;
     }
@@ -1169,8 +1169,8 @@ pub(crate) enum BurnedItem {
     Same,
     /// This device was shown nothing there.
     NotShown,
-    /// The broker signed another one for that position, and the notice proves it: the space is
-    /// contradicted.
+    /// The broker signed another one for that position, or another time for that one, and the
+    /// notice proves it: the space is contradicted.
     Another,
     /// The notice names another one and proves nothing.
     Unproven,
@@ -1183,25 +1183,26 @@ pub(crate) fn burned_item(
     let Some(held) = shown(ctx.tx, burn.space, burn.seq)? else {
         return Ok(BurnedItem::NotShown);
     };
-    if held.statement.header_digest == burn.header_digest {
-        return Ok(BurnedItem::Same);
-    }
-    let Some((_, annotation)) = notice.burn_proof.as_deref() else {
-        return Ok(BurnedItem::Unproven);
-    };
     let named = MessageRef {
         space: burn.space,
         seq: burn.seq,
         header_digest: burn.header_digest,
     };
-    if !annotation
-        .verify(&ctx.inner.trust.broker)
-        .is_ok_and(|statement| statement.message_ref() == named)
+    if let Some((_, annotation)) = notice.burn_proof.as_deref()
+        && annotation
+            .verify(&ctx.inner.trust.broker)
+            .is_ok_and(|statement| {
+                statement.message_ref() == named && !held.statement.same_item(statement)
+            })
     {
-        return Ok(BurnedItem::Unproven);
+        equivocation(ctx, &held, annotation)?;
+        return Ok(BurnedItem::Another);
     }
-    equivocation(ctx, &held, annotation)?;
-    Ok(BurnedItem::Another)
+    Ok(if held.statement.message_ref() == named {
+        BurnedItem::Same
+    } else {
+        BurnedItem::Unproven
+    })
 }
 
 /// The notices of burned positions of `space` from `from` on: those applied, and those held ahead
@@ -1242,7 +1243,8 @@ pub(crate) fn burns_from(
     Ok(burns)
 }
 
-/// Two broker-signed items for one position: keep both as evidence, contradict the space.
+/// Two broker-signed items, or times of one item, for one position: keep both as evidence,
+/// contradict the space.
 fn equivocation(
     ctx: &mut Ctx<'_>,
     first: &SignedAnnotation,
@@ -1278,7 +1280,7 @@ fn buffer(
     let key = seq_key(statement.space, statement.seq);
     match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
         Some(mut existing) => {
-            if existing.annotation().statement.header_digest != statement.header_digest {
+            if !existing.annotation().statement.same_item(statement) {
                 let first = existing.annotation().clone();
                 equivocation(ctx, &first, item.annotation())?;
             } else if let (
