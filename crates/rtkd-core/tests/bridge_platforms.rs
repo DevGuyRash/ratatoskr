@@ -265,6 +265,10 @@ impl Running {
         let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
         let ca = TestCa::new();
         let fake = ProviderFake::start(&ca, terms.provider).await;
+        if terms.provider == Provider::Telegram {
+            // The group talked before anybody bridged it, and Telegram keeps that for a day.
+            fake.telegram_says(terms.target.parse().unwrap(), 41, "before the bridge");
+        }
         if terms.provider == Provider::Matrix {
             // An operator joined the bridge's account to the room, which has a past.
             fake.matrix_says(terms.target, "@ann:matrix.example", "before the bridge");
@@ -2234,6 +2238,12 @@ async fn telegram() {
         r.requests().await == [(r.base.alice.principal, "deploy".to_owned())]
     })
     .await;
+    // A week later Telegram counts its updates from somewhere below. Nothing goes unheard.
+    r.fake.telegram_counts_anew();
+    for text in ["after a quiet week", "and another"] {
+        r.fake.telegram_says(moved, 41, text);
+        r.hears(text).await;
+    }
     // Whoever presses a button is told at once that nothing has run.
     let press = r.fake.telegram_presses(&r.fake.posts()[0], 41, "deploy");
     awaited("the button to be answered", || async {
@@ -2359,12 +2369,22 @@ async fn matrix() {
     r.hears("after the restore").await;
     assert_eq!(r.heard_texts().await.len(), before + 1);
 
-    // Bob links his account: the code goes to a room of his own, which the bridge opens for him.
+    // Mallory's server claims that Bob opened a room, in which she is and he is only invited. The
+    // bridge looks who is there, and leaves: nothing meant for Bob goes to it.
     let bob = "@bob:matrix.example";
+    let trap = r
+        .fake
+        .matrix_forges_invitation("@mallory:evil.example", bob);
+    awaited("the bridge to leave the forged room", || async {
+        r.fake.matrix_left(&trap)
+    })
+    .await;
+    // Bob links his account: the code goes to a room of his own, which the bridge opens for him.
     r.links_bob_in(known::HOMESERVER, bob, |fake| {
         fake.matrix_room_of(bob).expect("a room for Bob alone")
     })
     .await;
+    assert!(r.fake.posts().iter().all(|post| post.to != trap));
     r.fake.matrix_says(room, bob, "this is Bob");
     let heard = r.hears("this is Bob").await;
     assert_eq!(

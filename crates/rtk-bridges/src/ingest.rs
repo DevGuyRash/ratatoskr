@@ -166,6 +166,22 @@ impl From<StoredEvent> for VerifiedEvent {
 }
 
 impl VerifiedEvent {
+    /// The latest moment at which this was said, on a platform that also tells of what was said
+    /// before anybody listened. A pressed button has no time of its own.
+    pub(crate) fn said_by(&self) -> Option<Timestamp> {
+        let json: serde_json::Value = serde_json::from_slice(&self.body).ok()?;
+        match self.platform {
+            Platform::Matrix => json.get("origin_server_ts")?.as_u64(),
+            // Telegram counts whole seconds.
+            Platform::Telegram if json.get("pressed").is_none() => json
+                .pointer("/message/date")?
+                .as_u64()?
+                .checked_mul(1000)?
+                .checked_add(999),
+            _ => None,
+        }
+        .map(Timestamp::from_millis)
+    }
     /// A Teams `adaptiveCard/action`, whose sender's client waits for a typed answer.
     pub(crate) fn is_card_action(&self) -> bool {
         self.platform == Platform::Teams

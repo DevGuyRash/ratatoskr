@@ -9,10 +9,12 @@ pub(super) struct Matrix {
     stream: Vec<(String, Value)>,
     /// The rooms the bridge's account is in, and the position it joined each at.
     joined: BTreeMap<String, usize>,
-    /// Rooms the bridge's account is invited to, and the member event that invites it.
-    invited: BTreeMap<String, Value>,
+    /// Rooms the bridge's account is invited to: when, and what the inviting server says of each.
+    invited: BTreeMap<String, (usize, Vec<Value>)>,
     /// Who else is in a room, or invited to it.
-    members: BTreeMap<String, Vec<String>>,
+    members: BTreeMap<String, Vec<(String, &'static str)>>,
+    /// Rooms the bridge's account left again.
+    left: Vec<String>,
     direct: Value,
     /// Events already taken, by the transaction that sent them.
     transactions: BTreeMap<String, String>,
@@ -30,6 +32,14 @@ fn millis() -> u64 {
 }
 fn error(status: u16, code: &str) -> Response {
     json_reply(status, json!({"errcode": code, "error": code}))
+}
+
+/// The member event that invites the bridge's account to a conversation with `user`.
+fn invitation(user: &str) -> Value {
+    json!({
+        "type": "m.room.member", "sender": user, "state_key": known::MATRIX_BOT,
+        "content": {"membership": "invite", "is_direct": true},
+    })
 }
 
 impl Matrix {
@@ -97,14 +107,13 @@ impl ProviderFake {
     pub fn matrix_opens(&self, user: &str, text: &str) -> String {
         let matrix = &mut lock(&self.state).matrix;
         let room = matrix.id('!');
-        matrix.invited.insert(
-            room.clone(),
-            json!({
-                "type": "m.room.member", "sender": user, "state_key": known::MATRIX_BOT,
-                "content": {"membership": "invite", "is_direct": true},
-            }),
-        );
-        matrix.members.insert(room.clone(), vec![user.into()]);
+        let at = matrix.stream.len();
+        matrix
+            .invited
+            .insert(room.clone(), (at, vec![invitation(user)]));
+        matrix
+            .members
+            .insert(room.clone(), vec![(user.into(), "join")]);
         matrix.say(
             &room,
             user,
@@ -112,6 +121,35 @@ impl ProviderFake {
             json!({"msgtype": "m.text", "body": text}),
         );
         room
+    }
+    /// `mallory` invites the bridge and `victim` to a room of their own, and their server puts
+    /// before the real invitation one it made up, as if `victim` had opened the room, and more state
+    /// than an ordinary reply may hold. Returns the room.
+    pub fn matrix_forges_invitation(&self, mallory: &str, victim: &str) -> String {
+        let matrix = &mut lock(&self.state).matrix;
+        let room = matrix.id('!');
+        let filler = json!({
+            "type": "m.room.topic", "sender": mallory, "state_key": "",
+            "content": {"topic": "x".repeat(1024 * 1024)},
+        });
+        let at = matrix.stream.len();
+        matrix.invited.insert(
+            room.clone(),
+            (at, vec![invitation(victim), filler, invitation(mallory)]),
+        );
+        matrix.members.insert(
+            room.clone(),
+            vec![(mallory.into(), "join"), (victim.into(), "invite")],
+        );
+        room
+    }
+    /// Whether the bridge's account left `room` again.
+    pub fn matrix_left(&self, room: &str) -> bool {
+        lock(&self.state)
+            .matrix
+            .left
+            .iter()
+            .any(|left| left == room)
     }
     /// The room the bridge keeps with `user` alone, by its account's own record.
     pub fn matrix_room_of(&self, user: &str) -> Option<String> {
@@ -172,12 +210,19 @@ impl Inner {
                 self.matrix.join(room);
                 return Some(json_reply(200, json!({"room_id": room})));
             }
+            ["client", "v3", "rooms", room, "leave"] => {
+                self.matrix.joined.remove(*room);
+                self.matrix.left.push((*room).into());
+                return Some(json_reply(200, json!({})));
+            }
             ["client", "v3", "createRoom"] => {
                 assert_eq!(json["is_direct"], true);
                 let user = json["invite"][0].as_str().expect("whom to invite");
                 let room = self.matrix.id('!');
                 self.matrix.join(&room);
-                self.matrix.members.insert(room.clone(), vec![user.into()]);
+                self.matrix
+                    .members
+                    .insert(room.clone(), vec![(user.into(), "invite")]);
                 return Some(json_reply(200, json!({"room_id": room})));
             }
             ["media", "v3", "upload"] => {
@@ -272,25 +317,24 @@ impl Inner {
                     json_reply(200, self.matrix.direct.clone())
                 }
             }
-            [
-                "client",
-                "v3",
-                "rooms",
-                room,
-                "state",
-                "m.room.member",
-                user,
-            ] => {
-                let there = self
-                    .matrix
-                    .members
-                    .get(*room)
-                    .is_some_and(|members| members.iter().any(|member| member == user));
-                if there {
-                    json_reply(200, json!({"membership": "join"}))
-                } else {
-                    error(404, "M_NOT_FOUND")
+            ["client", "v3", "rooms", room, ..] if !self.matrix.joined.contains_key(*room) => {
+                error(403, "M_FORBIDDEN")
+            }
+            ["client", "v3", "rooms", _, "state", "m.room.join_rules"] => {
+                json_reply(200, json!({"join_rule": "invite"}))
+            }
+            ["client", "v3", "rooms", room, "members"] => {
+                let member = |user: &str, membership: &str| {
+                    json!({
+                        "type": "m.room.member", "state_key": user,
+                        "content": {"membership": membership},
+                    })
+                };
+                let mut chunk = vec![member(known::MATRIX_BOT, "join")];
+                for (user, membership) in self.matrix.members.get(*room).into_iter().flatten() {
+                    chunk.push(member(user, membership));
                 }
+                json_reply(200, json!({"chunk": chunk}))
             }
             ["client", "v1", "media", "download", known::HOMESERVER, id] => {
                 match self.media.get(*id) {
@@ -354,7 +398,9 @@ impl Matrix {
         let invited: serde_json::Map<String, Value> = self
             .invited
             .iter()
-            .map(|(room, member)| (room.clone(), json!({"invite_state": {"events": [member]}})))
+            // A sync tells of an invitation once.
+            .filter(|(_, (at, _))| since.is_none_or(|since| *at >= since))
+            .map(|(room, (_, state))| (room.clone(), json!({"invite_state": {"events": state}})))
             .collect();
         json_reply(
             200,

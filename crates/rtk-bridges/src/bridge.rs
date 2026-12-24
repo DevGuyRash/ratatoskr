@@ -138,11 +138,7 @@ impl<T> Bridge<T> {
 
     /// Attachments this bridge holds, adopted and not yet detached.
     pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
-        Ok(self
-            .store
-            .get::<Vec<RegistrationId>>(key("bridge-attachments", &())?)
-            .await?
-            .unwrap_or_default())
+        self.store.attachments().await
     }
     pub(crate) async fn remember(&self, id: RegistrationId) -> Result<()> {
         self.store
@@ -298,6 +294,7 @@ impl<T> Bridge<T> {
         self.store
             .put(key("standing-grant", &id)?, approved.reach_bound)
             .await?;
+        self.store.put(key("adopted-at", &id)?, now).await?;
         let registration = match Registration::adopt(
             &declaration,
             self.provision.platform,

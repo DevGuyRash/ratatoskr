@@ -297,7 +297,14 @@ impl Custodian {
             .ok_or(Error::from(Outcome::CapabilityAbsent))?;
         let limits = Limits {
             request_bytes: MAX_DOCUMENT,
-            response_bytes: MAX_DOCUMENT,
+            // A sync also carries what other servers put into their invitations.
+            response_bytes: if plan.platform == "matrix"
+                && matches!(plan.request, Request::Poll { .. })
+            {
+                super::matrix::MAX_SYNC
+            } else {
+                MAX_DOCUMENT
+            },
             ..Default::default()
         };
         // Reading changes nothing at the platform.
@@ -314,13 +321,15 @@ impl Custodian {
                 if e.is_pre_send() {
                     unchanged();
                 }
-                if matches!(
-                    plan.request,
-                    Request::Download { .. }
-                        | Request::TelegramFile { .. }
-                        | Request::Poll { .. }
-                        | Request::Messages { .. }
-                ) && e.kind == rtk_net::ErrorKind::ResponseTooLarge
+                if (plan.platform == "matrix" && method == "GET"
+                    || matches!(
+                        plan.request,
+                        Request::Download { .. }
+                            | Request::TelegramFile { .. }
+                            | Request::Poll { .. }
+                            | Request::Messages { .. }
+                    ))
+                    && e.kind == rtk_net::ErrorKind::ResponseTooLarge
                 {
                     Error::from(Outcome::Overloaded)
                 } else if e.is_pre_send() {
