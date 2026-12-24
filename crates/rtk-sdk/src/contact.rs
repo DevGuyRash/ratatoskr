@@ -830,6 +830,11 @@ impl Endpoint {
         {
             failure = Some(error);
         }
+        // Whoever receives a card that the log does not show yet refuses it for good, and what it
+        // came with. Everything of this pass carries this endpoint's card, so all of it waits.
+        if kt.is_some() && !self.run(|ctx| IdentityCard::own_in_log(ctx)).await? {
+            return Err(failure.unwrap_or(Outcome::PolicyInputStale.into()));
+        }
         self.publish_introduction_card(client).await?;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
         // What the broker lists no more has lapsed there.

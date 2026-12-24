@@ -1059,6 +1059,20 @@ fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
     machine.stop_daemon();
 }
 
+/// Somebody writes to their second agent as soon as the daemon runs. The log has only just learned of
+/// both agents, and an introduction whose sender it does not show yet has to wait, not to end.
+#[test]
+fn a_conversation_right_after_the_start_opens() {
+    for _ in 0..4 {
+        let mut machine = Installation::new();
+        machine.done(None, &["up"]);
+        machine.done(Some("bob"), &["up"]);
+        machine.run_daemon();
+        machine.done(None, &["dm", "bob"]);
+        machine.stop_daemon();
+    }
+}
+
 /// A daemon that dies under a command is named as what it is, with what to do next, and the first
 /// command goes on where it stopped.
 #[cfg(unix)]

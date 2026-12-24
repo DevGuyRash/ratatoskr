@@ -59,6 +59,13 @@ impl IdentityCard {
         Ok(Self::of(ctx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?)
     }
 
+    /// Whether a stranger can believe this endpoint's own card: the log shows this device.
+    pub(crate) fn own_in_log(ctx: &Ctx<'_>) -> Result<bool> {
+        let device = ctx.identity()?.certificate.statement;
+        let card = Self::judged(ctx, device.principal, std::slice::from_ref(&device))?;
+        Ok(card.is_ok())
+    }
+
     /// What this endpoint knows of `principal`, as a stranger needs it. What the log does not show
     /// yet stays out, unless nothing is left then: whoever knows the principal may still use it.
     pub(crate) fn of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<Self>> {
