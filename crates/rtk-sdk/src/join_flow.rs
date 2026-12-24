@@ -96,17 +96,18 @@ const OUTDATED: &str = "join-declaration-outdated";
 impl Flow {
     /// When this side stops. The exchange's deadline is for being let in. Once the Add may have been
     /// made, the Welcome is still sent and still taken in: the requester is a member by then, and the
-    /// consent has to have stood when the Add was sequenced, not when the Welcome is read (§4.3). A
-    /// broker that knows of no Add ends it before.
+    /// consent has to have stood when the Add was sequenced, not when the Welcome is read (§4.3). So
+    /// is the word that nothing came of the Add. A broker that knows of no Add ends it before.
     fn until(&self) -> Timestamp {
         let deadline = self.progress.expires;
         match &self.phase {
-            Phase::Commit { .. }
-            | Phase::Welcome
-            | Phase::Send {
-                next: AfterSend::Welcome | AfterSend::Complete,
+            Phase::Send {
+                next: AfterSend::Offer,
                 ..
-            } => deadline.saturating_add(rtk_broker::wire::WELCOME_KEPT),
+            } => deadline,
+            Phase::Commit { .. } | Phase::Welcome | Phase::Send { .. } => {
+                deadline.saturating_add(rtk_broker::wire::WELCOME_KEPT)
+            }
             _ => deadline,
         }
     }
