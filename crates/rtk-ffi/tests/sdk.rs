@@ -86,12 +86,16 @@ fn c_abi_refuses_invalid_wss_provisioning() {
     // SAFETY: `bytes` owns initialized immutable JSON bytes throughout the call.
     let connector = success(unsafe { rtk_connector_wss(bytes.as_ptr(), bytes.len()) });
     success(rtk_free(connector));
+    // A public broker needs neither: the public CAs vouch for it, at its name's public addresses.
+    let public = json!({ "endpoint": "wss://broker.example/v1/ws", "ca": [], "addresses": [] });
+    let bytes = serde_json::to_vec(&public).unwrap();
+    // SAFETY: `bytes` owns initialized immutable JSON bytes throughout the call.
+    let connector = success(unsafe { rtk_connector_wss(bytes.as_ptr(), bytes.len()) });
+    success(rtk_free(connector));
     for (field, invalid) in [
         ("endpoint", json!("https://127.0.0.1:443/v1/ws")),
         ("endpoint", json!("wss://127.0.0.1:443/other")),
-        ("addresses", json!([])),
         ("addresses", json!(vec!["127.0.0.1"; 17])),
-        ("ca", json!([])),
         ("ca", json!(vec![0; 64 * 1024 + 1])),
         ("ca", json!(["byte"])),
         ("unknown", json!(true)),
