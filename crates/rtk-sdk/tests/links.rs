@@ -3004,8 +3004,8 @@ async fn a_removed_member_returns_by_nothing_older_than_its_removal() {
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::NotAdmitted,
-        "she is in already"
+        Outcome::NotFound,
+        "she is in already, and her request is no longer there"
     );
     let removal = alice.remove_device(space, carol.device).await.unwrap();
     world.client.wait_accepted(removal, WAIT).await.unwrap();
