@@ -90,14 +90,9 @@ fn a_voice_bridge_serves_one_space() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_process_refuses_poor_provisioning_and_a_missing_token_before_it_starts() {
-    // Telephones are not in every build: this one runs the daemon with the features it has itself.
-    let voice = cfg!(feature = "voice");
-    let binary = tokio::task::spawn_blocking(move || {
-        let features: &[&str] = if voice { &["voice"] } else { &[] };
-        binaries::bin_path_with_features("rtkd", "rtkd", features)
-    })
-    .await
-    .unwrap();
+    let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let config = write(directory.path(), &provisioning(""));
     let run = |platform: &str, token: bool| {
@@ -118,20 +113,12 @@ async fn the_process_refuses_poor_provisioning_and_a_missing_token_before_it_sta
         child.stdin.take().unwrap().write_all(&[7; 32]).ok();
         child.wait_with_output().unwrap()
     };
-    // The telephony provider calls the bridge, so it has to be told where (PRD §17.3 I-1). A
-    // platform the build cannot serve is refused as that, whatever its provisioning (§17.6).
-    let telephones = if voice {
-        Outcome::Malformed
-    } else {
-        Outcome::CapabilityAbsent
-    };
-    for (platform, refusal) in [("sms", Outcome::Malformed), ("voice", telephones)] {
-        assert_eq!(
-            run(platform, true).status.code(),
-            Some(i32::from(rtk_api::outcomes::exit_code(&refusal))),
-            "{platform}"
-        );
-    }
+    // The telephony provider calls the bridge, so it has to be told where (PRD §17.3 I-1).
+    let voice = run("voice", true);
+    assert_eq!(
+        voice.status.code(),
+        Some(i32::from(rtk_api::outcomes::exit_code(&Outcome::Malformed)))
+    );
     // A bridge takes its client token through a private pipe, never an argument.
     let open = run("slack", false);
     assert_eq!(

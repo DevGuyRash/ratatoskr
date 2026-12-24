@@ -81,6 +81,7 @@ Do not rely on these.
 - **A second computer of your own, from linking it to working in your spaces.** The single steps are there ([how](operations.md#a-second-computer-for-the-same-person)). The whole way, and using one of your secrets on that computer, has not been seen passing through the built programs.
 - **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
 - **Deciding on your second device what a bridge asks:** whether it is attached, whose account somebody's is, and whether a command from outside is run. The test of this fails, and the cause is not known.
+- **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs (`rtk-calls-media`).
 - **Running a program with a secret in a hardware cell on a system install** (a veiled use). The service refuses it.
 - **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
 
@@ -121,7 +122,7 @@ Do not rely on these.
 
 - **Encrypted Matrix rooms.** They need an independent review first. Unencrypted rooms have [met only stand-ins](#what-was-only-shown-against-stand-ins).
 - **Calls on Windows,** and calls whose forwarder somebody else runs.
-- **Telephones in calls,** and notices spoken over a telephone. Taking part in a call by telephone is written and switched off, because one of its four tests failed.
+- **Notices spoken over a telephone.**
 - **Tokens of a GitHub App.** You create a token yourself.
 - **Extensions that change something outside.** They are refused.
 - **Typing into a Claude Code or Codex session that is already running.**
@@ -141,7 +142,7 @@ AI models wrote this program and its tests, and other models read the changes. N
 
 A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests that are marked as ignored are left out of it.
 
-Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers and the telephone (both switched off), delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
+Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers (switched off), the telephone, delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
 **The last repairs before this version, about forty, were read by Claude only.** A GPT model was asked to read them, and its provider's filter stopped it after the first few.
 

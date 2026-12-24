@@ -406,7 +406,7 @@ When a platform user starts a conversation with one member, the invitation says 
 
 ### Telephone calls
 
-**An ordinary build does not offer them:** the feature `voice` is off, because one of its four tests failed ([what is open](../../docs/FOLLOWUPS.md#rtk-calls)). Every way in answers `capability-absent`.
+**They have met no real provider,** and nobody has run them on a system install ([what is open](../../docs/FOLLOWUPS.md#rtk-calls)). In a build without the feature `voice` every way in answers `capability-absent`.
 
 `rtkd bridge voice` lets the person who holds one telephone take part in one space's calls (feature `voice`); `spaces` names that space alone. The bridge's device joins the call like any member's device, through its own media process, so the forwarder and the broker hold no key. The provider is Telnyx, the reference provider of PRD §25 E3. It signs its reports and the connection that carries the audio with one public key, so no shared secret is needed to judge either, and its audio stream needs no media server.
 
