@@ -56,7 +56,8 @@ pub fn workers() -> Workers {
         per_sink: 1,
         per_registrant: 2,
         max_sinks: 8,
-        requests_per_minute: 100,
+        // More than any test posts: how many fit in a minute depends on the machine.
+        requests_per_minute: 1_000,
         breaker_failures: 2,
         breaker_cooldown: DurationMs::from_secs(10),
     })
@@ -1425,9 +1426,10 @@ pub async fn link_bob(s: &Scenario) {
     assert_eq!(verdict(s, confirm).await, None);
 }
 
-/// Run a whole journey on an 8 MiB thread. Its debug-build futures nest deeper than a test
-/// thread's 2 MiB stack allows, as the repository's other process-scale tests found
-/// (rtk-links tests/serving.rs, rtkd-core tests/ops_identity_native_members.rs).
+/// Run a whole journey on 8 MiB threads, its workers' too, as the shipped programs run. Its
+/// debug-build futures nest deeper than a test thread's 2 MiB stack allows, as the repository's
+/// other process-scale tests found (rtk-links tests/serving.rs, rtkd-core
+/// tests/ops_identity_native_members.rs).
 #[allow(dead_code)]
 pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn() -> F) {
     std::thread::Builder::new()
@@ -1435,6 +1437,7 @@ pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn
         .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
+                .thread_stack_size(8 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap()

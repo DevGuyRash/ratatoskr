@@ -419,10 +419,15 @@ async fn serve(dir: &Path) -> Result<()> {
         stop(&mut broker).await;
         return ended_by_itself(ended.map(|status| ("the broker", status)));
     }
-    let mut daemon = Command::new(&executable)
+    let mut daemon = Command::new(&executable);
+    daemon
         .args(["run", "--state-dir"])
         .arg(layout.operator())
-        .args(["--token-stdin", "--share-token"])
+        .args(["--token-stdin", "--share-token"]);
+    // Left alone by a server that was killed, it would keep the next one from starting.
+    #[cfg(target_os = "linux")]
+    daemon.args(["--parent-pid", &std::process::id().to_string()]);
+    let mut daemon = daemon
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;

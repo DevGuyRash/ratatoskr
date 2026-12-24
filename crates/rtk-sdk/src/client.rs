@@ -232,10 +232,10 @@ pub enum SessionStep {
     /// Opening the session: reading the identity and the spaces the handshake and the resume
     /// are made from.
     Start,
-    /// Resuming the spaces: reading their cursors.
+    /// Resuming the spaces: reading their cursors, and which of them this device leaves.
     Resume,
     /// Reporting the receipts and typed denials queued for the broker, and clearing them once
-    /// they are sent.
+    /// they are sent, and asking how the pending quorum wakes stand.
     Reports,
 }
 
@@ -812,7 +812,8 @@ struct StepAttempts {
 }
 
 impl StepAttempts {
-    /// Take `step`. Its failures so far no longer count once it completes. One that fails ends the
+    /// Take `step`, all of it: its failures so far no longer count once it completes, so a pass that
+    /// took it in parts would never reach the bound for the later ones. One that fails ends the
     /// session with `current` still naming it, for [`StepAttempts::ended`] to charge.
     async fn take<T>(
         &mut self,
@@ -1444,18 +1445,10 @@ async fn run_session<T: FrameTransport>(
             // Spaces joined since the session started are resumed from their cursors too.
             if *sending {
                 steps
-                    .take(
-                        SessionStep::Resume,
-                        resume(endpoint, &mut session, &mut inflight, native),
-                    )
-                    .await?;
-            }
-            if *sending {
-                steps
-                    .take(
-                        SessionStep::Reports,
-                        ask_to_leave(endpoint, &mut session, &mut inflight),
-                    )
+                    .take(SessionStep::Resume, async {
+                        resume(endpoint, &mut session, &mut inflight, native).await?;
+                        ask_to_leave(endpoint, &mut session, &mut inflight).await
+                    })
                     .await?;
             }
             if *sending
@@ -1466,13 +1459,11 @@ async fn run_session<T: FrameTransport>(
                 return Ok(end);
             }
             due = steps
-                .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
-                .await?;
-            steps
-                .take(
-                    SessionStep::Reports,
-                    read_quorums(endpoint, &mut session, &mut inflight),
-                )
+                .take(SessionStep::Reports, async {
+                    let more = flush_receipts(endpoint, &mut session).await?;
+                    read_quorums(endpoint, &mut session, &mut inflight).await?;
+                    Ok(more)
+                })
                 .await?;
         }
         let mut reads = Vec::new();

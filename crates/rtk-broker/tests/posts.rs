@@ -429,9 +429,24 @@ async fn listing(env: Env) {
     };
     let private = post(&mut alice, place, text("said among ourselves")).await;
     open_or_refusal::<AuthorityAck>(&alice.call(&set(2, Discoverability::Listed)).await).unwrap();
-    add_members(&mut alice, place, 1, &[&carol_id]).await;
-    let say = |text: &str| clear_message(&alice_id, place, 2, &Spec::text(), self::text(text));
-    open_or_refusal::<SendAccepted>(&alice.call(&say("said to everyone")).await).unwrap();
+    // Her device has seen the policy it adds her under.
+    let add = commit(
+        &alice_id,
+        place,
+        1,
+        rtk_types::Generation(2),
+        &[&carol_id],
+        &[],
+    );
+    open_or_refusal::<SendAccepted>(&alice.call(&add).await).unwrap();
+    let under = |generation| Spec {
+        policy_generation: rtk_types::Generation(generation),
+        ..Spec::text()
+    };
+    let say = |generation, text: &str| {
+        clear_message(&alice_id, place, 2, &under(generation), self::text(text))
+    };
+    open_or_refusal::<SendAccepted>(&alice.call(&say(2, "said to everyone")).await).unwrap();
     let all = query(place, "");
     let now_public = ["said to everyone"];
     for reader in [&mut carol, &mut dave] {
@@ -450,7 +465,7 @@ async fn listing(env: Env) {
         &bob_id,
         place,
         2,
-        &Spec::text(),
+        &under(2),
         reaction(private, ReactionToken::Agree),
     );
     open_or_refusal::<SendAccepted>(&bob.call(&liking).await).unwrap();
@@ -463,7 +478,7 @@ async fn listing(env: Env) {
     // Listed again, it is public from there.
     let unlisted = set(3, Discoverability::Unlisted);
     open_or_refusal::<AuthorityAck>(&alice.call(&unlisted).await).unwrap();
-    open_or_refusal::<SendAccepted>(&alice.call(&say("among ourselves again")).await).unwrap();
+    open_or_refusal::<SendAccepted>(&alice.call(&say(3, "among ourselves again")).await).unwrap();
     open_or_refusal::<AuthorityAck>(&alice.call(&set(4, Discoverability::Listed)).await).unwrap();
     assert!(found(&mut dave, &all).await.posts.is_empty());
     assert!(feed_items(&env, &broker, place).await.is_empty());

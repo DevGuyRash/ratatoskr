@@ -914,7 +914,13 @@ impl DeviceSet {
     /// the rotation is in force.
     pub(crate) fn device_key_at(&self, device: DeviceId, at: JournalPoint) -> Option<VerifyingKey> {
         let device_record = self.devices.get(&device)?;
-        if at.at < device_record.certificate.issued_at {
+        // Nothing comes before the first device. The date in its certificate is what its own clock
+        // said, and that may have run ahead.
+        let first = self.entries.first().is_some_and(|entry| {
+            matches!(&entry.kind, DeviceSetEntryKind::Certificate(held)
+                if held.statement.device == device)
+        });
+        if !first && at.at < device_record.certificate.issued_at {
             return None;
         }
         let mut key = device_record.certificate.device_key;

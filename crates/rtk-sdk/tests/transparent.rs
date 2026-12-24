@@ -8,8 +8,9 @@ mod common;
 use common::{Member, Pki, WAIT, accept_from_airlock, eventually, introduce, join};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{
-    ClearMessage, ControlPayload, Deliver, Payload, PrincipalKind, PublicHeader, Reaction,
-    ReactionToken, SealedBody, Signed, SignedHeader, TextPayload,
+    ClearMessage, ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject,
+    ControlPayload, Deliver, Payload, PrincipalKind, PublicHeader, Reaction, ReactionToken,
+    SealedBody, Signed, SignedHeader, TextPayload,
 };
 use rtk_sdk::{BrokerClient, HistoryStatus, JoinDecision, SpaceKind};
 use rtk_types::{
@@ -40,6 +41,27 @@ async fn pair_with(template: SpaceTemplate, seed: u64, kind: PrincipalKind) -> P
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, seed + 1, kind).await;
     introduce(&alice, &bob).await;
+    if kind == PrincipalKind::Agent {
+        // No agent's standing allowance covers a transparent space (Appendix F3): its controller
+        // is asked.
+        let ask = ConsentRule::new(
+            ConsentSubject::Anyone,
+            ConsentAction::Admission,
+            ConsentDecision::Ask,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        );
+        let keep = [
+            ConsentAction::Contact,
+            ConsentAction::Dispatch,
+            ConsentAction::Wake,
+        ];
+        bob.narrow_consent(&pki, vec![ask.unwrap()], &keep).await;
+    }
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();

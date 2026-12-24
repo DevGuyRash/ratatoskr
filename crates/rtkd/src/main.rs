@@ -341,6 +341,10 @@ enum Command {
         /// Read that seed from a file only this user can read, as a registered user service does.
         #[arg(long, conflicts_with = "token_stdin")]
         token_file: Option<PathBuf>,
+        /// Internal lifetime binding for the operator's daemon of a server.
+        #[cfg(target_os = "linux")]
+        #[arg(long, hide = true)]
+        parent_pid: Option<u32>,
     },
     /// Start the registered user service without a console, as a Windows logon does.
     #[cfg(windows)]
@@ -600,6 +604,10 @@ fn entry() -> Result<()> {
     init_logging();
     #[cfg(target_os = "linux")]
     if let Command::Broker {
+        parent_pid: Some(parent),
+        ..
+    }
+    | Command::Run {
         parent_pid: Some(parent),
         ..
     } = &cli.command
@@ -1677,7 +1685,10 @@ async fn run(
                 };
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
                 // Its unit started first; without it nothing here can serve (§17.5).
-                veiled_unavailable = peer.describe().await?.veiled_unavailable().is_some();
+                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
+                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
+                    veiled_unavailable = true;
+                }
                 (peer, Vec::new())
             }
             None => {
@@ -1687,7 +1698,7 @@ async fn run(
                 // Veiled use is reported unavailable, with the custodian's reason, where this
                 // host constructs no T-CELL (§7.11).
                 if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
+                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
                     veiled_unavailable = true;
                 }
                 (peer, vec![(ProcessRole::Custodian, custodian)])

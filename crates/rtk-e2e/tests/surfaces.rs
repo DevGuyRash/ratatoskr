@@ -27,9 +27,7 @@ struct Member {
 
 impl Member {
     async fn start(state: tempfile::TempDir, key: SigningKey, broker: &str) -> Self {
-        // The runtime that prepared this state may take a moment to let go of its keys.
-        drop(team::keys(state.path()).await);
-        let daemon = Daemon::resume(state).await;
+        let daemon = resume(state).await;
         let up = daemon.rtk(&["up", "--broker", broker]).await;
         Self {
             principal: id(&up["principal"]),
@@ -59,9 +57,24 @@ impl Member {
             "{words:?}"
         );
     }
-    /// The human reads what `rtk proposal get` prints and confirms it on their other device.
-    /// Returns what was shown.
+    /// The human reads what `rtk proposal get` prints and confirms it on their other device, which
+    /// completes what was asked. Returns what was shown.
     async fn confirm(&self, proposal: &Value) -> String {
+        let (shown, reply) = self.decide(proposal).await;
+        assert_eq!(reply["status"], "completed", "{reply}");
+        shown
+    }
+    /// The human takes the loss of the broker's record of this device as it is.
+    async fn accept_device_loss(&self) {
+        let step = json!({ "step": "acknowledge-regression" });
+        let (outcome, proposal, _) = self.told(&["space", "recover"], step).await;
+        assert_eq!(outcome, Outcome::CeremonyRequired);
+        let (shown, reply) = self.decide(&proposal).await;
+        assert!(shown.contains("The broker was restored"), "{shown}");
+        assert_eq!(reply["outcome"], "durably-queued", "{reply}");
+    }
+    /// What the human was shown of `proposal`, and the answer to their confirmation.
+    async fn decide(&self, proposal: &Value) -> (String, Value) {
         let arguments = json!({ "proposal": proposal }).to_string();
         let (status, shown) = self
             .daemon
@@ -101,8 +114,7 @@ impl Member {
                 }),
             )
             .await;
-        assert_eq!(reply["status"], "completed", "{reply}");
-        rendered.text
+        (rendered.text, reply)
     }
     async fn send(&self, space: SpaceId, text: &str) -> Value {
         self.daemon
@@ -164,18 +176,24 @@ impl Daemon {
         value["reply"]["result"].clone()
     }
 }
+/// The daemon on `state`. The runtime that prepared it may take a moment to let go of its keys.
+async fn resume(state: tempfile::TempDir) -> Daemon {
+    drop(team::keys(state.path()).await);
+    Daemon::resume(state).await
+}
 fn id<T: serde::de::DeserializeOwned>(value: &Value) -> T {
     serde_json::from_value(value.clone()).unwrap_or_else(|error| panic!("{error}: {value}"))
 }
 
 /// Mallory's endpoint, driven by a client that does not keep to the protocol: it signs two
-/// checkpoints of one epoch that cannot both be true, about a position before Bob joined.
+/// checkpoints of one epoch that cannot both be true. They are about a position nobody has read: a
+/// member that can disprove the first alone stops there, and never reads the one that convicts.
 async fn equivocate(state: PathBuf, key: &SigningKey, broker: &str, space: SpaceId) {
     let runtime = team::open_runtime(&state).await;
     runtime.start_remote_broker(broker).await.unwrap();
     let endpoint = runtime.endpoint();
     let mut first = endpoint.chain_checkpoint(space).await.unwrap().statement;
-    first.position = rtk_types::Seq(1);
+    first.position = rtk_types::Seq(1_000_000);
     let mut lie = first.clone();
     lie.epoch_authenticator[0] ^= 1;
     let thread = endpoint.space_info(space).await.unwrap().main_thread;
@@ -700,11 +718,17 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
     };
     f.broker.shutdown().await;
     copy(&f.dirs[0].path().join("broker"), &broker.directory);
-    let backup = home.path().join("backup");
-    copy(&broker.directory, &backup);
     broker.start().await;
     let key = f.devices[1].clone();
     let bob = Member::start(f.dirs.pop().unwrap(), key, &address).await;
+    // The backup has Bob's own space as it stands. Only the team's loses something.
+    let solo = bob.daemon.rtk(&["up", "--broker", &address]).await["solo"]["space"].clone();
+    bob.say(id(&solo), "before the backup").await;
+    bob.hears(id(&solo), "before the backup").await;
+    broker.stop().await;
+    let backup = home.path().join("backup");
+    copy(&broker.directory, &backup);
+    broker.start().await;
     bob.say(space, "what the broker is about to lose").await;
     bob.hears(space, "what the broker is about to lose").await;
 
@@ -736,20 +760,20 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
         .into_iter()
         .find(|scope| open(&status, scope))
     {
-        let mut step = json!({ "step": "acknowledge-regression" });
         if scope == "space" {
-            step["space"] = json!(space);
+            let step = json!({ "step": "acknowledge-regression", "space": space });
+            let (outcome, proposal, _) = bob.told(&["space", "recover"], step).await;
+            assert_eq!(outcome, Outcome::CeremonyRequired);
+            let shown = bob.confirm(&proposal).await;
+            assert!(shown.contains("The broker was restored"), "{shown}");
+        } else {
+            bob.accept_device_loss().await;
         }
-        let (outcome, proposal, _) = bob.told(&["space", "recover"], step).await;
-        assert_eq!(outcome, Outcome::CeremonyRequired);
-        let shown = bob.confirm(&proposal).await;
-        assert!(shown.contains("The broker was restored"), "{shown}");
         status = bob
             .done(&["space", "recovery"], json!({ "space": space }))
             .await;
     }
     // Other spaces go on.
-    let solo = bob.daemon.rtk(&["up", "--broker", &address]).await["solo"]["space"].clone();
     bob.say(id(&solo), "a note to myself").await;
     bob.hears(id(&solo), "a note to myself").await;
     // This one can't: what Bob sent in it waits, and it is not contradicted for that.
@@ -848,8 +872,10 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     copy(&f.dirs[0].path().join("broker"), &broker.directory);
     broker.start().await;
     let key = f.devices[1].clone();
-    let mut bob = Member::start(f.dirs.pop().unwrap(), key.clone(), &address).await;
+    let mut bob = Member::start(f.dirs.pop().unwrap(), key, &address).await;
     let solo = bob.daemon.rtk(&["up", "--broker", &address]).await["solo"]["space"].clone();
+    bob.say(id(&solo), "before the backup").await;
+    bob.hears(id(&solo), "before the backup").await;
     bob.say(space, "said in haste").await;
     let hasty = bob.hears(space, "said in haste").await;
     broker.stop().await;
@@ -911,7 +937,17 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     drop(client);
     stop(alice).await;
 
-    let bob = Member::start(state, key, &address).await;
+    // The broker's record of the device may be older, too. That holds everything until a person
+    // takes it, and Bob's daemon does not attach before.
+    bob.daemon = resume(state).await;
+    let up = ["up", "--broker", &address];
+    let (_, attached) = bob.daemon.cli(&up, None).await;
+    if attached["reply"]["status"] != "completed" {
+        let outcome = &attached["reply"]["outcome"];
+        assert_eq!(outcome, "policy-input-stale", "{attached}");
+        bob.accept_device_loss().await;
+        bob.daemon.rtk(&up).await;
+    }
     let mut status = Value::Null;
     team::until(async || {
         status = bob
@@ -924,16 +960,8 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
         status["contradiction"]["fault"]["party"], "broker",
         "{status}"
     );
-    // The broker's record of the device is older, too, which holds everything until a person
-    // takes that.
     let lost = status["broker_regressions"].as_array().unwrap();
     assert!(lost.iter().all(|of| of["scope"] == "device"), "{status}");
-    if !lost.is_empty() {
-        let step = json!({ "step": "acknowledge-regression" });
-        let (outcome, proposal, _) = bob.told(&["space", "recover"], step).await;
-        assert_eq!(outcome, Outcome::CeremonyRequired);
-        bob.confirm(&proposal).await;
-    }
     bob.say(id(&solo), "my other space goes on").await;
     bob.hears(id(&solo), "my other space goes on").await;
     broker.stop().await;

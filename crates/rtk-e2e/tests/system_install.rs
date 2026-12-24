@@ -20,8 +20,6 @@
 mod common;
 #[path = "support/guest.rs"]
 mod guest;
-#[path = "support/installed_workers.rs"]
-mod installed_workers;
 #[path = "../examples/release-records.rs"]
 mod release_records;
 #[path = "support/mod.rs"]
@@ -39,9 +37,7 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["guest"] => system_install::guest(),
         ["attack", ref targets @ ..] => system_install::attack(targets),
-        ["upload", request] => system_install::upload(request.as_ref()),
         ["impostor", socket] => system_install::impostor(socket.as_ref()),
-        ["journey", journey] => system_install::journey(journey),
         _ if args.iter().any(|arg| arg == "--list") => println!("system_install: test"),
         ref parts => host(parts),
     }
@@ -84,7 +80,13 @@ fn host(arguments: &[&str]) {
         ("rtk-cli", "rtk"),
         ("rtk-broker", "rtk-broker"),
     ] {
-        stage(&rtk_testkit::bin_path(package, name), &bin.join(name));
+        let (built, to) = (rtk_testkit::bin_path(package, name), bin.join(name));
+        // The proof names the `rtkd` it ran, and release signers take it for exactly those bytes.
+        if name == "rtkd" && std::env::var_os("RTK_GUEST_SHORT_RTKD").is_none() {
+            std::fs::copy(&built, &to).unwrap();
+        } else {
+            stage(&built, &to);
+        }
     }
     stage(&std::env::current_exe().unwrap(), &bin.join("program"));
     // The veiled cell's init ships beside `rtkd` (§7.11).

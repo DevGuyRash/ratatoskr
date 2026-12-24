@@ -30,6 +30,11 @@ struct Principal {
 
 impl Principal {
     fn new() -> Self {
+        Self::founded(at(1))
+    }
+
+    /// One whose first device was certified by a clock that said `now`.
+    fn founded(now: Timestamp) -> Self {
         let mut rng = SeededRng::from_u64(4100);
         let id = PrincipalId::from_bytes([41; 16]);
         let org = OrgId::from_bytes([42; 16]);
@@ -45,7 +50,7 @@ impl Principal {
                     client_class: ClientClass::Native,
                     key_custody: KeyCustody::PrincipalHeld,
                     admitted_by: Admitter::Device(device_id),
-                    issued_at: at(1),
+                    issued_at: now,
                 },
                 &device,
             )
@@ -2440,6 +2445,126 @@ fn object(p: &Principal, digest: [u8; 32], signer: &SigningKey) -> IdentityEvent
     IdentityEvent::Record(IdentityRecord::DeviceVeto(
         Signed::sign(objection, signer).unwrap(),
     ))
+}
+
+/// The first device of a person whose clock ran ahead when it was certified may object at once, and
+/// not only when that day has come (§4.6).
+#[test]
+fn a_first_device_that_was_certified_ahead_may_object_to_a_recovery() {
+    let p = Principal::founded(at(900 * HOUR));
+    let new = Recovered::new(&p);
+    let announced = new.announced(Some(new.named(&p, &p.recovery)));
+    let mut entries = vec![(10 * HOUR, announced)];
+    let seen = p.replay_with(&new.devices, &p.set(2), &entries, &[], 11 * HOUR);
+    let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+    entries.push((20 * HOUR, object(&p, digest, &p.device)));
+    for now in [21, 200] {
+        assert_eq!(
+            p.recoveries(&new.devices, &entries, now * HOUR),
+            [RecoveryState::Vetoed]
+        );
+    }
+}
+
+/// What a device or the identity authority only states, again whenever it changes, counts by its
+/// place in the journal (§4.11). A clock that ran ahead and was set right leaves such entries behind.
+/// They hold up nothing, now or when their day comes, and end no window early.
+#[test]
+fn what_is_only_stated_counts_by_its_place_whatever_its_date() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let device = DeviceId::from_bytes([43; 16]);
+    let standing = |serves_agents| {
+        IdentityEvent::Record(IdentityRecord::DeviceStanding(
+            Signed::sign(
+                DeviceStanding {
+                    principal: p.id,
+                    device,
+                    host: HostMark::new(p.id, Some(b"a machine"), None),
+                    serves_agents,
+                    controllers: Vec::new(),
+                    classes: None,
+                    at: at(1),
+                },
+                &p.device,
+            )
+            .unwrap(),
+        ))
+    };
+    let posture = IdentityEvent::Record(IdentityRecord::Posture {
+        principal: p.id,
+        declaration: Vec::new(),
+    });
+    let change = p.change(1, &[&p.controllers[0]], 20);
+    let mut entries = vec![
+        (500 * HOUR, standing(true)),
+        (20 * HOUR, IdentityEvent::Statement(change.clone())),
+        (600 * HOUR, posture.clone()),
+        (30 * HOUR, standing(false)),
+        (31 * HOUR, posture),
+    ];
+    let latest = |entries: &[(u64, IdentityEvent)], now: u64| {
+        let entries: Vec<_> = (1..)
+            .zip(entries)
+            .map(|(position, (sequenced_at, event))| JournaledIdentity {
+                position,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        let root = Some(&p.root);
+        let records = replay_custody(&entries, p.id, &p.devices, root, WINDOW, at(now)).unwrap();
+        records.latest(device).unwrap().serves_agents
+    };
+    assert!(latest(&entries[..1], 21 * HOUR), "it counts before its day");
+    for now in [40, 550, 700] {
+        assert!(!latest(&entries, now * HOUR), "the last one holds");
+    }
+    let pending = p.replay(&set, &entries, &[], 91 * HOUR);
+    assert!(matches!(
+        state(&pending, &change),
+        StatementState::Pending(_)
+    ));
+    for now in [92, 550, 700] {
+        assert_eq!(
+            state(&p.replay(&set, &entries, &[], now * HOUR), &change),
+            StatementState::Applied { at: at(92 * HOUR) }
+        );
+    }
+    entries.push((91 * HOUR, p.veto(&change, &p.controllers[1])));
+    for now in [91, 92, 550, 700] {
+        let vetoed = p.replay(&set, &entries, &[], now * HOUR);
+        assert!(!matches!(
+            state(&vetoed, &change),
+            StatementState::Applied { .. }
+        ));
+        assert_eq!(vetoed.controller_set.as_ref(), Some(&set));
+    }
+}
+
+/// The times of everything else still have to run forward: windows are counted by them.
+#[test]
+fn a_journal_whose_deciding_entries_run_backwards_is_refused() {
+    let p = Principal::new();
+    let change = p.change(1, &[&p.controllers[0]], 20);
+    let entries = [
+        (500 * HOUR, IdentityEvent::Statement(change.clone())),
+        (20 * HOUR, p.veto(&change, &p.controllers[1])),
+    ];
+    let journaled: Vec<_> = (1..)
+        .zip(entries)
+        .map(|(position, (sequenced_at, event))| JournaledIdentity {
+            position,
+            sequenced_at: at(sequenced_at),
+            event,
+        })
+        .collect();
+    let read = |now: u64| {
+        let root = Some(&p.root);
+        replay_recoveries(&journaled, p.id, &p.devices, root, WINDOW, at(now * HOUR))
+    };
+    assert!(read(40).is_ok());
+    assert!(read(600).is_err());
 }
 
 /// Who was in the set immediately before a recovery may object to it until the window ends, also

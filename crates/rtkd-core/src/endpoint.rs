@@ -638,6 +638,13 @@ impl EndpointRuntime {
         Ok(None)
     }
 
+    /// The remote broker that the present session goes to.
+    pub(crate) async fn attached_remote(&self) -> Option<String> {
+        let broker = self.broker.lock().await;
+        let route = broker.as_ref()?.remote.as_ref()?;
+        Some(route.endpoint.clone())
+    }
+
     /// Attach an installed service to the remote broker its administrator provisioned, at every
     /// start and without a session behind it, trying again until it can or `stop` is cancelled;
     /// the broker client then keeps the session. The custodian's class waits for this
@@ -1594,11 +1601,10 @@ impl EndpointRuntime {
             connector,
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            let context = crate::renewal::unanswered(&client, "remote broker session");
             // Why it was refused is asked of the broker too, which takes this lock.
             drop(slot);
-            return Err(
-                crate::renewal::session_refusal(self, error, "remote broker session").await,
-            );
+            return Err(crate::renewal::session_refusal(self, error, context).await);
         }
         crate::renewal::catch_up(self, &client).await?;
         self.endpoint
