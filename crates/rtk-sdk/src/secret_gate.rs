@@ -339,6 +339,26 @@ fn queried(cursor: &FeedCursor, spaces: &[SpaceId]) -> bool {
     }
 }
 
+/// How far this device applied the journal of `space` itself, from the broker that sequences it.
+/// `None` where it reads no feeds of that broker.
+pub(crate) fn space_feed_head(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<Option<rtk_proto::FeedHead>> {
+    let at = crate::sequencer::partner(ctx.tx, space)?;
+    let cursors = ctx
+        .tx
+        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at.as_ref()))?;
+    Ok(cursors.map(|cursors| {
+        let scope = rtk_proto::Scope::Space(space);
+        let read = cursors.iter().find(|cursor| cursor.scope == scope);
+        read.map_or_else(crate::bundle::zero_head, |cursor| rtk_proto::FeedHead {
+            position: cursor.position,
+            hash: cursor.hash.0,
+        })
+    }))
+}
+
 /// Whether the feeds are read before the messages that waited for this device. A request is judged
 /// against them as it comes in, and under feeds that are too old it is refused for good. A device
 /// that never reads the feeds does not begin with it here.
