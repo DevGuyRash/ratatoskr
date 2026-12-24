@@ -222,6 +222,14 @@ fn random_hex() -> String {
 
 impl ProviderFake {
     pub async fn start(ca: &TestCa, provider: Provider) -> Self {
+        Self::begin(ca, provider, &[]).await
+    }
+    /// Slack whose socket is at `hosts` and port 443, a different one each time, as Slack does it.
+    /// Whoever runs this may bind that port, and has the names lead to loopback.
+    pub async fn slack_at(ca: &TestCa, hosts: &[&str]) -> Self {
+        Self::begin(ca, Provider::Slack, hosts).await
+    }
+    async fn begin(ca: &TestCa, provider: Provider, hosts: &[&str]) -> Self {
         // Assembled at run time: no token-shaped literal is stored in the source.
         let credential = random_hex();
         let signing = match provider {
@@ -269,11 +277,20 @@ impl ProviderFake {
         )
         .await;
         let gateway = match provider {
-            Provider::Discord | Provider::Slack => Some(Gateway::start(ca, state.clone()).await),
+            Provider::Discord | Provider::Slack => {
+                Some(Gateway::start(ca, state.clone(), hosts).await)
+            }
             _ => None,
         };
         if let (Provider::Slack, Some(gateway)) = (provider, &gateway) {
-            lock(&state).slack_starts(server.base_url(), gateway.url.clone());
+            lock(&state).slack_starts(
+                server.base_url(),
+                if hosts.is_empty() {
+                    vec![gateway.url.clone()]
+                } else {
+                    hosts.iter().map(|host| format!("wss://{host}")).collect()
+                },
+            );
         }
         Self {
             server,
@@ -1220,12 +1237,16 @@ impl Inner {
 }
 
 impl Gateway {
-    async fn start(ca: &TestCa, state: Arc<Mutex<Inner>>) -> Self {
-        let certificate = ca.issue_localhost();
+    async fn start(ca: &TestCa, state: Arc<Mutex<Inner>>, hosts: &[&str]) -> Self {
+        let (certificate, port) = if hosts.is_empty() {
+            (ca.issue_localhost(), 0)
+        } else {
+            (ca.issue_server(hosts), 443)
+        };
         let spki = rtk_net::tls::SpkiPin::from_certificate(certificate.chain()[0].as_ref())
             .expect("the gateway certificate")
             .0;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("a loopback port");
         let url = format!(

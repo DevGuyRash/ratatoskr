@@ -691,12 +691,20 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
     bundle.policy.budget.count = Some(1000);
     bundle.policy.budget.slices[0].size = 1000;
     let signed = creator.bundle(&bundle.policy, creator_env.now());
+    // An address that stands for many hosts is refused before the envelope is opened.
+    let mut starred = policy.clone();
+    starred.uses[0].destination = rtk_secrets::policy::Destination::Origin {
+        origin: "https://*.acme.test".into(),
+        identity_pin: [3; 32],
+    };
+    let starred = creator.bundle(&starred, creator_env.now());
     for (policy, refusal) in [
         (
             bundle.encode().unwrap(),
             Outcome::SecretUseDenied { reason: None },
         ),
         (signed, Outcome::DecryptFailed),
+        (starred, Outcome::PolicyDenied),
     ] {
         let mut widened = payload.clone();
         widened.policy = policy;

@@ -9,9 +9,10 @@ use tokio_tungstenite::tungstenite::handshake::server;
 #[derive(Default)]
 pub(super) struct Slack {
     app_token: Zeroizing<Vec<u8>>,
-    /// Where its files are served and uploaded, and where its socket is.
+    /// Where its files are served and uploaded, and where its socket is, in turn.
     files: String,
-    socket: String,
+    sockets: Vec<String>,
+    opened: usize,
     tickets: Vec<String>,
     waiting: Vec<Envelope>,
     last: Option<Envelope>,
@@ -64,10 +65,10 @@ fn shown(text: &str) -> String {
 }
 
 impl Inner {
-    pub(super) fn slack_starts(&mut self, files: String, socket: String) {
+    pub(super) fn slack_starts(&mut self, files: String, sockets: Vec<String>) {
         self.slack.app_token = Zeroizing::new(random_hex().into_bytes());
         self.slack.files = files;
-        self.slack.socket = socket;
+        self.slack.sockets = sockets;
     }
 
     /// `None` loses the answer to what was taken.
@@ -113,7 +114,9 @@ impl Inner {
         }
         if app {
             let ticket = random_hex();
-            let url = format!("{}/link/?ticket={ticket}", self.slack.socket);
+            let socket = &self.slack.sockets[self.slack.opened % self.slack.sockets.len()];
+            let url = format!("{socket}/link/?ticket={ticket}");
+            self.slack.opened += 1;
             self.slack.tickets.push(ticket);
             return Some(done(json!({"url": url})));
         }

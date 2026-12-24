@@ -2038,10 +2038,15 @@ fn create_with(
         "confirm",
         &proposal.to_string(),
     );
-    assert!(
-        rendered["rendered"].as_str().unwrap().contains("until "),
-        "{rendered}"
-    );
+    let read = rendered["rendered"].as_str().unwrap();
+    assert!(read.contains("until "), "{rendered}");
+    for said in policy
+        .uses
+        .iter()
+        .filter_map(rtk_custodian::adapter::slack_sockets::said_of)
+    {
+        assert!(read.contains(said), "{rendered}");
+    }
     result(rtk(
         OPERATOR,
         &["--service", service, "confirm", "--args", &confirmation],
