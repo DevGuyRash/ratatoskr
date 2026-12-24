@@ -2193,6 +2193,7 @@ impl BrokerClient {
         Ok(committed)
     }
 
+    /// The live links of this endpoint, each as it was declared to the broker and the space.
     pub(crate) async fn live_links(&self) -> Result<Vec<Declaration>> {
         self.endpoint
             .run(|ctx| {
@@ -2203,7 +2204,11 @@ impl BrokerClient {
                     .filter(|(_, saved)| {
                         saved.committed && saved.ended.is_none() && saved.draft.expiry > ctx.now
                     })
-                    .map(|(_, saved)| saved.draft)
+                    // The draft lacks the ledger entry, so what is granted by it is for no link.
+                    .map(|(_, saved)| match saved.creation {
+                        Some(creation) => creation.statement.record.declaration().clone(),
+                        None => saved.draft,
+                    })
                     .collect())
             })
             .await

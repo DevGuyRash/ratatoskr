@@ -321,7 +321,7 @@ pub(super) async fn confirm(
 ) -> Result<Option<Value>> {
     use rtk_sdk::TypedDecision;
     let endpoint = runtime.endpoint();
-    let space = match rtk_codec::from_slice(&proposal.decision).map_err(domain)? {
+    let space = match rtk_sdk::proposal_decision(proposal).map_err(domain)? {
         TypedDecision::AcknowledgeContradiction(decision) => Some(decision.space),
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
