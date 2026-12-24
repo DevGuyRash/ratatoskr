@@ -559,6 +559,19 @@ impl DeviceSet {
         })
     }
 
+    /// The change of the recovery signer in the chain that the journal holds first at `position`.
+    pub(crate) fn code_change_at(&self, position: u64) -> Option<&Signed<RecoveryKeyRotation>> {
+        let sequenced = self.sequenced.as_ref()?;
+        self.entries.iter().find_map(|entry| match &entry.kind {
+            DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. }
+                if sequenced.get(&entry.position) == Some(&position) =>
+            {
+                Some(recovery)
+            }
+            _ => None,
+        })
+    }
+
     /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
     /// once it is in force.
     pub fn recovery_key_at(&self, at: JournalPoint) -> Option<VerifyingKey> {

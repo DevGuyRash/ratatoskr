@@ -527,6 +527,7 @@ impl Endpoint {
         proof: rtk_identity::SettlementProof,
     ) -> Result<rtk_types::DeviceId> {
         let removed = proof.consent.statement.device;
+        let asked = proof.rotation.clone();
         let settlement = self
             .run(move |ctx| {
                 let held: Option<rtk_identity::RecoverySettlement> =
@@ -600,8 +601,16 @@ impl Endpoint {
                 Ok(settlement)
             })
             .await?;
-        self.submit_identity_record(client, IdentityRecord::Settlement(Box::new(settlement)))
+        self.submit_in_order(client, IdentityRecord::Settlement(Box::new(settlement)))
             .await?;
+        let done = self
+            .run(move |ctx| rotated(ctx, ctx.principal()?, &asked))
+            .await?;
+        if !done {
+            // Another use of the code came first, and this one decides nothing.
+            self.abandon_device_removal(removed).await?;
+            return Err(Outcome::PolicyInputStale.into());
+        }
         Ok(removed)
     }
 

@@ -2321,18 +2321,17 @@ pub fn replay_identity(
                 replay.removed(removal.statement.device, signer, entry.point());
             }
             IdentityEvent::Record(IdentityRecord::DeviceSet(
-                change @ DeviceSetChange::RecoveryRotated { rotation, .. },
+                DeviceSetChange::RecoveryRotated { .. },
             )) => {
-                // A void code hands over to none that counts. Only a change that is in the chain says
-                // so: whoever kept a void code could otherwise name the good one in another.
-                let mut chain = cx.device_set.entries().iter();
-                if chain.any(|entry| change.journals(&entry.kind))
+                // A void code hands over to none that counts. What says so is the chain's own change where
+                // the journal holds it first: anybody can repeat one later, or invent another.
+                if let Some(change) = cx.device_set.code_change_at(entry.position)
                     && replay
                         .void_codes
                         .iter()
-                        .any(|code| rotation.verify(code).is_ok())
+                        .any(|code| change.verify(code).is_ok())
                 {
-                    replay.void_codes.push(rotation.statement.new_key);
+                    replay.void_codes.push(change.statement.new_key);
                 }
             }
             IdentityEvent::Record(IdentityRecord::BindingRevocation { proof, revocation }) => {

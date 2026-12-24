@@ -2988,12 +2988,12 @@ fn a_void_code_takes_no_good_one_with_it() {
     let agrees = &c.p.device;
     let mut devices = c.devices.clone();
     let mut entries = c.entries.clone();
-    let change = |rotation, device_signature| {
+    let change = |rotation, device_signature, signer: &SigningKey| {
         IdentityEvent::Record(IdentityRecord::DeviceSet(
             DeviceSetChange::RecoveryRotated {
                 rotation,
                 device_signature,
-                signer: agrees.verifying_key(),
+                signer: signer.verifying_key(),
             },
         ))
     };
@@ -3001,7 +3001,7 @@ fn a_void_code_takes_no_good_one_with_it() {
     devices
         .rotate_recovery_key(rotation.clone(), agreed, &agrees.verifying_key())
         .unwrap();
-    entries.push((25 * HOUR, change(rotation, agreed)));
+    entries.push((25 * HOUR, change(rotation.clone(), agreed, agrees)));
     let removal = c.removal(c.new.device, &c.phone_key);
     devices
         .remove(removal.clone(), &c.phone_key.verifying_key())
@@ -3014,7 +3014,9 @@ fn a_void_code_takes_no_good_one_with_it() {
         })),
     ));
     let (again, _) = next_code(&c.p, &c.codes[0], &c.codes[1], agrees, 31 * HOUR);
-    entries.push((31 * HOUR, change(again, agreed)));
+    entries.push((31 * HOUR, change(again, agreed, agrees)));
+    // Nor by repeating the person's own change in other bytes, which takes no code at all.
+    entries.push((32 * HOUR, change(rotation, agreed, &c.phone_key)));
 
     let state = c.p.replay_with(&devices, &c.set, &entries, &[], 200 * HOUR);
     assert_eq!(state.void_codes, [c.codes[0].verifying_key()]);
