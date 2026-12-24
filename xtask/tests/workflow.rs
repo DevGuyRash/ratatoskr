@@ -71,7 +71,8 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
     for (name, job) in workflow["jobs"].as_object().unwrap() {
         assert!(job.get("permissions").is_none(), "{name}");
         assert!(
-            ["ubuntu-24.04", "windows-2025"].contains(&job["runs-on"].as_str().unwrap()),
+            ["ubuntu-24.04", "windows-2025", "macos-15"]
+                .contains(&job["runs-on"].as_str().unwrap()),
             "{name} must name a standard GitHub machine"
         );
         let steps = job["steps"].as_array().unwrap();
@@ -151,6 +152,36 @@ fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
             .iter()
             .any(|step| step["run"] == "cargo xtask ci verdict target/parts")
     );
+}
+
+/// The proof of the macOS system install makes accounts and services on the machine it runs on. Only
+/// a Mac that GitHub throws away afterwards lets it, and nothing there may skip it.
+#[test]
+fn the_macos_system_install_is_proved_only_on_a_machine_of_github() {
+    let workflow = workflow("ci.yml");
+    let mut proofs = 0;
+    for (name, job) in workflow["jobs"].as_object().unwrap() {
+        for step in job["steps"].as_array().unwrap() {
+            if !step.to_string().contains("RTK_PROVE_ON_THIS_MAC") {
+                continue;
+            }
+            proofs += 1;
+            assert_eq!(job["runs-on"], "macos-15", "{name}");
+            assert_eq!(job["if"], "${{ inputs.macos }}", "{name}");
+            assert_eq!(step["env"]["RTK_PROVE_ON_THIS_MAC"], "1", "{name}");
+            assert_eq!(
+                step["run"],
+                "cargo test --locked -p rtk-e2e --test system_install_macos"
+            );
+            let kept = job["steps"].as_array().unwrap().last().unwrap();
+            assert_eq!(
+                kept["with"]["path"],
+                "target/system-install-proof-macos.json"
+            );
+            assert_eq!(kept["with"]["if-no-files-found"], "error");
+        }
+    }
+    assert_eq!(proofs, 1);
 }
 
 fn scripts_parse<'a>(steps: impl IntoIterator<Item = &'a Value>) {

@@ -32,6 +32,11 @@
           "description": "Instead of the whole check: the first use on Linux, with programs built for release",
           "type": "boolean",
           "default": false
+        },
+        "macos": {
+          "description": "Instead of the whole check: the proof of the system install on macOS",
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -45,7 +50,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.sha }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux || inputs.macos) && github.run_id || github.sha }}",
     "cancel-in-progress": false
   },
   "defaults": {
@@ -140,11 +145,11 @@
           }
         }
       ],
-      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}"
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos }}"
     },
     "verdict": {
       "needs": "part",
-      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux }}",
+      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
       "steps": [
@@ -457,6 +462,43 @@
         {
           "name": "Walk through the first use",
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/walk.sh\" target/release\n"
+        }
+      ]
+    },
+    "macos-system-install": {
+      "name": "macOS: system install",
+      "if": "${{ inputs.macos }}",
+      "runs-on": "macos-15",
+      "timeout-minutes": 150,
+      "steps": [
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Install the services, attack them, upgrade and remove them",
+          "env": {
+            "RTK_PROVE_ON_THIS_MAC": "1"
+          },
+          "run": "cargo test --locked -p rtk-e2e --test system_install_macos"
+        },
+        {
+          "name": "Keep the proof",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "system-install-proof-macos",
+            "path": "target/system-install-proof-macos.json",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
         }
       ]
     }
