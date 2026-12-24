@@ -2038,7 +2038,10 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 .await?;
             endpoint
                 .run_changed(move |ctx| {
-                    if let Some(mut entry) = outbox::load(ctx.tx, id)? {
+                    // An earlier copy of it may have been sequenced meanwhile.
+                    if let Some(mut entry) = outbox::load(ctx.tx, id)?
+                        && entry.waits()
+                    {
                         outbox::unlink_refused(ctx, &entry)?;
                         if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                             space::commit_refused(ctx, &entry)?;

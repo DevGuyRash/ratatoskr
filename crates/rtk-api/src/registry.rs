@@ -757,7 +757,8 @@ catalogue! {
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
     RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
-    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Redrive an exhausted immutable send with its original idempotency key after reauthorization.";
+    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Send a message again that did not leave in time, after reauthorization and under its original idempotency key.";
+    OutboxDrop: "outbox.drop", 1, OutboxRedriveRequest => bool, Request, false, "Drop a message that did not leave in time, and erase its text here.";
     RequestRedrive: "request.redrive", 2, RequestRef => RequestView, Request, false, "Deliberately redrive dead-lettered work after reauthorization.";
     Claim: "claim", 2, ClaimRequest => ClaimResult, Request, false, "Claim work with a fenced generation and lease.";
     ClaimRenew: "claim.renew", 2, ClaimRequest => ClaimResult, Request, false, "Renew the current claim without reviving a stale holder.";

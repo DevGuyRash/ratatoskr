@@ -73,6 +73,9 @@ pub struct SpaceView {
     /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
     /// members hold stays readable under the space's retention policy.
     pub closed: Option<SpaceClosed>,
+    /// Whether this member was removed. It sends and receives nothing there any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
     /// What everything sealed for the space is padded to, in bytes (PRD §5).
     pub size_buckets: Vec<u32>,
     /// Who was revoked and is still a member (PRD §4.7). A member who may remove them does so by

@@ -230,6 +230,19 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .as_ref()
         .and_then(|endpoint| endpoint.endpoint().clock_difference())
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
+    let unsent = match &context.endpoint {
+        Some(endpoint) => endpoint.endpoint().unsent(None).await.map_err(domain)?,
+        None => Vec::new(),
+    };
+    let unsent = unsent
+        .into_iter()
+        .map(|message| rtk_api::dto::UnsentMessage {
+            space: message.space,
+            idempotency_key: rtk_types::RequestId::from_bytes(message.id.0),
+            written_at: message.written_at,
+            until: message.until,
+        })
+        .collect();
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
     for agent in context
         .endpoint
@@ -256,6 +269,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             held,
             expiring,
             clock,
+            unsent,
             rejoining,
         },
     )

@@ -573,6 +573,7 @@ pub async fn dispatch_with_caller(
         | RequestResolve
         | RequestRedrive
         | OutboxRedrive
+        | OutboxDrop
         | Claim
         | ClaimRenew
         | ClaimRelease
@@ -734,6 +735,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         verification: verification_view(info),
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),
+        removed: info.state == rtk_sdk::SpaceState::Removed,
         closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
             by: closed.closer,
             at: closed.at,
