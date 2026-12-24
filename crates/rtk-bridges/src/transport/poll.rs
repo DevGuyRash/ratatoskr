@@ -348,6 +348,8 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                     "message_id": message.get("message_id"), "date": message.get("date"),
                     "chat": {
                         "id": moved.get(&chat).unwrap_or(&chat),
+                        // Its number now, under which its messages are counted from one again.
+                        "here": chat,
                         "type": message.pointer("/chat/type"),
                     },
                     "from": {"id": from.and_then(|from| from.get("id"))},

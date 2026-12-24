@@ -1212,13 +1212,13 @@ pub(crate) fn connection_event(
                 }
             }
             // The message a button is under is the bot's own, and pressing it is not. Telegram
-            // numbers messages within a chat.
+            // numbers messages within a chat, and anew in one that goes on under another number.
             let post = if pressed {
                 format!("pressed/{id}")
             } else {
                 format!(
                     "{}/{}",
-                    id_at(&json, "/message/chat/id")?,
+                    id_at(&json, "/message/chat/here")?,
                     id_at(&json, "/message/message_id")?
                 )
             };
