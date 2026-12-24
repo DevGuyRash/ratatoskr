@@ -134,8 +134,9 @@ pub use push::{
 };
 pub use router::{
     AddressClass, Authority, AuthorityChange, CommittedAuthority, DeviceCodeReply,
-    DeviceCodeService, FrameService, FrameSink, LinkAnswer, LinkRequest, LinkResponse, LinkService,
-    Listing, Pending, Router, SecretRevocations, ServiceRequest,
+    DeviceCodeService, Expelled, Followed, FrameService, FrameSink, JournalPage, LinkAnswer,
+    LinkRequest, LinkResponse, LinkService, Listing, News, Pending, Router, SecretRevocations,
+    ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use session::{hold_refusal, refusal, refusal_floor};

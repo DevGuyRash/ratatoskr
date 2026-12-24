@@ -1,19 +1,29 @@
 //! Supervised native broker and its bounded authority channel (§4.2, §17.5).
-use super::{AuthorityResponse, BROKER, LISTING, STANDING, Secret, protocol};
+use super::{
+    AuthorityResponse, BROKER, JOURNAL, LISTING, STANDING, Secret, journal::JournalStep, protocol,
+};
 use crate::{Error, Result as DaemonResult};
 use rtk_broker::{BrokerError, BrokerResult, DeviceCodeReply, Listing, Pending};
 use rtk_types::{Outcome, PrincipalId};
 use zeroize::Zeroizing;
 
-/// The parent only relays the broker's three private message types. It never
+/// The longest message but a page of a journal: an enrollment step with who asks.
+const STEP: usize = 8192 + 33;
+
+/// The parent only relays the broker's four private message types. It never
 /// accepts an authority operation chosen by a network client.
 pub(crate) async fn relay(
     authority: &crate::supervisor::RoleHandle,
     channel: &mut rtk_ipc::AuthenticatedStream,
 ) -> DaemonResult<()> {
     loop {
-        let request = channel.recv_secret(8192 + 33).await?;
-        if !matches!(request.first(), Some(&BROKER | &STANDING | &LISTING)) {
+        let request = channel.recv_secret(protocol::MAX_FRAME).await?;
+        let known = match request.first() {
+            Some(&JOURNAL) => true,
+            Some(&BROKER | &STANDING | &LISTING) => request.len() <= STEP,
+            _ => false,
+        };
+        if !known {
             return Err(Error::malformed("broker request"));
         }
         let reply = match authority.call_private(request).await {
@@ -51,6 +61,19 @@ impl DeviceCodeService {
         received
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))
+    }
+}
+
+impl DeviceCodeService {
+    async fn ask(&self, step: &JournalStep) -> BrokerResult<AuthorityResponse> {
+        let mut request = Zeroizing::new(vec![JOURNAL]);
+        request.extend(rtk_codec::to_vec(step)?);
+        let body = self.call(request).await?;
+        match protocol::decode_reply(&body) {
+            Ok((response, None)) => Ok(response),
+            Err(error) => Err(BrokerError::from_outcome(&error)),
+            _ => Err(BrokerError::refused(Outcome::Malformed)),
+        }
     }
 }
 
@@ -165,6 +188,7 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
             request.extend_from_slice(&quota);
             request.extend_from_slice(&body);
             let body = self.call(request).await?;
+            let mut unread = None;
             let admission =
                 match protocol::unframe(&body).map_err(|e| BrokerError::from_outcome(&e))? {
                     (
@@ -223,9 +247,55 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                         entry: *entry,
                         recoveries,
                     }),
+                    (protocol::Reply::Completed(AuthorityResponse::Unread(principal)), None) => {
+                        unread = Some(principal);
+                        None
+                    }
                     _ => None,
                 };
-            Ok(DeviceCodeReply { body, admission })
+            Ok(DeviceCodeReply {
+                body,
+                admission,
+                unread,
+            })
+        })
+    }
+    fn follow(
+        &self,
+        principal: PrincipalId,
+        page: rtk_broker::JournalPage,
+    ) -> Pending<'_, BrokerResult<Option<rtk_broker::Followed>>> {
+        Box::pin(async move {
+            let step = JournalStep::Follow {
+                principal,
+                after: page.after,
+                through: page.through,
+                head: page.head,
+                entries: page.entries,
+            };
+            match self.ask(&step).await {
+                Ok(AuthorityResponse::Followed { through, news }) => {
+                    let news = news.map(|news| rtk_broker::News {
+                        authority: news.authority,
+                        entry: news.entry,
+                        recoveries: news.recoveries,
+                        declarations: news.declarations,
+                        expelled: news.expelled,
+                    });
+                    Ok(Some(rtk_broker::Followed { through, news }))
+                }
+                Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::NotFound)) => Ok(None),
+                Err(error) => Err(error),
+                Ok(_) => Err(BrokerError::refused(Outcome::Malformed)),
+            }
+        })
+    }
+    fn revoked(&self, from: u64) -> Pending<'_, BrokerResult<(u64, Vec<PrincipalId>)>> {
+        Box::pin(async move {
+            match self.ask(&JournalStep::Revoked(from)).await? {
+                AuthorityResponse::RevokedSince { next, principals } => Ok((next, principals)),
+                _ => Err(BrokerError::refused(Outcome::Malformed)),
+            }
         })
     }
 }

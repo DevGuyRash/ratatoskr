@@ -107,7 +107,7 @@ Do this when somebody may have seen the code, while you still have it and your d
 3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. If it was cut off, the same command goes on.
 4. Once that says that the new code counts, make a new backup with it, and only then destroy the old code and the old backups. The old code still opens the backups made with it, and the new one does not.
 
-It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it. A member of an organization with an authority service of its own cannot change the code yet, because that service would go on asking for the old one.
+It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it.
 
 ## Keeping your recovery code under a security key
 
@@ -151,7 +151,7 @@ What somebody else can do with a part of this:
 - **Your code and your daemon's machine together** are enough for everything.
 
 
-Members of an organization that runs the separate authority service cannot save a code yet, because that service does not learn of their second devices (`docs/FOLLOWUPS.md`).
+This holds as well in an organization that runs the separate authority service: it reads which devices you linked and which code counts.
 
 ## Changing an org's root
 

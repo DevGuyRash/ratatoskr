@@ -440,18 +440,6 @@ fn handed_over(
     })
 }
 
-/// Refuse a change of the code where whoever admits a recovered device would not learn of it: the
-/// broker takes the old code no more then, and that authority not the new one.
-pub(crate) async fn require_changeable(runtime: &EndpointRuntime) -> Result<()> {
-    if crate::roles::enrollment::separate_authority(runtime).await? {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "your organization runs its own authority service, which would not learn of a new recovery code: the one you have goes on counting",
-        ));
-    }
-    Ok(())
-}
-
 /// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
 /// request comes first on the input, with the code typed after it.
 pub async fn change(sealed: Option<&Sealed>) -> Result<()> {

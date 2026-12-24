@@ -17,6 +17,8 @@ mod device_code;
 pub use device_code::*;
 mod transparency;
 pub use transparency::STORAGE_KEY;
+mod journal;
+pub use journal::*;
 mod handles;
 pub use handles::{
     ControllerHandleRequest, Forward, ForwardRequest, HandleAction, HandleEvent, HandleLookup,

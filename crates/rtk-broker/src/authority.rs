@@ -368,6 +368,54 @@ where
     commit_revocation_locked(shared, sessions, credential, submit.revocation).await
 }
 
+/// Put out a principal that the org's authority beside this broker revoked (§4.7): as
+/// [`revoke_member`], and its journal gets the signed word on which the members of its spaces remove
+/// it. Repeating it changes nothing.
+pub(crate) async fn expel<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    principal: rtk_types::PrincipalId,
+    (credential, expulsion): crate::router::Expelled,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if credential.statement.principal_id != principal
+        || !matches!(&expulsion, rtk_identity::IdentityRecord::Expulsion { expulsion, .. }
+            if expulsion.statement.principal == principal)
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let event = rtk_identity::IdentityEvent::Record(expulsion)
+        .to_authority()
+        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+    let scope = Scope::Principal(principal);
+    {
+        let lock = shared.scope_lock(scope);
+        let _serial = lock.lock().await;
+        let revoked = crate::journal::revoked_principal_key();
+        if shared
+            .journals
+            .authority_state(scope, revoked)
+            .await?
+            .is_none()
+        {
+            let mut id = [0; 16];
+            id.copy_from_slice(&event.dedup_key()?.0[..16]);
+            let submit = RevokeSubmit {
+                id: rtk_proto::RevocationId::from_bytes(id),
+                target: RevocationTarget::Principal(principal),
+                compromised_since: None,
+                requested_at: shared.now(),
+            };
+            commit_revocation_locked(shared, sessions, &credential, submit).await?;
+        }
+    }
+    crate::identity::journal(shared, principal, &event).await?;
+    Ok(())
+}
+
 /// Commit and enforce a revocation, for a caller that holds the lock of its scope.
 async fn commit_revocation_locked<P, J>(
     shared: &Arc<Shared<P, J>>,
