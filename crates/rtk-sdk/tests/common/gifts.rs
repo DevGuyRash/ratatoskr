@@ -1,10 +1,9 @@
 //! Secrets as their creators give them, for the tests of what every member records of them
 //! (PRD §7.11 "Revoke and burn", "rotate").
 #![allow(dead_code)]
-use super::{Deployment, Member, WAIT, eventually};
-use rtk_policy::SpaceTemplate;
+use super::{Member, WAIT};
 use rtk_proto::{IngestOrigin, Payload, SecretEnvelope, SecretPayload};
-use rtk_sdk::{BrokerClient, Compose, SecretGift, SecretStanding, SpaceKind};
+use rtk_sdk::{BrokerClient, Compose, SecretGift, SecretStanding};
 use rtk_types::{
     DurationMs, Generation, HasOutcome, MessageRef, SecretHandle, SecretKind, SpaceId,
 };
@@ -94,40 +93,6 @@ pub async fn give(
 pub async fn burn(by: (&Member, &BrokerClient), message: MessageRef) {
     let request = by.0.endpoint.request_burn(message).await.unwrap();
     by.1.burn(request).await.unwrap();
-}
-
-/// A space of `owner` with `members`, each of whom took note of everybody in it: content is sent only
-/// to a membership its sender knows.
-pub async fn space_with(
-    world: &Deployment,
-    owner: (&Member, &BrokerClient),
-    members: &[(&Member, &BrokerClient)],
-) -> SpaceId {
-    let space = owner
-        .0
-        .endpoint
-        .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
-        .await
-        .unwrap();
-    world.publish(owner.0, owner.1, space).await;
-    for (member, client) in members {
-        client.flush();
-        world.join(owner.0, owner.1, member, space).await;
-    }
-    for (member, _) in members.iter().chain([&owner]) {
-        eventually(&member.endpoint, || async {
-            let info = member.endpoint.space_info(space).await.unwrap();
-            info.devices.len() == members.len() + 1
-        })
-        .await;
-        super::confirm_growth(member, space).await;
-        member
-            .endpoint
-            .acknowledge_membership(space, None)
-            .await
-            .unwrap();
-    }
-    space
 }
 
 /// `member` reads its feeds and the space's log up to where `ahead` stands.

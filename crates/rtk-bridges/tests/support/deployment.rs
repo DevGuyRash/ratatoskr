@@ -142,15 +142,17 @@ impl Deployment {
         self.register(&member).await;
         member
     }
-    /// Publish an enrolled member's identity in the key-transparency log.
+    /// Publish an enrolled member's identity, with every device it knows its principal to have, in
+    /// the key-transparency log. The broker serves no device that is not listed there.
     pub async fn register(&self, member: &sdk::Member) {
         let identity = member.endpoint.identity().await.unwrap();
+        let chain = member.facts.chain.iter();
         self.broker
             .kt_append(
                 rtk_kt::LookupIdentifier::Principal(member.principal),
                 rtk_kt::KtEntry {
                     principal: member.principal,
-                    devices: vec![identity.certificate.statement.clone()],
+                    devices: chain.map(|c| c.certificate.statement.clone()).collect(),
                     custodian_keys: Vec::new(),
                     credentials: vec![identity.credential.statement.clone()],
                     controller_set: identity.credential.statement.controller_set.clone(),
@@ -228,6 +230,43 @@ impl Deployment {
 }
 
 impl Deployment {
+    /// A team space of `owner` with `members`, each of whom took note of everybody in it: content is
+    /// sent only to a membership its sender knows.
+    pub async fn team(
+        &self,
+        owner: (&sdk::Member, &BrokerClient),
+        members: &[(&sdk::Member, &BrokerClient)],
+    ) -> rtk_types::SpaceId {
+        let space = owner
+            .0
+            .endpoint
+            .create_space(
+                self.pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        self.publish(owner.0, owner.1, space).await;
+        for (member, client) in members {
+            client.flush();
+            self.join(owner.0, owner.1, member, space).await;
+        }
+        for (member, _) in members.iter().chain([&owner]) {
+            sdk::eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(space).await.unwrap();
+                info.devices.len() == members.len() + 1
+            })
+            .await;
+            sdk::confirm_growth(member, space).await;
+            member
+                .endpoint
+                .acknowledge_membership(space, None)
+                .await
+                .unwrap();
+        }
+        space
+    }
+
     /// Publish a newly created space to the broker and let every client pick it up.
     pub async fn publish(
         &self,

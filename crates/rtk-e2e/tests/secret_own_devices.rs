@@ -84,6 +84,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let phone = human.link_device(&world.pki, 9202).await;
     let mut second = human.link_device(&world.pki, 9203).await;
     second.facts = human.facts.clone();
+    world.register(&human).await;
     let agent = world
         .member(9204, PrincipalKind::Agent, KeyCustody::PrincipalHeld)
         .await;

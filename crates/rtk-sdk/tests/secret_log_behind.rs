@@ -19,12 +19,12 @@ mod gifts;
 #[path = "common/mod.rs"]
 mod sdk;
 use deployment::Deployment;
-use gifts::{give, read, space_with, standing};
+use gifts::{give, read, standing};
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::PrincipalKind;
-use rtk_sdk::{BrokerClient, SecretEnd, SecretStanding};
+use rtk_sdk::{SecretEnd, SecretStanding};
 use rtk_types::{DurationMs, defaults};
-use sdk::{Member, WAIT, close_broker_client, confirm_growth, eventually, introduce};
+use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 
 async fn member(world: &Deployment, seed: u64, kind: PrincipalKind) -> Member {
     let custody = rtk_types::KeyCustody::PrincipalHeld;
@@ -49,12 +49,12 @@ async fn a_fresh_feed_does_not_vouch_for_a_log_that_is_behind_it() {
         world.client(&creator).await,
         world.client(&agent).await,
     );
-    let space = space_with(
-        &world,
-        (&owner, &owners),
-        &[(&creator, &creators), (&agent, &agents)],
-    )
-    .await;
+    let space = world
+        .team(
+            (&owner, &owners),
+            &[(&creator, &creators), (&agent, &agents)],
+        )
+        .await;
     let (_, gift) = give((&creator, &creators), space, 1, 1, &[&agent]).await;
     read((&owner, &owners), &creator, space).await;
     read((&agent, &agents), &creator, space).await;

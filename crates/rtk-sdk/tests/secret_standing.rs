@@ -20,7 +20,7 @@ mod gifts;
 #[path = "common/mod.rs"]
 mod sdk;
 use deployment::Deployment;
-use gifts::{burn, give, post, read, sealed, space_with, standing};
+use gifts::{burn, give, post, read, sealed, standing};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, SecretEnd, SecretRevocationAck, SecretStanding};
 use rtk_types::{HasOutcome, Outcome};
@@ -53,8 +53,10 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
         world.client(&agent).await,
         world.client(&other).await,
     );
-    let from = (&creator, &creators);
-    let space = space_with(&world, from, &[(&agent, &agents), (&other, &others)]).await;
+    let from: (&Member, &BrokerClient) = (&creator, &creators);
+    let space = world
+        .team(from, &[(&agent, &agents), (&other, &others)])
+        .await;
 
     let (_, kept) = give(from, space, 1, 1, &[&agent]).await;
     let (_, left_out) = give(from, space, 2, 1, &[&agent]).await;
@@ -91,7 +93,7 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
     assert!(waiting.iter().any(|given| given.gift == newer));
 
     // ---- Nobody else ends, replaces or claims one (§7.11, §8.5) ----
-    let rival = (&other, &others);
+    let rival: (&Member, &BrokerClient) = (&other, &others);
     let copied = {
         let (payload, _) = sealed(&creator, space, 1, 1, &[&agent]).await;
         post(rival, space, payload).await
@@ -158,24 +160,7 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     let owner = member(&world, 7311, PrincipalKind::Human).await;
     let mut creator = member(&world, 7312, PrincipalKind::Human).await;
     let second = creator.link_device(&world.pki, 7313).await;
-    let credential = creator.facts.credential.statement.clone();
-    let chain = creator.facts.chain.iter();
-    world
-        .broker
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(creator.principal),
-            rtk_kt::KtEntry {
-                principal: creator.principal,
-                devices: chain.map(|c| c.certificate.statement.clone()).collect(),
-                custodian_keys: Vec::new(),
-                controller_set: credential.controller_set.clone(),
-                credentials: vec![credential],
-                attributes: Vec::new(),
-            },
-            world.pki.now(),
-        )
-        .await
-        .unwrap();
+    world.register(&creator).await;
     let agent = member(&world, 7314, PrincipalKind::Agent).await;
     let outsider = member(&world, 7315, PrincipalKind::Agent).await;
     for (a, b) in [
@@ -189,16 +174,16 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     }
     let (owners, creators) = (world.client(&owner).await, world.client(&creator).await);
     let (seconds, agents) = (world.client(&second).await, world.client(&agent).await);
-    let space = space_with(
-        &world,
-        (&owner, &owners),
-        &[
-            (&creator, &creators),
-            (&second, &seconds),
-            (&agent, &agents),
-        ],
-    )
-    .await;
+    let space = world
+        .team(
+            (&owner, &owners),
+            &[
+                (&creator, &creators),
+                (&second, &seconds),
+                (&agent, &agents),
+            ],
+        )
+        .await;
     let (_, gift) = give((&creator, &creators), space, 1, 1, &[&agent]).await;
     read((&owner, &owners), &creator, space).await;
     read((&agent, &agents), &creator, space).await;
@@ -239,7 +224,9 @@ async fn a_removed_creator_is_told_so_in_an_answer_of_its_own() {
     let creator = member(&world, 7322, PrincipalKind::Human).await;
     introduce(&owner, &creator).await;
     let (owners, creators) = (world.client(&owner).await, world.client(&creator).await);
-    let space = space_with(&world, (&owner, &owners), &[(&creator, &creators)]).await;
+    let space = world
+        .team((&owner, &owners), &[(&creator, &creators)])
+        .await;
     let (_, gift) = give((&creator, &creators), space, 1, 1, &[&owner]).await;
     let removal = owner
         .endpoint
@@ -268,7 +255,9 @@ async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
     let agent = member(&world, 7342, PrincipalKind::Agent).await;
     introduce(&creator, &agent).await;
     let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
-    let space = space_with(&world, (&creator, &creators), &[(&agent, &agents)]).await;
+    let space = world
+        .team((&creator, &creators), &[(&agent, &agents)])
+        .await;
     close_broker_client(creators).await;
     let queued = async |nonce| {
         let (payload, gift) = sealed(&creator, space, nonce, 1, &[&agent]).await;
