@@ -58,6 +58,7 @@ rusqlite.workspace = true
 ed25519-dalek.workspace = true
 pgp = { workspace = true, optional = true }
 rsa = { workspace = true, optional = true, features = ["sha2"] }
+futures = { workspace = true, features = ["std", "async-await"] }
 
 [dev-dependencies]
 rtk-testkit.workspace = true
@@ -71,7 +72,6 @@ deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
-futures = { workspace = true, features = ["std", "async-await"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true

@@ -10,7 +10,8 @@ use std::time::Duration;
 
 pub struct MovedClock {
     directory: tempfile::TempDir,
-    moved: Cell<Duration>,
+    /// Milliseconds.
+    moved: Cell<i64>,
 }
 
 impl MovedClock {
@@ -20,7 +21,7 @@ impl MovedClock {
         let directory = rtk_testkit::private_tempdir().unwrap();
         let clock = Self {
             directory,
-            moved: Cell::new(Duration::ZERO),
+            moved: Cell::new(0),
         };
         clock.write();
         let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/moved_clock.c");
@@ -45,13 +46,13 @@ impl MovedClock {
     }
 
     fn file(&self) -> PathBuf {
-        self.directory.path().join("seconds")
+        self.directory.path().join("milliseconds")
     }
 
     fn write(&self) {
         // Replaced as a whole: a program may read it at any moment.
         let next = self.directory.path().join("next");
-        std::fs::write(&next, self.moved.get().as_secs().to_string()).unwrap();
+        std::fs::write(&next, self.moved.get().to_string()).unwrap();
         std::fs::rename(next, self.file()).unwrap();
     }
 
@@ -61,13 +62,20 @@ impl MovedClock {
     }
 
     pub fn pass(&self, time: Duration) {
-        self.moved.set(self.moved.get() + time);
+        self.moved
+            .set(self.moved.get() + i64::try_from(time.as_millis()).unwrap());
+        self.write();
+    }
+
+    /// Let the clock be `milliseconds` ahead of the right time, or behind it.
+    pub fn set_off(&self, milliseconds: i64) {
+        self.moved.set(milliseconds);
         self.write();
     }
 
     /// How far the clock is ahead.
     pub fn moved(&self) -> Duration {
-        self.moved.get()
+        Duration::from_millis(self.moved.get().try_into().expect("a clock that is ahead"))
     }
 
     /// The words that go before a program to run it under this clock.

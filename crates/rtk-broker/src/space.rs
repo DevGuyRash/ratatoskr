@@ -5079,8 +5079,8 @@ where
         })
     }
 
-    /// What waits for the caller: invitations when it is the bridge, offers when it is the
-    /// registrant. Nothing else about any handoff is visible.
+    /// What waits for the caller: invitations to attachments that stand when it is the bridge,
+    /// offers when it is the registrant. Nothing else about any handoff is visible.
     async fn bridge_handoffs(&self, caller: &Caller) -> BrokerResult<crate::wire::BridgeHandoffs> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -5104,6 +5104,7 @@ where
             return Ok(handoffs);
         };
         let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = decode(&bytes)?;
+        let authority = crate::context::authority(&self.shared);
         for (registration, expires) in index {
             if expires <= now {
                 continue;
@@ -5121,7 +5122,14 @@ where
             if state.expires <= now {
                 continue;
             }
-            if state.bridge == caller.principal && state.offer.is_none() {
+            // An answer for an attachment that was removed would be refused.
+            if state.bridge == caller.principal
+                && state.offer.is_none()
+                && authority
+                    .registration_removed(self.space, registration)
+                    .await?
+                    .is_none()
+            {
                 handoffs
                     .invitations
                     .push((registration, serde_bytes::ByteBuf::from(state.invitation)));

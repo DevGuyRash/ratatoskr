@@ -237,8 +237,6 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 
 ## Custodian on another machine
 
-**This version does not offer it.** `rtkd remote-custodian` and a `[custodian]` table in `daemon.toml` answer `capability-absent`, because the test from beginning to end has not passed ([what is open](../../docs/FOLLOWUPS.md#rtk-secrets)). The rest of this section is for a version that does.
-
 A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the custody §25 F2 requires for a signing or decryption key unless its creator accepts custody on the same host, and on macOS and Windows the only one that may hold an S2 secret. It serves one daemon.
 
 ### Set it up
@@ -266,6 +264,8 @@ After every update of `rtkd` on the custodian's machine, give it the record of t
 - The release signers' [conformance record](../../docs/RELEASING.md#release-a-version) covers the custodian's build. If you build it yourself, [you sign the record](../rtk-e2e/README.md#proofs-in-a-guest) after your own proof.
 - Both sides find that they run on different machines. A virtual machine or container host that the daemon's machine controls passes this check and separates nothing, so do not use one.
 - The daemon has read the digest of the custodian's statement in its principal's KT entry, which takes a minute or two after the start.
+
+Keep the clocks of both machines right. The custodian counts what the daemon knows of revocations for five minutes by its own clock, and refuses it when it is dated more than a minute ahead. If the clocks are further apart than that, a use can answer `policy-input-stale`, and its reason then names the clocks.
 
 ### Put a secret into it
 
@@ -388,7 +388,20 @@ Each verdict on a shared secret is recorded in the secret's space. Anyone who kn
 
 `rtkd bridge PLATFORM` serves one platform through its custodian. Its `bridge.toml` names the operator, the spaces it answers in, the platform workspace and conversation, and the credential's handle. GitHub, SMS, voice and Teams call the bridge, so they also need an `[inbound]` section with the exact `url` configured at the platform and an `[inbound.listener]`, under a name that is not the broker's. GitHub adds `signing_secret`, the handle of the webhook's secret. Telnyx adds `public_key`. Teams adds `app_id`. Twilio needs nothing more, since its auth token signs; it fetches the files of mirrored messages from the same listener, under `<url>/media/`. Email, Slack, Discord, Matrix and Telegram take no such section.
 
-The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint. For Matrix it is the bridge account's full user ID, and for Telegram the bot's username; both have the API origin as their gateway.
+Slack takes two tokens and refuses each where the other belongs, so its bridge has two credentials. Name their handles under `[credentials]` with `rtk --service bridge-slack config set`:
+
+| Entry | Token | Rights at Slack | Uses in its policy | `gateway` |
+|---|---|---|---|---|
+| `slack` | The bot token | `chat:write`, `files:write`, `files:read`, and `channels:history`, `groups:history` and `im:history` for the events | `send`, `upload`, `download` | `https://files.slack.com` |
+| `slack-socket` | The app-level token | `connections:write` | `receive` | `wss://*.slack.com`, with `gateway_pin` `public` |
+
+Turn on Socket Mode and subscribe the bot to `message.channels`, `message.groups` and `message.im`. Without `slack-socket` the bridge posts and hears nothing. Without `slack` it does neither, because an attachment posts with that credential. The service's log names the entry that is missing.
+
+Slack names the host of the socket anew each time and publishes no list. `wss://*.slack.com` therefore stands for any one host directly below `slack.com`, and the activation you confirm says so. Only this use may have it, and the token does not go to that host, but what that host sends counts as coming from Slack. Everywhere else the address is exact.
+
+A custodian with a network file reaches only the origins written out in it and trusts only the authority named in it, also under the pin `public`. `wss://*.slack.com` then allows no more than the hosts the file lists.
+
+The credential's creator fixes where it may be used: the API origin and certificate pin, the `account` and the `gateway`. The pin `public` (64 zeros) accepts any certificate that a public authority issued for that name, so the platform can change its certificate. Any other pin is the SHA-256 of one public key. For GitHub the account is `owner/repository`. For Telnyx it is the sending number and the gateway is the media origin. For Twilio it is the account SID and the gateway is the sending number, except that the `verify` use has the callback URL there. For Teams it is the app ID followed by the connector's service path, and the gateway is the tenant's token endpoint. For Matrix it is the bridge account's full user ID, and for Telegram the bot's username; both have the API origin as their gateway.
 
 A command typed on a platform runs nothing. `bridge.proposals` lists what waits for the caller: what their own linked account typed or a mail they signed, and, where its sender is linked to nobody who could confirm it, what the space's policy routes to its approvers, the members who hold `approval:sign`. A mail that no member signed is asked of them too, and is shown as a claim. Three operations of one account and 16 of all such senders of an attachment may wait at once; what goes past that lapses, and the bridge's log counts it. `bridge.confirm` runs an operation as whoever confirms it first.
 

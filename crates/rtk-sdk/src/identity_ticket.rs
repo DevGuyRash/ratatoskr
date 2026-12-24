@@ -588,7 +588,18 @@ impl Endpoint {
             if at.is_none() && crate::link_enroll::behind_link(ctx, id)? {
                 return Err(not_usable());
             }
-            let (ticket, principal, enrolled) = enrollable(ctx, &claim, at.unwrap_or(ctx.now))?;
+            let at = at.unwrap_or(ctx.now);
+            // Two clocks never agree exactly. A claim that only its dates keep from counting is
+            // told so, and its device asks again; nothing is taken from the ticket.
+            let dated = dated(presentation);
+            if dated > at && enrollable(ctx, &claim, dated).is_ok() {
+                return Err(if dated.is_ahead_of(at) {
+                    SdkError::ClocksApart
+                } else {
+                    SdkError::DatedAhead
+                });
+            }
+            let (ticket, principal, enrolled) = enrollable(ctx, &claim, at)?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
@@ -638,6 +649,18 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// The latest date the presenting device gave what it signed: its certificate, the recovery signer
+/// bound with that, and its person's confirmation.
+pub(crate) fn dated(presentation: &TicketPresentation) -> Timestamp {
+    let certified = presentation.certificate.statement.issued_at;
+    let bound = presentation.recovery.as_ref().map(|value| value.bound_at);
+    let confirmed = presentation
+        .ceremony
+        .as_ref()
+        .map(|value| value.confirmation.statement.confirmed_at);
+    certified.max(bound.max(confirmed).unwrap_or(certified))
 }
 
 /// Whether `approval` certifies exactly a certificate this device presented with a ticket.

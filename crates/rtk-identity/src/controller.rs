@@ -208,8 +208,7 @@ fn external_binding_is_live(
     if matching.peek().is_none() {
         return Ok(false);
     }
-    if kt_head_at > now || sequenced.at > now || now.saturating_since(kt_head_at) > kt_max_staleness
-    {
+    if sequenced.at > now || !kt_head_at.is_fresh(now, kt_max_staleness) {
         return Err(IdentityError::PolicyInputStale);
     }
     // The key holds its role while any of its bindings is live: a key bound again after an

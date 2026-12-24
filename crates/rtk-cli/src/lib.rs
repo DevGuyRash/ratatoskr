@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
 };
 use zeroize::Zeroizing;
@@ -125,8 +125,8 @@ pub enum SurfaceError {
     PrivateState,
     #[error("local API startup failed")]
     Startup,
-    #[error("the daemon ended while it started")]
-    DaemonEnded,
+    #[error("the daemon ended while it started{}", .0.as_ref().map(|why| format!(": {why}")).unwrap_or_default())]
+    DaemonEnded(Option<String>),
     #[error(
         "the daemon this command started ended before it answered; what it wrote is above. Your request may have been carried out, so look before you repeat it. `rtk up` can always be repeated and goes on where it stopped. If it ends again, run `rtk daemon run` in a second terminal and repeat the command: what the daemon writes there is what a defect report needs"
     )]
@@ -175,7 +175,7 @@ impl HasOutcome for SurfaceError {
             Self::TargetUnavailable
             | Self::DaemonAway
             | Self::Startup
-            | Self::DaemonEnded
+            | Self::DaemonEnded(_)
             | Self::Unanswered
             | Self::AgentsOff(_) => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
@@ -778,11 +778,13 @@ impl DaemonLease {
             .args(start.share.then_some("--share-token"))
             .args(start.person.then_some("--person"))
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| SurfaceError::Startup)?;
+        // Nothing is written there but why it ended.
+        let why = child.stdout.take();
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(&*seed)
@@ -801,7 +803,7 @@ impl DaemonLease {
                     .map_err(|_| SurfaceError::Startup)?
                     .is_some()
                 {
-                    return Err(SurfaceError::DaemonEnded);
+                    return Err(SurfaceError::DaemonEnded(last_words(why).await));
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(SurfaceError::TimedOut);
@@ -859,6 +861,16 @@ impl DaemonLease {
             let _ = self.child.wait().await;
         }
     }
+}
+
+/// Why a daemon that has ended did not start, by what it left in `output`. What it started may still
+/// hold that open, so this does not wait for its end.
+async fn last_words(output: Option<tokio::process::ChildStdout>) -> Option<String> {
+    let mut words = Vec::new();
+    let mut output = output?.take(4096);
+    let _ = tokio::time::timeout(Duration::from_secs(1), output.read_to_end(&mut words)).await;
+    let words = String::from_utf8_lossy(&words).trim().to_owned();
+    (!words.is_empty()).then_some(words)
 }
 
 /// Ctrl-C, and on Unix SIGTERM. From the first [`Stop::listen`] on, neither ends this process by

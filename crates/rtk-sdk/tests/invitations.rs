@@ -27,7 +27,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{BrokerClient, IntroductionStatus, SpaceKind};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, SpaceId, Timestamp};
-use sdk::{Member, close_broker_client};
+use sdk::{Member, close_broker_client, recovery};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -378,6 +378,10 @@ impl Team {
     /// As [`Self::link`], with a device that has shown nobody its introduction card yet.
     async fn link_unseen(&mut self, who: usize, seed: u64) -> usize {
         let device = self.members[who].link_device(&self.world.pki, seed).await;
+        self.logged(who, device).await
+    }
+    /// `device` of `who` takes the next place in the team's members, and the log names it.
+    async fn logged(&mut self, who: usize, device: Member) -> usize {
         let identity = |member: &Member| member.endpoint.clone();
         let mut devices = Vec::new();
         for endpoint in [identity(&self.members[who]), identity(&device)] {
@@ -1817,6 +1821,83 @@ async fn ones_own_second_computer_comes_into_the_note_to_self() {
         team.settled(ALICE, ALICE).await,
         IntroductionStatus::Accepted
     );
+    team.close().await;
+}
+
+/// A computer that the recovery code let in is not even asked into the note-to-self once another
+/// device of the person objected to that recovery (§4.6), although it is a device of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_that_was_objected_to_is_not_asked_into_the_note_to_self() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7471, 1).await;
+    let principal = team.members[ALICE].principal;
+    let code = recovery::with_code(&mut team.members[ALICE]).await;
+    let phone = team.link(ALICE, 7475).await;
+    let first = team.members[ALICE].endpoint.clone();
+    let key_of = |keystore: &rtk_crypto::MemoryKeyStore| {
+        rtk_crypto::KeyStore::signing_key(keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap()
+    };
+
+    // The thief's computer runs our program and has everything a device of Alice's has. Only her
+    // first computer reads of the objection: the thief's has nothing by which to refuse an
+    // invitation itself.
+    let made = sdk::NewDevice::create(&team.world.pki, 7476).await;
+    let thief = recovery::Device {
+        id: made.endpoint.device(),
+        key: key_of(&made.keystore),
+    };
+    let recovered_at = team.world.pki.now();
+    let certificate = thief.recovered(principal, &code, recovered_at);
+    let recovered = thief.announcement(&certificate, &code);
+    let veto = recovery::objection(
+        &certificate,
+        recovered_at,
+        &key_of(&team.members[phone].keystore),
+    );
+    let read = async |team: &Team, position, at, record| {
+        let notice = recovery::journaled(&team.world.pki, position, at, record);
+        first.take_identity_notices(vec![notice]).await.unwrap();
+    };
+    read(&team, 1, recovered_at, recovered).await;
+    let mut facts = first.identity_facts(principal).await.unwrap();
+    let logged = team.world.pki.kt(certificate.statement.clone());
+    facts.kt.push(logged);
+    let signer = code.verifying_key();
+    let device = made.install(&team.world.pki, facts, certificate, signer);
+    let device = device.await;
+    let stolen = team.logged(ALICE, device).await;
+    team.pass(stolen).await.unwrap();
+    team.consult_log().await;
+    read(&team, 2, team.world.pki.now(), veto).await;
+    for (device, withheld) in [(phone, false), (stolen, true)] {
+        let device = team.members[device].device;
+        let held = first.high_risk_withheld(principal, device).await;
+        assert_eq!(held.unwrap(), withheld);
+    }
+
+    team.note_to_self(ALICE).await;
+    let ask = ConsentAction::Admission;
+    for device in [phone, stolen] {
+        team.answer(device, ask, ConsentDecision::Ask).await;
+    }
+    let asked = async |who: usize| {
+        !team.members[who]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    };
+    team.invite(ALICE, ALICE).await;
+    team.until("the phone's airlock", async || asked(phone).await)
+        .await;
+    for _ in 0..3 {
+        let _ = team.pass(ALICE).await;
+        let _ = team.pass(stolen).await;
+    }
+    assert!(!asked(stolen).await);
     team.close().await;
 }
 

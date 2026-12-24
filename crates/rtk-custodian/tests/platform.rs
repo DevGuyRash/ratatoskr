@@ -16,10 +16,10 @@ use common::*;
 use rtk_custodian::{
     Custodian,
     adapter::platform::{File, Output, PhoneCommand, Profile, Request},
-    protocol::{UseAnswer, UseCall},
+    protocol::{IngestAnswer, UseAnswer, UseCall},
 };
-use rtk_proto::{ExtKey, ExternalClass, UseEffect, UseResult};
-use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UsePolicy};
+use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
+use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, SecretKind, SecretUseDeniedReason};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -35,16 +35,8 @@ fn effect() -> UseEffect {
         ext_key: ExtKey(random32()),
     }
 }
-async fn install(
-    c: &Custodian,
-    env: &Env,
-    profile: &Profile,
-    destination: Destination,
-    request: &Request,
-    value: &[u8],
-) -> (Creator, Cell, UsePolicy) {
-    let creator = Creator::new(1);
-    let cell = Cell::register(c, env.now()).await;
+/// The one use that lets `profile` do what `request` does.
+fn clause(profile: &Profile, destination: Destination, request: &Request) -> UseClause {
     let mut clause = bound(
         "bridge-platform",
         request.operation(),
@@ -70,6 +62,19 @@ async fn install(
             },
         );
     }
+    clause
+}
+async fn install(
+    c: &Custodian,
+    env: &Env,
+    profile: &Profile,
+    destination: Destination,
+    request: &Request,
+    value: &[u8],
+) -> (Creator, Cell, UsePolicy) {
+    let creator = Creator::new(1);
+    let cell = Cell::register(c, env.now()).await;
+    let clause = clause(profile, destination, request);
     let p = policy(
         &creator,
         c.identity().custodian_key,
@@ -3348,4 +3353,240 @@ async fn a_deletion_takes_back_the_files_of_a_post_or_is_unfinished() {
             );
         }
     }
+}
+
+/// Any host directly below `slack.com`: the only address that is not exact.
+const ANY_SLACK_SOCKET: &str = "wss://*.slack.com";
+
+fn slack_socket(gateway: &str) -> Profile {
+    Profile {
+        platform: "slack".into(),
+        account: "workspace".into(),
+        gateway: gateway.into(),
+        gateway_pin: [0; 32],
+    }
+}
+
+/// A `*` is refused when the secret is stored wherever the credential itself would go to the host,
+/// for every other name and platform, and beside a pin, which names one certificate and no host.
+#[tokio::test]
+async fn a_policy_names_every_host_but_slacks_socket_exactly() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let receive = Gateway::receive();
+    let upload = Request::Upload {
+        target: "C1".into(),
+        file: File {
+            name: "a".into(),
+            media_type: "text/plain".into(),
+            bytes: b"a".to_vec(),
+        },
+    };
+    let download = Request::Download {
+        url: "https://files.slack.com/files-pri/T1-F1/a".into(),
+    };
+    let any = slack_socket(ANY_SLACK_SOCKET);
+    let mut both = clause(&any, fake.destination(), &receive);
+    let ParameterRule::Enumeration(gateways) = both.parameters.get_mut("gateway").unwrap() else {
+        panic!("a fixed gateway");
+    };
+    gateways.insert("wss://*.example.org".into());
+    let refused = [
+        (
+            "a file goes there",
+            clause(&any, fake.destination(), &upload),
+        ),
+        (
+            "a token goes there",
+            clause(&any, fake.destination(), &download),
+        ),
+        (
+            "the token goes to the origin",
+            clause(
+                &slack_socket("wss://wss-primary.slack.com"),
+                Destination::Origin {
+                    origin: "https://*.slack.com".into(),
+                    identity_pin: [0; 32],
+                },
+                &receive,
+            ),
+        ),
+        (
+            "another platform",
+            clause(
+                &Profile {
+                    platform: "discord".into(),
+                    ..any.clone()
+                },
+                fake.destination(),
+                &receive,
+            ),
+        ),
+        (
+            "a pin",
+            clause(
+                &Profile {
+                    gateway_pin: [7; 32],
+                    ..any.clone()
+                },
+                fake.destination(),
+                &receive,
+            ),
+        ),
+        ("a second name", both),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "wss://*.example.org",
+            "wss://*.b.slack.com",
+            "wss://*",
+            "wss://*.slack.com:444",
+            "wss://*.slack.com/link",
+            "wss://wss-*.slack.com",
+            "https://*.slack.com",
+            "wss://*.SLACK.com",
+        ]
+        .map(|gateway| {
+            let clause = clause(&slack_socket(gateway), fake.destination(), &receive);
+            (gateway, clause)
+        }),
+    );
+    let put = async |clause: UseClause| {
+        let key = c.identity().custodian_key;
+        let policy = policy(
+            &creator,
+            key,
+            SecretKind::Token,
+            vec![clause],
+            None,
+            env.now(),
+        );
+        let request = creator.request(&policy, IngestOrigin::Import, key, 4, env.now());
+        c.put(
+            &creator.context(),
+            request,
+            zeroize::Zeroizing::new(b"2347".to_vec()),
+        )
+        .await
+    };
+    for (what, clause) in refused {
+        let answer = put(clause).await;
+        assert!(
+            matches!(answer, IngestAnswer::Refused(Outcome::PolicyDenied)),
+            "{what}: {answer:?}"
+        );
+    }
+    let taken = put(clause(&any, fake.destination(), &receive)).await;
+    assert!(
+        matches!(taken, IngestAnswer::PendingActivation { .. }),
+        "{taken:?}"
+    );
+    assert!(fake.seen().is_empty(), "nothing was asked of the platform");
+}
+
+/// With that address in the policy, the host Slack names is one label below `slack.com` at the
+/// ordinary port. Nothing listens there in this test, so the one that is good fails at the
+/// connection, and every other before it. The token reached the pinned API alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slack_names_a_host_directly_below_its_own_name() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let named = Arc::new(Mutex::new(String::new()));
+    let fake = Fake::start(&ca, {
+        let named = named.clone();
+        move |_| Reply::Json(200, json!({"ok": true, "url": *named.lock().unwrap()}))
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[
+            &fake.origin,
+            "wss://wss-primary.slack.com",
+            // The network would allow these two, so only the rule for the name refuses them.
+            "wss://a.b.slack.com",
+            "wss://wss-primary.slack.com:8443",
+        ],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let profile = slack_socket(ANY_SLACK_SOCKET);
+    let receive = Gateway::receive();
+    // Refusals use up a secret's attempts, so each address meets a secret of its own.
+    let opened = async |url: &str| {
+        *named.lock().unwrap() = url.into();
+        let token = data_encoding::HEXLOWER.encode(&random32());
+        let (creator, cell, policy) = install(
+            &c,
+            &env,
+            &profile,
+            fake.destination(),
+            &receive,
+            token.as_bytes(),
+        )
+        .await;
+        let shown = c.explain(policy.handle).await.unwrap().handle;
+        assert!(
+            shown
+                .labels()
+                .iter()
+                .any(|label| label.contains("any host directly below slack.com")),
+            "{:?}",
+            shown.labels()
+        );
+        let asked = fake.seen().len();
+        let outcome = refusal(
+            &c.use_secret(call(
+                &creator,
+                &cell,
+                &policy,
+                &profile,
+                &receive,
+                UseEffect::Internal,
+                &env,
+            ))
+            .await,
+        );
+        assert_eq!(fake.seen().len(), asked + 1, "{url}: Slack was asked once");
+        outcome
+    };
+    for url in [
+        "wss://slack.com/link/?ticket=1",
+        "wss://a.b.slack.com/link/?ticket=1",
+        "wss://slack.com.example.org/link/?ticket=1",
+        "wss://wss-primary.slack.com.example.org/link/?ticket=1",
+        "wss://notslack.com/link/?ticket=1",
+        "wss://.slack.com/link/?ticket=1",
+        "wss://*.slack.com/link/?ticket=1",
+        "wss://wss-primary.slack.com./link/?ticket=1",
+        "wss://WSS-primary.slack.com/link/?ticket=1",
+        "wss://127.0.0.1/link/?ticket=1",
+        "wss://2130706433/link/?ticket=1",
+        "wss://[::1]/link/?ticket=1",
+        "wss://wss-primary.slack.com:8443/link/?ticket=1",
+        "wss://somebody@wss-primary.slack.com/link/?ticket=1",
+        "https://wss-primary.slack.com/link/?ticket=1",
+        "ws://wss-primary.slack.com/link/?ticket=1",
+    ] {
+        let outcome = opened(url).await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::PolicyDenied | Outcome::SecretUseDenied { .. }
+            ),
+            "{url}: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        opened("wss://wss-primary.slack.com/link/?ticket=1").await,
+        Outcome::TargetUnavailable
+    );
 }

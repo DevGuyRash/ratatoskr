@@ -203,7 +203,7 @@ pub struct KtAdmissionEvidence {
 impl KtAdmissionEvidence {
     /// Whether the head is recent enough, whoever observed it.
     fn current(&self, now: Timestamp, max_staleness: DurationMs) -> bool {
-        self.head_at <= now && now.saturating_since(self.head_at) <= max_staleness
+        self.head_at.is_fresh(now, max_staleness)
     }
 
     /// Checks freshness and independent-witness requirements.

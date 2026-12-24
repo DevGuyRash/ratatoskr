@@ -18,6 +18,20 @@ const OPERATOR: &str = r#"#!/usr/bin/bash
 set -eu
 export PATH=/usr/bin
 cd /proof
+# The host stamps what is written here with its own time, so this clock is off by exactly `clock`.
+keep_time() {
+  local off host
+  off=$(< clock)
+  [ "$off" != "${kept:-}" ] || return 0
+  : > stamp
+  host=$(stat -c %.3Y stamp)
+  host=$((${host/./} + off))
+  date -s "@$((host / 1000)).$(printf %03d $((host % 1000)))"
+  kept=$off
+  echo "$off" > kept.part
+  mv kept.part kept
+}
+keep_time
 modprobe virtio_net
 device=
 until [ -n "$device" ]; do
@@ -35,7 +49,7 @@ until [ -e request ]; do sleep 0.1; done
 bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
 mv answer.part answer
 bin/rtkd remote-custodian serve --state-dir $state &
-until [ -e stop ]; do kill -0 $!; sleep 0.2; done
+until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
 kill $!
 wait $!
 touch finished
@@ -184,7 +198,8 @@ pub struct Machine {
     pub status: Value,
 }
 impl Machine {
-    pub fn start(rtkd: &Path) -> Self {
+    /// Start it with its clock `ahead` milliseconds ahead of this machine's.
+    pub fn start(rtkd: &Path, ahead: i64) -> Self {
         let share = tempfile::Builder::new()
             .prefix("remote-custodian-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -193,6 +208,7 @@ impl Machine {
         std::fs::create_dir(&bin).unwrap();
         std::fs::copy(rtkd, bin.join("rtkd")).unwrap();
         std::fs::write(bin.join("program"), OPERATOR).unwrap();
+        std::fs::write(share.path().join("clock"), ahead.to_string()).unwrap();
         std::fs::set_permissions(bin.join("program"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         records(share.path(), rtkd);
@@ -226,6 +242,13 @@ impl Machine {
     }
     fn path(&self, name: &str) -> PathBuf {
         self.share.path().join(name)
+    }
+    /// Set its clock `ahead` milliseconds ahead of this machine's.
+    pub fn set_clock(&self, ahead: i64) {
+        std::fs::remove_file(self.path("kept")).unwrap();
+        std::fs::write(self.path("clock.part"), ahead.to_string()).unwrap();
+        std::fs::rename(self.path("clock.part"), self.path("clock")).unwrap();
+        self.wait("kept");
     }
     fn log(&self) -> String {
         std::fs::read_to_string(self.path("log")).unwrap_or_default()

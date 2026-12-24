@@ -104,6 +104,7 @@ async fn start_or_join(
     // interrupted here is only the waiting.
     let mut stop = crate::Stop::listen().map_err(|_| SurfaceError::Startup)?;
     let mut starts = 0;
+    let mut why;
     let begun = std::time::Instant::now();
     loop {
         // Two daemons cannot have one installation: the one that is there is waited for.
@@ -123,7 +124,7 @@ async fn start_or_join(
                     if answers.is_some_and(|since| since.elapsed() > UNSHARED)
                         || begun.elapsed() > START_PATIENCE
                     {
-                        return Err(SurfaceError::DaemonEnded);
+                        return Err(SurfaceError::DaemonEnded(None));
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -139,7 +140,10 @@ async fn start_or_join(
         }
         match DaemonLease::start_owned(state, start).await {
             Ok(lease) => return Ok((lease.client().clone(), Some(lease))),
-            Err(SurfaceError::DaemonEnded) => starts += 1,
+            Err(SurfaceError::DaemonEnded(words)) => {
+                starts += 1;
+                why = words;
+            }
             Err(error) => return Err(error),
         }
         // Another one may have come first and not hold the installation yet.
@@ -162,7 +166,7 @@ async fn start_or_join(
             Ok(Some(client)) => return Ok((client, None)),
             Ok(None) if begun.elapsed() < START_PATIENCE => {}
             Err(_) if start.share && starts < STARTS => {}
-            _ => return Err(SurfaceError::DaemonEnded),
+            _ => return Err(SurfaceError::DaemonEnded(why)),
         }
     }
 }

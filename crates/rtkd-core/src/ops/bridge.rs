@@ -569,9 +569,14 @@ pub(crate) mod enabled {
             }
             Err(error) => return Err(domain(error)),
         };
-        attach::invite(endpoint, &client, &registration)
-            .await
-            .map_err(domain)?;
+        attach::invite(
+            endpoint,
+            &client,
+            runtime.kt_source().await.as_ref(),
+            &registration,
+        )
+        .await
+        .map_err(domain)?;
         // The approval is spent by the attachment it was asked for. Until here a retry finds the
         // attachment already made and carries on from where it stopped.
         attach::forget(&store, proposal).await.map_err(domain)?;

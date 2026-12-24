@@ -22,7 +22,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [evidence_gap](tests/evidence_gap.rs) | A restored broker's evidence-gap mark, an ordinary restart, and a token that cannot settle the marked effect |
 | [network_lifecycle](tests/network_lifecycle.rs) | Certificate issuance, renewal, replacement, restart and relay failure |
 | [release_channel](tests/release_channel.rs) | Native installer verification of delivered bytes and persisted downgrade authority |
-| [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, a veiled use, attacks, damage, restart, upgrade and removal |
+| [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, a veiled use, workers that notice and mirror by themselves, attacks, damage, restart, upgrade and removal |
 | [remote_custodian](tests/remote_custodian.rs) | A custodian on another machine, for which a disposable guest stands: setup, SC-1 and its absence on the same machine, a signing key put there from a second computer, its use and its end |
 | [wording](tests/wording.rs) | Appendix F wording in CLI strings, rendered labels and six counterexamples |
 
@@ -38,9 +38,9 @@ The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordere
 
 [system_install](tests/system_install.rs) needs root, distinct accounts and systemd, so it boots a disposable QEMU/KVM guest as an ordinary user. The guest runs the host's own kernel image and read-only `/usr` over 9p, keeps every write in memory, has no network, and is gone when the test ends. It needs `/dev/kvm`, `qemu-system-x86_64`, `cpio`, systemd and a readable `/usr/lib/modules/<version>/vmlinuz` with its 9p modules; `RTK_GUEST_KERNEL=<version>` picks one. Without them the test fails, unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
 
-A base installs the services and brings them to SC-2. The parts `custody`, `veiled`, `upgrades`, `organization` and `removal` then each start from what the base left, two guests at a time. While you work on one, name it after `--`: only that part runs, on the base an earlier run left for the same builds of `rtkd`, `rtk-broker` and `rtk-cell-init`. That proves nothing by itself.
+A base installs the services and brings them to SC-2. The parts `custody`, `veiled`, `upgrades`, `organization` and `removal` then each start from what the base left, and `journey` from an empty machine, two guests at a time. While you work on one, name it after `--`: only that part runs, on the base an earlier run left for the same builds of `rtkd`, `rtk-broker` and `rtk-cell-init`. That proves nothing by itself.
 
-One part does not pass yet and runs only by name: `journey`, the installed `rtkd run` and `rtkd bridge slack` posting by themselves. The proof lists it under `not_covered`.
+A part that does not pass yet goes into `OPEN`: it runs only by name, and the proof lists it under `not_covered`. There is none now.
 
 A passing run of all of it writes `target/system-install-proof.json`, which names the build it proved. The `release-records` tool turns that into the records an installation needs, signed by whoever ships the build:
 

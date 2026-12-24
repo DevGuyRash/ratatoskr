@@ -276,6 +276,14 @@ async fn an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_o
     // §4.2: the operator's native client asks for a ticket; its bearer token comes back sealed
     // to that client's key, and the ticket lapses after 24 hours by default.
     let native = native_key();
+    // One for a service is refused before anything of it is used: a daemon that is no bridge would
+    // not start again as one (§17.5).
+    let operator = "Acme Bridges".into();
+    let service = TicketPrincipal::Service { operator };
+    let service = api::completed(a.call::<ops::Enroll>(&issue(&native, service, None)).await);
+    let service = service.ticket.unwrap().decode().unwrap().ticket;
+    let service = present(&service, None, None, None);
+    reported(d.call::<ops::Enroll>(&service).await, Outcome::NotAdmitted);
     let grant = api::completed(
         a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
             .await,

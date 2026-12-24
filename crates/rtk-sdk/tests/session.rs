@@ -1018,9 +1018,10 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
                 assert!(!w.alice.endpoint.broker_regressed());
                 let trouble = w.alice.endpoint.trouble(space).await.unwrap();
                 assert!(trouble.regressions.is_empty());
-                assert_eq!(
+                // The forced update that erases it may be through by now.
+                assert_ne!(
                     w.alice.endpoint.erasure(target).await.unwrap(),
-                    rtk_sdk::Erasure::Burned
+                    rtk_sdk::Erasure::Held
                 );
             }
             LostMessage::LeftOut => {

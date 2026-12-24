@@ -762,10 +762,7 @@ pub async fn finish(state: &Path) -> Result<()> {
     // A run that was cut off after this step finds the identity installed, and goes on.
     let identity = match endpoint.identity().await {
         Ok(identity) if identity.certificate == recovered.approval.certificate => identity,
-        _ => endpoint
-            .install_link(recovered.approval)
-            .await
-            .map_err(domain)?,
+        _ => crate::identity::install_link(endpoint, recovered.approval).await?,
     };
     runtime.save_bootstrap(identity)?;
     endpoint

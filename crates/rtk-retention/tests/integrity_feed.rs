@@ -617,6 +617,42 @@ fn burn_feed_is_ordered_first_in_catchup_and_every_gate_checks_freshness() {
     assert_contradicted(feed.apply(&entry, Some(&t), false));
 }
 
+/// The broker's clock may be a minute ahead of the reader's (§3.9). Such a head opens the gates at
+/// once, and for fifteen minutes from its date. Position and hash say which head it is, so an older
+/// or another one gains nothing by a later date.
+#[test]
+fn a_head_dated_a_minute_ahead_opens_the_gates_and_orders_nothing() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let (t, entry) = burn_entry(&f);
+    let mut feed = BurnFeed::new(space());
+    feed.apply(&entry, Some(&t), false).unwrap();
+    let minute = defaults::CLOCK_LEAD;
+    let head = |position, hash, at| {
+        let journal = FeedHead { position, hash };
+        let through = Seq(10);
+        let space = space();
+        let head = BurnFeedHead {
+            space,
+            journal,
+            through,
+            at,
+        };
+        Signed::sign(head, &f.broker).unwrap()
+    };
+    let now = day(1);
+    let ahead = now.saturating_add(minute);
+    let finish = |feed: &mut BurnFeed, head| feed.finish_sync(&head, &f.broker_public, now);
+    assert!(finish(&mut feed, head(0, [0; 32], ahead)).is_err());
+    assert_contradicted(finish(&mut feed, head(1, [9; 32], ahead)));
+    assert!(!feed.catch_up_ready());
+    finish(&mut feed, head(1, entry.hash().0, ahead)).unwrap();
+    let gate = |now| feed.check_gate(GatedAction::Egress, now, defaults::BURN_SYNC_MAX_STALENESS);
+    gate(now).unwrap();
+    let last = ahead.saturating_add(defaults::BURN_SYNC_MAX_STALENESS);
+    gate(last).unwrap();
+    assert!(gate(last.saturating_add(DurationMs::from_millis(1))).is_err());
+}
+
 #[test]
 fn nonburn_authority_positions_explain_sparse_burns_but_missing_entries_do_not() {
     let f = Fixture::new([AtTime { at: day(1) }]);
@@ -757,7 +793,7 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
                 hash: feed.journal_head().hash.0,
             },
             through: Seq(0),
-            at: time(1001),
+            at: time(1001).saturating_add(defaults::CLOCK_LEAD),
         },
         &f.broker,
     )

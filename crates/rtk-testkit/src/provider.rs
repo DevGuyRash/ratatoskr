@@ -1,5 +1,5 @@
-//! The providers a bridge's own process meets (§21.2, §17.6): GitHub, Discord with its gateway, the
-//! two telephony providers, the Bot Framework's connector, Telegram and a Matrix homeserver.
+//! The providers a bridge's own process meets (§21.2, §17.6): GitHub, Discord with its gateway, Slack
+//! with its socket, the two telephony providers, the Bot Framework's connector, Telegram and a Matrix homeserver.
 //! Each answers its documented API with its documented shapes and refusals and holds what it accepted, and each can misbehave as
 //! the real one does: limit a caller, lose the answer to a request it took, refuse, end a session,
 //! repeat and reorder what it delivers.
@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 mod matrix;
+mod slack;
 mod telegram;
 pub mod telephone;
 
@@ -37,6 +38,7 @@ pub mod telephone;
 pub enum Provider {
     GitHub,
     Discord,
+    Slack,
     Telnyx,
     Twilio,
     Teams,
@@ -106,6 +108,8 @@ pub mod known {
     pub const ISSUE: &str = "7";
     pub const GUILD: &str = "900000000000000001";
     pub const CHANNEL: &str = "900000000000000002";
+    pub const TEAM: &str = "T0ACME";
+    pub const SLACK_CHANNEL: &str = "C0MIRROR";
     pub const BOT: &str = "900000000000000003";
     /// The bridge's own number, and the messaging profile it belongs to.
     pub const NUMBER: &str = "+15550100001";
@@ -153,6 +157,7 @@ struct Inner {
     interactions: BTreeMap<String, Interaction>,
     telegram: telegram::Telegram,
     matrix: matrix::Matrix,
+    slack: slack::Slack,
     /// The name and bytes of each file posted to Telegram or Matrix.
     files_received: Vec<(String, Vec<u8>)>,
     legs: Vec<telephone::Leg>,
@@ -217,6 +222,14 @@ fn random_hex() -> String {
 
 impl ProviderFake {
     pub async fn start(ca: &TestCa, provider: Provider) -> Self {
+        Self::begin(ca, provider, &[]).await
+    }
+    /// Slack whose socket is at `hosts` and port 443, a different one each time, as Slack does it.
+    /// Whoever runs this may bind that port, and has the names lead to loopback.
+    pub async fn slack_at(ca: &TestCa, hosts: &[&str]) -> Self {
+        Self::begin(ca, Provider::Slack, hosts).await
+    }
+    async fn begin(ca: &TestCa, provider: Provider, hosts: &[&str]) -> Self {
         // Assembled at run time: no token-shaped literal is stored in the source.
         let credential = random_hex();
         let signing = match provider {
@@ -242,6 +255,7 @@ impl ProviderFake {
             interactions: BTreeMap::new(),
             telegram: Default::default(),
             matrix: Default::default(),
+            slack: Default::default(),
             files_received: Vec::new(),
             legs: Vec::new(),
             commands: Vec::new(),
@@ -263,9 +277,21 @@ impl ProviderFake {
         )
         .await;
         let gateway = match provider {
-            Provider::Discord => Some(Gateway::start(ca, state.clone()).await),
+            Provider::Discord | Provider::Slack => {
+                Some(Gateway::start(ca, state.clone(), hosts).await)
+            }
             _ => None,
         };
+        if let (Provider::Slack, Some(gateway)) = (provider, &gateway) {
+            lock(&state).slack_starts(
+                server.base_url(),
+                if hosts.is_empty() {
+                    vec![gateway.url.clone()]
+                } else {
+                    hosts.iter().map(|host| format!("wss://{host}")).collect()
+                },
+            );
+        }
         Self {
             server,
             state,
@@ -290,9 +316,12 @@ impl ProviderFake {
             self.url()
         }
     }
-    /// The gateway's WebSocket URL and certificate pin (Discord).
+    /// The gateway's or socket's WebSocket URL and certificate pin (Discord, Slack).
     pub fn gateway(&self) -> (String, [u8; 32]) {
-        let gateway = self.gateway.as_ref().expect("only Discord has a gateway");
+        let gateway = self
+            .gateway
+            .as_ref()
+            .expect("only Discord and Slack have a gateway");
         (gateway.url.clone(), gateway.spki)
     }
     /// The credential the provider's API takes: a token, or the client secret it is minted from.
@@ -839,6 +868,9 @@ impl Inner {
         if self.provider == Provider::Telegram {
             return self.telegram(path, query, headers, body);
         }
+        if self.provider == Provider::Slack {
+            return self.slack(method, path, headers, body);
+        }
         let authorization = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok());
@@ -947,8 +979,8 @@ impl Inner {
             Provider::GitHub | Provider::Telnyx | Provider::Matrix => {
                 authorization == format!("Bearer {credential}")
             }
-            // Its token is in the path.
-            Provider::Telegram => false,
+            // Telegram's token is in the path; Slack judges its two by the call.
+            Provider::Telegram | Provider::Slack => false,
             Provider::Discord => authorization == format!("Bot {credential}"),
             Provider::Twilio => {
                 let login = format!("{}:{credential}", known::ACCOUNT);
@@ -1040,7 +1072,7 @@ impl Inner {
                 Provider::Teams => path.starts_with("/teams/v3/conversations/"),
                 // A telephony provider has no request that takes a text message back.
                 Provider::Telnyx | Provider::Twilio => false,
-                Provider::Telegram | Provider::Matrix => false,
+                Provider::Telegram | Provider::Matrix | Provider::Slack => false,
             };
             return match self
                 .posts
@@ -1205,12 +1237,16 @@ impl Inner {
 }
 
 impl Gateway {
-    async fn start(ca: &TestCa, state: Arc<Mutex<Inner>>) -> Self {
-        let certificate = ca.issue_localhost();
+    async fn start(ca: &TestCa, state: Arc<Mutex<Inner>>, hosts: &[&str]) -> Self {
+        let (certificate, port) = if hosts.is_empty() {
+            (ca.issue_localhost(), 0)
+        } else {
+            (ca.issue_server(hosts), 443)
+        };
         let spki = rtk_net::tls::SpkiPin::from_certificate(certificate.chain()[0].as_ref())
             .expect("the gateway certificate")
             .0;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("a loopback port");
         let url = format!(
@@ -1218,6 +1254,7 @@ impl Gateway {
             listener.local_addr().expect("bound").port()
         );
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(certificate.server_config()));
+        let slack = lock(&state).provider == Provider::Slack;
         let (dispatch, _) = broadcast::channel(256);
         let (drop, dropped) = watch::channel(0);
         let sender = dispatch.clone();
@@ -1232,6 +1269,10 @@ impl Gateway {
                 let (events, mut dropped) = (sender.subscribe(), dropped.clone());
                 connections.spawn(async move {
                     dropped.mark_unchanged();
+                    if slack {
+                        slack::converse(tcp, acceptor, state, events, dropped).await;
+                        return;
+                    }
                     tokio::select! {
                         _ = dropped.changed() => {}
                         _ = converse(tcp, acceptor, state, events) => {}

@@ -322,7 +322,7 @@ impl Endpoint {
             let policy = space::load(ctx.tx, space)?.policy;
             let marks = crate::facts::marks_in(ctx, space)?;
             let fresh = |at: Option<rtk_types::Timestamp>, bound| {
-                at.is_some_and(|at| at <= ctx.now && ctx.now.saturating_since(at) <= bound)
+                at.is_some_and(|at| at.is_fresh(ctx.now, bound))
             };
             let kt = fresh(marks.kt_at, policy.kt_max_staleness);
             let witnessed = marks.kt_witnesses >= policy.witness_k;

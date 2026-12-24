@@ -404,8 +404,7 @@ fn evaluate(
 pub(crate) fn standing_fresh(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     let marks = facts::marks_in(ctx, space)?;
     Ok(marks.revocation.is_some_and(|(_, at)| {
-        at <= ctx.now
-            && ctx.now.saturating_since(at) <= rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+        at.is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
     }))
 }
 
