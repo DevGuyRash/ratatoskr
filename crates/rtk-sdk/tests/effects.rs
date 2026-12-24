@@ -4458,6 +4458,15 @@ async fn an_unknown_effect_is_settled_by_its_own_key_and_never_called_again() {
     failpoints::set("executor.pb3", Action::Error);
     assert!(runner.run(&t.a, space, request, &system).await.is_err());
     failpoints::remove("executor.pb3");
+    assert!(
+        runner
+            .open_question(&t.a, space, request)
+            .await
+            .unwrap()
+            .is_none(),
+        "a journal that cannot be read may hold a gap, which a person decides about"
+    );
+    t.broker.serve_evidence();
     let asked = runner
         .open_question(&t.a, space, request)
         .await
