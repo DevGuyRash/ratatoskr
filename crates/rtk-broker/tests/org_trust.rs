@@ -121,13 +121,13 @@ async fn altered_copies(mut env: Env) {
     let outsider = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
     let mut signed = genuine.clone();
     signed.add_signer(&outsider).unwrap();
-    let stranger = signed.signer_signatures[2].clone();
+    let stranger = signed.signer_signatures[2];
     for padding in [
-        vec![named[0].clone(); 65],
-        vec![named[0].clone()],
+        vec![named[0]; 65],
+        vec![named[0]],
         vec![stranger],
         // One of the signers, with a signature of somebody else's.
-        vec![(signers.0[2].verifying_key(), named[0].1.clone())],
+        vec![(signers.0[2].verifying_key(), named[0].1)],
     ] {
         let mut padded = genuine.clone();
         padded.signer_signatures.extend(padding);
