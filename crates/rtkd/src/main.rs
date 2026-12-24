@@ -515,6 +515,11 @@ enum Command {
     #[cfg(any(unix, windows))]
     #[command(hide = true)]
     AgentKeeper,
+    /// Start the agents that messages wake, in this session, for the installed endpoint service
+    /// (§17.5 system install). `rtkd-starter.service` of your user services runs it. What it
+    /// starts is in `~/.config/ratatoskr/agents.toml`.
+    #[cfg(target_os = "linux")]
+    AgentStarter,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
         /// Run as the installed custodian of this service, under its own user (§17.5).
@@ -853,6 +858,8 @@ fn entry() -> Result<()> {
         Command::Server { step } => runtime()?.block_on(server::run(step)),
         #[cfg(any(unix, windows))]
         Command::AgentKeeper => rtkd_core::agent::keeper::run(),
+        #[cfg(target_os = "linux")]
+        Command::AgentStarter => runtime()?.block_on(rtkd_core::agent::starter::run()),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
@@ -1872,6 +1879,8 @@ async fn run(
     let _operator = rtkd_core::server::hold_operator(&state_dir)?;
     if installed.is_some() {
         config.require_installed()?;
+    } else {
+        config.require_commands()?;
     }
     // A configured remote custodian (§17.5, SC-1) replaces the custodian child: no local
     // custodian runs, and every gate call goes to its use API.
@@ -2248,10 +2257,20 @@ async fn run(
         };
         #[cfg(not(target_os = "linux"))]
         let api = LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?;
+        // An installed service starts nothing itself: its operator's session does (§17.5).
         #[cfg(target_os = "linux")]
-        let serves_other_account = installed.is_some();
+        let host = match &installed {
+            Some((service @ Service::Endpoint, custodian)) => {
+                let operator = custodian.installation().operator_uid();
+                rtkd_core::agent::Host::Session(
+                    rtkd_core::agent::starter::Starter::bind(&service.starter_socket(), operator)
+                        .await?,
+                )
+            }
+            _ => rtkd_core::agent::Host::Here,
+        };
         #[cfg(not(target_os = "linux"))]
-        let serves_other_account = false;
+        let host = rtkd_core::agent::Host::Here;
         // Agents are woken only by a daemon that stays: one that a single command owns would end
         // the agent with itself (PRD §11.7). Wakes it receives stay due for the next. A shared
         // one stays: `rtk daemon run`, the user service and `rtk-mcp` keep it.
@@ -2259,7 +2278,7 @@ async fn run(
         let agents = if of_one_command || matches!(enroll, rtkd_core::endpoint::EnrollAs::Bridge(_)) {
             None
         } else {
-            Some(rtkd_core::agent::AgentWorker::start(context.clone(), serves_other_account).await?)
+            Some(rtkd_core::agent::AgentWorker::start(context.clone(), host).await?)
         };
         // An installed service has no session behind it to attach its broker.
         #[cfg(target_os = "linux")]

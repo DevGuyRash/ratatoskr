@@ -15,13 +15,11 @@
 //! ends its runs, as a keeper does when its daemon is gone. The record of a run
 //! ([`rtk_adapters::activation`]) is with the starter, so an interrupted run is settled with the
 //! next starter that connects.
-use super::{keeper, launch_environment, overlaps};
+use super::{Found, keeper, launch_environment, overlaps};
 use crate::ops::DispatchContext;
 use crate::service::{Access, Installation, Service, own_installer};
 use crate::{Error, Result};
-use rtk_adapters::activation::{
-    ActivationCommand, Authorized, Recovered, Run, RunSettings, recover,
-};
+use rtk_adapters::activation::{ActivationCommand, Authorized, Recovered, Run, RunSettings};
 use rtk_ipc::{LocalStream, MAX_FRAME_SIZE, PeerListener, read_frame, write_frame};
 use rtk_types::{ActivationId, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
@@ -81,24 +79,6 @@ enum Answer {
     State(Found),
 }
 
-/// What a run's record says.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Found {
-    pub state: Recovered,
-    /// Whether there is a record at all.
-    pub recorded: bool,
-}
-impl Found {
-    pub fn of(directory: &Path) -> Result<Self> {
-        // Looking makes no record, but a run that is looked at has one.
-        let recorded = directory.exists();
-        Ok(Self {
-            state: recover(directory).map_err(super::domain)?,
-            recorded,
-        })
-    }
-}
-
 async fn send(stream: &mut LocalStream, value: &impl Serialize) -> Result<()> {
     let bytes = Zeroizing::new(
         serde_json::to_vec(value).map_err(|_| Error::malformed("agent starter frame"))?,
@@ -140,7 +120,11 @@ impl Starter {
 
     /// Take starters in until the daemon stops. The one that is connected stays usable after
     /// that, because the runs in progress end through it.
-    pub(super) async fn listen(self: Arc<Self>, context: Arc<DispatchContext>, stop: CancellationToken) {
+    pub(super) async fn listen(
+        self: Arc<Self>,
+        context: Arc<DispatchContext>,
+        stop: CancellationToken,
+    ) {
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
@@ -217,8 +201,8 @@ impl Starter {
 
     /// Start a run. `Err` in the answer is why the starter did not; its record then says whether
     /// anything can have run.
-    pub(super) async fn start(&self, order: Order) -> Result<std::result::Result<(), String>> {
-        match self.ask(&Ask::Start(Box::new(order))).await? {
+    pub(super) async fn start(&self, order: Box<Order>) -> Result<std::result::Result<(), String>> {
+        match self.ask(&Ask::Start(order)).await? {
             Answer::Done => Ok(Ok(())),
             Answer::Refused(reason) => Ok(Err(reason)),
             Answer::State(_) => Err(Error::malformed("agent starter answer")),
@@ -230,7 +214,8 @@ impl Starter {
     pub(super) async fn discard(&self, run: ActivationId) -> Result<()> {
         self.done(&Ask::Discard(run)).await
     }
-    pub(super) async fn state(&self, run: ActivationId) -> Result<Found> {
+    pub(super) async fn find(&self, run: ActivationId) -> Result<Found> {
+        // While its keeper has the run, the starter answers from there.
         match self.ask(&Ask::State(run)).await? {
             Answer::State(found) => Ok(found),
             Answer::Refused(reason) => Err(Error::Explained {
@@ -376,7 +361,7 @@ impl Place {
     }
 }
 
-/// The runs of one connection. Dropping them orders their keepers to end them.
+/// The runs of one connection.
 struct Runs<'a> {
     place: &'a Place,
     held: BTreeMap<ActivationId, Run>,
@@ -444,14 +429,31 @@ pub async fn serve(mut stream: LocalStream, credential: &str, place: &Place) -> 
         place,
         held: BTreeMap::new(),
     };
+    let ended = answer_all(&mut stream, &mut runs).await;
+    // Whoever answers for these runs next finds them over. A keeper needs a few seconds at most.
+    drop(stream);
+    runs.held.values_mut().for_each(Run::stop);
+    let deadline = tokio::time::Instant::now() + super::STOP;
+    while runs
+        .held
+        .values_mut()
+        .any(|run| matches!(run.poll(), Ok(Recovered::Ending)))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(super::POLL).await;
+    }
+    ended
+}
+
+async fn answer_all(stream: &mut LocalStream, runs: &mut Runs<'_>) -> Result<()> {
     loop {
-        let ask = match receive::<Ask>(&mut stream).await {
+        let ask = match receive::<Ask>(stream).await {
             Err(Error::Ipc(_)) => return Ok(()),
             ask => ask?,
         };
         // Nothing else runs in this process, so an answer may block it.
         let answer = runs.answer(ask);
-        send(&mut stream, &answer).await?;
+        send(stream, &answer).await?;
     }
 }
 
@@ -472,7 +474,12 @@ pub async fn run() -> Result<()> {
             return Ok(());
         }
         match ended {
-            Err(error @ Error::Refused { outcome: Outcome::CasConflict, .. }) => return Err(error),
+            Err(
+                error @ Error::Refused {
+                    outcome: Outcome::CasConflict,
+                    ..
+                },
+            ) => return Err(error),
             // The same obstacle is said once, not every two seconds.
             Err(error) if said.as_ref() != Some(&error.to_string()) => {
                 eprintln!("rtkd: agents are not started now: {error}");
