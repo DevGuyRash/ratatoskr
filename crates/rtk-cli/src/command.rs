@@ -3071,7 +3071,7 @@ fn emit_native_open(
     0
 }
 
-/// A snapshot for a person: each message's author, time and text, and its attachments by name.
+/// A snapshot for a person: each message's author and the delegate that wrote it, time and text, and its attachments by name.
 /// Control characters in message content are replaced so a snapshot cannot drive the terminal.
 fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     fn plain(text: &str) -> String {
@@ -3087,7 +3087,11 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     }
     let mut out = String::new();
     for message in &snapshot.messages {
-        out.push_str(&format!("{} at {:?}\n", message.author, message.at));
+        out.push_str(&message.author.to_string());
+        if let Some(delegate) = &message.on_behalf_of {
+            out.push_str(&format!(" (written by its delegate {delegate})"));
+        }
+        out.push_str(&format!(" at {:?}\n", message.at));
         match &message.payload {
             rtk_proto::Payload::Text(text) => {
                 out.push_str(&plain(&text.text));
@@ -5320,6 +5324,42 @@ mod tests {
     #[test]
     fn every_command_names_arguments_that_exist_here() {
         Cli::command().debug_assert();
+    }
+
+    /// PRD §12.5: a delegate's words do not pass for its author's.
+    #[test]
+    fn a_shown_snapshot_says_which_message_a_delegate_wrote() {
+        let author = rtk_types::PrincipalId::from_bytes([1; 16]);
+        let delegate = rtk_types::PrincipalId::from_bytes([2; 16]);
+        let message = |on_behalf_of| rtk_links::snapshot::SnapshotMessage {
+            message: rtk_types::MessageRef {
+                space: SpaceId::from_bytes([3; 16]),
+                seq: rtk_types::Seq(1),
+                header_digest: rtk_types::HeaderDigest::from_bytes([4; 32]),
+            },
+            author,
+            on_behalf_of,
+            thread: rtk_types::ThreadId::from_bytes([5; 16]),
+            at: rtk_types::Timestamp::from_millis(0),
+            payload: rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "done".into(),
+                supersedes: None,
+            }),
+            reply_to: None,
+            refs: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let shown = render_snapshot(&rtk_links::snapshot::Snapshot {
+            messages: vec![message(None), message(Some(delegate))],
+            skipped: Vec::new(),
+        });
+        let shown = String::from_utf8(shown).unwrap();
+        let named: Vec<_> = shown
+            .lines()
+            .filter(|line| line.starts_with(&author.to_string()))
+            .map(|line| line.contains(&delegate.to_string()))
+            .collect();
+        assert_eq!(named, [false, true], "{shown}");
     }
 
     #[test]

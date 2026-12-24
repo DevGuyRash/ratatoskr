@@ -690,6 +690,7 @@ pub(crate) fn writer(
 }
 /// Take over the attribution that came with a copy of an old message (an archive's page, a
 /// backup). The author's signature says who wrote it, and nothing of whoever kept the copy does.
+/// A name this endpoint knows as somebody's own is left out, and the copy shows its author alone.
 pub(crate) fn keep_attribution(
     ctx: &Ctx<'_>,
     header: &rtk_proto::PublicHeader,
@@ -704,14 +705,17 @@ pub(crate) fn keep_attribution(
             .as_ref()
             .is_none_or(|token| rtk_crypto::sha256(&token.0) != a.capability_digest)
         || crate::facts::principal_of(ctx.tx, a.device)? != Some(a.gateway)
-        // A delegate is no member, and must not pass for one.
-        || crate::facts::load(ctx.tx, a.principal)?.is_some()
     {
         return Err(Outcome::PolicyDenied.into());
     }
     signed.verify(&crate::evidence::historical_signer(ctx, a.device, signed)?)?;
     match attribution_of(ctx, header)? {
         Some(held) if held == *signed => Ok(()),
+        // A delegate is no member, and must not pass for one.
+        None if crate::facts::load(ctx.tx, a.principal)?.is_some() => {
+            tracing::warn!(target: "rtk_sdk", delegate = %a.principal, "a delegate under a known name is not shown");
+            Ok(())
+        }
         Some(_) => Err(Outcome::PolicyDenied.into()),
         None => ctx.tx.put(
             ATTRIBUTION,

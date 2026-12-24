@@ -1130,8 +1130,17 @@ mod implementation {
             drop(gate);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let mut pending = next_event(proxy.clone());
+            let ended = async {
+                match &binding.behalf {
+                    Some(live) => live.ended.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(ended);
             let output = loop {
                 tokio::select! {
+                    // A use that is under way is finished and recorded first.
+                    () = &mut ended => return Err(Error::denied("the delegate has ended")),
                     _ = tokio::time::sleep_until(deadline) => return Err(Error::refused(Outcome::TimedOut, "tool run deadline")),
                     event = &mut pending => match event.map_err(|_| Error::refused(Outcome::Failed, "proxy event task"))?? {
                         ProxyEvent::Use(ready) => {

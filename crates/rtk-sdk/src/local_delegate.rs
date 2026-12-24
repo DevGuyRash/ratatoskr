@@ -37,7 +37,7 @@ pub struct DelegateScope {
     pub rights: BTreeSet<Right>,
     pub expires: Timestamp,
     /// Handles it may name. The parent's gate and custodian carry each use out, and the delegate
-    /// never gets a value (§12.5). Omitted where there are none, which keeps the encoding stored
+    /// is not given the value (§12.5). Omitted where there are none, which keeps the encoding stored
     /// scopes had before they could name one.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub secrets: BTreeSet<SecretHandleId>,
