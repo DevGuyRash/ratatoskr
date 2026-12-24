@@ -1,6 +1,6 @@
 # Spaces with members at two brokers (PRD §18.1)
 
-PRD §18.1 says that a space can include members homed on different brokers. This note says how that works here, who is trusted for what, and what is left. The code is in `rtk-sdk/src/partner.rs`, `sequencer.rs` and `contact.rs`, and in `rtk-broker/src/federation.rs`, `peer_trust.rs` and `introduction.rs`.
+**Switched off in this version** ([why](../FOLLOWUPS.md#spaces-and-members)). PRD §18.1 says that a space can include members homed on different brokers. This note says how that works here, who is trusted for what, and what is left. The code is in `rtk-sdk/src/partner.rs`, `sequencer.rs` and `contact.rs`, and in `rtk-broker/src/federation.rs`, `peer_trust.rs` and `introduction.rs`.
 
 ## How it works
 
