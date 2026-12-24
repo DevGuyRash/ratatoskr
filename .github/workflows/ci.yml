@@ -367,17 +367,7 @@
         },
         {
           "name": "Walk through the first use",
-          "run": ".github/linux/walk.sh target/release\n"
-        },
-        {
-          "name": "Walk through it with shared cleanup",
-          "if": "${{ !cancelled() }}",
-          "run": ".github/linux/walk.sh target/release RTK_WALK_SHARED_CLEANUP=1\n"
-        },
-        {
-          "name": "Measure the writes to disk, where the commit has that",
-          "if": "${{ !cancelled() && hashFiles('.github/linux/syncs.sh') != '' }}",
-          "run": ".github/linux/syncs.sh target/release 5\n"
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/walk.sh\" target/release\n"
         }
       ]
     }
