@@ -90,8 +90,10 @@ async fn whoever_changes_a_role_hears_where_the_change_stands() {
     let answer = patient.call::<ops::RoleCreate>(&later, std::time::Duration::from_secs(60));
     let (outcome, reason) = stands(answer.await.unwrap());
     assert_eq!(outcome, Outcome::DurablyQueued);
+    // It may have been under way when the broker went.
+    let honest = ["Not confirmed", "Not sent yet"];
     assert!(
-        reason.contains("nothing has changed until then"),
+        honest.iter().any(|start| reason.starts_with(start)),
         "{reason}"
     );
 }

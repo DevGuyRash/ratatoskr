@@ -144,6 +144,59 @@ async fn a_client_that_starts_sending_works_on_in_the_spaces_it_had() {
     close_broker_client(a).await;
 }
 
+/// Bob wrote something while he was away, and more happened than one read brings: at the end of it Alice
+/// took his right to write. What he wrote does not leave before he has read that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_leaves_before_the_last_page_was_read() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7361).await;
+    let bob = member(&world, 7362).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let template = world.pki.template(SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    world.publish(&alice, &a, space).await;
+    b.flush();
+    world.join(&alice, &a, &bob, space).await;
+    let grown = alice.endpoint.acknowledge_membership(space, None);
+    grown.await.unwrap();
+    close_broker_client(b).await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let waiting = bob.endpoint.send_text(space, thread, "too late".into());
+    let waiting = waiting.await.unwrap();
+
+    // One read brings 256 items at most.
+    for _ in 0..300 {
+        sent(&alice, &a, space).await;
+    }
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some([rtk_policy::Right::new("read").unwrap()].into()),
+        ..Default::default()
+    };
+    let change = alice
+        .endpoint
+        .publish_authority(space, bob.principal, rules)
+        .await;
+    let taken = a.wait_accepted(change.unwrap(), WAIT).await.unwrap();
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= taken
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = bob.endpoint.outbox_status(waiting).await.unwrap();
+    assert!(
+        !matches!(status, OutboxStatus::Accepted { .. }),
+        "{status:?}"
+    );
+    b.close().await;
+    close_broker_client(a).await;
+}
+
 /// The log of keys could not be checked for once, and that takes its head away at once. Whoever keeps
 /// the device ready sees that the feeds have to be read again, however young the rest of them is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
