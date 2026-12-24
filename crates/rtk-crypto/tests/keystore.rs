@@ -544,6 +544,31 @@ fn windows_owner_only_directory_keeps_encrypted_keys_bound_to_the_machine() {
 
 #[cfg(windows)]
 #[test]
+fn windows_protected_machine_key_opens_again_and_is_never_in_its_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("private");
+    rtk_crypto::private_fs::directory(&root).unwrap();
+    let (wrap_file, key_file) = (root.join("machine.key"), root.join("identity.key"));
+    let machine = machine("first");
+    let wrap = MachineKey::load_or_create_protected(&wrap_file).unwrap();
+    drop(FileKeyStore::create(&key_file, Unlock::MachineKey(&wrap), AT_BOUND, &machine).unwrap());
+    let wrap = MachineKey::load_or_create_protected(&wrap_file).unwrap();
+    drop(FileKeyStore::open(&key_file, Unlock::MachineKey(&wrap), &machine).unwrap());
+    // The plain form of the key is exactly 32 bytes, so nobody can take this file for one.
+    let mut held = fs::read(&wrap_file).unwrap();
+    assert!(held.len() > 32);
+    assert!(matches!(
+        MachineKey::load_or_create(&wrap_file),
+        Err(KeyStoreError::Malformed)
+    ));
+    let last = held.len() - 1;
+    held[last] ^= 1;
+    fs::write(&wrap_file, held).unwrap();
+    assert!(MachineKey::load_or_create_protected(&wrap_file).is_err());
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_existing_directory_without_inheritable_owner_permissions_is_refused() {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_permissions::{

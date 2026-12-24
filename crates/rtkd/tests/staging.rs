@@ -48,6 +48,7 @@ fn staged_units_use_the_target_executable_and_reject_relative_paths() {
     }
 }
 
+/// Windows has a system install, but only for the computer it runs on.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn native_system_install_and_uninstall_report_unavailable() {

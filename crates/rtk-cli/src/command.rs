@@ -2757,10 +2757,10 @@ fn refused_install(error: &rtkd_core::Error) -> Value {
     reported(OperationId::Install, outcome, Some(&reason))
 }
 
-/// How this account operates a service of the Linux system install (§17.5).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// How this account operates a service of the system install (§17.5).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use rtkd_core::service::Access;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 struct Access {
     socket: PathBuf,
     server_uid: u32,
@@ -2768,11 +2768,11 @@ struct Access {
     authorization: Zeroizing<String>,
 }
 fn installed_service(name: &str) -> rtkd_core::Result<Access> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         Access::load(rtkd_core::service::Service::parse(name)?)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = name;
         Err(rtkd_core::Error::refused(
@@ -2784,15 +2784,21 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
 
 /// The first `rtk install --system` is the native installer in `rtkd`, run here by the same user
 /// with the same options: root installs, anyone else is refused before anything changes.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
     // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
     // an executable of its own, root runs that one.
     if let Some(own) = rtkd_core::service::own_installer() {
-        let reason = format!(
-            "already installed: upgrade or remove it with `sudo {} install --system …`, which only root can change",
-            own.display()
-        );
+        let own = own.display();
+        let reason = if cfg!(windows) {
+            format!(
+                "already installed: upgrade or remove it in an elevated command prompt with `\"{own}\" install --system …`, which only administrators can change"
+            )
+        } else {
+            format!(
+                "already installed: upgrade or remove it with `sudo {own} install --system …`, which only root can change"
+            )
+        };
         return reported(OperationId::Install, Outcome::PolicyDenied, Some(&reason));
     }
     let run = tokio::process::Command::new(crate::daemon_binary())
@@ -4232,8 +4238,11 @@ async fn stream_secret_plan(
     let trusted_socket = PathBuf::from(&plan.custodian_socket);
     let token_path = trusted_socket.with_extension("token");
     #[cfg(windows)]
-    let file =
-        rtk_crypto::private_fs::open(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    let file = match installed_custodian {
+        Some(custodian) => rtkd_core::service::open_token(&token_path, custodian).ok(),
+        None => rtk_crypto::private_fs::open(&token_path).ok(),
+    }
+    .ok_or(SurfaceError::Authentication)?;
     #[cfg(unix)]
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -4621,7 +4630,7 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Command::Install(args) = &cli.command
         && args.system
         && args.args.is_none()

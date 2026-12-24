@@ -426,16 +426,9 @@ impl SystemInstaller {
         }
         for (service, path) in &self.backup_keys {
             let bytes = source(path, MAX_FILE)?;
-            let binding = crate::recovery::printed_backup_key(&bytes)?;
-            // An agent may have changed the file, and only the person can tell.
-            eprintln!(
-                "rtkd: backups of principal {} will open with the recovery code that `rtkd recovery backup-key` showed as {}. If it showed another, run this again with the right file",
-                binding.statement.principal,
-                crate::recovery::backup_key_name(&binding.statement.key),
-            );
             put(
                 service.configured("backup-key", "rce"),
-                rtk_codec::to_vec(&binding).map_err(crate::ops::domain)?,
+                super::given_backup_key(&bytes)?,
                 0o644,
             );
         }

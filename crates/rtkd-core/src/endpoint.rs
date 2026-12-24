@@ -81,7 +81,12 @@ pub struct EndpointRuntime {
     /// The custodian that stands apart from this endpoint, in a system install or on another
     /// machine, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
-    #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     custodian: Arc<std::sync::OnceLock<crate::custody::Separated>>,
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
@@ -685,7 +690,12 @@ impl EndpointRuntime {
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
             own_space: Default::default(),
-            #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                windows,
+                feature = "remote-custodian"
+            ))]
             custodian: Default::default(),
             installed: false,
             monitor: Default::default(),
@@ -713,11 +723,16 @@ impl EndpointRuntime {
     }
 
     /// Publish `custodian` as this device's from now on.
-    #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     pub fn with_custodian(self, custodian: crate::custody::Separated) -> Self {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let installed = matches!(custodian, crate::custody::Separated::Service(_));
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let installed = false;
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
@@ -727,14 +742,19 @@ impl EndpointRuntime {
         }
     }
     /// The custodian of the system install this daemon belongs to, if it does.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
         match self.custodian.get() {
             Some(crate::custody::Separated::Service(peer)) => Some(peer),
             _ => None,
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     pub(crate) fn separated_custodian(&self) -> Option<&crate::custody::Separated> {
         self.custodian.get()
     }
@@ -749,7 +769,7 @@ impl EndpointRuntime {
         if let Some(configured) = config.broker_endpoint() {
             return Ok(Some(configured.to_owned()));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.installed_custodian().is_some() {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
@@ -767,7 +787,7 @@ impl EndpointRuntime {
     /// start and without a session behind it, trying again until it can or `stop` is cancelled;
     /// the broker client then keeps the session. The custodian's class waits for this
     /// principal's KT entry, so the identity is maintained at once.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
         let mut wait = std::time::Duration::from_secs(1);
         loop {

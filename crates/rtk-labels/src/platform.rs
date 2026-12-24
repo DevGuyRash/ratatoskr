@@ -54,6 +54,8 @@ pub enum CustodianConstruction {
     LinuxIdentity,
     /// A dedicated role user under launchd.
     MacOsIdentity,
+    /// A virtual service account of its own under the Windows service manager.
+    WindowsServiceAccount,
     LinuxConfinement,
     Absent,
 }
@@ -62,6 +64,8 @@ pub enum CustodianConstruction {
 pub const LINUX_SERVICE_IDENTITY: &str = "linux-system-service-identity";
 /// The same for [`CustodianConstruction::MacOsIdentity`].
 pub const MACOS_SERVICE_IDENTITY: &str = "macos-system-service-identity";
+/// The same for [`CustodianConstruction::WindowsServiceAccount`].
+pub const WINDOWS_SERVICE_ACCOUNT: &str = "windows-virtual-service-account";
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct PlatformRow {
@@ -127,7 +131,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         platform: Platform::Windows,
         install: InstallType::System,
         tier_one: true,
-        custodian: CustodianConstruction::Absent,
+        custodian: CustodianConstruction::WindowsServiceAccount,
         sandbox_built: false,
     },
     PlatformRow {
@@ -256,6 +260,9 @@ pub fn classify(
         }
         Some(CustodianConstruction::MacOsIdentity) => {
             (custody == CustodianClass::Sc2, MACOS_SERVICE_IDENTITY)
+        }
+        Some(CustodianConstruction::WindowsServiceAccount) => {
+            (custody == CustodianClass::Sc2, WINDOWS_SERVICE_ACCOUNT)
         }
         _ => (false, "none"),
     };

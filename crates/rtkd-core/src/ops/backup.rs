@@ -44,12 +44,12 @@ pub(super) async fn dispatch(
 async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result<BackupView> {
     // Whoever asks names the passphrase. On a system install that may be an agent of the operator's
     // account, so only the person's recovery code opens a backup of it (§7.9, §17.5).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let installed = matches!(
         context.custodian,
         Some(crate::custody::CustodianPeer::Service(_))
     );
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let installed = false;
     if installed && input.passphrase.is_some() {
         return Err(Error::absent(

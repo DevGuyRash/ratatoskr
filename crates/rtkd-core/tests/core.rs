@@ -410,7 +410,7 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
         assert!(guidance.contains("remote custodian (SC-1)"));
         assert_eq!(
             guidance.contains("unavailable in this build"),
-            platform != Platform::MacOs
+            !matches!(platform, Platform::MacOs | Platform::Windows)
         );
         assert_eq!(
             report.require_s2().unwrap_err().outcome(),

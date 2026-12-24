@@ -114,7 +114,7 @@ pub enum Host {
     Session(Arc<starter::Starter>),
     /// Nowhere: this is an installed service, and nothing on this system starts them in the
     /// operator's session (§17.5).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Nowhere,
 }
 
@@ -141,7 +141,7 @@ impl Host {
     async fn find(&self, state_dir: &Path, run: ActivationId) -> Result<Found> {
         match self {
             Self::Here => Found::of(&directory(state_dir, run)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Nowhere => Found::of(&directory(state_dir, run)),
             #[cfg(target_os = "linux")]
             Self::Session(starter) => starter.find(run).await,
@@ -158,7 +158,7 @@ impl Host {
     async fn discard(&self, state_dir: &Path, run: ActivationId) {
         match self {
             Self::Here => discard(&directory(state_dir, run)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Self::Nowhere => discard(&directory(state_dir, run)),
             #[cfg(target_os = "linux")]
             Self::Session(starter) => {
@@ -189,7 +189,7 @@ impl Agent {
                 let _ = adapters;
                 true
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Host::Nowhere => false,
             #[cfg(target_os = "linux")]
             Host::Session(starter) => {
@@ -273,9 +273,9 @@ impl AgentWorker {
                 host: host.clone(),
                 name,
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             let nowhere = matches!(host, Host::Nowhere);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             let nowhere = false;
             let obstacle = if nowhere {
                 Some("the system install starts no agent under its service account".to_owned())
@@ -811,11 +811,11 @@ async fn prepare(
             ),
             keeper(&std::env::current_exe()?),
         ))),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         Host::Nowhere => {
             return Err(Error::refused(
                 Outcome::CapabilityAbsent,
-                "starting an agent of a system install on macOS",
+                "starting an agent of a system install on this system",
             ));
         }
         #[cfg(target_os = "linux")]
