@@ -68,14 +68,16 @@ pub(super) async fn dispatch(
                 .await
             {
                 Ok(()) => crate::api::completed(operation, rtk_api::dto::Empty {}),
-                Err(error) if error.outcome() == Outcome::CapabilityAbsent => crate::api::reported(
-                    operation,
-                    Outcome::CapabilityAbsent,
-                    None,
-                    Some(
-                        "PRD §12.9: only an agent's controller can allow this, and no controller statement carries it yet; follow the thread instead",
-                    ),
-                ),
+                Err(error) if error.outcome() == Outcome::SeparationRequired => {
+                    crate::api::reported(
+                        operation,
+                        Outcome::SeparationRequired,
+                        None,
+                        Some(
+                            "only the person who controls this agent allows this, with `rtk consent allow-pull` and `--agent NAME` for it; or follow the thread",
+                        ),
+                    )
+                }
                 Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
                     crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
                 }

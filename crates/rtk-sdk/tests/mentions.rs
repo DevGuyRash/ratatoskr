@@ -381,7 +381,7 @@ where
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::CapabilityAbsent
+        Outcome::SeparationRequired
     );
     agent
         .endpoint
@@ -392,6 +392,87 @@ where
         .allow_mention_pull(space, alice.principal, false)
         .await
         .unwrap();
+    a.close().await;
+    b.close().await;
+}
+/// An agent hears of a mention in a thread it does not follow once its controllers allowed that member
+/// to pull it in (§6.8, §12.9): two of them, for that member, and until it is stopped. What they
+/// signed does not come back after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_controllers_let_a_mention_pull_it_in() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4811, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 4812, PrincipalKind::Agent).await;
+    introduce(&alice, &agent).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &agent).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let left = agent.endpoint.set_subscription(space, thread, false).await;
+    let left = b.wait_accepted(left.unwrap(), WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= left
+    })
+    .await;
+    // Alice's mention arrives, and is one for the agent or plain text. She addresses the message to it.
+    let mentions = async |said: &str, expected: bool| {
+        let whole = Mention {
+            target: MentionTarget::Principal(agent.principal),
+            start: 0,
+            end: 5,
+        };
+        let mut compose = text(space, thread, said, whole);
+        compose.audience = rtk_proto::Audience::Principals([agent.principal].into());
+        let id = alice.endpoint.send(compose).await.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let message = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&agent.endpoint, || async {
+            let read = agent.endpoint.history_entry(message).await;
+            let entry = agent.endpoint.inbox_entry(message).await.unwrap();
+            read.unwrap().is_some() && entry.is_some_and(|entry| entry.mentioned) == expected
+        })
+        .await;
+    };
+    mentions("agent, first", false).await;
+
+    let sign = |body: &rtk_proto::ControllerStatementBody, keys: &[rtk_crypto::SigningKey]| {
+        rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal: agent.principal,
+                body: body.clone(),
+                signed_at: pki.now(),
+            },
+            &keys.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let body = agent
+        .endpoint
+        .mention_pull_statement(space, alice.principal)
+        .await
+        .unwrap();
+    let keys = common::controller_keys(agent.principal);
+    for keys in [&keys[..1], &common::controller_keys(alice.principal)[..]] {
+        let refused = agent.endpoint.accept_mention_pull(sign(&body, keys)).await;
+        assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+    }
+    mentions("agent, again", false).await;
+    let decision = sign(&body, &keys);
+    let accepted = agent.endpoint.accept_mention_pull(decision.clone()).await;
+    accepted.unwrap();
+    mentions("agent, please", true).await;
+
+    // It takes no controller to stop it, and what they signed does not undo that.
+    let stopped = agent
+        .endpoint
+        .allow_mention_pull(space, alice.principal, false);
+    stopped.await.unwrap();
+    let again = agent.endpoint.accept_mention_pull(decision).await;
+    assert_eq!(again.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    mentions("agent, still", false).await;
     a.close().await;
     b.close().await;
 }

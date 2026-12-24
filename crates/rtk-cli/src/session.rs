@@ -192,7 +192,7 @@ pub(crate) enum Decision {
         proposal: rtk_types::ProposalId,
         answer: rtkd_core::ceremony::ShellDecision,
     },
-    /// About what the principal accepts (`rtk consent review`, `block`, `widen`).
+    /// About what the principal accepts (`rtk consent review`, `block`, `widen`, `allow-pull`).
     Consent(rtkd_core::consent::Request),
 }
 

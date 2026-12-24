@@ -7,7 +7,9 @@ use crate::ops::subscribed;
 use crate::space::{self, SpacePolicy, SpaceRecord};
 use crate::store::{Tx, kind, seq_key};
 use crate::{Compose, Endpoint, MentionResult, Result, SdkError};
-use rtk_proto::{Audience, Mention, MentionTarget, Payload};
+use rtk_proto::{
+    Audience, ControllerStatementBody, Mention, MentionTarget, Payload, SignedControllerStatement,
+};
 use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId, ThreadId};
 use std::collections::BTreeSet;
 
@@ -16,6 +18,10 @@ const EARLIER_HOLDERS: &str = "mention-role-holders";
 const PULL: &str = "mention-pull";
 const PULL_GENERATION: &str = "mention-pull-generation";
 const PULL_APPROVAL: &str = "mention-pull-approval";
+/// The end of an agent's allowance and what its controllers signed.
+const PULL_DECISION: &str = "mention-pull-decision";
+/// How long an allowance lasts (§12.9: every one has an end).
+const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
 const APPEARED: &str = "thread-participant";
 /// Authenticated author/thread metadata, independent of content or mention text. Retaining
 /// this does not retain content after a burn: headers already retain author and thread.
@@ -317,8 +323,12 @@ pub(crate) fn may_pull(
         rtk_types::Timestamp,
         rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
     )> = tx.get(PULL_APPROVAL, &key)?;
-    Ok(tx.get::<bool>(PULL, &key)?.unwrap_or(false)
-        && approval.is_some_and(|(expires, _)| now < expires))
+    let decision: Option<(rtk_types::Timestamp, SignedControllerStatement)> =
+        tx.get(PULL_DECISION, &key)?;
+    let ends = approval
+        .map(|(expires, _)| expires)
+        .max(decision.map(|(expires, _)| expires));
+    Ok(tx.get::<bool>(PULL, &key)?.unwrap_or(false) && ends.is_some_and(|ends| now < ends))
 }
 impl Endpoint {
     /// The results of this principal's mentions in one of its own messages, per mentioned
@@ -383,9 +393,11 @@ impl Endpoint {
             let generation = ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0);
             if allow && ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
             {
-                // Only an agent's controller may loosen its consent (§12.9), and no controller
-                // statement carries this allowance yet (docs/FOLLOWUPS.md).
-                return Err(Outcome::CapabilityAbsent.into());
+                // Only an agent's controllers loosen its consent (§12.9).
+                if may_pull(ctx.tx, ctx.now, space, sender)? {
+                    return Ok(Ok(()));
+                }
+                return Err(Outcome::SeparationRequired.into());
             }
             if allow {
                 if may_pull(ctx.tx, ctx.now, space, sender)? {
@@ -395,7 +407,7 @@ impl Endpoint {
                     space,
                     sender,
                     generation,
-                    expires: ctx.now.saturating_add(rtk_types::DurationMs::from_days(30)),
+                    expires: ctx.now.saturating_add(PULL_LIFETIME),
                 };
                 return Ok(Err(crate::ceremony::require(
                     ctx,
@@ -405,6 +417,7 @@ impl Endpoint {
             }
             ctx.tx.put(PULL, &key, &false)?;
             ctx.tx.delete(PULL_APPROVAL, &key)?;
+            ctx.tx.delete(PULL_DECISION, &key)?;
             ctx.tx.put(
                 PULL_GENERATION,
                 &key,
@@ -415,6 +428,73 @@ impl Endpoint {
             Ok(Ok(()))
         })
         .await?
+    }
+
+    /// What this agent's controllers have to sign so that `sender`'s mentions reach it in threads of
+    /// `space` it does not follow (§6.8, §12.9). A person decides that in a ceremony of their own.
+    pub async fn mention_pull_statement(
+        &self,
+        space: SpaceId,
+        sender: PrincipalId,
+    ) -> Result<ControllerStatementBody> {
+        self.run(move |ctx| {
+            space::load(ctx.tx, space)?;
+            let key = rtk_codec::to_vec(&(space, sender))?;
+            Ok(ControllerStatementBody::MentionPull {
+                space,
+                sender,
+                device: ctx.inner.device,
+                base: ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0),
+                expiry: ctx.now.saturating_add(PULL_LIFETIME),
+            })
+        })
+        .await
+    }
+
+    /// Put in force at this endpoint what this agent's controllers signed about a member's mentions,
+    /// with two of their keys as for every loosening (F1). It counts once: a later decision, one that
+    /// stopped it included, takes its place.
+    pub async fn accept_mention_pull(&self, decision: SignedControllerStatement) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let ControllerStatementBody::MentionPull {
+                space,
+                sender,
+                device,
+                base,
+                expiry,
+            } = decision.statement.body
+            else {
+                return Err(Outcome::Malformed.into());
+            };
+            if decision.statement.principal != ctx.principal()?
+                || device != ctx.inner.device
+                || ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            space::load(ctx.tx, space)?;
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::identity_journal::require_high_risk(ctx)?;
+            let key = rtk_codec::to_vec(&(space, sender))?;
+            if base != ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0) || expiry <= ctx.now {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            if expiry.saturating_since(ctx.now) > PULL_LIFETIME
+                || !crate::governance::counts_at_once(ctx, &decision)?
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            ctx.tx.put(PULL, &key, &true)?;
+            ctx.tx.put(PULL_DECISION, &key, &(expiry, decision))?;
+            ctx.tx.put(
+                PULL_GENERATION,
+                &key,
+                &base
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            )
+        })
+        .await
     }
 
     /// Complete the exact rendered pull allowance on a separated device of the human (CC-1/2).

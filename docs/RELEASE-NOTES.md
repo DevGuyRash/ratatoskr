@@ -107,7 +107,6 @@ Do not rely on these.
 - **Sharing a space with people on another organization's server.** It is written and switched off, because its test across two servers has not passed.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
 - **Blocking somebody on all your devices at once.** A block holds on one device, so repeat it on every one.
-- **Letting a mention pull an agent into a thread.** The agent has to follow the thread.
 - **Seeing the threads that existed before you joined.**
 - **Telling a device that it was removed while it was off.** It goes on showing the space as active.
 - **Refusals and receipts for a sender who was away.** They see only that a request ran out of time.

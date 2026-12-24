@@ -1227,7 +1227,7 @@ impl crate::ops::DispatchContext {
         }
     }
     /// Take a step of the installation's owner about the consent of its own principal or of one of
-    /// its agents (`rtk consent review`, `block`, `widen`). An agent's own token is refused: an
+    /// its agents (`rtk consent review`, `block`, `widen`, `allow-pull`). An agent's own token is refused: an
     /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
@@ -1281,6 +1281,23 @@ impl crate::ops::DispatchContext {
                         None,
                         Some(crate::consent::WIDENED),
                     ),
+                }
+            }
+            Step::AllowPull {
+                space,
+                sender,
+                code,
+            } => {
+                let operation = rtk_api::OperationId::ConsentLoosen;
+                match crate::consent::allow_pull(&runtime, space, sender, code.as_deref()).await? {
+                    Some((decision, text)) => {
+                        let outcome = Outcome::CeremonyRequired;
+                        reported(operation, outcome, Some(decision), Some(&text))
+                    }
+                    None => {
+                        let said = Some(crate::consent::PULLED);
+                        reported(operation, Outcome::DurablyQueued, None, said)
+                    }
                 }
             }
             Step::Block { principal } => {
