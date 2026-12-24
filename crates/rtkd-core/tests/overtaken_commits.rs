@@ -12,7 +12,9 @@ mod identity;
 #[path = "support/governance.rs"]
 mod support;
 
-use identity::{approve_link, confirmation, install, new_device, posture, proposed, reported};
+use identity::{
+    approve_link, confirmation, enroll, install, new_device, posture, proposed, reported,
+};
 use rtk_api::{dto::*, ops};
 use rtk_env::failpoints;
 use rtk_types::Outcome;
@@ -558,6 +560,98 @@ async fn a_change_without_an_answer_is_said_to_be_unknown_and_is_finished() {
     drop(failing);
     until(async || !maintain().await.members.contains(&carol.principal)).await;
     a.close().await;
+    f.close().await;
+}
+
+/// Alice changes her space, the broker fails to take it, and nobody has sent it again yet.
+async fn cut_off(f: &Fixture, a: &api::Api) -> rtk_types::Generation {
+    let info = f.members[0].endpoint().space_info(f.space).await.unwrap();
+    let update: SpaceUpdateRequest = serde_json::from_value(serde_json::json!({
+        "space": f.space, "if_generation": info.policy_generation,
+        "required_capabilities": ["link.l2"],
+    }))
+    .unwrap();
+    let failing = Held::failing();
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    reported(a.call::<ops::SpaceUpdate>(&update).await, unknown);
+    drop(failing);
+    info.policy_generation
+}
+
+/// Alice's device cannot read her identity journal, in any round. A change of a space that was cut off
+/// is finished all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_is_finished_although_the_identity_journal_stays_unreadable() {
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let before = cut_off(&f, &a).await;
+    let store = rusqlite::Connection::open(f.dirs[0].path().join("endpoint.db")).unwrap();
+    for event in ["INSERT", "UPDATE"] {
+        store
+            .execute_batch(&format!(
+                "CREATE TRIGGER unread_{event} BEFORE {event} ON sdk_records \
+                 WHEN NEW.kind = 'singleton' AND NEW.key = CAST('identity-cursor' AS BLOB) \
+                 BEGIN SELECT RAISE(ABORT, 'unreadable'); END;"
+            ))
+            .unwrap();
+    }
+    until(async || {
+        let round = rtkd_core::identity::maintain(&f.members[0]).await;
+        assert!(round.is_err(), "the journal was read");
+        let info = f.members[0].endpoint().space_info(f.space).await.unwrap();
+        info.policy_generation > before
+    })
+    .await;
+    drop(store);
+    a.close().await;
+    f.close().await;
+}
+
+/// Alice confirms another device of hers while the broker does not answer about one of her spaces.
+/// She has an answer long before the command line gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_is_answered_although_a_space_does_not_answer() {
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (dir, laptop) = new_device(&f).await;
+    let d = api::Api::start(dir.path(), laptop.clone()).await;
+    let invite = enroll(EnrollLink::Invite);
+    let invitation = api::completed(a.call::<ops::Enroll>(&invite).await).invitation;
+    let invitation = invitation.unwrap();
+    let offer = enroll(EnrollLink::Offer {
+        invitation: invitation.clone(),
+    });
+    let offer = api::completed(d.call::<ops::Enroll>(&offer).await).offer;
+    let approve = enroll(EnrollLink::Approve {
+        invitation,
+        offer: offer.unwrap(),
+    });
+    let proposal = proposed(
+        a.call::<ops::Enroll>(&approve).await,
+        Outcome::CeremonyRequired,
+    );
+    let alice = f.members[0].endpoint();
+    let confirm = ConfirmRequest {
+        secret_grants: vec![],
+        confirmation: Some(confirmation(&a, alice, &f.devices[0], proposal).await),
+        proposal,
+    };
+    let _ = rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    cut_off(&f, &a).await;
+
+    // Longer than a round waits for the spaces.
+    let slow = Held::until(Held::UNTAKEN, 40_000);
+    let asked = std::time::Instant::now();
+    let confirmed = a.client.call::<ops::Confirm>(&confirm, WAIT * 3).await;
+    let took = asked.elapsed();
+    drop(slow);
+    reported(confirmed.unwrap(), Outcome::DurablyQueued);
+    assert!(took < std::time::Duration::from_secs(28), "{took:?}");
+    d.close().await;
+    a.close().await;
+    drop(laptop);
     f.close().await;
 }
 
