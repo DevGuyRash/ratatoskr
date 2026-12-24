@@ -73,6 +73,36 @@ pub enum SdkError {
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
+    /// No notices of a space may go to a platform (§17.6): `policy-denied`, and which rule says so.
+    #[error("policy-denied: {0}")]
+    NotifyRefused(NotifyRefused),
+}
+
+/// Which rule keeps notices of a space from a platform (§12.9, §17.6), as the principal whose own
+/// notices they are reads it.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NotifyRefused {
+    /// The space's policy.
+    #[error(
+        "This space allows no notices to other services. Whoever administers it decides that."
+    )]
+    Space,
+    /// The principal lacks `read` there.
+    #[error("You have no right to read this space, so you can get no notices of it.")]
+    Unreadable,
+    /// The principal's own consent does not approve this platform.
+    #[error("Your own consent does not approve {0} as a destination for notices.")]
+    Destination(String),
+    /// The same for an agent, whose operator lists what it approves (§25 F3).
+    #[error(
+        "This agent's consent does not approve {0} as a destination for notices. Its operator adds \"{0}\" to `approved_destinations` under [consent] in the daemon.toml file of the daemon's state directory, and restarts the daemon."
+    )]
+    AgentDestination(String),
+    /// The principal's own consent does not accept the space, whatever the destination.
+    #[error(
+        "Your own consent does not accept this space as it is now, so no notices of it are sent. `rtk consent review` shows your rules."
+    )]
+    Posture,
 }
 
 /// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
@@ -153,6 +183,7 @@ impl HasOutcome for SdkError {
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
             SdkError::SpaceIsPublic => Outcome::PolicyDenied,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
         }
     }
 
@@ -166,6 +197,7 @@ impl HasOutcome for SdkError {
     fn explanation(&self) -> Option<String> {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::NotifyRefused(why) => Some(why.to_string()),
             _ => None,
         }
     }
