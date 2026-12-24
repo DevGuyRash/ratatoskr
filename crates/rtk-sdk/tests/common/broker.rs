@@ -832,8 +832,12 @@ where
             .advance_generation(Scope::Space(space), Generation(1), self.inner.id)
             .await?;
         let holder = DeviceId::from_bytes(self.inner.id.as_bytes()[..16].try_into().unwrap());
-        let mut sequencer =
-            Sequencer::new(space, Generation(1), holder, SequencerConfig::default());
+        // Nothing takes what is scheduled off this broker's queue again, so it has no limit.
+        let config = SequencerConfig {
+            queue_limit: usize::MAX,
+            ..Default::default()
+        };
+        let mut sequencer = Sequencer::new(space, Generation(1), holder, config);
         sequencer.set_quorum(QuorumStatus::Established);
         state.spaces.insert(
             space,

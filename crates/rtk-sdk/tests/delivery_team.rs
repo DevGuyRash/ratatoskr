@@ -3305,6 +3305,7 @@ async fn a_long_wait_loses_nothing_that_came_behind_it() {
     let d = BrokerClient::start(dave.endpoint.clone(), team.broker.connector());
     d.connected(WAIT).await.unwrap();
     join(&team.pki, &team.alice, &team.a, &dave, team.space).await;
+    d.close().await;
     let thread = team.main_thread().await;
     let mut last = Seq(0);
     for n in 0..1_060 {
@@ -3322,6 +3323,5 @@ async fn a_long_wait_loses_nothing_that_came_behind_it() {
     assert!(held.cursor < commit.annotation.statement.seq);
     team.carol.endpoint.process_delivery(commit).await.unwrap();
     through(&team.carol, team.space, last).await;
-    d.close().await;
     team.close().await;
 }

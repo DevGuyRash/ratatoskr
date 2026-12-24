@@ -3462,6 +3462,8 @@ async fn an_agent_starts_nothing_while_its_device_may_have_missed_a_stop() {
     t.confirmed(&carol).await;
     let info = carol.endpoint.space_info(t.space).await.unwrap();
     assert!(!info.agents_held);
+    // Erin's joining pauses her as well, until it is confirmed (§20).
+    common::confirm_growth(&carol, t.space).await;
     carol.endpoint.dispatch(work).await.unwrap();
     t.close(vec![c, e]).await;
 }
