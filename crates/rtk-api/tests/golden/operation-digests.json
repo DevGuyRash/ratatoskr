@@ -476,19 +476,19 @@
   "daemon.start": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
     "request": "ce523aea0680e24aef57a54f2cf8f14051d38af1bc3584e6ee80d14b543a8c79",
-    "response": "26d0e37c860625bbc288d162644813a3417a3e6cb651008824bd0e3c90821925",
+    "response": "b57c0d9d06b8eed0e63cae7c98995abcb00897ebf617c2bc4447df428f0c9777",
     "schema": "cli.json.daemon.start/4"
   },
   "daemon.status": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "d202cdbb7e12129d4e795b7f62e7f2865d523d47e7439b7b36161b876b54ad1e",
-    "response": "ad173754ba2b79d30ca8878be1ed596a88949c4871c59bae31ec875648c0326c",
+    "response": "311c2aed3d9c320df24662f22e12325a23efad0e1b885cd3d7ac717c59d3572d",
     "schema": "cli.json.daemon.status/4"
   },
   "daemon.stop": {
     "outcomes": "6a5e77a606661b3a9fa1629b1f04877e5eedfa62c1c06fd52ae109c1fdd4f1cf",
     "request": "5fc12932d7eb0ce828a73e06376dc44ff0ed0dafd2f1a36292dec32870f62ac1",
-    "response": "2168c552d7dda0660312798a3e7490fb14be077963cb9b7d93cc2e486afdd48d",
+    "response": "f64cbb1a8da826041e512890f007303d36878ce5906c3c686c98c9372189418d",
     "schema": "cli.json.daemon.stop/4"
   },
   "defect.report": {
@@ -1031,15 +1031,9 @@
     "response": "3a9770af94e78f00e3096f31a94cc17a5cb45e851326b199102fdace207bbfd5",
     "schema": "cli.json.org-root.get/1"
   },
-  "outbox.drop": {
-    "outcomes": "b31c89ba687921857cb141a99ac82407937e3a844326f2057e450ae283508814",
-    "request": "dcabfc818879cc9976bfa6d60a6a43e70d21e3a2cc3593b6dd4bca88239c9a63",
-    "response": "02ad17ab6245e239f45d1f8eeff535227a62c3a5df6d29d0dbb4e470cca472b3",
-    "schema": "cli.json.outbox.drop/1"
-  },
   "outbox.redrive": {
     "outcomes": "b31c89ba687921857cb141a99ac82407937e3a844326f2057e450ae283508814",
-    "request": "4c587dd563aa6413563b6db8a4e6f9ef1f0de7440624aa9281f611cfe4fb26c0",
+    "request": "5181abef7032f66b9e802d7409d57ccc8740a09c7bf776ed882f2dcf9320f781",
     "response": "a671c56282962d289fc8739b1c4223fab528fb202b8a9ac4ec5f3d54d630685d",
     "schema": "cli.json.outbox.redrive/1"
   },
