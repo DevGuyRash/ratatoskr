@@ -2,7 +2,9 @@
 //! and "import from another device", §12.9 "Secrets sent to me", §7.6).
 //!
 //! A sealer reads two things about a recipient. Its custodian key, statement key and class come
-//! from its principal's KT entry, proven at a fresh witnessed head. What it accepts comes from its
+//! from its principal's KT entry, proven at a fresh witnessed head, and count only as far as the device
+//! itself signed them in its principal's identity journal: whoever runs the log could otherwise name a
+//! key of their own beside a genuine device. What it accepts comes from its
 //! own endpoint, which alone holds its consent manifest: the sealer offers the uses the secret
 //! allows in a sealed control message, and the recipient's endpoint answers whether it would take
 //! such a secret from this sender. The answer names no rule. It stands for `consent-freshness`, and without a current one nothing is sealed.
@@ -346,11 +348,22 @@ fn custodians(entry: &KtEntry) -> Vec<SecretRecipient> {
     published.into_iter().map(|(_, _, found)| found).collect()
 }
 
+/// Whether `stated`, a device's own signed statement of its custodian, says what KT does.
+fn states(stated: &rtk_identity::DeviceCustodian, found: &SecretRecipient) -> bool {
+    let certificate = &stated.certificate.statement;
+    certificate.device == found.device
+        && certificate.custodian_key == found.custodian_key
+        && certificate.custodian_class == found.class
+        && stated.statement_key == found.statement_key
+}
+
 impl Endpoint {
     /// The custodian to seal a secret for `principal` to in `space` (§7.11): the strongest its KT
-    /// entry publishes for one of its devices there, other than this device. `not-admitted` for a
-    /// principal without a device in the space, `unsupported-for-recipient` for one without a
-    /// published custodian, `policy-input-stale` without a proof at a fresh head.
+    /// entry publishes for one of its devices there, other than this device, and that device signed
+    /// for. `not-admitted` for a principal without a device in the space, `unsupported-for-recipient`
+    /// for one without a published custodian, `policy-input-stale` without a proof at a fresh head, or
+    /// where the principal's identity journal as read here holds no statement of the device that says
+    /// the same.
     pub async fn secret_recipient(
         &self,
         space: SpaceId,
@@ -362,11 +375,35 @@ impl Endpoint {
             return Err(Outcome::NotAdmitted.into());
         }
         let entry = self.proven_kt_entry(principal, source).await?;
-        let here = self.device();
-        let mut found = custodians(&entry)
-            .into_iter()
-            .find(|found| found.device != here && info.devices.contains(&found.device))
-            .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
+        let published = custodians(&entry);
+        let mut found = self
+            .run(move |ctx| {
+                let here = ctx.inner.device;
+                let roster = crate::space::roster(ctx, space)?;
+                let mut there = published
+                    .into_iter()
+                    .filter(|found| {
+                        found.device != here
+                            && roster.iter().any(|member| {
+                                member.device == found.device && member.principal == principal
+                            })
+                    })
+                    .peekable();
+                if there.peek().is_none() {
+                    return Err(Outcome::UnsupportedForRecipient.into());
+                }
+                let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+                there
+                    .find(|found| {
+                        active.contains(&found.device)
+                            && records
+                                .custodians
+                                .get(&found.device)
+                                .is_some_and(|stated| states(stated, found))
+                    })
+                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+            })
+            .await?;
         let device = found.device;
         let declared = self
             .run(move |ctx| crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now))
