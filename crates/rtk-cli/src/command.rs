@@ -5168,7 +5168,9 @@ where
         {
             submit_claim(&client, &mut value).await;
         }
+        // An installed service is nobody's workspace: its identity lives in its own state.
         if operation == OperationId::Enroll
+            && cli.service.is_none()
             && value["reply"]["status"] == "completed"
             && value["reply"]["result"]["credential"].is_string()
             && let Ok(cwd) = std::env::current_dir()
