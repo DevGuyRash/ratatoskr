@@ -218,10 +218,10 @@ impl Endpoint {
     /// finished by asking again.
     pub async fn expulsion_decided(&self, member: PrincipalId) -> Result<bool> {
         self.run(move |ctx| {
-            Ok(ctx.tx.exists(
+            ctx.tx.exists(
                 crate::identity_confirm::EXPULSION_DECIDED,
                 member.as_bytes(),
-            )?)
+            )
         })
         .await
     }
