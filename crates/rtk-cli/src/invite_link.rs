@@ -1,6 +1,6 @@
 //! `rtk invite SPACE --link`: a join or enrollment link from a few words, what its creator is told,
-//! and the short forms that show and end it (PRD §13.5, §13.8). The terms are those of `rtk link create`,
-//! which stays the way to every other choice.
+//! and the short forms that show and end it (PRD §13.5, §13.8). The terms are those of `rtk link
+//! create`, which stays the way to every other choice.
 
 use crate::{Invocation, SurfaceError};
 use rtk_api::{
@@ -126,22 +126,26 @@ impl Told {
         let mut text = match self.enroll {
             None => self.guests(link, url),
             Some(who) => {
-                let (who, ceremony) = match who {
-                    Newcomer::Agent => ("a new agent", ""),
+                let (who, run) = match who {
+                    Newcomer::Agent => (
+                        "a new agent",
+                        "On its machine, connected to your server (`rtk connect`) and without an \
+                         identity: `rtk --start-daemon enroll --link '<the link>'`, and the same \
+                         again once you said yes.",
+                    ),
                     Newcomer::Person => (
                         "a new person",
-                        " A person's machine first asks them to confirm their own keys, as with an \
-                         invitation (`rtk enroll --ticket`).",
+                        "On a computer of theirs where no agent runs, connected to your server \
+                         (`rtk connect`), with the link in a file: `rtkd device enroll --state-dir \
+                         DIRECTORY --invitation FILE`.",
                     ),
                 };
                 format!(
                     "{url}\n\n\
-                     Whom it makes: {who} of your organization, on the one machine that uses it. \
-                     It joins no space by it: invite it afterwards.\n\
+                     Whom it makes: {who} of your organization, on the one machine that uses it \
+                     first. They join no space by it: invite them afterwards.\n\
                      Until: {lifetime} from now. `rtk link revoke {link}` ends it sooner.\n\n\
-                     On that machine, connected to your server (`rtk connect`) and without an \
-                     identity, they run `rtk enroll --link '<the link>'`, and the same again once \
-                     you said yes. Then `rtk up`.{ceremony}"
+                     {run}"
                 )
             }
         };
