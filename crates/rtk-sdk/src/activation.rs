@@ -306,7 +306,8 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         }
         // One that came while this device was connected comes once more when it is back.
         let key = receipt_key(*message, &receipt.statement)?;
-        if ctx.tx.get(RECEIPT_SEEN, &key)?.as_ref() == Some(&receipt) {
+        let held: Option<Signed<Receipt>> = ctx.tx.get(RECEIPT_SEEN, &key)?;
+        if held.as_ref() == Some(&receipt) {
             continue;
         }
         if issued_by_member(ctx, message.space, device, &receipt)? {
