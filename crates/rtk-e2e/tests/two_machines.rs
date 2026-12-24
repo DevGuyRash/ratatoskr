@@ -1088,7 +1088,7 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
         "space": burning, "thread": null, "text": "for one pair of eyes",
         "idempotency_key": rtk_types::RequestId::from_bytes([7; 16]),
         "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
-        "burn": ["view-once"],
+        "burn": {"triggers": ["view-once"]},
     });
     petra.done(&["send", "--args", &once.to_string()]);
 
