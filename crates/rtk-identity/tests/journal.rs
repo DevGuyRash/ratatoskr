@@ -2453,7 +2453,8 @@ fn object(p: &Principal, digest: [u8; 32], signer: &SigningKey) -> IdentityEvent
 fn a_first_device_that_was_certified_ahead_may_object_to_a_recovery() {
     let p = Principal::founded(at(900 * HOUR));
     let new = Recovered::new(&p);
-    let mut entries = vec![(10 * HOUR, new.announced(None))];
+    let announced = new.announced(Some(new.named(&p, &p.recovery)));
+    let mut entries = vec![(10 * HOUR, announced)];
     let seen = p.replay_with(&new.devices, &p.set(2), &entries, &[], 11 * HOUR);
     let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
     entries.push((20 * HOUR, object(&p, digest, &p.device)));

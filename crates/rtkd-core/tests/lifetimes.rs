@@ -307,7 +307,9 @@ async fn a_revoked_principal_is_left_to_lapse() {
     let revoked = home.agent.principal();
     let before = home.expiry_of(revoked).await;
     let client = home.agent.sequencer().await.unwrap();
-    let _: rtk_broker::wire::AuthorityAck = client
+    // It ends the session it is asked for in, and the answer may be lost with that. What follows
+    // shows that the revocation holds.
+    let answer: rtk_sdk::Result<rtk_broker::wire::AuthorityAck> = client
         .request(
             &rtk_broker::wire::RevokeSubmit {
                 id: rtk_proto::RevocationId::from_bytes([7; 16]),
@@ -317,8 +319,10 @@ async fn a_revoked_principal_is_left_to_lapse() {
             },
             WAIT,
         )
-        .await
-        .unwrap();
+        .await;
+    if let Err(error) = answer {
+        assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+    }
     home.clock.advance(days(21));
     until("the founder's round", async || {
         maintain(&home.founder, &home.founder).await.is_ok()
