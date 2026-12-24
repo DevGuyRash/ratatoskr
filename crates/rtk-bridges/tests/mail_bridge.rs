@@ -425,11 +425,11 @@ impl Gate for Shared {
     }
 }
 
-/// `entity` in a `multipart/signed` mail whose own headers claim to be from `from`.
+/// `entity` in a `multipart/signed` mail that claims to be from another address than any other mail.
 #[cfg(all(feature = "openpgp", feature = "smime"))]
 fn signed(id: &str, protocol: &str, headers: &str, entity: &str, signature: &str) -> String {
     format!(
-        "From: anyone@example.test\r\nTo: bridge@example.test\r\nSubject: rtk burn unsigned-words\r\nMessage-ID: <{id}@mail.example.test>\r\n{headers}MIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"{protocol}\"; micalg=sha-256; boundary=\"sig\"\r\n\r\n--sig\r\n{entity}\r\n--sig\r\n{signature}\r\n--sig--\r\n"
+        "From: {id}@example.test\r\nTo: bridge@example.test\r\nSubject: rtk burn unsigned-words\r\nMessage-ID: <{id}@mail.example.test>\r\n{headers}MIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"{protocol}\"; micalg=sha-256; boundary=\"sig\"\r\n\r\n--sig\r\n{entity}\r\n--sig\r\n{signature}\r\n--sig--\r\n"
     )
 }
 
@@ -760,17 +760,14 @@ async fn signed_mail() {
         "only the command whose signature names the bridge: {shown:#?}"
     );
     // A command nobody signed is asked of him too, as an approver, and is told apart: anybody can
-    // write that address. No more than three of it wait at once.
+    // write that address. No more than three of them wait at once, whatever addresses they claim.
     let claimed: Vec<_> = shown
         .iter()
-        .filter(|text| text.contains("claims to be from \"anyone@example.test\""))
+        .filter(|text| {
+            text.contains("claims to be from \"") && text.contains("@example.test\". Nothing")
+        })
         .collect();
     assert_eq!(claimed.len(), 3, "{shown:#?}");
-    assert!(
-        claimed
-            .iter()
-            .all(|text| text.contains("Nothing proves who sent it"))
-    );
 
     // Bob revokes the bindings: the next mail under the same key is a stranger's.
     let next = facts.kt.last().unwrap().lookup.head.size + 1;

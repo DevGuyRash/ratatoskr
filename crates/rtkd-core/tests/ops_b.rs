@@ -190,6 +190,21 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
     };
     assert!(result.url.is_none());
 
+    let unknown = ProposalRequest {
+        proposal: ProposalId::from_bytes([9; 16]),
+    };
+    let proposal = client
+        .call::<ops::ProposalGet>(&unknown, Duration::from_secs(15))
+        .await
+        .expect("proposal response");
+    assert!(matches!(
+        proposal.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::NotFound,
+            ..
+        }
+    ));
+
     client
         .call::<ops::ConfigSet>(
             &ConfigDocument {
@@ -237,22 +252,25 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
     };
     assert_eq!(opened.space, space);
 
+    // A bridge may have proposed it, which only the broker, now out of reach, could tell.
     let proposal = client
-        .call::<ops::ProposalGet>(
-            &ProposalRequest {
-                proposal: ProposalId::from_bytes([9; 16]),
-            },
-            Duration::from_secs(15),
-        )
+        .call::<ops::ProposalGet>(&unknown, Duration::from_secs(15))
         .await
         .expect("proposal response");
-    assert!(matches!(
-        proposal.reply,
-        Reply::Reported {
-            outcome: rtk_types::Outcome::NotFound,
-            ..
-        }
-    ));
+    let Reply::Reported {
+        outcome, reason, ..
+    } = proposal.reply
+    else {
+        panic!("no such proposal is known: {:?}", proposal.reply);
+    };
+    if cfg!(feature = "notify") {
+        assert_eq!(outcome, rtk_types::Outcome::TargetUnavailable);
+        let reason = reason.expect("why it is not known");
+        assert!(reason.contains("cannot reach the broker"), "{reason}");
+    } else {
+        // This daemon carries no bridges.
+        assert_eq!(outcome, rtk_types::Outcome::NotFound);
+    }
 
     let controller = client
         .call::<ops::ControllerGet>(

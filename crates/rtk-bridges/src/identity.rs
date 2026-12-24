@@ -312,7 +312,8 @@ impl Operation {
 pub enum TypedBy {
     /// An account linked to the principal asked.
     Linked(Account),
-    /// The principal asked, whose own key signed the mail from this address.
+    /// The principal asked, whose own key signed the mail. The signature does not vouch for the
+    /// address the mail names, so it is not shown.
     Signed(Account),
     /// An account of somebody who has no device to decide on. The space's policy names the one
     /// asked as an approver.
@@ -337,8 +338,8 @@ impl TypedBy {
         Ok(match self {
             Self::Linked(_) => format!("{named}, which is linked to you"),
             Self::Signed(_) => format!(
-                "you: a mail from {:?} to {:?} carries your signature",
-                account.user, account.workspace
+                "you: a mail to {:?} carries your signature",
+                account.workspace
             ),
             Self::Unlinked(_) => format!(
                 "{named} ({}), who has no device of their own to confirm it on; the space's policy routes it to you",
@@ -353,6 +354,11 @@ impl TypedBy {
     /// Whether the space's policy, and not the one who typed it, names who decides.
     pub(crate) fn routed(&self) -> bool {
         matches!(self, Self::Unlinked(_) | Self::Claimed(_))
+    }
+    /// Whether both count against one limit. Whoever writes a mail chooses the address it claims,
+    /// so every mail nobody signed counts as one account's.
+    pub(crate) fn shares_limit(&self, other: &Self) -> bool {
+        self == other || matches!((self, other), (Self::Claimed(_), Self::Claimed(_)))
     }
 }
 /// Whether `proposal` says that the space's policy names the one asked.
