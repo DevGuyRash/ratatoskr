@@ -249,6 +249,25 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     })
     .await;
 
+    // While the desk is not heard, the laptop is told that its end is not certain yet.
+    let unheard = given(&desk).await;
+    eventually("another one on the laptop", || has(&laptop, unheard)).await;
+    desk.reception.abort();
+    let reply = revoke(&laptop, unheard).await;
+    assert!(
+        matches!(
+            &reply,
+            Reply::Reported { outcome: Outcome::DurablyQueued, reason: Some(reason), .. }
+                if reason.contains("has not confirmed its end")
+        ),
+        "{reply:?}"
+    );
+    desk.reception = tokio::spawn(desk.daemon.context.clone().run_secret_reception());
+    eventually("the desk's own word on it", || async {
+        matches!(revoke(&laptop, unheard).await, Reply::Completed { .. })
+    })
+    .await;
+
     // ---- Every step can be cut off, and the next round goes on from there ----
     // A rotation that cannot be sent: its end of the old value is published once, not at every
     // try, or it would use up what a real revocation needs.

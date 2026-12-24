@@ -461,12 +461,16 @@ async fn asked_as_root<O: rtk_api::Operation>(
     match response.reply {
         rtk_api::dto::Reply::Completed { result } => Ok(result),
         rtk_api::dto::Reply::Reported {
-            outcome, reason, ..
+            outcome,
+            reason,
+            result,
+            ..
         } => {
             if let Some(reason) = reason {
                 eprintln!("rtkd: {reason}");
             }
-            Err(Error::refused(outcome, "the installed service"))
+            // One with a result did what was asked, and says what is left to do.
+            result.ok_or_else(|| Error::refused(outcome, "the installed service"))
         }
     }
 }

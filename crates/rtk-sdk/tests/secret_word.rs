@@ -402,6 +402,8 @@ async fn an_end_from_another_device_of_the_creator_wins_over_the_makers_word() {
     )
     .await;
 
+    let made = phone.endpoint.secrets_made_on(creator.device).await;
+    assert_eq!(made.unwrap(), [gift], "what losing that device leaves open");
     let lates = world.client(&late).await;
     join(&world.pki, &owner, &owners, &late, space).await;
     eventually(&phone.endpoint, || async {

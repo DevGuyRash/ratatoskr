@@ -498,25 +498,35 @@ async fn settle_end(
     closed
 }
 
+/// What to tell a person of an end that the device which made the secret has not confirmed.
+pub(crate) fn unconfirmed(gift: &SecretGift) -> String {
+    format!(
+        "Device {}, which made the secret, has not confirmed its end yet: once it is online, `rtk secret revoke` says whether it has. A server that hides the end could let others go on using the secret until {}. To be certain now, or if that device is lost, change the credential at the service that issued it.",
+        gift.device,
+        gift.expires.rfc3339()
+    )
+}
+
 /// End this principal's secret whose newest generation `message` gave, before that message is
-/// burned (§7.11): the end reaches also a holder that never read the message.
+/// burned (§7.11): the end reaches also a holder that never read the message. Returns the secret where
+/// another device made it and has not confirmed the end.
 pub(crate) async fn burning(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     message: rtk_types::MessageRef,
-) -> Result<()> {
+) -> Result<Option<SecretGift>> {
     let Some(gift) = endpoint
         .endpoint()
         .secret_ended_by_burning(message)
         .await
         .map_err(domain)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let _write = secret_state::lock(gift.handle).await;
     // The next generation may be installed here and not sent yet.
     match secret_state::load(&context.state_dir, gift.handle) {
-        Ok(record) if record.policy.generation > gift.generation => return Ok(()),
+        Ok(record) if record.policy.generation > gift.generation => return Ok(None),
         Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
         _ => {}
     }
@@ -529,7 +539,8 @@ pub(crate) async fn burning(
                 error.outcome(),
                 "the secret is stopped on this device, but its end is not published yet and its message not burned; ask again once the broker is reachable",
             )
-        })
+        })?;
+    Ok((!confirmed_by_maker(endpoint, gift).await?).then_some(gift))
 }
 
 /// The secrets in `space` this principal ended whose end is not published yet: a departure that

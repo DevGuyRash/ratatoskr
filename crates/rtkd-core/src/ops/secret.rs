@@ -612,12 +612,15 @@ async fn prepare_put(
     }
     if let Some(creation::Creation::Generate(spec)) = &created {
         // Nothing is uploaded. A generated value's creation needs a ceremony only for the
-        // controller grants its pass-through uses carry (§7.11, §20.1); without any, the
-        // custodian generates it now, under the creator's `secret:create` authority.
-        if !policy
-            .uses
-            .iter()
-            .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+        // controller grants its pass-through uses carry (§7.11, §20.1), and where it goes to
+        // somebody else, so that the person reads how it ends for them ([`render_activation`]).
+        // Without either, the custodian generates it now, under the creator's `secret:create`
+        // authority.
+        if !shared(&policy)
+            && !policy
+                .uses
+                .iter()
+                .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
         {
             let decision = creation::CreationDecision {
                 creation: creation::Creation::Generate(*spec),
@@ -1615,6 +1618,14 @@ fn peer(context: &DispatchContext) -> Result<&crate::custody::CustodianPeer> {
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))
 }
 
+/// Whether somebody else than its creator gets the secret of `policy`.
+fn shared(policy: &UsePolicy) -> bool {
+    policy
+        .recipients
+        .iter()
+        .any(|recipient| recipient.principal != policy.creator)
+}
+
 /// How long the person confirming lets something live, as a date and as the time from the proposal.
 fn lifetime(expires: rtk_types::Timestamp, from: rtk_types::Timestamp) -> String {
     let minutes = expires.saturating_since(from).as_millis() / 60_000;
@@ -1671,11 +1682,7 @@ pub fn render_activation(
     }
     text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
     use std::fmt::Write;
-    if policy
-        .recipients
-        .iter()
-        .any(|recipient| recipient.principal != policy.creator)
-    {
+    if shared(&policy) {
         let _ = writeln!(
             text,
             "Whoever else has it stops within {} minutes after you take it back on the device you share it from. A server that hides this from them on purpose can keep them going for up to {} hours. They also have to stop when that device was off for that long.",
@@ -2165,20 +2172,29 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
     } else {
         "This daemon uses it no more, but its custodian could not be told yet."
     };
+    // The device that made it vouches for it until it hears of this.
+    let unconfirmed = match made_elsewhere {
+        Some(gift) if ending.published.is_ok() => {
+            let confirmed = crate::secret_ends::confirmed_by_maker(&endpoint, gift).await?;
+            (!confirmed).then(|| crate::secret_ends::unconfirmed(&gift))
+        }
+        _ => None,
+    };
+    // Only what this device read itself shows that nobody of its principal is there: the server could
+    // say so and hide the end.
+    let outside = !matches!(
+        endpoint.endpoint().space_info(space).await,
+        Ok(info) if info.state != rtk_sdk::SpaceState::Removed
+    );
     let (outcome, elsewhere) = match ending.published {
         Ok(crate::secret_state::Published::At(position)) if ending.stopped.is_ok() => {
-            // The device that made it vouches for it until it hears of this.
-            if let Some(gift) = made_elsewhere
-                && !crate::secret_ends::confirmed_by_maker(&endpoint, gift).await?
-            {
+            if let Some(unconfirmed) = unconfirmed {
                 return crate::api::reported(
                     OperationId::SecretRevoke,
                     Outcome::DurablyQueued,
                     None,
                     Some(&format!(
-                        "{here} The server says that the revocation is published. Device {}, which made the secret, has not confirmed it yet: ask again once it is online. A server that hides the revocation could let others go on using the secret until {}. To be certain now, or if that device is lost, change the credential at the service that issued it.",
-                        gift.device,
-                        gift.expires.rfc3339()
+                        "{here} The server says that the revocation is published. {unconfirmed}"
                     )),
                 );
             }
@@ -2194,9 +2210,13 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
             Outcome::DurablyQueued,
             "The revocation is published to every other device.",
         ),
-        Ok(crate::secret_state::Published::NobodyThere) => (
+        Ok(crate::secret_state::Published::NobodyThere) if outside => (
             Outcome::NotAdmitted,
             "None of your devices is in its space any more, which already ended it for everybody there.",
+        ),
+        Ok(crate::secret_state::Published::NobodyThere) => (
+            Outcome::DurablyQueued,
+            "The server did not publish it: it says that none of your devices is in its space any more, and this device knows nothing of that. This device says the end in the space itself.",
         ),
         Err(_) => (
             Outcome::DurablyQueued,
@@ -2207,7 +2227,10 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
         OperationId::SecretRevoke,
         outcome,
         None,
-        Some(&format!("{here} {elsewhere}")),
+        Some(&match unconfirmed {
+            Some(unconfirmed) => format!("{here} {elsewhere} {unconfirmed}"),
+            None => format!("{here} {elsewhere}"),
+        }),
     )
 }
 

@@ -2087,6 +2087,19 @@ pub fn reported(
     reported_with_retry(operation, outcome, proposal, reason, None)
 }
 
+/// The operation did what was asked, with `result`, and `reason` says what is left to do about it.
+pub(crate) fn done_but<T: serde::Serialize>(
+    operation: OperationId,
+    result: T,
+    reason: &str,
+) -> Result<Value> {
+    let mut value = reported(operation, Outcome::DurablyQueued, None, Some(reason))?;
+    value["reply"]["result"] =
+        serde_json::to_value(result).map_err(|_| Error::malformed("API result serialization"))?;
+    validate(operation, &value)?;
+    Ok(value)
+}
+
 pub(crate) fn reported_with_retry(
     operation: OperationId,
     outcome: Outcome,
