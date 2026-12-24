@@ -376,7 +376,7 @@ impl Endpoint {
             // `apply` judges a step as every member does. This device begins none of its own while
             // it may have missed a stop.
             if matches!(command, Command::BeginStep { .. })
-                && crate::newcomer::may_be_behind(ctx.tx, space)?
+                && crate::missed::unsettled(ctx.tx, space)?.is_some()
             {
                 return Err(Outcome::PolicyDenied.into());
             }

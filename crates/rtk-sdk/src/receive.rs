@@ -1439,6 +1439,9 @@ fn drain_space(
     }
     loop {
         let record = space::load(ctx.tx, space)?;
+        if crate::contradiction::only_behind(ctx.tx, &record)? {
+            return Ok((applied, learned));
+        }
         let position = Seq(record.cursor.0.saturating_add(1));
         let key = seq_key(space, position);
         let next = match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
@@ -1635,6 +1638,14 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
+            // Whether the item came as the broker describes it, content included, and in its order.
+            let received = !mls.is_empty()
+                && statement.space == header.statement.space
+                && header
+                    .digest()
+                    .is_ok_and(|digest| digest == statement.header_digest)
+                && facts::sequencer_generation(ctx.tx, statement.space)?
+                    .is_none_or(|high| statement.generation >= high);
             // A commit is signed with the key its sender's leaf holds before it, also when the
             // commit installs a rotated key there (§4.5).
             let before = (header.statement.op_class == OpClass::Membership)
@@ -1693,7 +1704,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 }
             };
             if ctx.unjudged.take() {
-                crate::newcomer::missed(ctx, message.space, message.seq)?;
+                crate::missed::note(ctx, message.space, message.seq, received)?;
             }
             queue_report(ctx, &report)?;
             reports.push(report);
