@@ -224,7 +224,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A backup at the authority behind a passphrase** (PRD §4.11, OPAQUE) works at the protocol only. No `rtk` command stores or fetches one.
 - **A backup of an installed custodian cannot go back into an installed one** (PRD §7.11, §17.5; `Restores` in `rtkd-core/src/custody.rs`). It goes into a daemon the person runs themself. Restoring it there would need root to bring the backup's key, because the operator's account, through which `rtk secret restore` runs, is the agents' too.
 - **A code made elsewhere has to be named once** to the computer that makes backups, and to an installed custodian: after a second device was linked, and after a code was replaced. The first backup is refused until then and says what to do. The answer of a second device could carry it, but that comes before anybody has seen the code (`rtkd-core/src/second_device.rs`).
-- **`rtk backup restore` for another principal** answers `policy-denied: daemon operation`. That is right, because a backup goes back only to its own principal, but the answer does not say so or name `rtk enroll --recover`.
 
 ## Clocks and long absence
 

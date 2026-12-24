@@ -309,7 +309,18 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
             key: BackupKey::Recovery { upload: key },
         })
         .await;
-    assert_eq!(outcome(foreign.reply), Outcome::PolicyDenied);
+    assert!(
+        matches!(
+            &foreign.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                reason: Some(reason),
+                ..
+            } if reason.contains("rtk --start-daemon enroll --recover")
+        ),
+        "{:?}",
+        foreign.reply
+    );
 
     a.close().await;
     b.close().await;
