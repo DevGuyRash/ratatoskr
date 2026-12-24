@@ -419,6 +419,7 @@ async fn the_invitation_of_a_return_lets_no_other_device_in() {
     let alice = member(&world, 7171).await;
     let mut bob = member(&world, 7172).await;
     let phone = bob.link_device(&world.pki, 7173).await;
+    world.register(&bob).await;
     introduce(&alice, &bob).await;
     introduce(&alice, &phone).await;
     let a = world.client(&alice).await;
