@@ -1687,6 +1687,20 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
     apply_heads(ctx, signed, advance)
 }
 
+/// Whether this device holds feeds the broker dated after `feeds`. A held time that has not come was
+/// the broker's while its clock ran ahead, and orders nothing.
+pub(crate) fn overtaken(ctx: &Ctx<'_>, feeds: &AuthorityFeeds) -> Result<bool> {
+    let marks = marks(ctx.tx)?;
+    let later = |held: Option<Timestamp>, new: Option<Timestamp>| {
+        held.filter(|at| *at <= ctx.now)
+            .zip(new)
+            .is_some_and(|(held, new)| new < held)
+    };
+    let at = |head: Option<(FeedHead, Timestamp)>| head.map(|(_, at)| at);
+    Ok(later(at(marks.revocation), at(feeds.revocation_head))
+        || later(at(marks.burn), at(feeds.burn_head)))
+}
+
 /// The feeds of a snapshot whose scopes were each compared with what this endpoint applied of them
 /// (`secret_gate`). Their one head covers the spaces the endpoint is in now, so it says nothing
 /// against a head over others; only its time may not go back.
