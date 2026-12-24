@@ -645,7 +645,8 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         "space": pair.space,
         "role": "boxes",
         "if_generation": 0,
-        "rights": ["link:create:L1", "secret:create"],
+        // PRD §13.8: a link at L1 takes `declassify` as well.
+        "rights": ["link:create:L1", "declassify", "secret:create"],
         "constraints": [],
         "holders": [bob],
         "parents": [],
