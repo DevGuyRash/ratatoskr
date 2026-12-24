@@ -261,8 +261,8 @@ impl Endpoint {
         proposed_at: Timestamp,
     ) -> Result<IdentityOutcome> {
         let principal = self.run(|ctx| ctx.principal()).await?;
-        // Every lost device is revoked before any is taken out of a space, and a space that refuses
-        // that holds up nothing else: `remove_departed` takes out who is left.
+        // Every lost device is revoked and the replacement announced before any is taken out of a
+        // space, so that no space holds that up: `remove_departed` takes out who is left.
         let mut leaving = Vec::new();
         for device in &lost {
             let removal = self.sign_device_removal(*device).await?;
@@ -302,15 +302,8 @@ impl Endpoint {
                 .await?;
             leaving.extend(spaces.into_iter().map(|space| (space, *device)));
         }
-        for (space, device) in leaving {
-            let removed = async {
-                let outbox = self.queue_native_removal(space, device).await?;
-                self.commit_native_change(client, outbox).await
-            };
-            if let Err(error) = removed.await {
-                tracing::info!(target: "rtk_sdk", %space, %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not removed now");
-            }
-        }
+        // The other members take a device out on its signed removal, which they read there.
+        self.submit_device_set_changes(client).await?;
         let announcement = self
             .run(move |ctx| {
                 let replacement = replacement(ctx, &lost)?;
@@ -344,6 +337,15 @@ impl Endpoint {
                 },
             )
             .await?;
+        for (space, device) in leaving {
+            let removed = async {
+                let outbox = self.queue_native_removal(space, device).await?;
+                self.commit_native_change(client, outbox).await
+            };
+            if let Err(error) = removed.await {
+                tracing::warn!(target: "rtk_sdk", %space, %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not removed now");
+            }
+        }
         state
             .recoveries
             .iter()
