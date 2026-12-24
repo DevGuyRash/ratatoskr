@@ -346,7 +346,12 @@ async fn scenario(mut env: Env) {
         rtk_sdk::WssConnector::new(
             sdk::loopback_network(&env.ca, pki.clock.clone(), &[broker.addr.port()]),
             rtk_net::Destination::parse(&format!("wss://{}/v1/ws", broker.addr)).unwrap(),
-            rtk_net::Limits::default(),
+            // The frames of a session, as the shipped programs take them.
+            rtk_net::Limits {
+                request_bytes: rtk_proto::MAX_FRAME_LEN,
+                response_bytes: rtk_proto::MAX_FRAME_LEN,
+                ..Default::default()
+            },
         )
     };
     let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector());
