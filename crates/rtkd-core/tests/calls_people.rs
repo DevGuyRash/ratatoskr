@@ -3,7 +3,7 @@
 //! broker, the space or a pending confirmation is doing; their voice goes no further than a
 //! message of theirs would; they learn of a call without being handed a reference; and nobody is
 //! left in, or told they are connected to, a call whose starter is gone.
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-sdk/tests/common/calls.rs"]

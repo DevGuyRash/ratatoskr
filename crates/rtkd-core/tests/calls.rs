@@ -1,9 +1,11 @@
 //! Live daemon API, Opus processes, recording and MLS removal (PRD §6.14, §25 B4).
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 #[path = "../../rtk-sdk/tests/common/calls.rs"]
 mod fixture;
+#[path = "../../rtk-calls/tests/common/forwarder.rs"]
+mod forwarder;
 #[path = "support/call_socket.rs"]
 mod socket;
 use fixture::Team;
@@ -770,5 +772,60 @@ async fn missing_components_are_unavailable_not_a_failed_start() {
     // Nothing was announced: the space has no call.
     assert!(t.a.endpoint.call_sessions().await.unwrap().is_empty());
     a.close().await;
+    t.close().await;
+}
+
+/// PRD §6.14: somebody other than the starter runs the forwarder. The starter's daemon starts none
+/// of its own then, and the call ends when that forwarder does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
+    let program =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-calls", "rtk-forwarder"))
+            .await
+            .unwrap();
+    let mut service = forwarder::Service::start(&program, None);
+    let access = service.grant("alice");
+    let t = Team::new().await;
+    t.rights(t.b.principal, true, true).await;
+    let calls = |access: std::path::PathBuf| {
+        move |components: &std::path::Path| {
+            format!(
+                "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={components:?}\nforwarder_access={access:?}\n"
+            )
+        }
+    };
+    let a = Socket::provisioned(&t.a, t.ac.clone(), &t.pki, calls(access)).await;
+    // B's operator named a file that is not there: B starts nothing, and joins all the same.
+    let nowhere = service.directory.path().join("nobody.access");
+    let b = Socket::provisioned(&t.b, t.bc.clone(), &t.pki, calls(nowhere)).await;
+    let refused = b.call::<api_ops::CallStart>(&start_request(&t, true)).await;
+    assert!(reported(&refused, Outcome::TargetUnavailable));
+
+    let request = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&request).await);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    assert!(hears(&b, &a, &request, t.b.device).await);
+
+    // Revoking the access stops the next call, not this one.
+    service.command("revoke", "alice").unwrap();
+    assert!(hears(&a, &b, &request, t.a.device).await);
+    service.end();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let ended = async |socket: &Socket| {
+                let status = socket.call::<api_ops::CallMediaStatus>(&request).await;
+                !completed(status).call.active
+            };
+            if ended(&a).await && ended(&b).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the call ends for everybody when its forwarder is gone");
+    a.close().await;
+    b.close().await;
     t.close().await;
 }

@@ -1,7 +1,7 @@
 //! Who may be in a call, for how long, and who hears of it (PRD §6.14, §4.3, §7.7, §11, §12.1),
 //! through the endpoint's public API: every rule that ends or changes a call is applied at its
 //! sequenced position, so every member holds the same call afterwards.
-#![cfg(all(unix, feature = "calls"))]
+#![cfg(feature = "calls")]
 mod common;
 use common::{Member, WAIT, eventually};
 #[path = "common/calls.rs"]

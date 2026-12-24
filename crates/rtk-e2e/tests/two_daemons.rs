@@ -6,6 +6,8 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-calls/tests/common/forwarder.rs"]
+mod forwarder;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
@@ -59,11 +61,16 @@ async fn pair() -> Pair {
 
 /// [`pair`], with `more` daemons of the same org that are in no space of theirs.
 async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
+    pair_calling("", more).await
+}
+
+/// [`pair_and`], with these further `calls` settings in every daemon's configuration.
+async fn pair_calling(calls: &str, more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let config = format!(
-        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
+        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n{calls}",
         media.parent().unwrap()
     );
     let configs = vec![config.as_str(); 2 + more];
@@ -461,6 +468,75 @@ async fn a_person_admitted_during_a_call_finds_it_and_is_heard_in_it() {
     })
     .await;
     assert!(pair.may(bob, "send", &pair.bob).await);
+}
+
+/// Somebody who is in no space of theirs forwards the call (PRD §6.14): the operator grants Alice
+/// access with the shipped program, and her daemon starts no forwarder of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
+    let program = support::binary("rtk-calls", "rtk-forwarder").await;
+    let mut service = forwarder::Service::start(&program, None);
+    let access = service.grant("alice");
+    let (pair, _) = pair_calling(&format!("forwarder_access={access:?}\n"), 0).await;
+    let [(alice, alice_device), (bob, bob_device)] = pair.people;
+    pair.bob_joins().await;
+    let role = serde_json::json!({
+        "space": pair.space,
+        "role": "callers",
+        "if_generation": 0,
+        "rights": ["call:start", "call:join"],
+        "constraints": [],
+        "holders": [alice, bob],
+        "parents": [],
+        "expires": null,
+        "reason": "calls for the team",
+    })
+    .to_string();
+    let (status, reply) = pair
+        .alice
+        .cli(&["role", "create", "--args", &role], None)
+        .await;
+    assert_eq!(status.code(), Some(8), "{reply}");
+    for daemon in [&pair.alice, &pair.bob] {
+        until("both may call", || async {
+            pair.may(alice, "call:start", daemon).await && pair.may(bob, "call:join", daemon).await
+        })
+        .await;
+    }
+    let page = PageRequest {
+        space: Some(pair.space),
+        ..Default::default()
+    };
+    let threads = completed(pair.alice.call::<ops::ThreadList>(&page).await);
+    let start = CallStartRequest {
+        space: pair.space,
+        thread: threads.items[0].thread,
+        hidden_speaking: true,
+        wake: Default::default(),
+        wake_targets: vec![],
+    };
+    let started = completed(pair.alice.call::<ops::CallStart>(&start).await).call;
+    let call = CallRequest {
+        announcement: started.announcement,
+    };
+    until("Bob sees the call", || async {
+        let calls = completed(pair.bob.call::<ops::CallList>(&page).await);
+        calls.items.len() == 1
+    })
+    .await;
+    completed(pair.alice.call::<ops::CallJoin>(&call).await);
+    completed(pair.bob.call::<ops::CallJoin>(&call).await);
+    heard(&pair.alice, alice_device, &pair.bob, &call).await;
+    heard(&pair.bob, bob_device, &pair.alice, &call).await;
+    // Nobody else forwards it: it ends with that program.
+    service.end();
+    for daemon in [&pair.alice, &pair.bob] {
+        until("the call is over", || async {
+            let calls = completed(daemon.call::<ops::CallList>(&page).await);
+            calls.items.is_empty()
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

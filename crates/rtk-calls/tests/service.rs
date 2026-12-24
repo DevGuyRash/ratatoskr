@@ -2,7 +2,10 @@
 //! types, who may use it, and media through it.
 #![cfg(feature = "test-support")]
 mod common;
+#[path = "common/forwarder.rs"]
+mod forwarder;
 use common::CallFixture;
+use forwarder::Service;
 use rtk_calls::{
     audio::{PcmFrame, SAMPLES_PER_FRAME},
     driver::Component,
@@ -11,73 +14,18 @@ use rtk_calls::{
 };
 use rtk_crypto::SeededRng;
 use rtk_types::{HasOutcome, Outcome};
-use std::{
-    net::SocketAddr,
-    path::Path,
-    process::{Child, Command as Process, Stdio},
-    time::Duration,
-};
+use std::{net::SocketAddr, path::Path, time::Duration};
 
 const FORWARDER: &str = env!("CARGO_BIN_EXE_rtk-forwarder");
 
-/// Run the operator's command and return what it printed, or what it complained of.
 fn operator(args: &[&str]) -> Result<String, String> {
-    let output = Process::new(FORWARDER).args(args).output().unwrap();
-    let text = |bytes| String::from_utf8(bytes).unwrap();
-    if output.status.success() {
-        Ok(text(output.stdout))
-    } else {
-        Err(text(output.stderr))
-    }
+    forwarder::operator(Path::new(FORWARDER), args)
 }
-
-/// A forwarder on loopback, as its operator set it up and runs it.
-struct Service {
-    process: Child,
-    directory: tempfile::TempDir,
+fn start(media_ports: Option<&str>) -> Service {
+    Service::start(Path::new(FORWARDER), media_ports)
 }
-impl Service {
-    fn start(media_ports: Option<&str>) -> Self {
-        let directory = rtk_testkit::private_tempdir().unwrap();
-        let state = directory.path().join("forwarder");
-        // Free at this moment, and nobody else asks for a certain one.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap()
-            .port()
-            .to_string();
-        let state = state.to_str().unwrap();
-        let mut init = vec!["init", state, "--address", "127.0.0.1", "--port", &port];
-        init.extend(media_ports.into_iter().flat_map(|p| ["--media-ports", p]));
-        operator(&init).unwrap();
-        let process = Process::new(FORWARDER)
-            .args(["serve", state])
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        Self { process, directory }
-    }
-    fn command(&self, command: &str, name: &str) -> Result<String, String> {
-        let state = self.directory.path().join("forwarder");
-        operator(&[command, state.to_str().unwrap(), name])
-    }
-    /// The access of `name`, read from the file that person keeps it in.
-    fn grant(&self, name: &str) -> Access {
-        use std::io::Write;
-        let line = self.command("grant", name).unwrap();
-        let path = self.directory.path().join(format!("{name}.access"));
-        rtk_crypto::private_fs::create(&path)
-            .unwrap()
-            .write_all(line.as_bytes())
-            .unwrap();
-        Access::from_file(&path).unwrap()
-    }
-}
-impl Drop for Service {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
+fn access(service: &Service, name: &str) -> Access {
+    Access::from_file(&service.grant(name)).unwrap()
 }
 
 /// Connect, as soon as the service listens.
@@ -156,8 +104,8 @@ async fn participant(
 
 #[tokio::test]
 async fn a_granted_daemon_has_its_call_forwarded_by_somebody_else() {
-    let service = Service::start(None);
-    let access = service.grant("alice");
+    let service = start(None);
+    let access = access(&service, "alice");
     let mut fixture = CallFixture::new();
     let mut forwarder = connect(&access).await;
     let address = bind(&mut forwarder).await.unwrap();
@@ -227,13 +175,13 @@ async fn a_granted_daemon_has_its_call_forwarded_by_somebody_else() {
 
 #[tokio::test]
 async fn only_a_grant_in_force_admits_a_daemon() {
-    let service = Service::start(None);
-    let (alice, bob) = (service.grant("alice"), service.grant("bob"));
+    let service = start(None);
+    let (alice, bob) = (access(&service, "alice"), access(&service, "bob"));
     let mut running = connect(&alice).await;
     connect(&bob).await.stop().await.unwrap();
 
     // Another forwarder's grant names another certificate and another secret.
-    let other = Service::start(None);
+    let other = start(None);
     let line = other.command("grant", "alice").unwrap();
     let stranger: Vec<&str> = line.split_whitespace().collect();
     let line = service.command("grant", "carol").unwrap();
@@ -267,8 +215,8 @@ async fn each_call_takes_one_of_the_operators_ports() {
             Some((port, next))
         })
         .expect("two free ports");
-    let service = Service::start(Some(&format!("{first}-{last}")));
-    let access = service.grant("alice");
+    let service = start(Some(&format!("{first}-{last}")));
+    let access = access(&service, "alice");
     let mut calls = Vec::new();
     for port in [first, last] {
         let mut forwarder = connect(&access).await;
