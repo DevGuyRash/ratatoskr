@@ -2246,7 +2246,8 @@ fn take_over_latest(
     Ok(true)
 }
 
-/// Make `record` the current attempt of `log`, journaled and possibly called.
+/// Make `record` the current attempt of `log`: journaled, with the outcome the journal shows, and
+/// possibly called where it shows none.
 fn journaled_elsewhere(
     ctx: &Ctx<'_>,
     log: &mut AttemptLog,
@@ -2262,8 +2263,14 @@ fn journaled_elsewhere(
     // Nothing here says that the call was not made.
     log.call_started = Some(attempt);
     log.not_sent = None;
-    log.outcome = None;
-    log.outcome_acked = false;
+    log.outcome = ctx
+        .tx
+        .get::<Signed<OutcomeRecord>>(
+            crate::evidence::OUTCOME,
+            &crate::evidence::outcome_key(log.space, attempt),
+        )?
+        .filter(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
+    log.outcome_acked = log.outcome.is_some();
     log.response = None;
     if !log.attempts.contains(&attempt) {
         log.attempts.push(attempt);
@@ -2300,13 +2307,11 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
             .is_some_and(|record| record.statement.attempt_id == attempt);
         if same && log.record_acked {
             // It was journaled before the snapshot, and may have been called after it.
-            if standing(ctx, log.space, log.request)? == EffectStanding::NotDone
-                && log.not_sent != Some(attempt)
+            if standing(ctx, log.space, log.request)? != EffectStanding::NotDone
+                || log.not_sent == Some(attempt)
             {
-                log.call_started = Some(attempt);
-                persist_log(ctx, &mut log)?;
+                continue;
             }
-            continue;
         }
         if !same {
             log.disclosure = None;
