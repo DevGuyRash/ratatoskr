@@ -233,3 +233,28 @@ pub async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member,
     crate::common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
     (bob, client)
 }
+
+/// Give `member` the role that creates links at L1: no member may by default (§13.8).
+pub async fn let_create_links(world: &World, space: SpaceId, member: &Member) {
+    let role = rtk_sdk::RoleWrite {
+        role: "publishers".into(),
+        expected: rtk_types::Generation(0),
+        rights: ["link:create:L1", "declassify", "request:root"]
+            .into_iter()
+            .map(|right| rtk_policy::Right::new(right).unwrap())
+            .collect(),
+        constraints: Default::default(),
+        holders: [member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "they publish for us".into(),
+        stop: Default::default(),
+    };
+    let id = world
+        .alice
+        .endpoint
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+}

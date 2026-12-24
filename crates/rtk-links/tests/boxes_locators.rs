@@ -469,7 +469,11 @@ fn stock_age_and_openssl_open_the_documented_nested_format() {
                 .args(["-kdfopt", "lanes:1", "-kdfopt", "threads:1", "ARGON2ID"])
                 .output()
                 .expect("OpenSSL with ARGON2ID required");
-            assert!(output.status.success());
+            assert!(
+                output.status.success(),
+                "OpenSSL 3.2 or newer is required for ARGON2ID: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let hex = zeroize::Zeroizing::new(
                 String::from_utf8(output.stdout)
                     .unwrap()

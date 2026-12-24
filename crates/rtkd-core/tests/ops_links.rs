@@ -663,9 +663,30 @@ async fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_creat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
-    let (state, runtime, server, space, info) = support::broker_runtime().await;
+    let (state, runtime, server, _, _) = support::broker_runtime().await;
     let api = Api::start(state.path(), runtime.clone()).await;
     let client = runtime.sequencer().await.unwrap();
+    // A gateway is a member of its own, and roles are for spaces that have members.
+    let mut policy =
+        rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Community).policy;
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let space = rtk_api::dto::SpaceCreateRequest {
+        name: "served by a gateway".into(),
+        template: "template.community".parse().unwrap(),
+        confidentiality: policy.confidentiality,
+        discoverability: policy.discoverability,
+        required_capabilities: vec![],
+        retention: None,
+        policy: Some(policy),
+        profile: Default::default(),
+        history_policy: Default::default(),
+        archive_custodians: vec![],
+        witnesses: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let space = completed(api.call::<ops::SpaceCreate>(&space).await).space;
+    let info = runtime.endpoint().space_info(space).await.unwrap();
     let mut compose = rtk_sdk::Compose::new(
         space,
         info.main_thread,
