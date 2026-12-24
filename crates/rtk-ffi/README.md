@@ -41,8 +41,9 @@ Handles are process-local `uint64_t` IDs, never raw addresses, never reused. The
 | `outbox-status` | `id` | SDK `OutboxStatus` |
 | `sent-ref` | `id` | Accepted message reference |
 | `inbox` | optional `limit` (1–256), optional `after` message reference | At most one bounded page of SDK inbox metadata entries, oldest first |
-| `receive` | `message` | SDK public body projection, after its retention gate |
-| `acknowledge` | `message` | `null` |
+| `receive` | `message` | SDK public body projection, after its retention gate; `state: awaiting-view` alone for a message whose views are counted |
+| `take-view` | `message` | The same body projection; of a message whose views are counted it takes one view |
+| `acknowledge` | `message` | `null`; closes a view that was taken |
 | `proposal` | `id` | SDK `proposal`, rendered `text`, `digest` |
 | `register-push` | `platform` (`apns` or `fcm`), `token` (the token the platform issued; hexadecimal for APNs) | `null`; stored and presented to the broker on every connection |
 | `withdraw-push` | none | `null`; the broker forgets the token at the current or next connection |
@@ -52,6 +53,8 @@ Handles are process-local `uint64_t` IDs, never raw addresses, never reused. The
 A `ceremony-required` error returns a buffer containing `proposal_id` when the SDK supplied one. Confirmation remains the SDK's release-verified ceremony channel; this small frontend ABI cannot turn a JSON assertion into user presence. Pending introductions can be completed by the host's existing ceremony integration. A nonzero outcome code may have a result buffer: always free a nonzero `value` returned by `client_call`, even for code 8 or code 7. Do not repeat a send merely because it returned code 8.
 
 Space, thread, principal and device IDs are the SDK's prefixed base32 strings (`space:…`, `thread:…`, `principal:…`, `device:…`). A message reference is the complete `{space, seq, header_digest}` object returned by the SDK; retain its header digest when requesting a body. An outbox ID is an array of 16 byte integers; return that JSON value unchanged in `outbox-status` or `sent-ref`. SDK enum encodings also remain unchanged: space kinds include `"Solo"`, `"Group"` and `{"Direct":{"peer":"principal:…"}}`; outbox status is `"Queued"`, `{"Accepted":{"seq":…}}` or `{"Failed":"<exact outcome>"}`.
+
+**View-once messages** (PRD §8.4). `receive` never spends a view, so an app can read ahead: of a `view-once` or `after-n-reads` message it says only that it waits. Call `take-view` when the person is about to see it, show the result, then call `acknowledge`. The view is recorded before the content is returned, and that content is not returned again. An app that ends before `acknowledge` has used the view: both operations then answer `view-consumed-unconfirmed`, and so do they between `take-view` and `acknowledge`. If the person has the message on several devices, the broker counts for all of them. `take-view` then needs the client's connection, waits for the broker's answer, and reports `target-unavailable` without a connector. A view that another device took is `target-burned`. When no answer came, repeat `take-view`: the same view is granted again.
 
 | Code | Meaning (source: `rtk-api`) |
 |---|---|

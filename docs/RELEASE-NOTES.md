@@ -111,14 +111,13 @@ Do not rely on these.
 - **Telling a device that it was removed while it was off.** It goes on showing the space as active.
 - **Refusals and receipts for a sender who was away.** They see only that a request ran out of time.
 - **A second wake within two seconds of the first** can wake nobody. The message stays unread.
-- **View-once messages in apps that embed the library.**
 
 **Connections to the outside**
 
 - **Encrypted Matrix rooms.** They need an independent review first. Unencrypted rooms have [met only stand-ins](#what-was-only-shown-against-stand-ins).
 - **Calls on Windows,** and calls whose forwarder somebody else runs.
 - **Telephones in calls,** and notices spoken over a telephone. Taking part in a call by telephone is written and switched off, because one of its four tests failed.
-- **Tokens of a GitHub App.** You create a token yourself.
+- **A GitHub App at the real GitHub.** The bridge can act as an App, and only [a stand-in](#what-was-only-shown-against-stand-ins) has answered it. An access token that you create works too.
 - **Extensions that change something outside.** They are refused.
 - **Typing into a Claude Code or Codex session that is already running.**
 

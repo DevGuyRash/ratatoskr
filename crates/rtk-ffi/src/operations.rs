@@ -1,10 +1,11 @@
 //! A closed frontend grammar. Domain decisions and secret projections belong to the SDK.
+use rtk_api::dto::MessageStateView;
 use rtk_identity::EnrollmentTicket;
 use rtk_policy::TemplateDocument;
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_sdk::{
-    DirectSpace, Endpoint, Identity, Invitation, JoinDecision, JoinOffer, OutboxId,
-    PendingAdmission, PushPlatform, PushStatus, SdkError, SpaceKind, Welcome,
+    BrokerClient, DirectSpace, Endpoint, Identity, Invitation, JoinDecision, JoinOffer, OutboxId,
+    PendingAdmission, PushPlatform, PushStatus, SdkError, SealedBodyView, SpaceKind, Welcome,
 };
 use rtk_types::{MessageRef, Outcome, PrincipalId, ProposalId, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,9 @@ pub(crate) enum Request {
     Receive {
         message: MessageRef,
     },
+    TakeView {
+        message: MessageRef,
+    },
     Acknowledge {
         message: MessageRef,
     },
@@ -117,6 +121,7 @@ pub(crate) enum Request {
 
 pub(crate) async fn execute(
     endpoint: &Endpoint,
+    broker: Option<&BrokerClient>,
     request: Request,
 ) -> Result<(Value, Option<Outcome>), SdkError> {
     let result = match request {
@@ -238,58 +243,33 @@ pub(crate) async fn execute(
             encoded(entries)?
         }
         Request::Receive { message } => {
-            // body() enforces retention and removes secret envelopes, policy and attachment keys.
-            let body = endpoint.body(message).await?;
-            // Opaque domain controls can contain key-distribution artifacts. A frontend
-            // sees their kind, never their internal bytes.
-            let payload = match body.payload {
-                rtk_proto::Payload::Control(control) => render_control(control)?,
-                rtk_proto::Payload::Secret(secret) => {
-                    object! {"secret" => object! {"handle" => secret.handle}}
+            match endpoint.counted_view(message).await? {
+                // body() enforces retention and removes secret envelopes, policy and attachment
+                // keys.
+                None => render_body(endpoint.body(message).await?)?,
+                Some(MessageStateView::ViewConsumedUnconfirmed) => {
+                    return Err(Outcome::ViewConsumedUnconfirmed.into());
                 }
-                other => encoded(other)?,
-            };
-            let reply = body
-                .reply
-                .map(|reply| -> Result<Value, SdkError> {
-                    match reply {
-                        rtk_sdk::ReplyState::Resolved(quote) => Ok(object! {
-                            "state" => "resolved",
-                            "quote" => quote.map(render_quote).transpose()?,
-                        }),
-                        rtk_sdk::ReplyState::TargetUnavailable(quote) => Ok(object! {
-                            "state" => "target-unavailable",
-                            "quote" => quote.map(render_quote).transpose()?,
-                        }),
-                        rtk_sdk::ReplyState::TargetBurned => {
-                            Ok(object! {"state" => "target-burned"})
-                        }
-                        rtk_sdk::ReplyState::TargetMismatch => {
-                            Ok(object! {"state" => "target-mismatch"})
-                        }
-                    }
-                })
-                .transpose()?;
-            let reply_meta = if let Some(meta) = body.reply_meta {
-                Some(object! {
-                    "cross_thread" => meta.cross_thread,
-                    "depth" => meta.depth,
-                    "depth_verified" => meta.depth_verified,
-                })
-            } else {
-                None
-            };
-            object! {
-                "payload" => payload,
-                "attachments" => body.attachments,
-                "reply_to" => body.reply_to,
-                "reply" => reply,
-                "reply_meta" => reply_meta,
-                "reply_depth" => body.reply_depth,
-                "mentions" => body.mentions,
-                "refs" => body.refs,
+                // Reading ahead must not spend a view: only `take-view` does.
+                Some(state) => object! {"state" => state},
             }
         }
+        Request::TakeView { message } => match endpoint.counted_view(message).await? {
+            None => render_body(endpoint.body(message).await?)?,
+            Some(MessageStateView::ViewConsumedUnconfirmed) => {
+                return Err(Outcome::ViewConsumedUnconfirmed.into());
+            }
+            Some(_) => {
+                // Another device of this person holds it too: the broker counts for all of them.
+                if endpoint.view_shared(message).await? {
+                    broker
+                        .ok_or(Outcome::TargetUnavailable)?
+                        .claim_view(message)
+                        .await?;
+                }
+                render_body(endpoint.take_body(message).await?)?
+            }
+        },
         Request::RegisterPush { platform, token } => {
             endpoint.register_push(platform, token.into_bytes()).await?;
             Value::Null
@@ -328,6 +308,54 @@ pub(crate) async fn execute(
         }
     };
     Ok((result, None))
+}
+
+fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
+    // Opaque domain controls can contain key-distribution artifacts. A frontend
+    // sees their kind, never their internal bytes.
+    let payload = match body.payload {
+        rtk_proto::Payload::Control(control) => render_control(control)?,
+        rtk_proto::Payload::Secret(secret) => {
+            object! {"secret" => object! {"handle" => secret.handle}}
+        }
+        other => encoded(other)?,
+    };
+    let reply = body
+        .reply
+        .map(|reply| -> Result<Value, SdkError> {
+            match reply {
+                rtk_sdk::ReplyState::Resolved(quote) => Ok(object! {
+                    "state" => "resolved",
+                    "quote" => quote.map(render_quote).transpose()?,
+                }),
+                rtk_sdk::ReplyState::TargetUnavailable(quote) => Ok(object! {
+                    "state" => "target-unavailable",
+                    "quote" => quote.map(render_quote).transpose()?,
+                }),
+                rtk_sdk::ReplyState::TargetBurned => Ok(object! {"state" => "target-burned"}),
+                rtk_sdk::ReplyState::TargetMismatch => Ok(object! {"state" => "target-mismatch"}),
+            }
+        })
+        .transpose()?;
+    let reply_meta = if let Some(meta) = body.reply_meta {
+        Some(object! {
+            "cross_thread" => meta.cross_thread,
+            "depth" => meta.depth,
+            "depth_verified" => meta.depth_verified,
+        })
+    } else {
+        None
+    };
+    Ok(object! {
+        "payload" => payload,
+        "attachments" => body.attachments,
+        "reply_to" => body.reply_to,
+        "reply" => reply,
+        "reply_meta" => reply_meta,
+        "reply_depth" => body.reply_depth,
+        "mentions" => body.mentions,
+        "refs" => body.refs,
+    })
 }
 
 fn render_control(control: rtk_proto::ControlPayload) -> Result<Value, SdkError> {

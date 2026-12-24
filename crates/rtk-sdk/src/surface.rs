@@ -89,21 +89,32 @@ impl Endpoint {
     /// first.
     pub async fn take_view(&self, message: MessageRef) -> Result<MessageView> {
         self.run_changed(move |ctx| {
-            if !crate::dispatch::view_available(ctx, message)? {
-                return Ok(Err(Outcome::ViewConsumedUnconfirmed));
-            }
-            if let Err(outcome) = crate::dispatch::component(ctx, message, 0)? {
-                return Ok(Err(outcome));
-            }
-            let (held, body) = match readable(ctx, message)? {
-                Ok(read) => read,
+            let (held, view) = match taken(ctx, message)? {
+                Ok(view) => view,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            let view = sealed_view(ctx, message, &body)?;
             let mentions = mentions(&view, |target| {
                 crate::mention::held_result(ctx.tx, message, target)
             })?;
             held_view(ctx, &held, view, mentions).map(Ok)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
+    }
+
+    /// [`Self::take_view`] for a surface that shows the body itself, as [`Self::body`] returns it.
+    pub async fn take_body(&self, message: MessageRef) -> Result<SealedBodyView> {
+        self.run_changed(move |ctx| Ok(taken(ctx, message)?.map(|(_, view)| view)))
+            .await?
+            .map_err(SdkError::Outcome)
+    }
+
+    /// Where a message whose views are counted stands (§8.4): `awaiting-view` or
+    /// `view-consumed-unconfirmed`. `None` when its views are not counted. Asking takes no view.
+    pub async fn counted_view(&self, message: MessageRef) -> Result<Option<MessageStateView>> {
+        self.run_changed(move |ctx| match readable(ctx, message)? {
+            Ok((held, _)) => counted(ctx, &held).map(Ok),
+            Err(outcome) => Ok(Err(outcome)),
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -190,6 +201,46 @@ impl Endpoint {
     }
 }
 
+/// Record one permitted view and return what it shows.
+fn taken(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<(MessageRecord, SealedBodyView), Outcome>> {
+    if !crate::dispatch::view_available(ctx, message)? {
+        return Ok(Err(Outcome::ViewConsumedUnconfirmed));
+    }
+    if let Err(outcome) = crate::dispatch::component(ctx, message, 0)? {
+        return Ok(Err(outcome));
+    }
+    let (held, body) = match readable(ctx, message)? {
+        Ok(read) => read,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    let view = sealed_view(ctx, message, &body)?;
+    Ok(Ok((held, view)))
+}
+
+/// See [`Endpoint::counted_view`].
+fn counted(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<Option<MessageStateView>> {
+    if !views_limited(held) {
+        return Ok(None);
+    }
+    let message = held.reference();
+    let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
+        matches!(
+            entry.state,
+            InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
+        )
+    });
+    Ok(Some(
+        if taken && !crate::dispatch::view_available(ctx, message)? {
+            MessageStateView::ViewConsumedUnconfirmed
+        } else {
+            MessageStateView::AwaitingView
+        },
+    ))
+}
+
 /// [`Endpoint::message_view`] inside a transaction. A burn the retention decision makes is kept
 /// only when the caller commits, so a refusal is returned as a value.
 pub(crate) fn local_view(
@@ -200,18 +251,7 @@ pub(crate) fn local_view(
         Ok(read) => read,
         Err(outcome) => return Ok(Err(outcome)),
     };
-    if views_limited(&held) {
-        let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
-            matches!(
-                entry.state,
-                InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
-            )
-        });
-        let state = if taken && !crate::dispatch::view_available(ctx, message)? {
-            MessageStateView::ViewConsumedUnconfirmed
-        } else {
-            MessageStateView::AwaitingView
-        };
+    if let Some(state) = counted(ctx, &held)? {
         return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
     }
     let view = sealed_view(ctx, message, &body)?;

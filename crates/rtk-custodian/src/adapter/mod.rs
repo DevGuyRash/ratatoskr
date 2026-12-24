@@ -52,6 +52,33 @@ pub use schema::{
     PredicateSpec, ProjectedValue, Projection, ReviewState,
 };
 
+/// A JWT over `header` and `claims`, signed with RS256: how an adapter proves to a provider that it
+/// holds the account's key.
+#[cfg(any(feature = "adapter-cloud", feature = "adapter-platform-github"))]
+fn rs256_jwt(
+    key: &rustls::pki_types::PrivateKeyDer<'_>,
+    header: &serde_json::Value,
+    claims: &serde_json::Value,
+) -> Result<zeroize::Zeroizing<String>> {
+    use crate::error::Error;
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(key)
+        .map_err(|_| Error::denied("RS256 key format"))?
+        .choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
+        .ok_or_else(|| Error::from(rtk_types::Outcome::CapabilityAbsent))?;
+    let encode = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
+    let mut token = zeroize::Zeroizing::new(format!(
+        "{}.{}",
+        encode(header.to_string().as_bytes()),
+        encode(claims.to_string().as_bytes())
+    ));
+    let signature = signer
+        .sign(token.as_bytes())
+        .map_err(|_| Error::failed("RS256 signing"))?;
+    token.push('.');
+    token.push_str(&encode(&signature));
+    Ok(token)
+}
+
 /// A typed use's parameters as a caller writes them in JSON (§7.11 "Typed parameters"): text,
 /// integers and booleans. The gate binds a document by its digest and a provider call by its
 /// reservation's (§14.3); the caller names neither.
