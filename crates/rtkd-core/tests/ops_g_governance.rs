@@ -34,6 +34,67 @@ fn role(space: rtk_types::SpaceId, generation: u64, right: &str) -> RoleWriteReq
     }
 }
 
+/// Whoever changes a role hears where the change stands: in effect, refused once it was sequenced, or
+/// waiting for the broker. A refusal never looks like something that still waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_changes_a_role_hears_where_the_change_stands() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let bob = f.members[1].principal();
+    let named = |name: &str, right: &str, holders: &[rtk_types::PrincipalId]| RoleWriteRequest {
+        role: name.into(),
+        holders: holders.to_vec(),
+        ..role(f.space, 0, right)
+    };
+    let stands = |response: Response<RoleView>| match response.reply {
+        Reply::Reported {
+            outcome, reason, ..
+        } => (outcome, reason.unwrap_or_default()),
+        reply => panic!("a report: {reply:?}"),
+    };
+    let creator = named("creator", "role:create", &[bob]);
+    let (outcome, reason) = stands(a.call::<ops::RoleCreate>(&creator).await);
+    assert_eq!(outcome, Outcome::DurablyQueued);
+    assert!(reason.starts_with("In effect since position"), "{reason}");
+    let space = f.space;
+    until(async || {
+        let held = f.members[1].endpoint().authority_view(space, bob).await;
+        held.is_ok_and(|held| {
+            held.rights
+                .iter()
+                .any(|right| right.as_str() == "role:create")
+        })
+    })
+    .await;
+
+    // Both make the same role at the same moment. The space takes the first.
+    for index in 0..8 {
+        let same = named(&format!("contested-{index}"), "send", &[]);
+        let (one, other) = tokio::join!(
+            a.call::<ops::RoleCreate>(&same),
+            b.call::<ops::RoleCreate>(&same)
+        );
+        let mut both = [stands(one), stands(other)];
+        both.sort_by_key(|(outcome, _)| *outcome != Outcome::DurablyQueued);
+        let [(taken, how), (refused, why)] = both;
+        assert_eq!(taken, Outcome::DurablyQueued, "{how}");
+        assert!(how.starts_with("In effect since position"), "{how}");
+        assert_eq!(refused, Outcome::CasConflict, "{why}");
+    }
+
+    f.broker.shutdown().await;
+    let (outcome, reason) = stands(
+        a.call::<ops::RoleCreate>(&named("later", "send", &[]))
+            .await,
+    );
+    assert_eq!(outcome, Outcome::DurablyQueued);
+    assert!(
+        reason.contains("nothing has changed until then"),
+        "{reason}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn role_mutations_and_reads_use_rights_and_role_versions() {
     let f = Fixture::new().await;

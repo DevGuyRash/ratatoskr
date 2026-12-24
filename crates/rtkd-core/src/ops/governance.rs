@@ -414,8 +414,7 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(domain)?;
-            align_sequencer(&endpoint, input.space, Some(queued)).await;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            change_answer(operation, &endpoint, input.space, queued).await
         }
         (OperationId::GrantIssue, Request::GrantIssue(input)) => {
             let holder = if input.principal == endpoint.principal() {
@@ -770,8 +769,7 @@ async fn role_write(
         )
         .await
         .map_err(domain)?;
-    align_sequencer(endpoint, space, Some(queued)).await;
-    crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+    change_answer(operation, endpoint, space, queued).await
 }
 
 /// Make `rules` say what `authority` states. The rest of the snapshot stays.
@@ -835,31 +833,67 @@ fn stated(
     }
 }
 
-/// Bring the rights the sequencer enforces in line with a change of authority once it is
-/// sequenced (PRD §11.3). The change is durable already: offline, or where this member may not
-/// do it, the next maintenance round of a member that may does.
-pub(super) async fn align_sequencer(
+/// Wait for `queued`, a change of `space`'s authority, to be sequenced, and bring the rights the
+/// sequencer enforces in line with it (PRD §11.3). Offline, or where this member may not align
+/// them, the next maintenance round of a member that may does.
+///
+/// The change is durable either way. The answer says which of these it is: in effect, still
+/// waiting, and for what, or not sent yet. One that was refused is that refusal.
+pub(super) async fn change_answer(
+    operation: OperationId,
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
-    queued: Option<rtk_sdk::OutboxId>,
-) {
+    queued: rtk_sdk::OutboxId,
+) -> Result<Value> {
     let Ok(client) = endpoint.sequencer().await else {
-        return;
+        return waiting(
+            operation,
+            "Not sent yet: there is no connection to the broker. It goes out when there is one, and nothing has changed until then.",
+        );
     };
-    if let Some(queued) = queued {
-        client.flush();
-        if client
-            .wait_accepted(queued, std::time::Duration::from_secs(20))
-            .await
-            .is_err()
-        {
-            return;
+    let sent = client.wait_accepted(queued, SEQUENCED).await;
+    // What it waits for is no refusal: it goes out by itself once that is settled.
+    let stands = endpoint.endpoint().outbox_status(queued).await;
+    match (sent, stands.map_err(domain)?) {
+        (_, rtk_sdk::OutboxStatus::Accepted { seq }) => {
+            let _ = endpoint
+                .endpoint()
+                .align_broker_rights(&client, space)
+                .await;
+            waiting(
+                operation,
+                &format!("In effect since position {} of the space.", seq.0),
+            )
         }
+        (_, rtk_sdk::OutboxStatus::Failed(outcome)) => crate::api::reported(
+            operation,
+            outcome,
+            None,
+            Some("The change was refused. Nothing has changed."),
+        ),
+        (_, rtk_sdk::OutboxStatus::Held(outcome)) => waiting(
+            operation,
+            &format!("Waiting, not refused: {outcome}. Nothing has changed until then."),
+        ),
+        (Err(error), rtk_sdk::OutboxStatus::Queued)
+            if error.outcome() != Outcome::DurablyQueued =>
+        {
+            Err(domain(error))
+        }
+        (_, rtk_sdk::OutboxStatus::Queued) => waiting(
+            operation,
+            "Still waiting: the broker has not taken it yet. It is sent again by itself, and nothing has changed until then.",
+        ),
     }
-    let _ = endpoint
-        .endpoint()
-        .align_broker_rights(&client, space)
-        .await;
+}
+
+/// How long a change of a space's authority may take to be sequenced before the answer says that
+/// it still waits.
+const SEQUENCED: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The change is kept, and `how` says where it stands.
+fn waiting(operation: OperationId, how: &str) -> Result<Value> {
+    crate::api::reported(operation, Outcome::DurablyQueued, None, Some(how))
 }
 
 async fn narrow_manifest(
