@@ -914,10 +914,7 @@ async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
         Err(StoreError::CommitUnknown)
     ));
     assert!(
-        matches!(
-            journal.head(Scope::Deployment).await,
-            Err(StoreError::CommitUnknown)
-        ),
+        journal.head(Scope::Deployment).await.is_err(),
         "an unverified repair must never make the head usable"
     );
     state

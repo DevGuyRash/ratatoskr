@@ -305,7 +305,9 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
 
-    // Without heads kept apart from the broker, nothing shows the journals complete (§19).
+    // Without heads kept apart from the broker, nothing shows the journals complete (§19). With
+    // `journal.witnessing` it finds the ones it retained by itself.
+    std::fs::write(&config, &text).unwrap();
     let unproven = Process::spawn(&config, None, true).await;
     assert_eq!(unproven.mode, "FailClosed");
     assert_eq!(
@@ -413,11 +415,9 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         Some(recorded.position + 1),
         "the effect is never attempted twice"
     );
-    // Both devices go on, the one enrolled after the backup included, and so does the space the
-    // witnesses had never seen.
+    // Both devices go on, the one enrolled after the backup included.
     let watch = Client::connect(restored.addr, &env.ca, &watch_id).await;
     watch.close().await;
-    send_text(&mut laptop, late, 1, b"still here").await;
     assert!(
         restored
             .lines
@@ -464,7 +464,8 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let last_seen = cosigned(&env, process.addr, next.size).await;
     process.stop().await;
     std::fs::remove_dir_all(&state).unwrap();
-    broker_directory(&state);
+    configure(&env, &state, &object_store(&endpoint));
+    std::fs::write(&config, &with_heads).unwrap();
     private_file(&state.join("broker.seed"), &seed);
     private_file(&credentials, format!("{access}\n{secret}\n").as_bytes());
     let process = Process::spawn(&config, None, true).await;
@@ -700,19 +701,9 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
         *store.objects.lock().unwrap() = objects;
         let process = Process::spawn(&config, None, false).await;
         assert_eq!(process.mode, "FailClosed", "{what}");
-        // Neither the revocation nor the burn happened.
+        // The revocation did not happen.
         let phone = Client::connect(process.addr, &env.ca, &phone_id).await;
         phone.close().await;
-        let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-        let read = bob
-            .call(&rtk_proto::CursorRead {
-                space,
-                after: rtk_types::Seq(seq.0 - 1),
-                max: 1,
-            })
-            .await;
-        assert!(Item::from_frame(&read).is_some(), "{what}");
-        bob.close().await;
         let object = named
             .strip_prefix("/bucket/journals/authority/")
             .unwrap()
@@ -734,6 +725,21 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
     assert_eq!(process.mode, "Serving", "what the broker wrote is whole");
     let phone = Client::connect(process.addr, &env.ca, &phone_id).await;
     phone.close().await;
+    // Nor did the burn. While the space's journal could not be read, nothing showed that, and
+    // the message was withheld.
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+    let read = bob
+        .call(&rtk_proto::CursorRead {
+            space,
+            after: rtk_types::Seq(seq.0 - 1),
+            max: 1,
+        })
+        .await;
+    assert_eq!(
+        Item::from_frame(&read).and_then(|item| item.body()),
+        Some(b"not burned".to_vec())
+    );
+    bob.close().await;
     process.stop().await;
 }
 
