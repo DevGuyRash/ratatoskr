@@ -380,6 +380,9 @@ async fn create(
             "this principal is a member of the space; name the agent by an ID of its own",
         ));
     }
+    // A space joined a moment ago has no confirmed burns yet, and no read passes without them. The
+    // delegate can start when it has its credential, not at the next turn of the upkeep.
+    gateway.broker.refresh_authority().await?;
     let threads: BTreeSet<_> = if input.threads.is_empty() {
         [space.main_thread].into()
     } else {
