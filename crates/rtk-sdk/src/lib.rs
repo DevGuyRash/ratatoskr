@@ -201,7 +201,9 @@ mod mention;
 mod monetary;
 mod native_broker;
 mod newcomer;
+mod partner;
 pub mod provision;
+pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;

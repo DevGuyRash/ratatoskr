@@ -473,9 +473,10 @@ impl PrincipalFacts {
         trust: &TrustAnchors,
     ) -> Result<bool> {
         let half = rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 2;
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org)?;
         Ok(self
             .newest_lookup()
-            .and_then(|proof| proof.witnessed_at(&trust.kt, now))
+            .and_then(|proof| proof.witnessed_at(&log.kt, now))
             .is_some_and(|at| now.saturating_since(at).as_millis() <= half)
             && self.in_log(tx, None, now, trust)?)
     }
@@ -1264,14 +1265,15 @@ fn record_verified(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
+    let log = crate::partner::log_of(tx, trust, credential.org)?;
     for proof in &facts.kt {
-        if proof.checkpoint.head().origin != trust.kt.origin
+        if proof.checkpoint.head().origin != log.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
         {
             return Err(SdkError::Outcome(Outcome::SignatureInvalid));
         }
-        proof.checkpoint.verify_log_signature(&trust.kt.log_key)?;
-        let entry = rtk_kt::verify_lookup(&proof.lookup, trust.kt.vrf)?;
+        proof.checkpoint.verify_log_signature(&log.kt.log_key)?;
+        let entry = rtk_kt::verify_lookup(&proof.lookup, log.kt.vrf)?;
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
@@ -1279,17 +1281,21 @@ fn record_verified(
     facts.device_set_with_trust(tx, now, trust)?;
     for proof in &facts.kt {
         if let Some((left, right)) =
-            crate::verification::kt_conflict(tx, &trust.kt, &proof.checkpoint, now)?
+            crate::verification::kt_conflict(tx, &log, &proof.checkpoint, now)?
         {
-            tx.put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+            tx.put(
+                kind::SINGLETON,
+                &log.key(crate::partner::CONFLICT),
+                &(left, right),
+            )?;
             return Err(rtk_kt::KtError::Contradicted.into());
         }
-        let known = crate::verification::known_kt_head(tx)?;
+        let known = crate::verification::known_kt_head(tx, &log)?;
         if known
             .as_ref()
             .is_none_or(|old| old.head().size <= proof.checkpoint.head().size)
         {
-            crate::verification::keep_note(tx, &proof.checkpoint)?;
+            crate::verification::keep_note(tx, &log, &proof.checkpoint)?;
         }
     }
     if facts
@@ -1362,7 +1368,7 @@ fn record_verified(
         }) {
             Some(held)
                 if held.checkpoint == proof.checkpoint
-                    || held.witnessed_at(&trust.kt, now) >= proof.witnessed_at(&trust.kt, now) => {}
+                    || held.witnessed_at(&log.kt, now) >= proof.witnessed_at(&log.kt, now) => {}
             Some(held) => *held = proof,
             None => kept.push(proof),
         }
@@ -1840,7 +1846,7 @@ pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.
-    if tx.exists(kind::SINGLETON, b"kt-contradiction")? {
+    if tx.exists(kind::SINGLETON, crate::partner::CONFLICT)? {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let marks = marks(tx)?;
