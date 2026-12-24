@@ -1449,6 +1449,8 @@ pub struct SpaceInfo {
     pub auditor: Option<PrincipalId>,
     /// How sure this endpoint is that it holds the space's state as its members do (§7.7).
     pub confirmation: crate::StateConfirmation,
+    /// Its agents start nothing here, because this device may have missed a stop or a changed right.
+    pub agents_held: bool,
     /// Where the comparison with other members stands (§7.7).
     pub verification: rtk_kt::VerificationState,
     /// How recently this device must have verified the space to send content there, if at all, and
@@ -2677,6 +2679,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text,
         auditor: record.policy.auditor,
         confirmation: crate::newcomer::confirmation(ctx, space)?,
+        agents_held: crate::newcomer::may_be_behind(ctx.tx, space)?,
         verification: if epoch == 0 && roster.is_empty() {
             rtk_kt::VerificationState::Unchecked
         } else {

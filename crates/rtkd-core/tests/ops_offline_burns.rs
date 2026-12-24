@@ -413,6 +413,12 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
             if source == away.f.members[1].principal() && since <= changed),
         "{missed:?}"
     );
+    // Its person reads in `rtk space get` why its agents start nothing there.
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let shown = api::completed(member.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let why = shown.agents_held.expect("its agents are held");
+    assert!(why.contains("never read something"), "{why}");
+    member.close().await;
     // The other member's daemon is gone: asking changes nothing, and nothing is assumed.
     owner_client.stop().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
