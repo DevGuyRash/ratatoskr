@@ -189,9 +189,9 @@ An agent has no recovery code to type. When its machine is lost, expel it and in
 rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
 ```
 
-This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to do it. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
+This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to agree. Then run the first command again: it finishes and says that the member is expelled. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
 
-At once the server takes nothing from this member any more and gives them nothing. **It cannot be taken back:** to return, they enroll with a new invitation, as somebody new. They keep what they received before. If the command stops halfway, repeat it.
+From then on the server takes nothing from this member any more and gives them nothing. **It cannot be taken back:** to return, they enroll with a new invitation, as somebody new. They keep what they received before.
 
 **In their spaces** the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. If the expelled person was the only administrator of a space, nobody there may remove them. The server still gives them nothing, but nobody new can join, so open a new space without them. A direct space with them stays as it is. The same happens to a device that its owner revokes with `rtk device revoke`.
 
