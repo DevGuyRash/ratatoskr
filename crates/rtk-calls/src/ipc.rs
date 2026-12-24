@@ -165,9 +165,7 @@ pub async fn send_command(
     stream.send(&command.encode()?).await?;
     Ok(())
 }
-pub async fn receive_command(
-    stream: &mut rtk_ipc::AuthenticatedStream,
-) -> Result<Command, Error> {
+pub async fn receive_command(stream: &mut rtk_ipc::AuthenticatedStream) -> Result<Command, Error> {
     let bytes = Zeroizing::new(stream.recv().await?);
     Command::decode(&bytes)
 }

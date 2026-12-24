@@ -5,9 +5,7 @@ use crate::{
     Error,
     audio::{Decoder, Encoder, MAX_QUEUED_AUDIO, PcmFrame, ReceivedAudio, SAMPLES_PER_FRAME},
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, FRAME_MILLIS, MediaCrypto},
-    machine::{
-        CallId, MAX_PARTICIPANTS, RelayedCall, SendProfile, SpeakingMode, StreamInstance,
-    },
+    machine::{CallId, MAX_PARTICIPANTS, RelayedCall, SendProfile, SpeakingMode, StreamInstance},
 };
 use rtk_types::DeviceId;
 #[cfg(feature = "test-support")]
@@ -634,10 +632,7 @@ impl Forwarder {
             return Err(Error::Inactive);
         }
         self.check_time(now)?;
-        let stream = *call
-            .participants
-            .get(&device)
-            .ok_or(Error::PolicyDenied)?;
+        let stream = *call.participants.get(&device).ok_or(Error::PolicyDenied)?;
         // A rejoin holds a newer reservation and replaces the leg of the departed process,
         // which may not have been observed leaving; a repeat of the same one is a conflict.
         if self
@@ -689,8 +684,7 @@ impl Forwarder {
         // An explicit mode change retires every negotiated leg. Only a strictly
         // newer authenticated call snapshot may change metadata visibility.
         if call.mode != self.mode {
-            if call.id != self.call || call.cap != self.cap || call.revision <= self.revision
-            {
+            if call.id != self.call || call.cap != self.cap || call.revision <= self.revision {
                 return Err(Error::PolicyDenied);
             }
             let removed = self.legs.keys().copied().collect();
