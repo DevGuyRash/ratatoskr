@@ -3451,7 +3451,8 @@ async fn what_an_admitter_missed_is_no_lie_of_its() {
 /// nothing is held against her.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_host_damaged_for_two_is_found_out_by_the_one_who_has_it() {
-    let clock = clock_at(0);
+    // MLS judges a KeyPackage's lifetime by the machine's clock, so this one may not run ahead.
+    let clock = clock_at(-3 * 60 * 60 * 1000);
     let mut t = team_on(Pki::new(clock.clone()), 10_541).await;
     let (carol, c) = carol_of(&t, 10_543).await;
     t.admit(&carol).await;
@@ -3513,7 +3514,8 @@ async fn garbage_and_a_false_word_lift_no_stop() {
         missed: Stated,
     }
     for (seed, claims) in [(10_561, false), (10_571, true)] {
-        let clock = clock_at(0);
+        // MLS judges a KeyPackage's lifetime by the machine's clock, so this one may not run ahead.
+        let clock = clock_at(-3 * 60 * 60 * 1000);
         let mut t = team_on(Pki::new(clock.clone()), seed).await;
         let (mallory, m) = person(&t, seed + 3, &[&t.alice, &t.bob]).await;
         t.admit(&mallory).await;
@@ -3522,6 +3524,10 @@ async fn garbage_and_a_false_word_lift_no_stop() {
         t.admit(&trudy).await;
         t.confirmed(&trudy).await;
         r.close().await;
+        t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+        for member in [&t.bob, &mallory] {
+            common::confirm_growth(member, t.space).await;
+        }
         let hire = write("hire", 0, &["invite"], &[mallory.principal]);
         t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob, &mallory])
             .await;

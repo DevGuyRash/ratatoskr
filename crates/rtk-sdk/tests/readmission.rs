@@ -909,10 +909,25 @@ async fn a_device_removed_since_its_backup_can_give_the_space_up() {
 
 /// What `member` holds at `seq` of `space`, as a host delivers it that keeps the content back.
 fn without_content(member: &Member, space: SpaceId, seq: Seq) -> rtk_proto::Deliver {
+    // The record as the endpoint stores it. It is read only whole.
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Held {
         annotation: rtk_proto::SignedAnnotation,
         header: rtk_proto::SignedHeader,
+        #[serde(with = "serde_bytes")]
+        mls: Vec<u8>,
+        sender: rtk_types::PrincipalId,
+        sender_certificate: Option<rtk_proto::DeviceCertificate>,
+        status: Status,
+        received_at: Timestamp,
+        superseded_by: Option<Seq>,
+        refused_at: Option<u8>,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    enum Status {
+        Validated,
+        Denied(Outcome),
+        Own,
     }
     let key = [space.as_bytes().as_slice(), &seq.0.to_be_bytes()].concat();
     let held = "SELECT value FROM sdk_records WHERE kind = 'message' AND key = ?1";
