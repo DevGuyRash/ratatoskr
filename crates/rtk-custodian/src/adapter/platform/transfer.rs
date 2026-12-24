@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 pub(super) fn segment(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
-fn repo(s: &str) -> Result<String> {
-    let fields: Vec<_> = s.split('/').collect();
+/// The repository of a GitHub account, without the App that may act there.
+pub(super) fn repo(s: &str) -> Result<String> {
+    let fields: Vec<_> = github::account(s)?.0.split('/').collect();
     if fields.len() != 2
         || fields.iter().any(|s| {
             s.is_empty()
@@ -19,10 +20,10 @@ fn repo(s: &str) -> Result<String> {
     }
     Ok(format!("{}/{}", fields[0], fields[1]))
 }
-/// Access tokens minted for a platform whose credential is a client secret (Teams), by the
-/// digest of the exchange that minted them. They live in custodian memory only, are never
-/// returned, and are dropped before they expire, when the connector refuses one, and when a
-/// platform credential is retired.
+/// Access tokens minted for a platform whose credential only asks for them (a Teams client secret,
+/// a GitHub App's key), by the digest of the exchange that minted them. They live in custodian
+/// memory only, are never returned, and are dropped before they expire, when the platform refuses
+/// one, and when a platform credential is retired.
 pub(super) type Tokens = BTreeMap<[u8; 32], (Zeroizing<String>, Timestamp)>;
 
 /// The app ID and connector service path of a Teams account (`<app id>/teams`).
@@ -45,7 +46,7 @@ fn teams_account(account: &str) -> Result<(&str, &str)> {
 
 /// Whether a GitHub refusal is a rate limit: GitHub answers both its primary and its secondary
 /// limits with 403 or 429, told apart from a permission refusal by these headers.
-fn github_rate_limited(status: u16, headers: &http::HeaderMap) -> bool {
+pub(super) fn github_rate_limited(status: u16, headers: &http::HeaderMap) -> bool {
     status == 403
         && (headers.contains_key(http::header::RETRY_AFTER)
             || headers
@@ -265,7 +266,9 @@ impl Custodian {
             login.extend(value.expose());
             Zeroizing::new(format!("Basic {}", data_encoding::BASE64.encode(&login)))
         } else if plan.platform == "teams" {
-            let token = self.teams_token(plan, value, received).await?;
+            let token = self
+                .minted(plan, dest, value, self.teams_token(plan, value, received))
+                .await?;
             Zeroizing::new(format!("Bearer {}", *token))
         } else {
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
@@ -354,8 +357,10 @@ impl Custodian {
         if plan.platform == "github" && github_rate_limited(status, &response.headers) {
             return Ok((429, response.body));
         }
-        if plan.platform == "teams" && status == 401 {
-            // The connector no longer accepts this access token, and took nothing under it: the
+        let minted = plan.platform == "teams"
+            || plan.platform == "github" && github::account(&plan.account)?.1.is_some();
+        if minted && status == 401 {
+            // The platform no longer accepts this access token, and took nothing under it: the
             // next attempt mints another.
             self.inner.platform_sessions.1.lock().await.clear();
             return Err(Error::new(Outcome::TargetUnavailable, crate::net::NOT_SENT));
@@ -371,16 +376,18 @@ impl Custodian {
         }
         Ok((status, response.body))
     }
-    /// The bot's connector access token: the client secret exchanged at the creator-pinned
-    /// token endpoint (OAuth 2.0 client credentials), reused until shortly before it expires.
-    async fn teams_token(
+    /// The access token that `exchange` yields for this credential toward `dest`, with how long it
+    /// may be used. It is reused for that long.
+    pub(super) async fn minted(
         &self,
         plan: &PlatformPlan,
+        dest: &Destination,
         value: &SecretValue,
-        received: &crate::usepath::Received,
+        exchange: impl Future<Output = Result<(Zeroizing<String>, rtk_types::DurationMs)>>,
     ) -> Result<Zeroizing<String>> {
-        let (app, _) = teams_account(&plan.account)?;
         let mut identity = Zeroizing::new(rtk_codec::to_vec(&(
+            dest,
+            &plan.platform,
             &plan.account,
             &plan.gateway,
             plan.gateway_pin,
@@ -394,6 +401,19 @@ impl Custodian {
         if let Some((token, _)) = tokens.get(&key) {
             return Ok(token.clone());
         }
+        let (token, lifetime) = exchange.await?;
+        tokens.insert(key, (token.clone(), now.saturating_add(lifetime)));
+        Ok(token)
+    }
+    /// The bot's connector access token: the client secret exchanged at the creator-pinned
+    /// token endpoint (OAuth 2.0 client credentials), usable until shortly before it expires.
+    async fn teams_token(
+        &self,
+        plan: &PlatformPlan,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+    ) -> Result<(Zeroizing<String>, rtk_types::DurationMs)> {
+        let (app, _) = teams_account(&plan.account)?;
         let secret = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
         // Percent-encoding can triple each byte; reserving it all keeps the secret in this one
         // zeroizing buffer.
@@ -453,8 +473,7 @@ impl Custodian {
         }
         let lifetime =
             rtk_types::DurationMs::from_secs(granted.expires_in.min(86_400).saturating_sub(300));
-        tokens.insert(key, (token.clone(), now.saturating_add(lifetime)));
-        Ok(token)
+        Ok((token, lifetime))
     }
     pub(super) async fn platform_transfer(
         &self,

@@ -312,7 +312,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A listed public space from an older broker** has no recorded start, so nobody outside sees anything until it is listed again. A device that returns to a space that became public is asked first, and no test covers it.
 - **A sender that is away misses a refusal** (PRD §6.4; `rtk-broker/src/session.rs`). A refusal by a recipient's device reaches the sender only while it is online. One that was away sees its request run into its deadline.
 - **Receipts for a sender that is away** (PRD §9.2) are kept by the broker, and nothing reads them back later.
-- **Counted views** (PRD §8.4): the broker keeps the count in its primary store and not in the authority journal, so restoring an older primary can forget a view. An app that embeds the library cannot receive view-once messages yet.
+- **Counted views** (PRD §8.4): the broker keeps the count in its primary store and not in the authority journal, so restoring an older primary can forget a view.
 
 ## Consent, wakes and mentions
 
@@ -458,7 +458,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **No bridge has met a real provider.** The journeys (`rtkd-core/tests/bridge_platforms.rs`) run the shipped code inside the test against stand-ins for GitHub, Discord, SMS, Teams, Matrix and Telegram. [The milestones](../crates/rtkd-core/bridge-milestones.json) say what each was tested with.
 - **An ordinary install cannot run one,** because its custodian is SC-3. The journeys declare SC-2. On an installed service only Slack was tried, in the [system install](#linux-system-install)'s guest.
 - **The operator creates a bridge's credential in a space only the bridge belongs to** (PRD §17.3, §17.5): `up`, then `secret put` through the bridge's own API. Sealing it from a space of the operator's own has no journey.
-- **GitHub App tokens are not minted.** The operator creates a token.
+- **A GitHub App has never been tried at GitHub.** Its tokens are minted from its private key, and only a stand-in for GitHub's interface has answered (`rtk-custodian/tests/platform.rs`). The App has to be installed on the one repository, with write access to issues, and to contents if files are to go along.
 - **A Teams message is as sure as the connection that carried it** (PRD §17.3), because the token does not sign what comes with it.
 - **What a burn leaves on a platform.** GitHub's history keeps files, and Teams offers no request that removes them. The burn's result says so. The approval of such a bridge does not. On Slack and GitHub files go up before the text; if the answer is lost, a burn cannot name what that attempt left.
 - **`approval list` leaves out, without saying so,** what needs no ceremony and what this build cannot show. It keeps the question for an egress webhook that was registered until the approval would have expired. An operation proposed before a bridge was detached is listed again when the same bridge is attached again.
