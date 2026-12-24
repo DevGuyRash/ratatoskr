@@ -10,6 +10,7 @@
 //! contradicted, the whole delivery rolls back with the cursor where it was, and the item comes
 //! again.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rtk_mls::Group;
@@ -808,15 +809,13 @@ pub(crate) fn operation_authority_constraints(
     std::collections::BTreeSet<rtk_policy::Right>,
     rtk_policy::InheritedConstraints,
 )> {
-    let gateway_registry;
-    let registry = if intersect_member {
-        let mut amended = crate::delegate::authority_registry(ctx, &operation.op)?;
-        crate::links::amend_registry(&mut amended, operation);
-        gateway_registry = amended;
-        &gateway_registry
+    let mut registry = if intersect_member {
+        Cow::Owned(crate::delegate::authority_registry(ctx, &operation.op)?)
     } else {
-        &ctx.inner.registry
+        Cow::Borrowed(&ctx.inner.registry)
     };
+    crate::links::amend_registry(&mut registry, operation);
+    let registry: &rtk_policy::OperationRegistry = &registry;
     if record.policy.kind == crate::SpaceKind::Group {
         crate::posture::floor(
             ctx.tx,
