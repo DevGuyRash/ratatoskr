@@ -18,32 +18,6 @@ ln -sf "$("$brew" --prefix openssl@3)/bin/openssl" "$RUNNER_TEMP/openssl/openssl
 printf '%s\n' "$RUNNER_TEMP/openssl" >> "$GITHUB_PATH"
 # Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-# The discovery tests need a network that carries multicast between two programs here; the clouds' own does not.
-sudo ip link add rtk-lan type dummy
-sudo ip address add 10.77.0.1/24 dev rtk-lan
-sudo ip link set rtk-lan up multicast on
-ip -brief address
-sudo iptables -S || true
-sudo nft list ruleset | head -60 || true
-sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.default.rp_filter net.ipv4.conf.rtk-lan.rp_filter net.ipv4.conf.eth0.rp_filter || true
-ss -ulpn | grep 5353 || true
-python3 - <<'MULTICAST'
-import socket, struct
-for address in ("10.77.0.1", socket.gethostbyname(socket.gethostname()), *[line.split()[3].split("/")[0] for line in __import__("subprocess").check_output(["ip", "-o", "-4", "address"], text=True).splitlines()]):
-    try:
-        ends = []
-        for _ in range(2):
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            s.bind(("0.0.0.0", 5353)); s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton("224.0.0.251") + socket.inet_aton(address))
-            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address)); s.settimeout(1); ends.append(s)
-        ends[0].sendto(b"probe", ("224.0.0.251", 5353))
-        got = []
-        for s in ends:
-            try: got.append(s.recvfrom(100))
-            except OSError as e: got.append(repr(e))
-        print("multicast on", address, got)
-    except OSError as e: print("multicast on", address, "failed", e)
-MULTICAST
 # The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.
 # GitHub has machines of two clouds; a kernel without its 9p modules in the image has them in a package.
 kernel="$(uname -r)"
