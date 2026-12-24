@@ -20,6 +20,9 @@ use rtk_sdk::ConsentUnderReview;
 use rtk_types::{Outcome, PrincipalId, Timestamp};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
+/// What somebody hears whose widening has its place in the space.
+pub(crate) const WIDENED: &str = "widened. It holds for what is sent there from now on and until something narrower is published; what was sent while it was narrower stays as it is";
+const BROKER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Put `config` and the consent manifest that is due in force at `runtime`, an agent of the
 /// installation of `founder` (or that endpoint itself). A principal other than an agent decides
@@ -156,6 +159,13 @@ pub enum Step {
     Review { code: Option<String> },
     /// Refuse a principal from now on.
     Block { principal: PrincipalId },
+    /// Show what widening a published derivative decision means, or do it with the code it was
+    /// shown with.
+    Widen {
+        space: rtk_types::SpaceId,
+        value: rtk_proto::DerivativeValue,
+        code: Option<String>,
+    },
 }
 
 /// `rtk consent block`: refuse `other` at once and in everything it could ask of `runtime`, on
@@ -208,6 +218,90 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
     next.issued_at = endpoint.now();
     // What it already sent burns with this: it has nothing to wait for any more.
     endpoint.narrow_consent(next).await.map_err(domain)
+}
+
+/// `rtk consent widen`: let others do more again with what this principal sends in `space` than it
+/// last decided (§12.9 `consent:loosen`). Without the code it shows what that means. With it, the
+/// controller keys this machine holds sign exactly that, and it counts from its place in the space.
+pub(crate) async fn widen(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    value: rtk_proto::DerivativeValue,
+    code: Option<&str>,
+) -> Result<Option<(rtk_types::ProposalId, String)>> {
+    let endpoint = runtime.endpoint();
+    let body = match endpoint.derivative_widening(space, value).await {
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "nothing narrower is published for this principal in that space: decide with `rtk consent publish-derivatives`",
+            ));
+        }
+        body => body.map_err(domain)?,
+    };
+    let digest = rtk_proto::tagged_digest(
+        "ratatoskr.daemon.consent-widening",
+        &(runtime.principal(), &body),
+    )
+    .map_err(domain)?;
+    let expected = crate::ceremony::short_code(&digest);
+    let set = endpoint.controller_set().await.map_err(domain)?;
+    // Whoever calls an installed service holds the same credential as its agents (§17.5).
+    let mut keys = if runtime.is_installed() {
+        Vec::new()
+    } else {
+        crate::second_device::held(runtime)?
+    };
+    keys.retain(|key| set.keys().contains(&crate::second_device::material(key)));
+    let here = rtk_identity::effective_without_window(&set, &body, keys.len());
+    let statement = ControllerStatement {
+        principal: runtime.principal(),
+        body,
+        signed_at: endpoint.now(),
+    };
+    let Some(code) = code else {
+        let mut text = rtk_policy::render_statement(&statement).map_err(domain)?;
+        if here {
+            text.push_str(&format!(
+                "It is signed with keys on this machine, which every program of your account can use.\nCode: {expected}"
+            ));
+        } else {
+            let body = serde_json::to_string(&statement.body)
+                .map_err(|_| Error::malformed("statement"))?;
+            text.push_str(&format!(
+                "It is signed on the device that holds the controller keys, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{body}\nSave what it prints after your confirmation, bring it here, and run `rtk consent loosen --args @FILE`."
+            ));
+        }
+        return Ok(Some((rtk_sdk::proposal_id(&digest), text)));
+    };
+    if !here {
+        return Err(Error::refused(
+            Outcome::SeparationRequired,
+            "this machine does not hold the two controller keys that this needs: `rtk consent widen` without the code says how to sign it where they are",
+        ));
+    }
+    if !code.trim().eq_ignore_ascii_case(&expected) {
+        return Err(Error::denied(
+            "the code does not belong to this decision, or another was published since",
+        ));
+    }
+    let decision =
+        SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
+            .map_err(domain)?;
+    publish_widening(runtime, decision).await?;
+    Ok(None)
+}
+
+/// Publish a widening that the controllers signed, and wait until it has its place in the space.
+pub(crate) async fn publish_widening(
+    runtime: &EndpointRuntime,
+    decision: SignedControllerStatement,
+) -> Result<rtk_types::Seq> {
+    let endpoint = runtime.endpoint();
+    let id = endpoint.widen_derivative_consent(decision).await;
+    let id = id.map_err(domain)?;
+    let client = runtime.sequencer().await?;
+    client.wait_accepted(id, BROKER_WAIT).await.map_err(domain)
 }
 
 /// `rtk consent review`: what is in force for this agent and what its operator still has to

@@ -4,7 +4,7 @@ use crate::PolicyError;
 use rtk_proto::{
     BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest, ConsentRule,
     ConsentScope, ConsentSubject, ControllerSetChange, ControllerStatement,
-    ControllerStatementBody, DerivativePolicy, KeyMaterial,
+    ControllerStatementBody, DerivativePolicy, DerivativeValue, KeyMaterial,
 };
 use std::fmt::Write;
 
@@ -192,6 +192,18 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             hex(target.header_digest.as_bytes()),
             derivatives(policy)
         ),
+        ControllerStatementBody::DerivativeLoosen { space, base, value } => {
+            let opened = match value {
+                DerivativeValue::Allow => {
+                    "leave it: agents may read it through a gateway, and members may quote, cross-post and snapshot it elsewhere and pass it to webhooks. That also holds again for what was sent there while an earlier decision allowed it. Bridges still need an opt-in of their own"
+                }
+                DerivativeValue::WithinSpace => "be quoted there, and not leave it",
+                DerivativeValue::Deny => return Err(PolicyError::PolicyDenied),
+            };
+            format!(
+                "Take back decision {base} of this principal about its messages in space {space}. What it sends there from now on may {opened}. If anything was decided after decision {base}, this does nothing.\n"
+            )
+        }
         ControllerStatementBody::BridgeOptIn {
             target,
             space,

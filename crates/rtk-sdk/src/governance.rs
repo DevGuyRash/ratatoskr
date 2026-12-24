@@ -1878,12 +1878,45 @@ pub(crate) fn require_use_threshold(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let set = current_controller_set(ctx)?;
+    let count = signatures(ctx, &set, statement)?;
+    if count == 0 || count < usize::from(set.use_threshold()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// Whether enough controllers of its principal, this endpoint's own or another member, signed the
+/// high-risk `statement` for it to count at once (F1): two keys, or the use threshold if that is
+/// higher, of the set its identity journal put in force here, or of its credential's where no journal
+/// entry was read.
+pub(crate) fn counts_at_once(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<bool> {
+    let principal = statement.statement.principal;
+    let set = match crate::identity_journal::set_in_force(ctx.tx, principal)? {
+        Some(set) => Some(set),
+        None => crate::facts::load(ctx.tx, principal)?
+            .and_then(|facts| facts.credential.statement.controller_set),
+    };
+    let Some(set) = set else { return Ok(false) };
+    let count = crate::receive::verdict(signatures(ctx, &set, statement))?.unwrap_or(0);
+    Ok(rtk_identity::effective_without_window(
+        &set,
+        &statement.statement.body,
+        count,
+    ))
+}
+
+/// How many keys of `set` signed `statement`.
+fn signatures(
+    ctx: &Ctx<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<usize> {
     // The statement is of now, so a revoked key signs none, whatever later date a clock that ran
     // ahead gave the revocation (§4.7).
     let mut bindings = crate::identity_bindings::live(ctx, statement.statement.principal)?;
     bindings.retain(|binding| binding.revocation().is_none());
-    let count = rtk_identity::valid_controller_signature_count(
-        &set,
+    Ok(rtk_identity::valid_controller_signature_count(
+        set,
         statement,
         &bindings,
         ctx.now,
@@ -1893,11 +1926,7 @@ pub(crate) fn require_use_threshold(
             .unwrap_or(Timestamp::from_millis(0)),
         rtk_types::defaults::KT_MAX_STALENESS,
         ctx.inner.webauthn(),
-    )?;
-    if count == 0 || count < usize::from(set.use_threshold()) {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    Ok(())
+    )?)
 }
 
 /// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
@@ -1961,6 +1990,11 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         }
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
+        }
+        // It is decided in the order of its space, not in the identity journal
+        // ([`Endpoint::widen_derivative_consent`]).
+        ControllerStatementBody::DerivativeLoosen { .. } => {
+            return Err(Outcome::PolicyDenied.into());
         }
         _ => {}
     }
@@ -2032,6 +2066,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
+        | ControllerStatementBody::DerivativeLoosen { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())

@@ -9,8 +9,9 @@ use crate::{
 };
 pub use rtk_delivery::{DerivedContent, ExportSelection, ProjectionManifest};
 use rtk_proto::{
-    ControlPayload, DerivativePolicy, DerivativeValue, DisclosedObject, DisclosurePath,
-    ExternalPayload, HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
+    ControlPayload, ControllerStatementBody, DerivativePolicy, DerivativeValue, DisclosedObject,
+    DisclosurePath, ExternalPayload, HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
+    SignedControllerStatement,
 };
 use rtk_types::{
     DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp,
@@ -19,7 +20,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(crate) const CONSENT_CONTROL: &str = "rtk-sdk.derivative-consent";
+/// A projection that is wider than the one before it, with its author's signed decision.
+pub(crate) const WIDENING_CONTROL: &str = "rtk-sdk.derivative-widening";
 const CONSENT: &str = "derivative-consent";
+/// The generation of the widening this endpoint last queued for its own principal in a space.
+const WIDENING_QUEUED: &str = "derivative-widening-queued";
 /// The projection this endpoint last queued for its own principal in a space, before it is
 /// sequenced and applied as `CONSENT`.
 const CONSENT_QUEUED: &str = "derivative-consent-queued";
@@ -55,7 +60,8 @@ pub struct ProjectionCopy {
 /// that is newer than the last one applied. Each publication takes the next generation after it,
 /// so a second publication before the first is sequenced does not repeat a generation, which
 /// every member, this one included, refuses as a regression (§12.9). One that waits and is wider
-/// than what was applied meanwhile was withdrawn from another device, and counts no more.
+/// than what was applied meanwhile, without being a signed widening of it, was withdrawn from
+/// another device and counts no more.
 pub(crate) fn latest_own_projection(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -64,9 +70,11 @@ pub(crate) fn latest_own_projection(
     let key = rtk_codec::to_vec(&(space, me))?;
     let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
     let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
+    let widening: Option<u64> = ctx.tx.get(WIDENING_QUEUED, &key)?;
     Ok(match (applied, queued) {
         (Some(applied), Some(queued))
-            if queued.cg > applied.cg && breadth(queued.value) <= breadth(applied.value) =>
+            if queued.cg > applied.cg
+                && (!widens(&queued, &applied) || widening == Some(queued.cg)) =>
         {
             Some(queued)
         }
@@ -90,7 +98,7 @@ pub(crate) fn renewable_projection(
 }
 
 /// Whether `next` is wider than the decision `held` of the same author. No device can publish that
-/// (§12.9), so it was made before its device had read `held`.
+/// by itself (§12.9): either their controllers signed it, or its device had not read `held`.
 fn widens(next: &rtk_policy::ConsentProjection, held: &rtk_policy::ConsentProjection) -> bool {
     breadth(next.value) > breadth(held.value)
 }
@@ -168,6 +176,7 @@ pub(crate) fn carry_lost_tightening(
     }
     let next = latest_own_projection(ctx, lost.space, lost.principal)?
         .map_or(held.cg, |latest| latest.cg.max(held.cg))
+        .max(lost.cg)
         .checked_add(1)
         .ok_or(SdkError::Outcome(Outcome::Malformed))?;
     queue_projection(
@@ -191,6 +200,17 @@ pub(crate) fn queue_projection(
     thread: ThreadId,
     projection: &rtk_policy::ConsentProjection,
 ) -> Result<crate::OutboxId> {
+    let body = rtk_codec::to_vec(projection)?;
+    queue_publication(ctx, thread, projection, CONSENT_CONTROL, body)
+}
+
+fn queue_publication(
+    ctx: &mut Ctx<'_>,
+    thread: ThreadId,
+    projection: &rtk_policy::ConsentProjection,
+    name: &str,
+    body: Vec<u8>,
+) -> Result<crate::OutboxId> {
     ctx.tx.put(
         CONSENT_QUEUED,
         &rtk_codec::to_vec(&(projection.space, projection.principal))?,
@@ -202,33 +222,146 @@ pub(crate) fn queue_projection(
             projection.space,
             thread,
             Payload::Control(ControlPayload::Domain {
-                name: CONSENT_CONTROL.into(),
-                body: rtk_codec::to_vec(projection)?,
+                name: name.into(),
+                body,
             }),
         ),
     )
+}
+
+/// What a [`WIDENING_CONTROL`] carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Widening {
+    projection: rtk_policy::ConsentProjection,
+    decision: SignedControllerStatement,
+}
+
+/// The projection a control of this module publishes, and the decision that lets it be wider.
+fn publication(
+    name: &str,
+    bytes: &[u8],
+) -> Result<(
+    rtk_policy::ConsentProjection,
+    Option<SignedControllerStatement>,
+)> {
+    if name == WIDENING_CONTROL {
+        let Widening {
+            projection,
+            decision,
+        } = rtk_codec::from_slice(bytes)?;
+        return Ok((projection, Some(decision)));
+    }
+    Ok((rtk_codec::from_slice(bytes)?, None))
+}
+
+/// Whether `decision` is the author's own to publish exactly `next` (§12.9 `consent:loosen`): their
+/// controllers signed this value for this space, in place of the generation right before it. So it
+/// counts once. Whatever was published after that generation, a withdrawal first of all, has taken
+/// its place, however late or often the same decision arrives.
+fn decided(
+    ctx: &Ctx<'_>,
+    next: &rtk_policy::ConsentProjection,
+    decision: &SignedControllerStatement,
+) -> Result<bool> {
+    let ControllerStatementBody::DerivativeLoosen { space, base, value } = decision.statement.body
+    else {
+        return Ok(false);
+    };
+    Ok(decision.statement.principal == next.principal
+        && space == next.space
+        && value == next.value
+        && base.checked_add(1) == Some(next.cg)
+        && crate::governance::counts_at_once(ctx, decision)?)
+}
+
+/// A projection of `sender` that was refused still took its generation (§12.9 "Rollback"): what this
+/// endpoint holds stays as it is and counts from there on. Otherwise a member that refused one, for
+/// want of a controller set it had not read yet, would take an older widening for the next decision.
+pub(crate) fn generation_seen(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    body: &SealedBody,
+) -> Result<()> {
+    let Payload::Control(ControlPayload::Domain { name, body }) = &body.payload else {
+        return Ok(());
+    };
+    if name != CONSENT_CONTROL && name != WIDENING_CONTROL {
+        return Ok(());
+    }
+    let Ok((refused, _)) = publication(name, body) else {
+        return Ok(());
+    };
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    match held {
+        Some(held)
+            if (refused.principal, refused.space) == (sender, space) && refused.cg > held.cg =>
+        {
+            let cg = refused.cg;
+            let held = rtk_policy::ConsentProjection { cg, ..held };
+            ctx.tx.put(CONSENT, &key, &held)
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn apply_consent(
     ctx: &Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
+    name: &str,
     bytes: &[u8],
 ) -> Result<()> {
-    let value: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
+    let (value, decision) = publication(name, bytes)?;
     if value.principal != sender || value.space != space || value.published_at > ctx.now {
         return Err(Outcome::PolicyDenied.into());
     }
     let key = rtk_codec::to_vec(&(space, sender))?;
     let mut store = rtk_policy::ProjectionStore::default();
     if let Some(old) = ctx.tx.get(CONSENT, &key)? {
-        if widens(&value, &old) {
+        let allowed = match &decision {
+            _ if !widens(&value, &old) => true,
+            Some(decision) => decided(ctx, &value, decision)?,
+            None => false,
+        };
+        if !allowed {
             return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
         }
         store.accept(old)?;
     }
     store.accept(value.clone())?;
     ctx.tx.put(CONSENT, &key, &value)
+}
+
+/// Refuse a decision that the author's own manifest does not cover (§12.9).
+fn covered(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    me: PrincipalId,
+    value: DerivativeValue,
+) -> Result<()> {
+    let action = rtk_proto::ConsentAction::Derivatives;
+    if value != DerivativeValue::Deny
+        && !crate::consent::decide(ctx, action, record, me, None)?.is_allow()
+    {
+        return Err(Outcome::DeclinedByRecipientPolicy.into());
+    }
+    Ok(())
+}
+
+/// The decision of this principal in `space` that `value` would widen.
+fn widenable(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    value: DerivativeValue,
+) -> Result<rtk_policy::ConsentProjection> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let me = ctx.principal()?;
+    covered(ctx, &record, me, value)?;
+    latest_own_projection(ctx, space, me)?
+        .filter(|held| breadth(value) > breadth(held.value))
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
 }
 
 impl Endpoint {
@@ -292,8 +425,69 @@ impl Endpoint {
         Ok(renewed)
     }
 
+    /// What this author's controllers have to sign so that `value` replaces the narrower decision in
+    /// force in `space` (§12.9 `consent:loosen`). [`Self::widen_derivative_consent`] publishes it.
+    /// `not-found` where nothing narrower is published, so that nobody has to sign anything.
+    pub async fn derivative_widening(
+        &self,
+        space: SpaceId,
+        value: DerivativeValue,
+    ) -> Result<ControllerStatementBody> {
+        self.run(move |ctx| {
+            let held = widenable(ctx, space, value)?;
+            Ok(ControllerStatementBody::DerivativeLoosen {
+                space,
+                base: held.cg,
+                value,
+            })
+        })
+        .await
+    }
+
+    /// Publish the wider decision about derivatives that this author's controllers signed (§12.9).
+    /// It replaces only the decision it names: `cas-conflict` once another was published since. It
+    /// needs two of their keys, as every loosening that is to count at once (F1).
+    pub async fn widen_derivative_consent(
+        &self,
+        decision: SignedControllerStatement,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            let ControllerStatementBody::DerivativeLoosen { space, base, value } =
+                decision.statement.body
+            else {
+                return Err(Outcome::Malformed.into());
+            };
+            // Whoever just recovered this principal waits until nobody objected (§4.6).
+            crate::identity_journal::require_high_risk(ctx)?;
+            let held = widenable(ctx, space, value)?;
+            if held.cg != base {
+                return Err(Outcome::CasConflict.into());
+            }
+            let projection = rtk_policy::ConsentProjection {
+                cg: base
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                value,
+                published_at: ctx.now,
+                ..held
+            };
+            if !decided(ctx, &projection, &decision)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let thread = crate::space::load(ctx.tx, space)?.main_thread;
+            let key = rtk_codec::to_vec(&(space, projection.principal))?;
+            ctx.tx.put(WIDENING_QUEUED, &key, &projection.cg)?;
+            let body = rtk_codec::to_vec(&Widening {
+                projection: projection.clone(),
+                decision,
+            })?;
+            queue_publication(ctx, thread, &projection, WIDENING_CONTROL, body)
+        })
+        .await
+    }
+
     /// Publish the author's current derivative decision in-group. A device can narrow an
-    /// existing projection. Loosening requires the controller-manifest path, never this call.
+    /// existing projection. Loosening requires [`Self::widen_derivative_consent`], never this call.
     pub async fn publish_derivative_consent(
         &self,
         space: SpaceId,
@@ -302,18 +496,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !crate::consent::decide(
-                ctx,
-                rtk_proto::ConsentAction::Derivatives,
-                &record,
-                me,
-                None,
-            )?
-            .is_allow()
-                && value != DerivativeValue::Deny
-            {
-                return Err(Outcome::DeclinedByRecipientPolicy.into());
-            }
+            covered(ctx, &record, me, value)?;
             let old = latest_own_projection(ctx, space, me)?;
             if old
                 .as_ref()

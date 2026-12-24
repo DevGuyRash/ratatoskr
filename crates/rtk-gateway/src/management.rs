@@ -307,7 +307,8 @@ async fn closed_authors(
         authors: authors.into_iter().collect(),
         explanation: "These members have not allowed what they write to leave the space, so a \
                       delegate gets `not-found` for it. Each of them can allow it with `rtk \
-                      consent publish-derivatives`; it holds for what they send afterwards."
+                      consent publish-derivatives`, or `rtk consent widen` if they once allowed less; \
+                      it holds for what they send afterwards."
             .into(),
     }))
 }

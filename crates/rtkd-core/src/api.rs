@@ -1227,7 +1227,7 @@ impl crate::ops::DispatchContext {
         }
     }
     /// Take a step of the installation's owner about the consent of its own principal or of one of
-    /// its agents (`rtk consent review`, `rtk consent block`). An agent's own token is refused: an
+    /// its agents (`rtk consent review`, `block`, `widen`). An agent's own token is refused: an
     /// agent does not extend by itself what its person once allowed.
     pub async fn consent_step(
         &self,
@@ -1265,6 +1265,21 @@ impl crate::ops::DispatchContext {
                         Some(
                             "approved. The allowances renew themselves for 90 days, and what waited for this decision is decided now",
                         ),
+                    ),
+                }
+            }
+            Step::Widen { space, value, code } => {
+                let operation = rtk_api::OperationId::ConsentLoosen;
+                match crate::consent::widen(&runtime, space, value, code.as_deref()).await? {
+                    Some((decision, text)) => {
+                        let outcome = Outcome::CeremonyRequired;
+                        reported(operation, outcome, Some(decision), Some(&text))
+                    }
+                    None => reported(
+                        operation,
+                        Outcome::DurablyQueued,
+                        None,
+                        Some(crate::consent::WIDENED),
                     ),
                 }
             }

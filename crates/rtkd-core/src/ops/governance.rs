@@ -12,6 +12,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         (
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
+                | ControllerStatementBody::DerivativeLoosen { .. }
         ) | (
             OperationId::ConsentReplace,
             ControllerStatementBody::ConsentReplace(_)
@@ -606,6 +607,15 @@ pub(super) async fn dispatch(
                 .map_err(|_| Error::malformed("controller statement"))?;
             if !statement_matches(operation, &statement.statement.body) {
                 return crate::api::reported(operation, Outcome::Malformed, None, None);
+            }
+            // What others may derive in one space is decided in the order of that space.
+            if matches!(
+                statement.statement.body,
+                rtk_proto::ControllerStatementBody::DerivativeLoosen { .. }
+            ) {
+                crate::consent::publish_widening(&endpoint, statement).await?;
+                let said = Some(crate::consent::WIDENED);
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, said);
             }
             let sdk = endpoint.endpoint();
             let lifts = sdk.denials_lifted(&statement).await.map_err(domain)?;
