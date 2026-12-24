@@ -587,8 +587,11 @@ impl Endpoint {
                 }
                 let key = removed.as_bytes();
                 ctx.tx.put(SETTLING, key, &settlement)?;
-                ctx.tx
-                    .put("pending-device-removal", key, &settlement.removal)?;
+                ctx.tx.put(
+                    crate::identity_ops::PENDING_REMOVAL,
+                    key,
+                    &settlement.removal,
+                )?;
                 ctx.tx.put(
                     crate::identity_confirm::REMOVAL_DECIDED,
                     key,
@@ -600,6 +603,26 @@ impl Endpoint {
         self.submit_identity_record(client, IdentityRecord::Settlement(Box::new(settlement)))
             .await?;
         Ok(removed)
+    }
+
+    /// Journal the settlement that decided the removal of `device`, if one did: the broker revokes the
+    /// device on that ground only once it has the record.
+    pub async fn resume_settlement(
+        &self,
+        client: &BrokerClient,
+        device: rtk_types::DeviceId,
+    ) -> Result<()> {
+        let held = self
+            .run(move |ctx| {
+                ctx.tx
+                    .get::<rtk_identity::RecoverySettlement>(SETTLING, device.as_bytes())
+            })
+            .await?;
+        if let Some(settlement) = held {
+            self.submit_identity_record(client, IdentityRecord::Settlement(Box::new(settlement)))
+                .await?;
+        }
+        Ok(())
     }
 
     /// On a device that installed a recovered identity: journal its recovery announcement at

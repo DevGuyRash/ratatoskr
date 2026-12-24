@@ -387,12 +387,7 @@ where
 {
     let devices = match target {
         RevocationTarget::Device { principal, device } => {
-            shared
-                .revoked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((*principal, Some(*device)));
-            vec![*device]
+            return end_device(shared, *principal, *device);
         }
         RevocationTarget::Principal(principal) => {
             shared
@@ -407,6 +402,23 @@ where
         | RevocationTarget::ExternalBinding { .. } => Vec::new(),
     };
     shared.hub.close_all(devices, &Outcome::PolicyDenied);
+}
+
+/// End the sessions of a revoked device, and refuse its later requests.
+pub(crate) fn end_device<P, J>(
+    shared: &Shared<P, J>,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared
+        .revoked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((principal, Some(device)));
+    shared.hub.close_all([device], &Outcome::PolicyDenied);
 }
 
 /// A peer's revocation of a principal it homes (§18.6). The principal's credential, verified
@@ -586,6 +598,13 @@ where
             for entry in entries {
                 let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
+                };
+                // A journaled removal that has the credential with it is itself the revocation.
+                let event = match crate::journal::removal_in(&event) {
+                    Some(removal) if data.credential.is_some() => {
+                        crate::journal::revocation_by(&removal)?
+                    }
+                    _ => event,
                 };
                 let AuthorityEvent::Revocation { target, .. } = &event else {
                     continue;

@@ -909,11 +909,14 @@ async fn removed_device(env: Env) {
     open_or_refusal::<IdentityReceipt>(&guest.call(&submit).await).unwrap();
     let add = commit(&owner.id, space, 0, Generation(1), &[&guest.id], &[]);
     assert_eq!(refused(&owner.call(&add).await), Outcome::NotAdmitted);
+    // It is out here as well, on a broker without an enrollment service too (§4.7).
+    assert_eq!(guest.ended(WAIT).await, Some(Some(Outcome::PolicyDenied)));
+    let again = Client::establish(broker.addr, &env.ca, &guest.id, Binding::Exporter).await;
+    assert_eq!(again.err(), Some(Outcome::PolicyDenied));
     // The principal's other device is none the worse for it.
     let other = env.org.device_of(guest.id.principal);
     let add = commit(&owner.id, space, 0, Generation(1), &[&other], &[]);
     open_or_refusal::<SendAccepted>(&owner.call(&add).await).unwrap();
     owner.close().await;
-    guest.close().await;
     broker.stop().await;
 }

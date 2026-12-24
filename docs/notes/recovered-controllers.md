@@ -30,7 +30,7 @@ The broker ends the sessions of a removed device at once, and the person's own d
 
 - to read that recovery and what was objected to it;
 - an objection to it, while its window is open;
-- the removal of the device it brought, once somebody objected, from the device that holds the controllers in force.
+- the removal of the device it brought, once somebody objected, from the device that holds the controllers in force. It carries the principal's credential. The one journal entry is also the device's revocation: its sessions end, peers are told, and members put it out of their spaces.
 
 The broker keeps with each announcement which devices the transparency log named at that moment. A device that was removed before is not among them.
 

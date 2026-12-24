@@ -1238,6 +1238,43 @@ pub(crate) fn revoked_principal_key() -> rtk_proto::DedupKey {
     state_key("revoked-principal", &[])
 }
 
+/// The removal of a device that an identity record carries, signed as the record says.
+pub(crate) fn removal_in(
+    event: &AuthorityEvent,
+) -> Option<rtk_proto::Signed<rtk_identity::DeviceSetRemoval>> {
+    use rtk_identity::{DeviceSetChange, IdentityRecord};
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return None;
+    };
+    match IdentityRecord::decode(record) {
+        Ok(IdentityRecord::DeviceSet(DeviceSetChange::Removed { removal, signer }))
+            if removal.verify(&signer).is_ok() =>
+        {
+            Some(removal)
+        }
+        _ => None,
+    }
+}
+
+/// The revocation that a removal amounts to, for whoever does not read the principal's journal.
+pub(crate) fn revocation_by(
+    removal: &rtk_proto::Signed<rtk_identity::DeviceSetRemoval>,
+) -> BrokerResult<AuthorityEvent> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", removal)?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    let removal = &removal.statement;
+    Ok(AuthorityEvent::Revocation {
+        id: rtk_proto::RevocationId::from_bytes(id),
+        target: RevocationTarget::Device {
+            principal: removal.principal,
+            device: removal.device,
+        },
+        compromised_since: None,
+        at: removal.removed_at,
+    })
+}
+
 pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::DedupKey) {
     let key = match target {
         RevocationTarget::Device { device, .. } => revoked_device_key(*device),
@@ -1630,19 +1667,22 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::DeviceRemoval { device, .. } => {
                 tx.put(removed_device_key(*device), Vec::new()).await
             }
-            // What a principal's own device journals of a removal (§4.6). Who may sign one is for
-            // the readers of the journal to judge; a principal can only shut out its own device.
-            AuthorityEvent::IdentityRecord { record, .. } => {
-                match rtk_identity::IdentityRecord::decode(record) {
-                    Ok(rtk_identity::IdentityRecord::DeviceSet(
-                        rtk_identity::DeviceSetChange::Removed { removal, signer },
-                    )) if removal.verify(&signer).is_ok() => {
-                        tx.put(removed_device_key(removal.statement.device), Vec::new())
-                            .await
-                    }
-                    _ => Ok(()),
+            // What a principal's own device journals of a removal (§4.6). The entry is also the
+            // device's revocation, so that neither is ever without the other (§4.7). Whether the
+            // submitter may remove the device was decided before it was journaled.
+            AuthorityEvent::IdentityRecord { .. } => match removal_in(&event) {
+                Some(removal) => {
+                    let removal = &removal.statement;
+                    tx.put(removed_device_key(removal.device), Vec::new())
+                        .await?;
+                    tx.put(
+                        revoked_device_key(removal.device),
+                        store_encode(&removal.removed_at)?,
+                    )
+                    .await
                 }
-            }
+                None => Ok(()),
+            },
             // Hosted services replay every event through Authority::committed. The journal
             // retains independent objects and their ordering; a latest-per-category row
             // cannot represent that state and must not be treated as a restore projection.

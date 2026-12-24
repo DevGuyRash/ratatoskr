@@ -684,6 +684,23 @@ async fn decided_removal(env: Env) {
     let mut stolen = Client::connect(broker.addr, &env.ca, &further).await;
     let reply = stolen.call(&revocation(&phone)).await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
+    // Nor by journaling the removal itself, which revokes the device as well.
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal,
+        device: phone.device,
+        removed_at: now(),
+    };
+    let removed = IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &further.key).unwrap(),
+        signer: further.key.verifying_key(),
+    });
+    let reply = stolen
+        .call(&IdentitySubmit {
+            event: IdentityEvent::Record(removed).to_authority().unwrap(),
+            authority: None,
+        })
+        .await;
+    assert_eq!(refused(&reply), Outcome::SeparationRequired);
     for ground in [
         // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
@@ -900,7 +917,10 @@ async fn appealed(env: Env) {
             device: removed.device,
             removed_at: now(),
         };
-        RecoveryAppeal::Remove(Signed::sign(removal, &device.key).unwrap())
+        RecoveryAppeal::Remove {
+            removal: Signed::sign(removal, &device.key).unwrap(),
+            credential: Box::new(founder.credential.clone()),
+        }
     };
     let digest = event.digest().unwrap();
     for refused in [
@@ -921,6 +941,10 @@ async fn appealed(env: Env) {
     assert!(appeal(remove(&further, &thief)).await.is_none());
     assert!(appeal(remove(&phone, &further)).await.is_none());
     assert_eq!(appeal(remove(&phone, &thief)).await.unwrap().len(), 1);
+    // By then it is out: its open session has ended, and it gets no other (§4.7).
+    assert_eq!(stolen.ended(WAIT).await, Some(Some(Outcome::PolicyDenied)));
+    let again = Client::establish(broker.addr, &env.ca, &thief, Binding::Exporter).await;
+    assert_eq!(again.err(), Some(Outcome::PolicyDenied));
 
     // Whoever objects too late is told so, and nobody else learns that there was anything.
     clock.advance(rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW);
