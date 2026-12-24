@@ -842,6 +842,11 @@ async fn void_attachment() {
         .wait_accepted(removal.await.unwrap(), sdk::WAIT)
         .await
         .unwrap();
+    let epoch = async |member: &sdk::Member| {
+        let info = member.endpoint.space_info(space).await.unwrap();
+        (info.epoch, info.members.contains(&base.member.principal))
+    };
+    let (before, _) = epoch(&base.alice).await;
     base.bridge.serve_handoffs(space).await.unwrap();
     daemon.worker_pass().await;
     // Alice reads why in her list, and nobody else is shown it.
@@ -863,9 +868,10 @@ async fn void_attachment() {
         .await
         .unwrap();
     assert!(status.removed);
-    // Alice administers the space, so her daemon takes out again whom it let in for this.
+    // Alice administers the space, so her daemon takes out again whom it let in for this: one commit
+    // let the bridge in, and the next took it out.
     sdk::eventually(&base.carol.endpoint, || async {
-        !is_member(&base.carol, space, base.member.principal).await
+        epoch(&base.carol).await == (before + 2, false)
     })
     .await;
     let _: BridgeDetached = completed(
