@@ -685,20 +685,30 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
         .unwrap_err();
     assert_eq!(refused.outcome, Outcome::DecryptFailed);
 
-    // A carrier that swaps in a wider policy gets an envelope that no longer opens.
-    let mut widened = payload.clone();
-    let mut bundle = PolicyBundle::decode(&widened.policy).unwrap();
+    // A carrier that swaps in a wider policy is refused, because the creator signed another one.
+    // Nor does the envelope open under a wider policy that the creator did sign.
+    let mut bundle = PolicyBundle::decode(&payload.policy).unwrap();
     bundle.policy.budget.count = Some(1000);
     bundle.policy.budget.slices[0].size = 1000;
-    widened.policy = bundle.encode().unwrap();
-    assert_eq!(
-        receiver
-            .accept(widened, creator.facts(IngestOrigin::Import))
-            .await
-            .unwrap_err()
-            .outcome,
-        Outcome::DecryptFailed
-    );
+    let signed = creator.bundle(&bundle.policy, creator_env.now());
+    for (policy, refusal) in [
+        (
+            bundle.encode().unwrap(),
+            Outcome::SecretUseDenied { reason: None },
+        ),
+        (signed, Outcome::DecryptFailed),
+    ] {
+        let mut widened = payload.clone();
+        widened.policy = policy;
+        assert_eq!(
+            receiver
+                .accept(widened, creator.facts(IngestOrigin::Import))
+                .await
+                .unwrap_err()
+                .outcome,
+            refusal
+        );
+    }
     // A policy token not signed under the creator's root is refused.
     let impostor = Creator::new(5);
     assert!(
