@@ -1409,6 +1409,8 @@ fn a_person_blocks_somebody_at_once() {
             .then_some(())
     });
     assert!(held().is_empty(), "nobody was asked again");
+    let repeated = machine.rtk(None, &block);
+    assert_eq!(repeated["outcome"], "durably-queued", "{repeated}");
 }
 
 /// A broker that does not start together with its daemon leaves the daemon offline only until it

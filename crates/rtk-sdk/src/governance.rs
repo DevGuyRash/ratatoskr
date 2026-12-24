@@ -614,7 +614,8 @@ impl Endpoint {
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
-            crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
+            let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
+            crate::blocks::decided(ctx, &denied)?;
             ctx.tx
                 .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
             crate::blocks::tell(ctx, None)

@@ -13,7 +13,8 @@ use rtk_proto::{
     SignedControllerStatement,
 };
 use rtk_sdk::{BrokerClient, ControllerWrite, JoinDecision, SpaceKind};
-use rtk_types::{PrincipalId, SpaceId};
+use rtk_types::{DeviceId, PrincipalId, SpaceId};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn rule(subject: ConsentSubject, action: ConsentAction, decision: ConsentDecision) -> ConsentRule {
@@ -166,9 +167,34 @@ const CONTROL: &str = "rtk-sdk.blocks/1";
 #[derive(serde::Serialize)]
 struct Block {
     rule: ConsentRule,
+    by: Option<DeviceId>,
     count: u64,
     after: u64,
-    lifted: Option<[u8; 32]>,
+    lifted: BTreeSet<[u8; 32]>,
+}
+
+/// What the controllers sign at `device` to lift its blocks of `who`, made from what is in force there.
+async fn lifting(device: &Member, who: PrincipalId) -> SignedControllerStatement {
+    let mut next = manifest(device).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.retain(|rule| !denies(who).contains(rule));
+    let statement = ControllerStatement {
+        principal: device.principal,
+        body: ControllerStatementBody::ConsentReplace(next),
+        signed_at: device.endpoint.now(),
+    };
+    let keys = common::controller_keys(device.principal);
+    SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>()).unwrap()
+}
+
+async fn submits(device: &Member, client: &BrokerClient, signed: SignedControllerStatement) {
+    let written = device.endpoint.submit_controller_statement(client, signed);
+    assert!(matches!(written.await.unwrap(), ControllerWrite::Applied));
+}
+
+async fn no_longer_refuses(device: &Member, who: PrincipalId) {
+    eventually(&device.endpoint, || async { !refuses(device, who).await }).await;
 }
 
 /// §12.9 `consent:loosen`: a block is lifted by the controllers, on every device, and by nothing that
@@ -189,12 +215,13 @@ async fn only_the_controllers_lift_a_block_and_they_lift_it_everywhere() {
     blocks(&desk, bob).await;
     comes_to_refuse(&phone, bob).await;
     // Says at the desk what a changed program on the phone could say.
-    let says = async |lifted: [u8; 32], count: u64| {
+    let says = async |by: DeviceId, lifted: [u8; 32], count: u64| {
         let said = denies(bob).map(|rule| Block {
             rule,
+            by: Some(by),
             count,
             after: 0,
-            lifted: Some(lifted),
+            lifted: [lifted].into(),
         });
         let control = Payload::Control(ControlPayload::Domain {
             name: CONTROL.into(),
@@ -209,37 +236,80 @@ async fn only_the_controllers_lift_a_block_and_they_lift_it_everywhere() {
         })
         .await;
     };
-    says([7; 32], 5).await;
+    says(desk.device, [7; 32], 5).await;
     assert!(refuses(&desk, bob).await, "no statement lifts it");
 
     // Signed at the desk. Before it goes out, a block of Carol arrives from the phone.
-    let mut next = manifest(&desk).await;
-    next.base_version = Some(next.version);
-    next.version += 1;
-    next.rules.retain(|rule| !denies(bob).contains(rule));
-    let statement = ControllerStatement {
-        principal: desk.principal,
-        body: ControllerStatementBody::ConsentReplace(next),
-        signed_at: desk.endpoint.now(),
-    };
-    let keys = common::controller_keys(desk.principal);
-    let keys: Vec<_> = keys.iter().collect();
-    let signed = SignedControllerStatement::sign_ed25519(statement, &keys).unwrap();
+    let signed = lifting(&desk, bob).await;
     let digest = signed.digest().unwrap();
     blocks(&phone, carol).await;
     comes_to_refuse(&desk, carol).await;
-    let written = desk.endpoint.submit_controller_statement(&d, signed).await;
-    assert!(matches!(written.unwrap(), ControllerWrite::Applied));
+    submits(&desk, &d, signed).await;
     for device in [&desk, &phone] {
-        eventually(&device.endpoint, || async { !refuses(device, bob).await }).await;
+        no_longer_refuses(device, bob).await;
         assert!(refuses(device, carol).await, "nobody decided about her");
     }
 
     // Blocked again, from the phone this time. The old statement does not lift that.
     blocks(&phone, bob).await;
     comes_to_refuse(&desk, bob).await;
-    says(digest, 50).await;
+    says(phone.device, digest, 50).await;
     assert!(refuses(&desk, bob).await, "it was signed before");
+    common::close_broker_client(d).await;
+    common::close_broker_client(p).await;
+}
+
+/// §12.9: concurrent narrowings take the stricter of each. While the phone is away, the controllers lift
+/// at the desk what its person refuses once more on the phone, or refuses there without knowing that the
+/// desk ever did. The lift was not about those decisions, so both refusals stand on both devices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_one_device_blocks_outlasts_what_is_lifted_on_another_meanwhile() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(JournalPage::Kept);
+    let mut desk = Member::enroll(&pki, 8_221, PrincipalKind::Human).await;
+    let phone = desk.link_device(&pki, 8_222).await;
+    introduce(&desk, &phone).await;
+    let (d, p) = (online(&broker, &desk).await, online(&broker, &phone).await);
+    note_to_self(&pki, &desk, &d, &phone).await;
+    let [bob, carol, dave] = [31, 32, 33].map(|id| PrincipalId::from_bytes([id; 16]));
+    blocks(&desk, bob).await;
+    comes_to_refuse(&phone, bob).await;
+
+    p.close().await;
+    blocks(&desk, carol).await;
+    for who in [bob, carol] {
+        let signed = lifting(&desk, who).await;
+        submits(&desk, &d, signed).await;
+        no_longer_refuses(&desk, who).await;
+    }
+    let again = phone.endpoint.block_again(denies(bob).to_vec()).await;
+    again.unwrap();
+    blocks(&phone, carol).await;
+
+    let p = online(&broker, &phone).await;
+    for who in [bob, carol] {
+        comes_to_refuse(&desk, who).await;
+    }
+    // Once a later lift holds on the phone, it has read the earlier ones too.
+    blocks(&desk, dave).await;
+    comes_to_refuse(&phone, dave).await;
+    let signed = lifting(&desk, dave).await;
+    submits(&desk, &d, signed).await;
+    no_longer_refuses(&phone, dave).await;
+    for device in [&desk, &phone] {
+        assert!(refuses(device, bob).await, "refused once more on the phone");
+        assert!(refuses(device, carol).await, "refused on the phone as well");
+    }
+
+    // The controllers lift them all the same, once they know of them.
+    for who in [bob, carol] {
+        let signed = lifting(&desk, who).await;
+        submits(&desk, &d, signed).await;
+        for device in [&desk, &phone] {
+            no_longer_refuses(device, who).await;
+        }
+    }
     common::close_broker_client(d).await;
     common::close_broker_client(p).await;
 }
