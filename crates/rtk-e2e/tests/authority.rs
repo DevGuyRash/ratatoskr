@@ -3797,6 +3797,33 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
         daemon.stop().await;
     }
     let human = enroll_approver(&mut org, &service, creator.path()).await;
+    // Whoever this authority enrolls gets the word of its log with the identity. The new machine
+    // believes the link's creator by that alone.
+    let of = rtk_kt::LookupIdentifier::Principal(human.principal);
+    let (AuthorityResponse::Lookup(found), _) =
+        service.call(AuthorityRequest::Lookup(of)).await.unwrap()
+    else {
+        panic!("a KT lookup")
+    };
+    let rtk_kt::LookupResult::Found(lookup) = *found else {
+        panic!("the creator is in the log")
+    };
+    let (AuthorityResponse::Checkpoint(Some(checkpoint)), _) =
+        service.call(AuthorityRequest::Checkpoint).await.unwrap()
+    else {
+        panic!("a KT checkpoint")
+    };
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(creator.path());
+        let runtime = runtime.await.unwrap();
+        let facts = runtime.endpoint().identity_facts(human.principal).await;
+        let mut facts = facts.unwrap();
+        facts.kt = vec![rtk_sdk::KtProof {
+            checkpoint: *checkpoint,
+            lookup: *lookup,
+        }];
+        runtime.endpoint().record_principal(facts).await.unwrap();
+    }
 
     // The org sets the agent's controllers up and issues its ticket to the operator.
     let agent = rtk_types::PrincipalId::from_bytes([7; 16]);

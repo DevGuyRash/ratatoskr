@@ -413,7 +413,7 @@ pub(super) async fn join(
         .await
         .map_err(domain)?;
     frontend(context, ticket.declaration.source_label)?;
-    shown_in_log(endpoint).await?;
+    refresh_card(endpoint).await;
     endpoint
         .endpoint()
         .redeem_join_ticket(ticket)
@@ -421,15 +421,18 @@ pub(super) async fn join(
         .map_err(domain)
 }
 
-/// Have what the transparency log shows of this device at hand. The other side of a ticket may know
-/// nobody here, and believes this device's card by that alone (§4.3, §13.5).
-async fn shown_in_log(endpoint: &EndpointRuntime) -> Result<()> {
-    let kt = endpoint.kt_reader().await?;
-    endpoint
-        .endpoint()
-        .refresh_own_lookup(&kt)
-        .await
-        .map_err(domain)
+/// Read what the transparency log shows of this device now. The other side of a ticket may know
+/// nobody here, and believes this device's card by that alone (§4.3, §13.5). A log that cannot be
+/// read stops nothing by itself: the SDK refuses a card without any proof.
+async fn refresh_card(endpoint: &EndpointRuntime) {
+    let refreshed = async {
+        let kt = endpoint.kt_reader().await?;
+        let endpoint = endpoint.endpoint();
+        endpoint.refresh_own_lookup(&kt).await.map_err(domain)
+    };
+    if let Err(error) = refreshed.await {
+        tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
+    }
 }
 
 /// A shortener is called with the creator's own shlink key, held as a sealed secret and used
@@ -482,7 +485,7 @@ async fn create(
         input.verb,
         rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll
     ) {
-        shown_in_log(endpoint).await?;
+        refresh_card(endpoint).await;
     }
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,

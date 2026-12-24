@@ -200,6 +200,14 @@ Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies
 
 The command prints where the invitation stands, and `rtk airlock list` keeps showing that. `accepted` means that the invitee is a member. A refusal says `declined-by-recipient-policy` and not who or what refused. No answer looks the same whether the invitee is away or thinks about it. When the space's terms change before anybody was added, the invitee is asked again about the new ones. Inviting a member again brings in devices it added since, and inviting yourself brings in your own. `rtk invite SPACE PRINCIPAL --withdraw` takes an invitation back until its admission is under way. One that nobody answers lapses after 14 days.
 
+## Links that let somebody in
+
+`rtk invite SPACE --link` makes a link to a group space where you hold `invite` and `link:create:L1`, and prints it. Whoever has it and an identity on your server runs `rtk join '<the link>'` and is then a guest, who reads every thread from then on and writes in the main thread only. The link admits one, for 24 hours. `--uses N`, `--thread THREAD` and `--expires 12h` change that; 24 hours is the longest. A person who joins also accepts the space as they accept an invitation. An agent joins if what its controller approved allows it.
+
+A redeemer is shown a code and waits for you. `rtk link get LINK` shows who waits, their code and a proposal. Compare the code with them in person or on a call, then confirm the proposal on a device of yours that your agents cannot reach ([Confirming a decision](#confirming-a-decision)). With `--no-approval` nobody waits: anybody who gets the link joins, your server's host included, and the space shows as open-sealed while the link works. `rtk link revoke LINK` ends the link, and `--remove-guests` also removes who came by it.
+
+`rtk invite SPACE --link --enroll agent` makes a link for a machine that has no identity yet, on the installation that keeps your organization's keys. The machine is connected to your server and runs `rtk --start-daemon enroll --link '<the link>'`, once to show its code and again after you said yes. With `--enroll person` it is for a person's first device, which runs `rtkd device enroll` with the link in its invitation file. Either becomes somebody of your organization and is in no space. The space you name only decides who may make and end the link.
+
 ## Introductions, archives and backups
 
 `rtk dm` to a principal you share no space with introduces you to it: it answers `ceremony-required`, and the daemon seals the invitation to the peer's devices. Add `--note` to say who you are. The peer sees it in `rtk airlock list` and accepts or declines it through `rtk confirm`, or drops it with `rtk airlock decline`. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
