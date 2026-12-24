@@ -1,6 +1,8 @@
 # Make a release
 
-A release is a set of packages that a threshold of signers signed and a witnessed log recorded (PRD §7.8). No workflow, server or single person can make one alone. [What the owner has to supply](#what-the-owner-has-to-supply) lists what is still missing before the first.
+A release is a set of packages that a threshold of signers signed and a witnessed log recorded (PRD §7.8). No workflow, server or single person can make one alone.
+
+**No release has been made yet.** The owner holds no release keys, so people build from source. [What the owner has to supply](#what-the-owner-has-to-supply) lists what is missing before the first. The parts below have been tried with test keys, a test log and test witnesses. Nobody has gone through this guide from start to end.
 
 ## Who does what
 
@@ -74,7 +76,7 @@ An installation remembers its trust and the newest version in three files: `rele
 - **Packages.** Move the three files to another directory while no update runs. The next update uses the channel file of the new package.
 - **User install.** Move nothing by hand. Run `rtk install --remove`, which stops the service and deletes the installed programs, the local credential and the three files, and keeps everything else. Install the new package, and run `rtk install`. It pins the new trust.
 - **Gateway.** Stop it with `rtk gateway stop`. Move the three files, `channel.rce` and the program `rtk-gateway` out of `gateway`, and leave everything else in that directory. With the new package installed, run `rtk install` on a user install, which brings the new channel file, and then `rtk gateway install`.
-- **System install.** There is no safe way yet. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services, which its custodian refuses to back up. Do not uninstall to get around this. The services keep running on the installed version, without updates ([follow-up](FOLLOWUPS.md#integration-and-evidence)).
+- **System install.** There is no safe way yet. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services, which its custodian refuses to back up. Do not uninstall to get around this. The services keep running on the installed version, without updates ([open point](FOLLOWUPS.md#the-release-and-its-evidence)).
 
 ## What each party could do alone
 
@@ -119,7 +121,7 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. There is one file for every name in `packages.json`: `ratatoskr`, `ratatoskr-broker`, `ratatoskr-gateway`, `ratatoskr-calls`, `rtkd`, `rtk-gateway` and, on Linux, `rtk-cell-init`. For Linux, the command for `rtkd` also writes `release-trust.rce` with `--trust-output`: the same trust without the download address, for system installs. The packages carry all of them. No trust file is made after the build.
 3. **Each signer reads every channel file** with `rtkd release show --channel FILE` and compares it, line by line, with the copy they kept from the last release. They read `release-trust.rce` with `rtkd release show --trust FILE`; it must be the first part of the text for `rtkd`. Only the line that names the version may differ. A channel file decides whom new installations trust, and the packages carry it, so a wrong one that everybody signs hands them over. For the first release, the signers compare the keys and witnesses by voice or in person with the parties they belong to.
 4. Commit everything, tag that commit, and tell the signers its full hash. Each checks that `git rev-parse HEAD` prints that hash and that it contains the files they read. A tag alone can be moved.
-5. Run the release workflow for the tag. It runs every gate, builds the programs, rebuilds them from a copy elsewhere, compares, and keeps the packages for 30 days.
+5. Run the release workflow for the tag. It runs every gate, builds the programs, rebuilds them from a copy elsewhere, compares, and keeps the packages for 30 days. The repository is public, so anybody signed in to GitHub can download them meanwhile. They are unsigned results for the signers to compare and no release. Say so wherever you link to them.
 6. **Each signer builds the packages themselves**, at that commit, on their own machine, with the toolchain the repository pins:
 
    ```sh
@@ -137,7 +139,9 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 
 ## Install and update
 
-A first package has nothing to be checked with, so it depends on where it came from. This is why §20.1 also asks for a signature the platform checks. From then on everything is checked against the trust files in that package.
+A first package has nothing to be checked with, so it depends on where it came from. That has to be one official place, which [the owner has not chosen yet](#what-the-owner-has-to-supply). This is why §20.1 also asks for a signature the platform checks. From then on everything is checked against the trust files in that package.
+
+These steps are for the first signed release. There is none to install yet.
 
 **Use it.** As the user who will run it:
 
@@ -192,14 +196,34 @@ Keep the first `signers.json` in the channel files. Every published package carr
 
 ## What the owner has to supply
 
-Each of these blocks the first public release, and needs a person or an account that this repository cannot supply.
+This is the one list of what needs a person, an account or a machine that this repository cannot supply. [Decisions to confirm](FOLLOWUPS.md#decisions-for-the-owner-to-confirm) are listed apart.
 
-1. **A decision on two advisories.** RUSTSEC-2026-0387 and RUSTSEC-2026-0620 pass `cargo xtask ci` through reviewed exceptions in `deny.toml`. Accept those for a public release, or wait for the [upgrade that removes them](FOLLOWUPS.md#integration-and-evidence).
-2. **Release signers.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one.
-3. **A log operator**, a server for the packages, a domain for the origins, and the CA certificate of that server.
-4. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release, so this has the longest lead time. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Nothing checks these terms for you yet. `rtk-kt` can (`WitnessList::validate_genesis`), but no command collects the signed review it reads.
-5. **Build machines** for the six platforms, registered as `ratatoskr-release-PLATFORM` and prepared as the [xtask README](../xtask/README.md#github-actions) describes. No reproducible build or real-runtime run exists yet for macOS, AArch64 or, beyond single checks, Windows.
-6. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. The macOS and Windows installers themselves are not written: they can only be built and tried on those systems with those certificates.
-7. **Independent reviews** (§22.4) of the designed protocols. Until then every release calls every capability "unproven in this build". [COMPONENTS.md](COMPONENTS.md#what-follows-from-it) suggests the order.
-8. **Repository settings.** Turn on private vulnerability reporting and Dependabot alerts, which [SECURITY.md](../SECURITY.md) relies on, and confirm its patch window.
-9. **A maintainer contact** for the Debian packages. They name "Ratatoskr maintainers" without an address.
+### Now, because the repository is public
+
+1. **Private vulnerability reports.** [SECURITY.md](../SECURITY.md) relies on them, and on 23 December 2026 they were switched off. On GitHub: Settings, Advanced Security, "Private vulnerability reporting". Then take the note about it out of SECURITY.md.
+2. **Dependabot alerts,** on the same page. They were off as well. SECURITY.md counts on them between releases.
+3. **The patch window.** Confirm the times that SECURITY.md promises: 3 days, 14 days, 90 days, and an answer to a report within three days.
+
+### Before the first signed release
+
+The witnesses take longest, so start with them.
+
+4. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Nothing checks these terms for you yet. `rtk-kt` can (`WitnessList::validate_genesis`), but no command collects the signed review it reads.
+5. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one.
+6. **A log operator** with the log key, a server for the packages, a domain for the origins, and the CA certificate of that server.
+7. **One official place for downloads.** A first package can be checked against nothing but the place it came from, so users have to know which one is yours. Name it in README.md and in [Install and update](#install-and-update).
+8. **A decision on two advisories.** RUSTSEC-2026-0387 and RUSTSEC-2026-0620 pass `cargo xtask ci` through reviewed exceptions in `deny.toml`. Accept those for a public release, or wait for the [upgrade that removes them](FOLLOWUPS.md#the-release-and-its-evidence).
+9. **Build machines** for the six platforms, registered as `ratatoskr-release-PLATFORM` and prepared as the [xtask README](../xtask/README.md#github-actions) describes. Register none before runs from outside contributors need your approval: a pull request from a fork can bring a workflow that asks for one of them. No reproducible build exists yet for any platform, and no complete test run for macOS, AArch64 or Windows.
+10. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. The macOS and Windows installers themselves are not written: they can only be built and tried on those systems with those certificates.
+11. **Independent reviewers** (§22.4) of the designed protocols. Until then every release calls every capability "unproven in this build". [COMPONENTS.md](COMPONENTS.md#what-follows-from-it) suggests the order.
+12. **A maintainer contact** for the Debian packages. They name "Ratatoskr maintainers" without an address.
+
+### To replace stand-ins by the real thing
+
+Until each of these is tried, the release notes say that it was only shown against a stand-in.
+
+13. **Live accounts at the providers,** each with a destination you may write to: a mailbox with SMTP and IMAP, Slack, GitHub, Discord, Telnyx or Twilio, and a Microsoft Teams tenant with a Bot Framework app. For push, a Firebase service account or an APNs key, and an app that obtains a device token. For the shortener, a shlink server. For the journals in an object store, a bucket with versioning, object lock and conditional writes. For assistants behind the gateway, an account at each.
+14. **An installation as root on a real machine,** with `rtk install --system`: install, upgrade and remove it on each supported distribution. Tests use a disposable virtual machine.
+15. **A real browser and passkey, and an ACME certificate** for a server at a public address.
+16. **A reference machine** for the speed targets (PRD §15.3): 8 vCPUs, 16 GiB of memory, NVMe storage, and nothing else running.
+17. **Hardware keys,** once recovery with them is built: an OpenPGP card, a PKCS#11 token with `CKM_EDDSA` and a roaming FIDO2 key.
