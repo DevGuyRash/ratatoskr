@@ -223,6 +223,23 @@ impl OrgRoot {
         }
     }
 
+    /// Whether the org vouched at `at`, when something was journaled, for the key `certificate` names,
+    /// as this root tells it now. A later root certified the org's keys again, and one declared stolen
+    /// since then still vouches for what came before the theft: neither takes back what the org said.
+    /// `at` has to be the sequencer's time, because a thief dates what they sign as they like.
+    pub fn vouched(
+        &self,
+        certificate: &IdentityAuthorityKeyCertificate,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let root = if self.statement_is_suspect(at) {
+            self.clone()
+        } else {
+            self.clone().for_history()
+        };
+        root.certified(certificate).verify(&root, at)
+    }
+
     /// This root for reading what it certified, whether or not it was declared compromised since.
     /// Admissions are decided with the root itself.
     pub fn for_history(mut self) -> Self {

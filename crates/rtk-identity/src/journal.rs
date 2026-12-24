@@ -326,7 +326,7 @@ impl RecoveryAnnouncement {
                 if certificate.org != root.org() {
                     return Err(IdentityError::PolicyDenied);
                 }
-                certificate.verify(root, sequenced_at)?;
+                root.vouched(certificate, sequenced_at)?;
                 signed
                     .verify(&certificate.key)
                     .map_err(|_| IdentityError::SignatureInvalid)?;
