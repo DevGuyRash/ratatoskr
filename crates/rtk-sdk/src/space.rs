@@ -4680,6 +4680,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // Every sender chain continues from the committer's checkpoint at the commit; a device in
     // the roster without a head there has not sent yet and starts at genesis.
     crate::space_archive::joined(ctx, space, &welcome.checkpoint.statement.chain_heads)?;
+    // What was sequenced of this device's own chain, as far as it knows.
+    let own_sequenced = crate::chain::load(ctx.tx, space, ctx.inner.device)?;
     crate::chain::accept_checkpoint(ctx, &welcome.checkpoint, &inviter_key, space, commit_seq)?;
     let roster = roster_devices(ctx, space)?;
     for device in &roster {
@@ -4693,7 +4695,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         .chain_heads
         .iter()
         .find(|head| head.sender == ctx.inner.device)
-        .copied();
+        .map(|head| crate::chain::ChainState {
+            position: head.position,
+            link: head.link,
+        });
     let rejoined = previous.is_some();
     // A returning device was in the space with the policy it still holds. Anybody else's human saw
     // the invitation's; an agent saw none.
@@ -4702,9 +4707,31 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         Some(record) if !returns => Some(record.policy.clone()),
         _ => human.then(|| statement.policy.clone()),
     };
-    // A restored device may have lost what the space last saw of its chain, or be ahead of it. A
-    // device that comes back after its removal has nothing in flight: the space's word is all.
+    // A restored device may have lost what the space last saw of its chain, or know more of it than
+    // the checkpoint says. What it only signed is no part of it: nobody else saw that, and it is
+    // signed anew. A device that comes back after its removal has nothing in flight: the space's word
+    // is all.
     let own = previous.as_ref().filter(|_| !returns);
+    let chain = [own.and(own_sequenced), own_head]
+        .into_iter()
+        .flatten()
+        .max_by_key(|head| head.position)
+        .unwrap_or(crate::chain::ChainState::GENESIS);
+    // Nor did its human agree to anybody by its return: who came since they last did is growth like
+    // any other (§4.3), and one they had not agreed to yet stays open.
+    let (acknowledged_devices, membership_generation, acknowledged_generation, grown_at) = match own
+    {
+        Some(own) => {
+            let grew = !roster.is_subset(&own.acknowledged_devices);
+            (
+                own.acknowledged_devices.clone(),
+                own.membership_generation.saturating_add(grew.into()),
+                own.acknowledged_generation,
+                if grew { Some(ctx.now) } else { own.grown_at },
+            )
+        }
+        None => (roster, 0, 0, None),
+    };
     let record = SpaceRecord {
         space,
         policy: statement.policy.clone(),
@@ -4713,23 +4740,14 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         main_thread: statement.main_thread,
         cursor: commit_seq,
         joined_at: commit_seq,
-        // A rejoining device continues its own chain from wherever the space last saw it.
-        chain_position: own_head
-            .map(|head| head.position)
-            .max(own.map(|p| p.chain_position))
-            .unwrap_or(0),
-        chain_link: match (own_head, own) {
-            (Some(head), Some(p)) if head.position >= p.chain_position => head.link,
-            (_, Some(p)) => p.chain_link,
-            (Some(head), None) => head.link,
-            (None, None) => rtk_proto::ChainLink::GENESIS,
-        },
+        chain_position: chain.position,
+        chain_link: chain.link,
         pending_commit: None,
         issuer: previous.and_then(|p| p.issuer),
-        membership_generation: 0,
-        acknowledged_generation: 0,
-        acknowledged_devices: roster,
-        grown_at: None,
+        membership_generation,
+        acknowledged_generation,
+        acknowledged_devices,
+        grown_at,
         erasure_pending: false,
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),
