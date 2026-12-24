@@ -605,9 +605,8 @@ fn may_enter(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<bool> {
-    let solo = space::find(ctx.tx, space)?.is_some_and(|record| {
-        matches!(record.group.membership, rtk_mls::MembershipLock::Solo(_))
-    });
+    let solo = space::find(ctx.tx, space)?
+        .is_some_and(|record| matches!(record.group.membership, rtk_mls::MembershipLock::Solo(_)));
     Ok(!solo || !crate::identity_journal::withholds_high_risk(ctx, principal, device)?)
 }
 

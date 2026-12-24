@@ -111,7 +111,11 @@ impl DispatchContext {
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "invitation"))
         };
         self.lifecycle.introductions.notify_one();
-        let local = self.agents.local(peer).await;
+        // An invitation to oneself is for another computer.
+        let local = match peer == endpoint.principal() {
+            true => None,
+            false => self.agents.local(peer).await,
+        };
         let (pause, limit) = match &local {
             Some(_) => (Duration::from_millis(100), Duration::from_secs(20)),
             None => (Duration::from_secs(1), elsewhere),

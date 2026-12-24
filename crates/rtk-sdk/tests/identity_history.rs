@@ -331,7 +331,13 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
 /// not get into their note-to-self, although the person invites their own devices there.
 #[tokio::test]
 async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
-    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    // MLS reads the machine's clock, and what is signed here may not be ahead of it.
+    let clock = Arc::new(ManualClock::new(
+        SystemClock
+            .now()
+            .checked_sub(DurationMs::from_mins(10))
+            .unwrap(),
+    ));
     let pki = Pki::new(clock.clone());
     let mut alice = Member::enroll(&pki, 9_531, PrincipalKind::Human).await;
     let principal = alice.principal;
@@ -350,7 +356,11 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
     let take = async |notice| {
         for member in [&alice, &phone] {
             let notices = vec![Clone::clone(&notice)];
-            member.endpoint.take_identity_notices(notices).await.unwrap();
+            member
+                .endpoint
+                .take_identity_notices(notices)
+                .await
+                .unwrap();
         }
         clock.advance(DurationMs::from_mins(1));
     };
@@ -359,7 +369,7 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
     clock.advance(DurationMs::from_mins(1));
     let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
     let dir = tempfile::tempdir().unwrap();
-    let store = rtk_sdk::EndpointStore::open(&dir.path().join("endpoint.db")).unwrap();
+    let store = rtk_store::EndpointStore::open(&dir.path().join("endpoint.db")).unwrap();
     let endpoint = rtk_sdk::Endpoint::create(store, pki.config(keystore.clone(), 9_533))
         .await
         .unwrap();
@@ -376,7 +386,11 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
     let mut facts = alice.endpoint.identity_facts(principal).await.unwrap();
     facts.kt.push(pki.kt(certificate.statement.clone()));
     endpoint.record_principal(facts.clone()).await.unwrap();
-    alice.endpoint.record_principal(facts.clone()).await.unwrap();
+    alice
+        .endpoint
+        .record_principal(facts.clone())
+        .await
+        .unwrap();
     endpoint
         .install_identity(rtk_sdk::Identity {
             certificate: certificate.clone(),
@@ -408,14 +422,17 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
 
     let invitation = alice.endpoint.invite(space, principal).await.unwrap();
     let answers = async |endpoint: &rtk_sdk::Endpoint| {
-        let decided = endpoint.consider_invitation(invitation.clone()).await.unwrap();
+        let decided = endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .unwrap();
         let rtk_sdk::JoinDecision::Offer(offer) = decided else {
             panic!("no answer: {decided:?}");
         };
         alice.endpoint.admit(*offer).await
     };
     let refused = answers(&endpoint).await.unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{refused:?}");
     answers(&phone.endpoint).await.unwrap();
 }
 

@@ -161,11 +161,9 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
         }
     })
     .await;
-    eventually("the desk to hear of it", async || {
-        match accepted().await {
-            Value::Bool(true) => Ok(()),
-            other => Err(other),
-        }
+    eventually("the desk to hear of it", async || match accepted().await {
+        Value::Bool(true) => Ok(()),
+        other => Err(other),
     })
     .await;
     // Both computers now name the shared one, so that is where the person's notes land.
