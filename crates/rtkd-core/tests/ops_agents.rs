@@ -342,7 +342,11 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         w.daemon.as_mut().unwrap().expect_crash(boundary).await;
         w.restart().await;
         until(async || w.last_run().await.is_some()).await;
-        assert_eq!(w.last_run().await.unwrap().outcome, None, "{boundary}");
+        // An agent that began is shown too, whether its keeper stopped it or it finished first: a
+        // dying daemon whose memory is dumped takes seconds to let go of it.
+        let shown = w.last_run().await.unwrap();
+        let earlier = shown.detail.ends_with("; the daemon learned of it later");
+        until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
         // The run the crash cut off, if it began at all, ended before the next one began.
         let log = w.read("log");
         let mut lines: Vec<_> = log.lines().collect();
@@ -351,7 +355,9 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         assert!(lines.is_empty() || lines == ["begin"], "{boundary}: {log}");
         if boundary != "agent.launched" {
             assert!(lines.is_empty(), "{boundary}: nothing had been launched");
+            assert!(!earlier, "{boundary}: {shown:?}");
         }
+        assert!(lines.is_empty() || earlier, "{boundary}: {shown:?}");
         assert!(w.read("briefing").contains("  | work\n"));
         until(async || {
             w.told(message)
