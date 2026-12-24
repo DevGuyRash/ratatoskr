@@ -45,7 +45,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.ref }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.sha }}",
     "cancel-in-progress": false
   },
   "defaults": {
