@@ -1809,7 +1809,11 @@ fn give_way(ctx: &mut Ctx<'_>, mut entry: OutboxEntry, reading: &Reading) -> Res
     unlink_refused(ctx, &entry)?;
     entry.state = match burn_refusal(ctx.tx, &entry)? {
         Some(outcome) => EntryState::Failed(outcome),
-        None => EntryState::Unsent { since: ctx.now },
+        None => {
+            // What is left of a burned quote's reply can go under the header it is signed with next.
+            ctx.tx.delete(kind::OUTBOX_REDACTED, &entry.id.0)?;
+            EntryState::Unsent { since: ctx.now }
+        }
     };
     store(ctx.tx, &entry)?;
     Ok(true)
@@ -1819,8 +1823,8 @@ fn give_way(ctx: &mut Ctx<'_>, mut entry: OutboxEntry, reading: &Reading) -> Res
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
 ///
-/// Each space is released on its own. One that is `unread`, which this device has not read up to where
-/// it stands, sends nothing, and neither does one whose record the broker lost. Two things wait
+/// Each space is released on its own. One that is `unread`, which this device has not read up to
+/// where it stands, sends nothing, and neither does one whose record the broker lost. Two things wait
 /// for another space: a disclosing copy for the record of the disclosure in its source space, and
 /// any copy until its source space is read, because a burn of the source or its author's
 /// withdrawn consent may be what was not read (§8.8). Everything else that has an order, burns,
