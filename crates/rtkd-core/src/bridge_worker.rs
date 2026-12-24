@@ -53,6 +53,7 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
     let client = runtime.sequencer().await?;
     let endpoint = runtime.endpoint();
     let store = enabled::store(context)?;
+    // Only an admission reads the log: an end is told, and consent published, without it.
     let kt = runtime.kt_reader().await.ok();
     let announcing = visit(context, &runtime, &client, kt.as_ref(), &store, stop).await?;
     if !announcing.is_empty() {

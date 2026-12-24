@@ -94,7 +94,7 @@ impl Life {
             self.api[member]
                 .call::<ops::MessageSearch>(&SearchRequest {
                     space: Some(self.space()),
-                    query: text.into(),
+                    query: text.split(' ').next().unwrap().into(),
                     page,
                 })
                 .await,
@@ -654,6 +654,33 @@ async fn a_member_burns_its_own_copy_and_the_floor_holds_it_back() {
     life.close().await;
 }
 
+/// §8.3: an edit ends with the message it replaces, so one that would end before the floor is
+/// refused, and its author is told what to do instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_that_would_end_before_the_floor_says_so() {
+    let life = Life::new().await;
+    let day = DurationMs::from_days(1);
+    life.envelope(day, None).await;
+    let ends = burn(BurnTrigger::AfterDuration { after: day }, false);
+    let message = life.send(0, life.message("until tomorrow", ends)).await;
+    let edit = MessageEditRequest {
+        message,
+        text: "until Tuesday".into(),
+        idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
+        automatic: None,
+    };
+    let refused = life.api[0].call::<ops::MessageEdit>(&edit).await.reply;
+    let Reply::Reported {
+        outcome, reason, ..
+    } = refused
+    else {
+        panic!("the edit is refused: {refused:?}");
+    };
+    assert_eq!(outcome, Outcome::BurnConflictsRetentionFloor);
+    assert!(reason.unwrap().contains("Write a new message instead"));
+    life.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
     let life = Life::new().await;
@@ -858,7 +885,12 @@ async fn sizes_are_padded_by_default_and_to_the_buckets_a_space_chose() {
     until(async || life.view(1).await.size_buckets == [16_384]).await;
     let padded = life.send(1, life.message("c", None)).await;
     assert_eq!(size(padded).await.0, 16_384);
-    let large = life.send(1, life.message(&"d".repeat(20_000), None)).await;
+    let large = life
+        .send(
+            1,
+            life.message(&format!("large {}", "d".repeat(20_000)), None),
+        )
+        .await;
     assert_eq!(size(large).await.0, 32_768);
     life.close().await;
 }

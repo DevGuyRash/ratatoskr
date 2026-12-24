@@ -286,12 +286,10 @@ impl SqliteShardRouter {
         Ok(shards)
     }
     /// Mark every surviving claim copy, including a prepared destination interrupted mid-move.
-    pub async fn mark_evidence_gaps<J: crate::JournalStore>(
+    pub async fn mark_evidence_gaps(
         &self,
-        journal: &J,
         space: SpaceId,
         since: rtk_types::Timestamp,
-        witness: Option<JournalHead>,
     ) -> StoreResult<Vec<crate::EvidenceGap>> {
         let mut gaps = BTreeMap::new();
         for shard in self.shards(None).await? {
@@ -301,8 +299,7 @@ impl SqliteShardRouter {
                 .iter()
                 .any(|(s, _)| *s == space)
             {
-                for gap in crate::mark_evidence_gaps(&shard, journal, space, since, witness).await?
-                {
+                for gap in crate::mark_evidence_gaps(&shard, space, since).await? {
                     gaps.insert(gap.request_id, gap);
                 }
             }

@@ -42,7 +42,7 @@ mkdir -p /new/usr /new/etc/systemd/system /new/var /new/run /new/proc /new/sys /
 chmod 1777 /new/tmp
 chmod 700 /new/root
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,cache=loose,msize=512000 usr /new/usr
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000,access=any proof /new/proof
+mount -t 9p -o trans=virtio,version=9p2000.L,cache=readahead,msize=512000,access=any proof /new/proof
 ln -s usr/bin /new/bin
 ln -s usr/bin /new/sbin
 ln -s usr/lib /new/lib

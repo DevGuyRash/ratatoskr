@@ -304,6 +304,27 @@ impl Daemon {
         let value = serde_json::from_slice(&bytes).expect("CLI returned its JSON envelope");
         (status, value)
     }
+    /// Expel `member` from the organization this daemon runs, as its operator who confirms it here.
+    pub async fn expel(&self, member: &str) {
+        let [proposal, code] = self.asked_to_expel(member).await;
+        let confirm = ["confirm", &proposal, "--code", &code];
+        let (_, confirmed) = self.cli(&confirm, None).await;
+        assert_eq!(
+            confirmed["reply"]["outcome"], "durably-queued",
+            "{confirmed}"
+        );
+    }
+    /// Ask to expel `member`: the proposal, and the code with which the operator confirms it.
+    pub async fn asked_to_expel(&self, member: &str) -> [String; 2] {
+        let expel = ["enroll", "--expel", member];
+        let (_, asked) = self.cli(&expel, None).await;
+        assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+        let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
+        let (_, shown) = self.cli(&["confirm", proposal], None).await;
+        let decision = shown["reply"]["reason"].as_str().unwrap();
+        let (_, code) = decision.rsplit_once("Code: ").unwrap();
+        [proposal.to_owned(), code.to_owned()]
+    }
     /// What a person reads: the CLI's output without `--json`.
     pub async fn cli_human(&self, args: &[&str]) -> (ExitStatus, String) {
         let (status, bytes) = self.run_cli(false, args, None).await;

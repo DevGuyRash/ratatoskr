@@ -80,6 +80,9 @@ const NOT_BEGUN: &str = "the credential of this identity begins on a day that ha
 const OWN_OVERDUE: &str = "this installation has not been able to renew its own credential: the root key of its organization is missing here, was replaced, or was declared compromised";
 const MEMBER_OVERDUE: &str = "the identity authority of its organization has not renewed it: ask whoever runs that to start it";
 
+const SERVER_ROOT: &str = "the server does not accept this identity. The root of its organization was changed: the server may still stand on the earlier one, so ask whoever runs it whether they installed the present root with `rtkd org-root install`, and the organization's operator whether this identity still belongs to it";
+const REMOVED: &str = "somebody recovered this identity with its recovery code and removed this device. If that was not you, object within 72 hours of that recovery: `rtk daemon status` says how and until when";
+
 /// Whether the authority key that certifies this daemon's principal is kept here.
 async fn founded_here(runtime: &EndpointRuntime) -> bool {
     let Ok(identity) = runtime.endpoint().identity().await else {
@@ -107,6 +110,7 @@ pub(crate) async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expi
         .await
         .into_iter()
         .chain(review)
+        .chain(crate::appeal::notices(runtime).await)
         .collect()
 }
 
@@ -132,6 +136,16 @@ async fn overdue_credential(runtime: &EndpointRuntime) -> Option<rtk_api::dto::E
     })
 }
 
+/// Whether the org's root is not its first one any more, as this device trusts it.
+async fn root_changed(runtime: &EndpointRuntime) -> bool {
+    let endpoint = runtime.endpoint();
+    let Ok(identity) = endpoint.identity().await else {
+        return false;
+    };
+    let root = endpoint.org_root(identity.credential.statement.org).await;
+    root.is_ok_and(|root| root.generation() > 0)
+}
+
 /// Why no broker session could be established: a lapsed credential, where that is the reason, in
 /// words that say what helps.
 pub(crate) async fn session_refusal(
@@ -149,6 +163,16 @@ pub(crate) async fn session_refusal(
         .await
         .is_ok_and(|expires| expires <= runtime.endpoint().now());
     if !lapsed {
+        let outcome = rtk_types::HasOutcome::outcome(&error);
+        if crate::appeal::may_be_removed(&outcome)
+            && crate::appeal::read(runtime).await.is_ok()
+            && !crate::appeal::notices(runtime).await.is_empty()
+        {
+            return Error::refused(Outcome::PolicyDenied, REMOVED);
+        }
+        if outcome == Outcome::NotAdmitted && root_changed(runtime).await {
+            return Error::refused(outcome, SERVER_ROOT);
+        }
         return crate::endpoint::assembly(error, context);
     }
     Error::refused(

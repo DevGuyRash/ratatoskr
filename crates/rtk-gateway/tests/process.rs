@@ -440,6 +440,7 @@ async fn scenario(mut env: Env) {
                     .unwrap(),
                 }],
                 policy: vec![1, 2, 3],
+                authority: None,
             }),
         ))
         .await
@@ -1070,7 +1071,7 @@ async fn scenario(mut env: Env) {
         ),
         (
             "burn",
-            serde_json::json!([rtk_types::BurnTrigger::ViewOnce]),
+            serde_json::json!({"triggers": [rtk_types::BurnTrigger::ViewOnce]}),
         ),
         (
             "retention",

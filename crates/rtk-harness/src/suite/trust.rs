@@ -644,10 +644,10 @@ fn recovered_pair_quorums(
     )?;
     let end = recovery.window_ends();
     if !matches!(
-        evaluate_recovery(recovery.clone(), now, &[], &[], &devices)?,
+        evaluate_recovery(recovery.clone(), now.into(), now, &[], &[], &devices)?,
         RecoveryDecision::WindowOpen(_)
     ) || !matches!(
-        evaluate_recovery(recovery, end, &[], &[], &devices)?,
+        evaluate_recovery(recovery, now.into(), end, &[], &[], &devices)?,
         RecoveryDecision::Applied(_)
     ) {
         return Ok(false);

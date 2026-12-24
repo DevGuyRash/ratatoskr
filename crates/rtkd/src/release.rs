@@ -137,9 +137,6 @@ pub enum Step {
         /// The version of the package this file goes into: it will accept nothing older.
         #[arg(long)]
         package_version: Option<u64>,
-        /// The program already installed as that version, for a channel that updates it in place.
-        #[arg(long, requires = "package_version")]
-        installed_program: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
         /// Also write the trust alone, as `rtk install --system --release-trust` pins it.
@@ -281,7 +278,6 @@ pub fn run(step: Step) -> Result<()> {
             ca,
             addresses,
             package_version,
-            installed_program,
             output,
             trust_output,
         } => {
@@ -299,17 +295,10 @@ pub fn run(step: Step) -> Result<()> {
             };
             // The package cannot hold its own digest. The version before it, with a digest no
             // package has, refuses everything older and still accepts the package itself.
-            let installer_artifact = match (package_version, installed_program) {
-                (Some(version), Some(program)) => Some(rtk_kt::ReleaseArtifact {
-                    version,
-                    digest: rtk_crypto::sha256(&std::fs::read(program)?),
-                }),
-                (Some(version), None) => Some(rtk_kt::ReleaseArtifact {
-                    version: version.saturating_sub(1),
-                    digest: [0; 32],
-                }),
-                (None, _) => None,
-            };
+            let installer_artifact = package_version.map(|version| rtk_kt::ReleaseArtifact {
+                version: version.saturating_sub(1),
+                digest: [0; 32],
+            });
             if let Some(path) = trust_output {
                 let trust = rtk_codec::to_vec(&trust).map_err(|_| malformed("release trust"))?;
                 std::fs::write(path, trust)?;

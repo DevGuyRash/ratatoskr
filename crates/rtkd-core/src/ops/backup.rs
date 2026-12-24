@@ -1,13 +1,15 @@
 //! The user's endpoint backup (PRD §7.9, §4.6(c)): created here once its disclosure is in the
-//! space's ledger, sealed to the recovery key the caller names, and restored here into this
+//! space's ledger, sealed to a passphrase or to a recovery key the caller
+//! names, and restored here into this
 //! endpoint. The API carries only ciphertext; what opens a backup, and the passphrase
 //! that also seals one, arrive as private transfers.
 use super::*;
 use rtk_api::dto::{
-    BackupCreateRequest, BackupHistory, BackupHistoryView, BackupKey, BackupReadRequest,
-    BackupRestoreRequest, BackupRestoreView, BackupView, CompletedTransfer,
+    BackupCreateRequest, BackupHistory, BackupHistoryView, BackupKey, BackupOmission,
+    BackupOmittedView, BackupReadRequest, BackupRestoreRequest, BackupRestoreView, BackupSpaceView,
+    BackupView, CompletedTransfer,
 };
-use rtk_sdk::{BackupEnvelope, BackupPlan};
+use rtk_sdk::{BackupEnvelope, BackupPlan, SpaceContents};
 use rtk_types::{DurationMs, SpaceId};
 use std::time::Duration;
 
@@ -53,11 +55,22 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     }
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
-    let recovery: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
-        .decode(input.recovery_key.as_bytes())
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| Error::malformed("recovery key"))?;
+    let recovery = input
+        .recovery_key
+        .map(|key| {
+            data_encoding::HEXLOWER_PERMISSIVE
+                .decode(key.as_bytes())
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .map(rtk_crypto::X25519Public::from_bytes)
+                .ok_or_else(|| Error::malformed("recovery key"))
+        })
+        .transpose()?;
+    if recovery.is_none() && input.passphrase.is_none() {
+        return Err(Error::malformed(
+            "no command makes a recovery key for a backup yet: give a passphrase",
+        ));
+    }
     let space = match input.space {
         Some(space) => space,
         None => endpoint.ensure_solo().await?.0,
@@ -65,13 +78,12 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     let history = match input.history {
         BackupHistory::None => Vec::new(),
         BackupHistory::Messages { messages } => messages,
-        BackupHistory::Recent => sdk.backup_history(space).await.map_err(domain)?,
+        BackupHistory::Recent => sdk.backup_history(input.space).await.map_err(domain)?,
     };
-    let with_history = !history.is_empty();
     let plan = BackupPlan {
         space,
         history,
-        recovery: rtk_crypto::X25519Public::from_bytes(recovery),
+        recovery,
         expires: input.expires,
     };
     let mut notices = vec![EXPIRY_NOTICE.to_owned()];
@@ -86,17 +98,24 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
             .map(str::to_owned),
     );
     let client = endpoint.sequencer().await?;
-    let (envelope, disclosed) = sdk.create_backup(plan, passphrase).await.map_err(domain)?;
-    // The space's ledger holds the backup, and its members read that this device's plaintext
+    let created = sdk.create_backup(plan, passphrase).await.map_err(domain)?;
+    // Each space's ledger holds the backup, and its members read that this device's plaintext
     // history is in one, before the backup leaves the daemon (§7.9, §7.10).
-    client
-        .wait_accepted(disclosed, Duration::from_secs(30))
-        .await
-        .map_err(domain)?;
-    if with_history {
-        declare(&endpoint, space, false).await?;
+    for (_, disclosed) in &created.disclosed {
+        client
+            .wait_accepted(*disclosed, Duration::from_secs(30))
+            .await
+            .map_err(domain)?;
+    }
+    let mut declared = false;
+    for held in created.contents.iter().filter(|held| held.messages > 0) {
+        declare(&endpoint, held.space, false).await?;
+        declared = true;
+    }
+    if declared {
         notices.push(HISTORY_NOTICE.into());
     }
+    let envelope = created.envelope;
     let bytes = rtk_codec::to_vec(&envelope).map_err(domain)?;
     let size = bytes.len() as u64;
     let upload = super::transfer::stage_bytes(context, &bytes).await?;
@@ -108,6 +127,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
         },
         expires: input.expires,
         notices,
+        spaces: created.contents.into_iter().map(space_view).collect(),
     })
 }
 
@@ -149,8 +169,34 @@ async fn restore(
         contacts: restored.contacts as u64,
         consent: restored.consent,
         messages: restored.messages as u64,
+        spaces: restored.spaces.into_iter().map(space_view).collect(),
         expires: restored.expires,
     })
+}
+
+fn space_view(held: SpaceContents) -> BackupSpaceView {
+    use rtk_sdk::BackupOmission as Why;
+    BackupSpaceView {
+        space: held.space,
+        name: held.name,
+        messages: held.messages,
+        omitted: held
+            .omitted
+            .into_iter()
+            .map(|(why, messages)| BackupOmittedView {
+                reason: match why {
+                    Why::NotRequested => BackupOmission::NotRequested,
+                    Why::BurnClass => BackupOmission::BurnClass,
+                    Why::Secret => BackupOmission::Secret,
+                    Why::Gone => BackupOmission::Gone,
+                    Why::NotMember => BackupOmission::NotMember,
+                    Why::SizeLimit => BackupOmission::SizeLimit,
+                    Why::NotRestored => BackupOmission::NotRestored,
+                },
+                messages,
+            })
+            .collect(),
+    }
 }
 
 async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<BackupHistoryView> {

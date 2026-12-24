@@ -18,6 +18,8 @@ mod user_service;
 struct Channel {
     served: Arc<Mutex<Vec<u8>>>,
     configuration: ReleaseConfiguration,
+    /// Until somebody asks for a package. That first download is slow.
+    first_download: Arc<std::sync::atomic::AtomicBool>,
     cancel: tokio_util::sync::CancellationToken,
     server: tokio::task::JoinHandle<()>,
 }
@@ -40,6 +42,7 @@ impl Channel {
         let cancel = tokio_util::sync::CancellationToken::new();
         let shutdown = cancel.clone();
         let first_download = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let unasked = first_download.clone();
         let server = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
@@ -72,6 +75,7 @@ impl Channel {
         Self {
             served,
             configuration,
+            first_download: unasked,
             cancel,
             server,
         }
@@ -111,7 +115,27 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
             .arg(&installed);
         cmd
     };
-    let accepted = run().output().await.unwrap();
+    let update = tokio::spawn(run().output());
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while channel
+            .first_download
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first update asks for its package");
+    // Two updates of one installation could put an older release over a newer one, so the second
+    // is refused while the first is anywhere between its download and its end.
+    let second = run().output().await.unwrap();
+    let said = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second.status.success() && said.contains("another update of this installation"),
+        "{said}"
+    );
+    assert!(!installed.exists());
+    let accepted = update.await.unwrap().unwrap();
     assert!(
         accepted.status.success(),
         "{}",
@@ -634,41 +658,36 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "a package of version 3 accepts nothing older"
     );
 
-    // A program that is already installed is updated only if it is the one the channel names.
-    let existing = |program: &str| {
-        std::fs::write(path("existing.package"), "package bytes 1").unwrap();
-        run(&[
-            "release",
-            "channel",
-            "--signers",
-            &signers,
-            "--origin",
-            origin,
-            "--log-key",
-            &log_key,
-            "--witness",
-            &path("w1.record"),
-            "--witness",
-            &path("w2.record"),
-            "--operator",
-            &path("operator.json"),
-            "--endpoint",
-            &endpoint,
-            "--ca",
-            &path("ca.der"),
-            "--address",
-            "127.0.0.1",
-            "--package-version",
-            "1",
-            "--installed-program",
-            &path(program),
-            "--output",
-            &path("existing.rce"),
-            "--trust-output",
-            &path("trust.rce"),
-        ])
-        .unwrap();
-    };
+    // The trust alone, which a system install pins, reads like the channel it belongs to.
+    run(&[
+        "release",
+        "channel",
+        "--signers",
+        &signers,
+        "--origin",
+        origin,
+        "--log-key",
+        &log_key,
+        "--witness",
+        &path("w1.record"),
+        "--witness",
+        &path("w2.record"),
+        "--operator",
+        &path("operator.json"),
+        "--endpoint",
+        &endpoint,
+        "--ca",
+        &path("ca.der"),
+        "--address",
+        "127.0.0.1",
+        "--package-version",
+        "1",
+        "--output",
+        &path("again.rce"),
+        "--trust-output",
+        &path("trust.rce"),
+    ])
+    .unwrap();
 
     let packed = || -> ReleasePackage {
         rtk_codec::from_slice(&std::fs::read(path("out/package.rce")).unwrap()).unwrap()
@@ -742,28 +761,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     std::fs::write(path("out/package.rce"), genuine).unwrap();
     assert_eq!(update("channel.rce", "victim").unwrap(), "package bytes 3");
 
-    existing("package2");
-    assert!(update("existing.rce", "existing").is_err());
-    existing("package1");
-    assert_eq!(
-        update("existing.rce", "existing").unwrap(),
-        "package bytes 3"
-    );
-    // Both final files read like the channel that was signed with, up to what they add.
     let alone = run(&["release", "show", "--trust", &path("trust.rce")]).unwrap();
     let alone = String::from_utf8(alone).unwrap();
-    let signed_with = shown("channel.rce");
-    assert!(signed_with.starts_with(&alone), "{alone}");
-    let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"package bytes 1"));
-    let differing: Vec<String> = shown("existing.rce")
-        .lines()
-        .filter(|line| !signed_with.lines().any(|signed| signed == *line))
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        differing,
-        [format!("Updates: version 1 with digest {digest}")]
-    );
+    assert!(shown("channel.rce").starts_with(&alone), "{alone}");
     let trust: rtk_kt::ReleaseTrust =
         rtk_codec::from_slice(&std::fs::read(path("trust.rce")).unwrap()).unwrap();
     assert_eq!(trust.origin, origin);

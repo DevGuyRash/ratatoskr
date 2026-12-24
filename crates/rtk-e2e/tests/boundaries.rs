@@ -7,6 +7,9 @@ mod common;
 #[path = "support/custody_scale.rs"]
 mod custody_scale;
 #[cfg(target_os = "linux")]
+#[path = "support/release.rs"]
+mod release;
+#[cfg(target_os = "linux")]
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
@@ -1001,6 +1004,8 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
     // F1: a reveal is a high-risk statement. Under the org default's use threshold of one, one
     // controller key's grant does not reveal at once.
+    // The device took both keys over when it was added; here it holds one of them.
+    fixture.confirming_device_holds_both_controllers(false);
     let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
     let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
     let request = SecretRevealRequest {
@@ -1023,7 +1028,6 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
     drop(device);
     // §12.9: from now on any use of the controller needs two keys of the set.
     fixture.require_two_controllers().await;
-    fixture.confirming_device_holds_both_controllers(false);
     // An activation granted by one controller key is refused...
     let other = Canary::generate(&mut rand_core::OsRng);
     let (_, pending) = fixture.import(&other).await;
@@ -2428,66 +2432,22 @@ async fn build_cell_init() {
     .unwrap();
 }
 
-/// The cell init's release-signed distribution artifact (§7.11, §20.1): the custodian uses a
-/// cell init only when a release signer the daemon trusts signed its exact bytes. The daemon
-/// restarts to read it.
+/// What `rtk install` leaves behind for the cell init (§7.11, §20.1): the custodian uses one only
+/// when the installation's release channel accepted its exact bytes. The daemon restarts to read it.
 #[cfg(target_os = "linux")]
-async fn sign_cell_init(fixture: &mut secret::Fixture) {
+async fn accept_cell_init(fixture: &mut secret::Fixture) {
     use rtk_env::Clock;
     let init = fixture.daemon.executable().with_file_name("rtk-cell-init");
-    let key = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::SeededRng::from_u64(9177),
-        rtk_crypto::KeyClass::ReleaseSigner,
-    );
-    let mut config: toml::Value = toml::from_str(
-        &completed(
-            fixture
-                .daemon
-                .call::<ops::ConfigGet>(&rtk_api::dto::Empty {})
-                .await,
-        )
-        .toml,
-    )
-    .unwrap();
-    config
-        .as_table_mut()
+    let bytes = std::fs::read(init).unwrap();
+    let records = fixture.daemon.state.path().join("cell-init");
+    rtk_ipc::ensure_secure_socket_dir(&records).unwrap();
+    let mut log =
+        rtk_kt::RecordLog::open(release::ORIGIN.into(), rtk_kt::MemoryStore::new()).unwrap();
+    let package = release::package(&mut log, 1, &bytes, None);
+    rtk_kt::ReleaseChannel::open(records.join("release.db"), release::trust())
         .unwrap()
-        .entry("trust")
-        .or_insert_with(|| toml::Value::Table(Default::default()))
-        .as_table_mut()
-        .unwrap()
-        .insert(
-            "release_signers".into(),
-            toml::Value::try_from(vec![key.verifying_key()]).unwrap(),
-        );
-    completed(
-        fixture
-            .daemon
-            .call::<ops::ConfigSet>(&rtk_api::dto::ConfigDocument {
-                toml: toml::to_string(&config).unwrap(),
-            })
-            .await,
-    );
-    let now = rtk_env::SystemClock.now();
-    let artifact = rtk_proto::Signed::sign(
-        rtk_sdk::installation::DistributionArtifact {
-            executable: "rtk-cell-init".into(),
-            sha256: rtk_crypto::sha256(&std::fs::read(&init).unwrap()),
-            not_before: now,
-            expires: now.saturating_add(rtk_types::DurationMs::from_days(1)),
-        },
-        &key,
-    )
-    .unwrap();
-    std::fs::write(
-        fixture
-            .daemon
-            .state
-            .path()
-            .join("cell-init-distribution.rce"),
-        rtk_codec::to_vec(&artifact).unwrap(),
-    )
-    .unwrap();
+        .accept(&package.update, &bytes, rtk_env::SystemClock.now())
+        .unwrap();
     fixture.restart(None).await;
 }
 
@@ -2546,7 +2506,7 @@ async fn a_generated_secret_without_pass_through_uses_is_created_without_a_cerem
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture =
         secret::Fixture::with_features(common::Backend::Sqlite, &canary, TYPED_FEATURES).await;
-    sign_cell_init(&mut fixture).await;
+    accept_cell_init(&mut fixture).await;
     let digest = provision_bash(&fixture);
     let (handle, created) = fixture
         .generate(
@@ -2619,7 +2579,7 @@ async fn veiled_run(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
-    sign_cell_init(&mut fixture).await;
+    accept_cell_init(&mut fixture).await;
     let digest = provision_bash(&fixture);
     // Each program answers from the value: 2 when it starts with its first character, else 3.
     let first = char::from(canary.value()[0]);
@@ -2908,11 +2868,11 @@ async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
         matches!(
             response.reply,
             Reply::Reported {
-                outcome: rtk_types::Outcome::NotAdmitted,
+                outcome: rtk_types::Outcome::CapabilityAbsent,
                 ..
             }
         ),
-        "relay past the relayer's checks: {:?}",
+        "this version relays to nobody: {:?}",
         response.reply
     );
     fixture.stop().await;
@@ -3190,7 +3150,7 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     build_cell_init().await;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
-    sign_cell_init(&mut fixture).await;
+    accept_cell_init(&mut fixture).await;
     let space = completed(
         fixture
             .daemon

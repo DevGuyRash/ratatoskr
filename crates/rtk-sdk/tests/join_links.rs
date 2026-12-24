@@ -18,7 +18,7 @@ use rtk_proto::{CeremonyDecision, Payload, PrincipalKind};
 use rtk_sdk::links::{LinkCreate, LinkCredential};
 use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus, LinkRedemption};
 use rtk_types::{
-    ConfidentialityLabel, DurationMs, LinkLevel, Outcome, PrincipalId, SpaceId, ThreadId,
+    ConfidentialityLabel, DurationMs, LinkId, LinkLevel, Outcome, PrincipalId, SpaceId, ThreadId,
 };
 use world::*;
 
@@ -30,6 +30,9 @@ async fn a_stranger_joins_by_link_after_the_code_is_compared_and_sends_only_wher
     let alice = &world.alice.endpoint;
     let main = alice.space_info(space).await.unwrap().main_thread;
 
+    let unapproved = request(&world, space, &[thread], false);
+    let denied = alice.prepare_link(unapproved, world.origin(), None).await;
+    assert_eq!(refused(denied), Outcome::PolicyDenied, "a team space");
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
     admit(&world, link, &url, &carol, &carol_client).await;
     assert_eq!(
@@ -206,7 +209,7 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_for_several_without_approval_opens_the_label_until_it_and_its_guests_are_gone() {
     let world = world().await;
-    let (space, thread, bob, bob_client) = room(&world).await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
     let alice = &world.alice.endpoint;
     let open = |at: &Endpoint| {
         let at = at.clone();
@@ -577,6 +580,17 @@ async fn redeem_enrollment(
     device: &Endpoint,
     url: &str,
 ) -> (PrincipalId, LinkRedemption) {
+    let (link, principal, presentation) = present(world, device, url).await;
+    let seen = device.redeem_enrollment_link(link, presentation).await;
+    (principal, seen.unwrap())
+}
+
+/// What `device` presents to become the agent behind the enrollment link `url`.
+async fn present(
+    world: &World,
+    device: &Endpoint,
+    url: &str,
+) -> (LinkId, PrincipalId, rtk_identity::TicketPresentation) {
     let network = world.holder();
     let opened = device.open_enrollment_link(url, None, &network).await;
     let (link, ticket) = opened.unwrap();
@@ -589,8 +603,7 @@ async fn redeem_enrollment(
     let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
         panic!("an agent needs no ceremony of its own")
     };
-    let seen = device.redeem_enrollment_link(link, *presentation).await;
-    (principal, seen.unwrap())
+    (link, principal, *presentation)
 }
 
 fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
@@ -716,8 +729,8 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
             let behind = clock.now().as_millis() - 10_000;
             own.set(rtk_types::Timestamp::from_millis(behind));
         }
-        let device = new_device_at(&world, seed, std::sync::Arc::new(own)).await;
-        redeem_enrollment(&world, &device, &url).await;
+        let device = new_device_at(&world, seed, std::sync::Arc::new(own.clone())).await;
+        let (principal, _) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
         let answer = device.enrollment_link_answer(link, &network).await;
         assert!(answer.unwrap().is_none());
@@ -741,7 +754,13 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
             .await
             .unwrap();
         let answer = device.enrollment_link_answer(link, &network).await;
-        assert!(answer.unwrap().is_some());
+        let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer.unwrap() else {
+            panic!("the identity its creator made")
+        };
+        // A clock that is behind has to reach the credential's date first.
+        own.set(own.now().max(clock.now()));
+        let identity = device.install_link(*approval).await.unwrap();
+        assert_eq!(identity.credential.statement.principal_id, principal);
     }
     shutdown(world).await;
 }
@@ -781,6 +800,22 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
     assert_eq!(problem, Some(Outcome::DeviceDuplicate));
     alice.drive_pending_joins(&world.client).await.unwrap();
     let answer = device.enrollment_link_answer(second, &network).await;
+    assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
+
+    // Nor does a claim somebody made up use the link up: its recovery signer is not bound.
+    let forger = new_device(&world, 443).await;
+    let (_, _, mut forged) = present(&world, &forger, &url).await;
+    forged.recovery.as_mut().unwrap().bound_at = rtk_types::Timestamp::from_millis(0);
+    forger.redeem_enrollment_link(second, forged).await.unwrap();
+    let answer = forger.enrollment_link_answer(second, &network).await;
+    assert!(answer.unwrap().is_none());
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let taken = world.client.approved_enrollments(authority).await.unwrap();
+    assert_eq!(taken.len(), 1);
+    let problem = alice.enrollment_link_problem(second).await.unwrap();
+    assert_eq!(problem, Some(Outcome::NotAdmitted));
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    let answer = forger.enrollment_link_answer(second, &network).await;
     assert_eq!(refused(answer.map(drop)), Outcome::NotFound);
 
     let other = new_device(&world, 442).await;
@@ -970,7 +1005,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_does_not_return_with_its_creators_right() {
     let world = world().await;
-    let (space, thread, bob, bob_client) = room(&world).await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
     let made = ["read", "send", "invite", "declassify", "link:create:L1"];
     empower(&world, space, &bob, &made).await;
     let open = |at: &Endpoint| {
@@ -1020,7 +1055,7 @@ async fn a_link_does_not_return_with_its_creators_right() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_yes_is_taken_back_until_the_guest_is_in() {
     let world = world().await;
-    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (space, thread, _bob, bob_client) = open_room(&world).await;
     let alice = &world.alice.endpoint;
     for (seed, taken_back) in [(393, true), (394, false)] {
         let (guest, client) = stranger(&world, seed).await;

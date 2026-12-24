@@ -66,6 +66,17 @@ impl OperationDescriptor {
             external_retention_window: None,
         })
     }
+
+    /// This descriptor read for a join or enrollment link (§13.8). Such a link discloses nothing
+    /// of its space and lets somebody in, so creating one asks for `invite` where the creation
+    /// of a snapshot link asks for `declassify`.
+    #[must_use]
+    pub fn admitting(mut self) -> Self {
+        self.required_rights
+            .retain(|right| right.as_str() != "declassify");
+        self.required_rights.insert(Right::literal("invite"));
+        self
+    }
 }
 
 /// Maximum canonical argument encoding accepted before the owning API decodes typed arguments.
@@ -102,6 +113,17 @@ impl OperationRegistry {
         self.descriptors
             .insert(descriptor.op_name.clone(), descriptor);
         Ok(())
+    }
+
+    /// Read the link creation `op` as [`OperationDescriptor::admitting`] does, for a check of an
+    /// operation that admits. No other operation changes.
+    pub fn admit_by_link(&mut self, op: &str) {
+        if op.starts_with("link:create:")
+            && let Some(descriptor) = self.descriptors.remove(op)
+        {
+            self.descriptors
+                .insert(op.to_owned(), descriptor.admitting());
+        }
     }
 
     /// Look up a descriptor, applying the undeclared-external E3 default.

@@ -19,9 +19,8 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     let alice = Daemon::start().await;
     done(&alice, &["up"]).await;
     let place = tempfile::tempdir().unwrap();
-    // A space for several people needs its creator's controllers out of their agents' reach.
-    phone_of(&alice, &place.path().join("alice")).await;
     let (bob, endpoint, _) = enrolled(&alice).await;
+    // A space for several people needs its creator's controllers out of their agents' reach.
     let phone = phone_of(&bob, &place.path().join("bob")).await;
     // The org, which is Alice's, declares where each device is once it has read of it.
     done(&alice, &["up"]).await;
@@ -30,9 +29,11 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
     policy.discoverability = Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    // A host-confidential space takes a request only once both sides compared a code.
+    policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     let space = SpaceCreateRequest {
         name: "team".into(),
-        template: "template.team".parse().unwrap(),
+        template: "template.community".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec![],
@@ -46,15 +47,16 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
         verified_within: None,
     };
     let space = serde_json::to_value(&space).unwrap();
-    let space = completes(&alice, &["space", "create"], &space).await["space"].take();
-    joins(&bob, &alice, &space).await;
-    joins(&laptop, &alice, &space).await;
+    let space = completes(&bob, &["space", "create"], &space).await["space"].take();
+    // Bob lets Alice in, and his own second daemon.
+    joins(&alice, &bob, &space).await;
+    joins(&laptop, &bob, &space).await;
 
     let message = json!({
         "space": space, "thread": null, "text": "for one pair of eyes",
         "idempotency_key": rtk_types::RequestId::from_bytes([1; 16]),
         "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
-        "burn": ["view-once"],
+        "burn": {"triggers": ["view-once"]},
     })
     .to_string();
     let sent = reply(&alice, &["send", "--args", &message]).await;

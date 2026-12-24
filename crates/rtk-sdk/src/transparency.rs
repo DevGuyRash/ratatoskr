@@ -232,11 +232,17 @@ const ASKED: &str = "lookup-asked";
 /// How long an answer that did not help is left before the log is asked again: what waits for it is
 /// tried every few seconds.
 const ASK_AGAIN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(15);
+const ASK_AGAIN_FOR_OWN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(1);
 
 /// Whether to ask the log for `principal` now, noting that it is.
 fn ask_again(ctx: &crate::endpoint::Ctx<'_>, principal: rtk_types::PrincipalId) -> Result<bool> {
+    // This principal's own entry was published a moment ago, and everybody it writes to waits for it.
+    let pause = match principal == ctx.principal()? {
+        true => ASK_AGAIN_FOR_OWN,
+        false => ASK_AGAIN,
+    };
     let asked: Option<Timestamp> = ctx.tx.get(ASKED, principal.as_bytes())?;
-    if asked.is_some_and(|at| ctx.now.saturating_since(at) < ASK_AGAIN) {
+    if asked.is_some_and(|at| ctx.now.saturating_since(at) < pause) {
         return Ok(false);
     }
     ctx.tx.put(ASKED, principal.as_bytes(), &ctx.now)?;
@@ -462,39 +468,48 @@ impl Endpoint {
     /// lookup is fresh (§4.3).
     pub async fn refresh_own_lookup(&self, source: &KtSource) -> Result<()> {
         let principal = self.run(|ctx| ctx.principal()).await?;
-        self.refresh_aged_lookup(source, principal).await
+        self.refresh_aged_lookup(source, principal)
+            .await
+            .map(|_| ())
     }
 
-    /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of.
+    /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of. `false`
+    /// when what is held then is no word of the log's: it was asked too short a time ago to be asked
+    /// again, or whoever answers for it still shows what it said before.
     pub(crate) async fn refresh_aged_lookup(
         &self,
         source: &KtSource,
         principal: rtk_types::PrincipalId,
-    ) -> Result<()> {
-        let due = self
+    ) -> Result<bool> {
+        let (current, due) = self
             .run(move |ctx| {
                 let current = crate::facts::load(ctx.tx, principal)?
                     .ok_or(SdkError::Outcome(Outcome::NotFound))?
                     .log_current(ctx.tx, ctx.now, &ctx.inner.trust)?;
-                Ok(!current && ask_again(ctx, principal)?)
+                Ok((current, !current && ask_again(ctx, principal)?))
             })
             .await?;
         if !due {
-            return Ok(());
+            return Ok(current);
         }
-        self.refresh_principal_kt(source, principal).await
+        self.refresh_principal_kt(source, principal).await?;
+        self.run(move |ctx| {
+            Ok(crate::facts::load(ctx.tx, principal)?
+                .is_some_and(|facts| facts.log_recent(ctx.now, &ctx.inner.trust)))
+        })
+        .await
     }
 
     /// Read again what the log has to show before `newcomer` is admitted to `space`: a fresh
-    /// lookup of it and of this principal, and one of every member whose devices the held lookup
-    /// lacks, because they joined it since. One that cannot be read now is left as it is.
+    /// lookup of it and of this principal, and one of every member whose held lookup lacks a device,
+    /// because that joined it since, or is too old for an admission to rest on. One that cannot be
+    /// read now is left as it is.
     pub(crate) async fn refresh_members(
         &self,
         source: &KtSource,
         space: rtk_types::SpaceId,
         newcomer: rtk_types::PrincipalId,
     ) -> Result<()> {
-        use futures::{StreamExt, stream};
         let due = self
             .run(move |ctx| {
                 let parties = [newcomer, ctx.principal()?];
@@ -517,7 +532,7 @@ impl Endpoint {
                     let shown = if parties.contains(&member) {
                         facts.log_current(ctx.tx, now, trust)?
                     } else {
-                        facts.in_log(ctx.tx, None, now, trust)?
+                        facts.log_recent(now, trust) && facts.in_log(ctx.tx, None, now, trust)?
                     };
                     if !shown && ask_again(ctx, member)? {
                         due.push(member);
@@ -526,14 +541,55 @@ impl Endpoint {
                 Ok(due)
             })
             .await?;
-        stream::iter(due)
-            .for_each_concurrent(8, |member| async move {
-                if let Err(error) = self.refresh_principal_kt(source, member).await {
-                    tracing::debug!(principal = %member, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
+        self.refresh_all(source, due).await;
+        Ok(())
+    }
+
+    /// Read the lookups of those `principals` again whose held one is too old for an admission to rest
+    /// on (§4.3 check (b)), and say how many still are.
+    pub async fn refresh_old_lookups(
+        &self,
+        source: &KtSource,
+        principals: Vec<rtk_types::PrincipalId>,
+    ) -> Result<usize> {
+        let old = |ctx: &crate::endpoint::Ctx<'_>, principals: &[rtk_types::PrincipalId]| {
+            let mut old = Vec::new();
+            for principal in principals {
+                if let Some(facts) = crate::facts::load(ctx.tx, *principal)?
+                    && !facts.log_recent(ctx.now, &ctx.inner.trust)
+                {
+                    old.push(*principal);
+                }
+            }
+            Ok::<_, SdkError>(old)
+        };
+        let asked = principals.clone();
+        let due = self
+            .run(move |ctx| {
+                let mut due = Vec::new();
+                for principal in old(ctx, &asked)? {
+                    if ask_again(ctx, principal)? {
+                        due.push(principal);
+                    }
+                }
+                Ok(due)
+            })
+            .await?;
+        self.refresh_all(source, due).await;
+        self.run(move |ctx| Ok(old(ctx, &principals)?.len())).await
+    }
+
+    /// Ask the log for each of `principals`. It answers for one at a time, so several are asked at
+    /// once.
+    async fn refresh_all(&self, source: &KtSource, principals: Vec<rtk_types::PrincipalId>) {
+        use futures::{StreamExt, stream};
+        stream::iter(principals)
+            .for_each_concurrent(8, |principal| async move {
+                if let Err(error) = self.refresh_principal_kt(source, principal).await {
+                    tracing::debug!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
                 }
             })
             .await;
-        Ok(())
     }
 
     /// The owner explicitly approves an expected self entry; remote observations never replace

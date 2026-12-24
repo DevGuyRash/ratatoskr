@@ -376,6 +376,21 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
     client.close().await;
 }
 
+/// From now on `member`'s card shows that the log does not list its device, so whoever does not know
+/// the member already does not get to know it from a request either (§7.6).
+async fn not_in_the_log(pki: &common::Pki, member: &Member) {
+    let mut facts = member.facts.clone();
+    facts.kt.push(pki.kt_entry(rtk_kt::KtEntry {
+        principal: member.principal,
+        devices: Vec::new(),
+        custodian_keys: Vec::new(),
+        credentials: Vec::new(),
+        controller_set: None,
+        attributes: Vec::new(),
+    }));
+    member.endpoint.record_principal(facts).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_notice_retries_recover_inputs_and_bound_attempts_without_holding_the_cursor() {
     let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_800_000_000_000));
@@ -383,6 +398,7 @@ async fn join_notice_retries_recover_inputs_and_bound_attempts_without_holding_t
     let broker = pki.sqlite_broker();
     let owner = Member::enroll(&pki, 177, rtk_proto::PrincipalKind::Human).await;
     let requester = Member::enroll(&pki, 178, rtk_proto::PrincipalKind::Human).await;
+    not_in_the_log(&pki, &requester).await;
     let space = owner
         .endpoint
         .create_space(
@@ -1224,6 +1240,7 @@ async fn transient_join_flood_preserves_the_burn_retry_budget() {
     let broker = pki.sqlite_broker();
     let owner = Member::enroll(&pki, 191, rtk_proto::PrincipalKind::Human).await;
     let requester = Member::enroll(&pki, 192, rtk_proto::PrincipalKind::Human).await;
+    not_in_the_log(&pki, &requester).await;
     let mut author = Member::enroll(&pki, 196, rtk_proto::PrincipalKind::Human).await;
     common::introduce(&owner, &author).await;
     let space = owner
@@ -1812,8 +1829,10 @@ async fn a_burn_by_somebody_who_lost_the_right_shows_once_the_log_catches_up() {
     }
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap();
-    b.connected(WAIT).await.unwrap();
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
     let space = alice
         .endpoint
         .create_space(

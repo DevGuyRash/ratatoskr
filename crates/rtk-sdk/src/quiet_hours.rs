@@ -22,6 +22,11 @@ struct Choice {
     hours: Option<QuietHours>,
     /// The broker may take it only where it tightens the hours in force there.
     tighten: bool,
+    /// The date of the broker's choice that this device last knew of when it made this one.
+    seen: Option<Timestamp>,
+    /// The broker refused the date: a clock that ran ahead gave it, so it does not tell whether
+    /// this choice came before or after another device's.
+    misdated: bool,
     /// Nothing is left to tell the broker: it took this choice, or holds one that stands.
     settled: bool,
 }
@@ -32,7 +37,7 @@ pub enum QuietHoursReach {
     /// Here and at the broker.
     Broker,
     /// Here alone: this device's clock runs so far ahead that the broker refused the date. It is
-    /// told again once the clock is right.
+    /// told again once the clock is right, unless it holds another device's choice by then.
     ClockAhead,
 }
 
@@ -59,6 +64,14 @@ pub struct QuietHoursView {
     pub hours: Option<QuietHours>,
     /// What the broker applies: the latest choice of any of the principal's devices.
     pub broker: BrokerQuietHours,
+}
+
+/// The date of a choice made now that follows the one of `seen`, whose device's clock may run
+/// ahead of this one's.
+fn dated_after(seen: Option<Timestamp>, now: Timestamp) -> Timestamp {
+    seen.map_or(now, |seen| {
+        now.max(seen.saturating_add(DurationMs::from_millis(1)))
+    })
 }
 
 fn choice(ctx: &Ctx<'_>) -> Result<Option<Choice>> {
@@ -101,17 +114,20 @@ impl Endpoint {
             // this device chose before: another device may have chosen in between. A date the
             // broker never took does not count: a clock that ran ahead then would date every
             // later choice ahead as well.
-            let last = held
-                .filter(|held| held.settled)
-                .map(|held| held.at)
-                .max(after);
-            let at = last.map_or(ctx.now, |last| {
-                ctx.now.max(last.saturating_add(DurationMs::from_millis(1)))
+            let known = held.and_then(|held| {
+                if held.settled {
+                    Some(held.at)
+                } else {
+                    held.seen
+                }
             });
+            let seen = after.or(known);
             let choice = Choice {
-                at,
+                at: dated_after(seen, ctx.now),
                 hours,
                 tighten,
+                seen,
+                misdated: false,
                 settled: false,
             };
             ctx.tx.put(kind::SINGLETON, KEY, &choice)?;
@@ -186,13 +202,25 @@ impl Endpoint {
     /// that would loosen what the broker holds and may not, is settled by that answer.
     async fn submit_quiet_hours(&self, client: &BrokerClient) -> Result<Answer> {
         loop {
-            let Some(open) = self
+            let Some(stored) = self
                 .run(|ctx| choice(ctx))
                 .await?
                 .filter(|choice| !choice.settled)
             else {
                 return Ok(Answer::Took);
             };
+            let mut open = stored;
+            if open.misdated {
+                let current: QuietHoursCurrent = client.request(&QuietHoursRead {}, WAIT).await?;
+                let held = current.choice.map(|choice| choice.at);
+                if held != open.seen {
+                    // Another device has chosen since, before or after: what it chose stands.
+                    open.at = held.unwrap_or(self.now());
+                    self.settle_quiet_hours(stored, open).await?;
+                    return Ok(Answer::HoldsLater);
+                }
+                open.at = dated_after(open.seen, self.now());
+            }
             let submit = QuietHoursSubmit {
                 at: open.at,
                 hours: open.hours,
@@ -203,47 +231,41 @@ impl Endpoint {
                 Err(error) => match error.outcome() {
                     Outcome::PolicyInputStale => Ok(Answer::HoldsLater),
                     Outcome::PolicyDenied => Err(error),
-                    // The hours were checked here, so the broker means the date.
+                    // The hours were checked here, so the broker means the date. The clock may
+                    // have been put right since that was given.
+                    Outcome::Malformed if open.misdated => return Ok(Answer::ClockAhead),
                     Outcome::Malformed => {
-                        if self.redate_quiet_hours(open).await? {
-                            continue;
-                        }
-                        return Ok(Answer::ClockAhead);
+                        let misdated = Choice {
+                            misdated: true,
+                            ..open
+                        };
+                        self.replace_quiet_hours(stored, misdated).await?;
+                        continue;
                     }
                     _ => return Err(error),
                 },
             };
-            self.run(move |ctx| {
-                // A choice made meanwhile still has to go out.
-                if choice(ctx)? == Some(open) {
-                    let settled = Choice {
-                        settled: true,
-                        ..open
-                    };
-                    ctx.tx.put(kind::SINGLETON, KEY, &settled)?;
-                }
-                Ok(())
-            })
-            .await?;
+            self.settle_quiet_hours(stored, open).await?;
             return answer;
         }
     }
 
-    /// Whether there is another date to submit than the one of `open`: the present one, when the
-    /// clock was put back since, or that of a choice made meanwhile.
-    async fn redate_quiet_hours(&self, open: Choice) -> Result<bool> {
+    async fn settle_quiet_hours(&self, stored: Choice, open: Choice) -> Result<()> {
+        let settled = Choice {
+            settled: true,
+            ..open
+        };
+        self.replace_quiet_hours(stored, settled).await
+    }
+
+    /// Record what became of the choice `stored`, unless another was made meanwhile: that one
+    /// still has to go out.
+    async fn replace_quiet_hours(&self, stored: Choice, with: Choice) -> Result<()> {
         self.run(move |ctx| {
-            if choice(ctx)? != Some(open) {
-                return Ok(true);
+            if choice(ctx)? == Some(stored) {
+                ctx.tx.put(kind::SINGLETON, KEY, &with)?;
             }
-            let again = Choice {
-                at: ctx.now,
-                ..open
-            };
-            if again.at < open.at {
-                ctx.tx.put(kind::SINGLETON, KEY, &again)?;
-            }
-            Ok(again.at < open.at)
+            Ok(())
         })
         .await
     }

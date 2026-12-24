@@ -142,7 +142,7 @@ impl Pair {
     }
 }
 
-fn messages(wakes: &[rtk_sdk::Dispatched]) -> Vec<MessageRef> {
+fn messages(wakes: &[rtk_sdk::WokenMessage]) -> Vec<MessageRef> {
     wakes.iter().map(|wake| wake.message).collect()
 }
 
@@ -422,22 +422,39 @@ async fn a_request_handled_by_a_run_is_settled_by_that_run_alone_after_a_restart
     t.close().await;
 }
 
+/// PRD §8.4: a wake spends no view, so none is lost to a run that fails or a briefing without
+/// room. The agent takes the view itself, and one it took is given to nobody else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_view_once_wake_is_never_shown_to_a_second_run() {
+async fn a_view_once_wake_leaves_the_view_to_the_agent() {
     let t = Pair::new(9140).await;
-    let mut compose = t.text("once", WakeLevel::Normal);
-    compose.burn = Some(HeaderBurnClass {
-        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
-        hide_until_floor: false,
-    });
-    let message = t.sends(compose).await;
     let bob = &t.bob.endpoint;
+    let once = |text: &str| {
+        let mut compose = t.text(text, WakeLevel::Normal);
+        compose.burn = Some(HeaderBurnClass {
+            triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+            hide_until_floor: false,
+        });
+        compose
+    };
+    let message = t.sends(once("once")).await;
+    let failed = ActivationEnd::Failed(Outcome::Failed);
+
+    // The first agent fails before it looked. The next one can still read all of it.
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [message]);
+    assert!(wakes[0].limited_views);
+    bob.start_activation(run, Vec::new()).await.unwrap();
+    bob.finish_activation(run, failed.clone()).await.unwrap();
+    assert_eq!(t.state(message).await, InboxState::Pending);
+    t.clock.advance(DurationMs::from_secs(6));
     let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
     assert_eq!(messages(&wakes), [message]);
     bob.start_activation(run, Vec::new()).await.unwrap();
-    bob.finish_activation(run, ActivationEnd::Failed(Outcome::Failed))
-        .await
-        .unwrap();
+    let view = bob.take_view(message).await.unwrap();
+    assert_eq!(view.text.as_deref(), Some("once"));
+
+    // It took the view and failed: nobody is shown the message again, and its sender is told.
+    bob.finish_activation(run, failed).await.unwrap();
     assert_eq!(t.state(message).await, InboxState::ViewConsumedUnconfirmed);
     t.clock.advance(DurationMs::from_hours(1));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
@@ -447,6 +464,18 @@ async fn a_view_once_wake_is_never_shown_to_a_second_run() {
         t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
     })
     .await;
+
+    // A hook names it once. Told of it, the agent is not woken for it again.
+    let named = t.sends(once("again")).await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [named]);
+    bob.presented(vec![], vec![named], WakeTier::B)
+        .await
+        .unwrap();
+    t.clock.advance(DurationMs::from_secs(61));
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    assert!(t.told(named).await.is_empty(), "nothing was read yet");
+    let view = bob.take_view(named).await.unwrap();
+    assert_eq!(view.text.as_deref(), Some("again"));
     t.close().await;
 }
 
@@ -465,9 +494,11 @@ async fn the_operators_ceiling_turns_a_wake_into_an_inbox_entry() {
     let wake = t.wakes("now").await;
     let wakes = bob.take_wakes(16).await.unwrap();
     assert_eq!(messages(&wakes), [wake]);
-    assert_eq!(wakes[0].level, WakeLevel::Normal);
+    assert_eq!(wakes[0].evidence.level(), WakeLevel::Normal);
     assert_eq!(t.state(quiet).await, InboxState::InboxOnly);
-    bob.presented(vec![wake], WakeTier::B).await.unwrap();
+    bob.presented(vec![wake], vec![], WakeTier::B)
+        .await
+        .unwrap();
     eventually(&t.alice.endpoint, || async {
         t.told(wake).await
             == [
@@ -485,7 +516,9 @@ async fn a_wake_a_hook_took_and_never_delivered_is_due_again() {
     let bob = &t.bob.endpoint;
     let (lost, shown) = (t.wakes("lost").await, t.wakes("shown").await);
     assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [lost, shown]);
-    bob.presented(vec![shown], WakeTier::B).await.unwrap();
+    bob.presented(vec![shown], vec![], WakeTier::B)
+        .await
+        .unwrap();
     // The hook may still be on its way to the harness.
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
     t.clock.advance(DurationMs::from_secs(61));

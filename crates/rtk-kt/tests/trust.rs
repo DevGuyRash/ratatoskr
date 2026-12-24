@@ -1654,6 +1654,20 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
             .is_ok(),
         "a restored broker that gives a position out again conflicts as well"
     );
+    let mut again = left.statement.clone();
+    again.wake_granted = WakeLevel::Normal;
+    again.generation = Generation(4);
+    let mut redated = again.clone();
+    redated.delivered_at = now().saturating_add(DurationMs::from_mins(1));
+    let [again, redated] = [again, redated].map(|item| Signed::sign(item, &broker).unwrap());
+    assert!(
+        ContradictionEvidence::broker_sequences(&left, &again, &broker.verifying_key()).is_err(),
+        "one item delivered twice is no conflict"
+    );
+    assert!(
+        ContradictionEvidence::broker_sequences(&left, &redated, &broker.verifying_key()).is_ok(),
+        "another time for the same header is another history"
+    );
     let mut forged = right.clone();
     forged.statement.seq = Seq(4);
     assert!(

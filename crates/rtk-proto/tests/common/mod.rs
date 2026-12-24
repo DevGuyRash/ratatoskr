@@ -186,6 +186,7 @@ pub fn secret_payload() -> SecretPayload {
             },
         }],
         policy: vec![0xb1, 0x5c],
+        authority: None,
     }
 }
 

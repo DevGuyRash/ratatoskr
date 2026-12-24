@@ -6,12 +6,10 @@ use common::{Member, WAIT, eventually, introduce, system_pki};
 use rtk_kt::{KtAttribute, KtEntry};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
-use rtk_sdk::{
-    BrokerClient, Endpoint, JoinDecision, OfferedSecret, SecretConsent, SecretStanding, SpaceKind,
-};
+use rtk_sdk::{BrokerClient, Endpoint, JoinDecision, OfferedSecret, SecretConsent, SpaceKind};
 use rtk_types::{
     CustodianClass, DurationMs, EnforcementClass, Generation, HasOutcome, MraClass, Outcome,
-    PrincipalId, SecretHandleId, SpaceId, UseClass, defaults,
+    PrincipalId, SpaceId, UseClass, defaults,
 };
 use std::time::Duration;
 
@@ -58,8 +56,8 @@ async fn space_with(
 fn secret(creator: &Member, id: u8, generation: u64, class: MraClass) -> OfferedSecret {
     OfferedSecret {
         creator: creator.principal,
-        relay: None,
-        handle: SecretHandleId::from_bytes([id; 16]),
+        nonce: [id; 32],
+        handle: rtk_proto::secret_handle_id(creator.principal, &[id; 32]).unwrap(),
         generation: Generation(generation),
         uses: vec![("deploy".into(), UseClass::Mediated(class))],
     }
@@ -128,13 +126,6 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
             "{what}"
         );
     }
-    let mut relayed = offered.clone();
-    relayed.relay = Some(rtk_types::RequestId::from_bytes([1; 16]));
-    assert_eq!(
-        ask(&creators, space, &agent, relayed, SILENCE).await,
-        Err(Outcome::PolicyInputStale),
-        "a relay of it"
-    );
     assert_eq!(
         ask(&creators, elsewhere, &agent, offered.clone(), SILENCE).await,
         Err(Outcome::PolicyInputStale),
@@ -149,9 +140,9 @@ async fn an_answer_stands_only_for_the_offer_it_was_given_to() {
     others.close().await;
 }
 
-/// The recipient's manifest decides, and what its custodian already holds is not taken twice.
+/// The recipient's manifest decides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recipient_refuses_by_its_own_rule_and_takes_one_share() {
+async fn a_recipient_refuses_by_its_own_rule() {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
     let creator = Member::enroll(&pki, 7211, PrincipalKind::Human).await;
@@ -169,33 +160,7 @@ async fn a_recipient_refuses_by_its_own_rule_and_takes_one_share() {
             .unwrap()
             .refusal
     };
-    let message = rtk_types::MessageRef {
-        space,
-        seq: rtk_types::Seq(1),
-        header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
-    };
-    agent
-        .endpoint
-        .secret_handed_over(
-            message,
-            Some((
-                SecretHandleId::from_bytes([1; 16]),
-                Generation(2),
-                creator.principal,
-            )),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        answer(secret(&creator, 1, 2, MraClass::Mra1)).await,
-        Some(Outcome::PolicyDenied),
-        "a second share of what it holds"
-    );
-    assert_eq!(
-        answer(secret(&creator, 1, 3, MraClass::Mra1)).await,
-        None,
-        "its next generation"
-    );
+    assert_eq!(answer(secret(&creator, 1, 3, MraClass::Mra1)).await, None);
     common::refuse_secrets(&pki, &agent).await;
     assert_eq!(
         answer(secret(&creator, 4, 1, MraClass::Mra1)).await,
@@ -205,65 +170,8 @@ async fn a_recipient_refuses_by_its_own_rule_and_takes_one_share() {
     agents.close().await;
 }
 
-/// A yes is for one share: until it lapses, the recipient takes no other share of that secret,
-/// whoever offers it, so two relays within its hour cannot both move uses to one custodian.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recipient_says_yes_to_one_relay_of_a_secret_at_a_time() {
-    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
-    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
-    let broker = pki.sqlite_broker();
-    let creator = Member::enroll(&pki, 7231, PrincipalKind::Human).await;
-    let agent = Member::enroll(&pki, 7232, PrincipalKind::Agent).await;
-    let other = Member::enroll(&pki, 7233, PrincipalKind::Human).await;
-    for (a, b) in [(&creator, &agent), (&creator, &other), (&agent, &other)] {
-        introduce(a, b).await;
-    }
-    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
-    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
-    let others = BrokerClient::start(other.endpoint.clone(), broker.connector());
-    for client in [&creators, &agents, &others] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let space = space_with(&pki, &creator, &creators, &[&agent, &other]).await;
-    let relay = |request: u8| OfferedSecret {
-        relay: Some(rtk_types::RequestId::from_bytes([request; 16])),
-        ..secret(&creator, 5, 1, MraClass::Mra1)
-    };
-    let refusal = async |asker: &BrokerClient, offer| {
-        ask(asker, space, &agent, offer, WAIT)
-            .await
-            .unwrap()
-            .refusal
-    };
-    assert_eq!(refusal(&creators, relay(1)).await, None);
-    assert_eq!(
-        refusal(&creators, relay(1)).await,
-        None,
-        "the same relay, asked again"
-    );
-    for asker in [&creators, &others] {
-        assert_eq!(
-            refusal(asker, relay(2)).await,
-            Some(Outcome::PolicyDenied),
-            "another share while the first may be on its way"
-        );
-    }
-    clock.advance(defaults::CONSENT_FRESHNESS.saturating_add(DurationMs::from_mins(1)));
-    for member in [&creator, &agent, &other] {
-        member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
-    }
-    assert_eq!(
-        refusal(&creators, relay(3)).await,
-        None,
-        "the first yes lapsed unused"
-    );
-    for client in [creators, agents, others] {
-        client.close().await;
-    }
-}
-
-/// A handle is its creator's: every member reads whose it is in the first offer, so nobody else
-/// offers their own secret under it, nor holds up the creator with an offer of a relay.
+/// A handle holds its creator: nobody else can offer a secret of their own under it, offer the
+/// creator's as if it were theirs to give, or keep the creator from offering it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_takes_or_blocks_another_creators_handle() {
     let pki = system_pki();
@@ -293,159 +201,23 @@ async fn nobody_takes_or_blocks_another_creators_handle() {
     let offered = secret(&creator, 8, 1, MraClass::Mra1);
     assert_eq!(refusal(&creators, &first, offered.clone()).await, None);
     let stolen = OfferedSecret {
-        generation: Generation(9),
-        ..secret(&rival, 8, 1, MraClass::Mra1)
+        creator: rival.principal,
+        ..offered.clone()
     };
     assert_eq!(
-        refusal(&rivals, &agent, stolen).await,
-        Some(Outcome::PolicyDenied),
+        ask(&rivals, space, &agent, stolen, WAIT).await,
+        Err(Outcome::Malformed),
         "the rival's own secret under the creator's handle"
     );
     assert_eq!(
         refusal(&rivals, &agent, offered.clone()).await,
         Some(Outcome::PolicyDenied),
-        "the creator's secret, offered by somebody else as if it were its creator"
+        "the creator's secret, offered by somebody else"
     );
-    let relayed = OfferedSecret {
-        generation: Generation(9),
-        relay: Some(rtk_types::RequestId::from_bytes([9; 16])),
-        ..offered.clone()
-    };
-    assert_eq!(refusal(&rivals, &agent, relayed).await, None);
-    assert_eq!(
-        refusal(&creators, &agent, offered).await,
-        None,
-        "a relay nobody can vouch for does not hold up the creator"
-    );
+    assert_eq!(refusal(&creators, &agent, offered).await, None);
     for client in [creators, agents, firsts, rivals] {
         client.close().await;
     }
-}
-
-/// A secret stands only while its creator, who alone can revoke it, is in its space: once they are
-/// out it is over for everybody, and whoever removes them can say how many that ends. For
-/// somebody who is not in the space, it never stood (§7.11 "Revoke").
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_secret_ends_with_its_creators_membership() {
-    let pki = system_pki();
-    let broker = pki.sqlite_broker();
-    let owner = Member::enroll(&pki, 7261, PrincipalKind::Human).await;
-    let creator = Member::enroll(&pki, 7262, PrincipalKind::Human).await;
-    let agent = Member::enroll(&pki, 7263, PrincipalKind::Agent).await;
-    let outsider = Member::enroll(&pki, 7264, PrincipalKind::Agent).await;
-    for (a, b) in [(&owner, &creator), (&owner, &agent), (&creator, &agent)] {
-        introduce(a, b).await;
-    }
-    let owners = BrokerClient::start(owner.endpoint.clone(), broker.connector());
-    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
-    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
-    for client in [&owners, &creators, &agents] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let space = space_with(&pki, &owner, &owners, &[&creator, &agent]).await;
-    let handle = SecretHandleId::from_bytes([61; 16]);
-    let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7265));
-    let payload = rtk_proto::SecretPayload {
-        handle: rtk_types::SecretHandle::new(
-            handle,
-            "shared".into(),
-            rtk_types::SecretKind::Token,
-            Vec::new(),
-            None,
-            pki.now().saturating_add(DurationMs::from_days(1)),
-            Vec::new(),
-        ),
-        envelopes: vec![rtk_proto::SecretEnvelope {
-            device: agent.device,
-            custodian_key: custodian.public_key(),
-            envelope: rtk_crypto::hpke_seal(&custodian.public_key(), b"custody", b"", b"sealed")
-                .unwrap(),
-        }],
-        policy: vec![1],
-    };
-    let thread = creator
-        .endpoint
-        .space_info(space)
-        .await
-        .unwrap()
-        .main_thread;
-    let sent = creator
-        .endpoint
-        .send(rtk_sdk::Compose::new(
-            space,
-            thread,
-            rtk_proto::Payload::Secret(payload),
-        ))
-        .await
-        .unwrap();
-    creators.wait_accepted(sent, WAIT).await.unwrap();
-    let shared = async || {
-        owner
-            .endpoint
-            .shared_secrets(space, creator.principal)
-            .await
-            .unwrap()
-    };
-    eventually(&owner.endpoint, || async { shared().await == 1 }).await;
-    let standing = async |member: &Member| {
-        member
-            .endpoint
-            .secret_standing(space, handle, creator.principal)
-            .await
-            .unwrap()
-    };
-    assert_eq!(standing(&agent).await, SecretStanding::Stands);
-    assert_eq!(standing(&outsider).await, SecretStanding::Ended);
-    let removal = owner
-        .endpoint
-        .remove_device(space, creator.device)
-        .await
-        .unwrap();
-    owners.wait_accepted(removal, WAIT).await.unwrap();
-    eventually(&agent.endpoint, || async {
-        standing(&agent).await == SecretStanding::Ended
-    })
-    .await;
-    assert_eq!(shared().await, 1, "what the departure ended");
-    for client in [owners, creators, agents] {
-        client.close().await;
-    }
-}
-
-/// Whoever passes a secret on does not lend it their name: its creator needs the recipient's
-/// consent too (§12.9 "whose secrets I accept").
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_relay_does_not_hide_whose_secret_it_is() {
-    let pki = system_pki();
-    let broker = pki.sqlite_broker();
-    let relayer = Member::enroll(&pki, 7241, PrincipalKind::Human).await;
-    let agent = Member::enroll(&pki, 7242, PrincipalKind::Agent).await;
-    introduce(&relayer, &agent).await;
-    let relayers = BrokerClient::start(relayer.endpoint.clone(), broker.connector());
-    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
-    for client in [&relayers, &agents] {
-        client.connected(WAIT).await.unwrap();
-    }
-    let space = space_with(&pki, &relayer, &relayers, &[&agent]).await;
-    let offer = |id: u8, creator| OfferedSecret {
-        creator,
-        relay: Some(rtk_types::RequestId::from_bytes([id; 16])),
-        ..secret(&relayer, id, 1, MraClass::Mra1)
-    };
-    let refusal = async |offer| {
-        ask(&relayers, space, &agent, offer, WAIT)
-            .await
-            .unwrap()
-            .refusal
-    };
-    assert_eq!(refusal(offer(6, relayer.principal)).await, None);
-    // Nothing is known of this creator, so no rule of the agent's own organization covers it.
-    assert_eq!(
-        refusal(offer(7, PrincipalId::from_bytes([77; 16]))).await,
-        Some(Outcome::DeclinedByRecipientPolicy)
-    );
-    relayers.close().await;
-    agents.close().await;
 }
 
 /// Sealing needs a member with a published custodian, proven at a fresh head; the strongest is

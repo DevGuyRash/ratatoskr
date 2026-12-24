@@ -11,6 +11,8 @@ pub mod agent;
 #[cfg(any(unix, windows))]
 pub mod api;
 #[cfg(any(unix, windows))]
+pub mod appeal;
+#[cfg(any(unix, windows))]
 pub(crate) mod bound_use;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 mod bridge_callback;
@@ -75,6 +77,8 @@ pub mod sandbox;
 pub mod second_device;
 #[cfg(any(unix, windows))]
 pub mod secret_confirmation;
+#[cfg(any(unix, windows))]
+pub(crate) mod secret_ends;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
 #[cfg(any(unix, windows))]

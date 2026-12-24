@@ -39,7 +39,9 @@ enum Judged {
     Contradicted,
 }
 
-fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Judged> {
+/// Judge `entry` by the state here. `reached`: the log is applied up to the burn, so that what is
+/// missing here was missing then.
+fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, reached: bool) -> Result<Judged> {
     let Some((tombstone, annotation)) = &entry.statement.proof else {
         return Ok(Judged::Verified(None));
     };
@@ -58,7 +60,7 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Judged> {
         // The log says who may burn. Until it is applied up to the burn, a right given since may
         // be missing here.
         Err(SdkError::Retention(rtk_retention::Error::Contradicted(_)))
-            if !passed(ctx, space, tombstone.statement.time)? =>
+            if !reached && !passed(ctx, space, tombstone.statement.time)? =>
         {
             Ok(Judged::Waits)
         }
@@ -79,7 +81,7 @@ fn refuse(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, seq: Seq) -> Result<
 }
 
 /// Whether the log is applied past everything decided at `time`.
-fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<bool> {
+pub(crate) fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<bool> {
     Ok(crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
 }
 
@@ -115,6 +117,7 @@ fn park(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, authorized: bool) -> R
     let Some((tombstone, _)) = &entry.statement.proof else {
         return Ok(());
     };
+    crate::facts::forget_verification(ctx.tx, tombstone)?;
     let statement = &tombstone.statement;
     let key = seq_key(space, statement.seq);
     ctx.tx.put(
@@ -208,7 +211,7 @@ fn settle_one(
         if !reached && !overdue && !passed(ctx, space, tombstone.statement.time)? {
             return Ok(Ok(()));
         }
-        match judge(ctx, space, entry)? {
+        match judge(ctx, space, entry, reached)? {
             Judged::Verified(Some(verified)) => commit(ctx, space, &verified, Some(annotation))?,
             Judged::Verified(None) => {}
             Judged::Waits => return Ok(Ok(())),
@@ -399,7 +402,7 @@ impl BrokerClient {
                                     refuse(ctx, space, entry, tombstone.statement.seq)?;
                                     return Ok(Err(Outcome::PolicyDenied));
                                 }
-                                match judge(ctx, space, entry)? {
+                                match judge(ctx, space, entry, false)? {
                                     // Ahead of the log the state here may be older than the one
                                     // the burn was decided under: the message is hidden, and
                                     // judged and deleted when the log gets there.

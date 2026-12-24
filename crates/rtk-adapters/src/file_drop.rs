@@ -19,7 +19,7 @@ use rtk_wake::NotificationFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::AdapterError;
-use crate::briefing::Trust;
+use crate::briefing::{OriginalAuthor, Trust};
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
@@ -39,6 +39,10 @@ pub struct DropContents {
     pub sender: DeviceId,
     /// The verified sender principal, where the sidecar supplied it.
     pub from: Option<PrincipalId>,
+    /// The sender's delegate that wrote it (§12.5). The sender vouches for the name.
+    pub on_behalf_of: Option<PrincipalId>,
+    /// The original author, where the sender shared somebody else's message (§7.3).
+    pub shared: Option<OriginalAuthor>,
     pub kind: Kind,
     /// How far the message's origin is established (§14.8).
     pub trust: Trust,
@@ -82,6 +86,10 @@ impl DropContents {
 pub struct Shown {
     /// The sender's text.
     pub text: String,
+    /// The sender's delegate that wrote it.
+    pub on_behalf_of: Option<PrincipalId>,
+    /// The original author of a shared message.
+    pub shared: Option<OriginalAuthor>,
     /// Where content from outside the space came from.
     pub origin: Option<String>,
     /// Whether the host of the space can read it.
@@ -238,6 +246,8 @@ impl FileDrop {
             to: self.agent,
             sender: message.message().header().statement.sender_device,
             from,
+            on_behalf_of: shown.on_behalf_of,
+            shared: shown.shared,
             kind: message.message().header().statement.kind.clone(),
             trust: message.message().body().lineage.trust_floor.into(),
             origin: shown.origin.map(|mut origin| {

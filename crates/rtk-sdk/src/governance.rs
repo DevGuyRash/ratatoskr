@@ -615,11 +615,11 @@ impl Endpoint {
             publish_narrowing(ctx, Some(&old), &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
-            crate::space::reconsider_airlock(ctx)
+            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
         })
-        .await
+        .await?;
+        self.reconsider_airlock().await;
+        Ok(())
     }
 
     /// Apply a routine controller statement at this endpoint: a controller-signed narrowing or
@@ -1769,10 +1769,14 @@ pub(crate) fn require_use_threshold(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let set = current_controller_set(ctx)?;
+    // The statement is of now, so a revoked key signs none, whatever later date a clock that ran
+    // ahead gave the revocation (§4.7).
+    let mut bindings = crate::identity_bindings::live(ctx, statement.statement.principal)?;
+    bindings.retain(|binding| binding.revocation().is_none());
     let count = rtk_identity::valid_controller_signature_count(
         &set,
         statement,
-        &crate::identity_bindings::live(ctx, statement.statement.principal)?,
+        &bindings,
         ctx.now,
         ctx.now,
         crate::facts::marks(ctx.tx)?
@@ -1902,6 +1906,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             next.base_version = Some(next.version);
             next.version = next.version.saturating_add(1);
             next.issued_at = ctx.now;
+            crate::consent_review::lift_withdrawals(ctx, statement, &rule, &mut next.rules)?;
             next.rules.push(rule);
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
         }

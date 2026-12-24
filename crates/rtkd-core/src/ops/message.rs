@@ -99,7 +99,14 @@ pub(super) async fn dispatch(
                 .collect::<Result<Vec<_>>>()?;
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
-            compose.derivative_policy = input.derivative_policy.unwrap_or_default();
+            compose.derivative_policy = match input.derivative_policy {
+                Some(stated) => stated,
+                None => endpoint
+                    .endpoint()
+                    .default_derivative_policy(input.space)
+                    .await
+                    .map_err(domain)?,
+            };
             if input.burn.as_ref().is_some_and(|burn| {
                 burn.triggers.iter().any(|trigger| {
                     matches!(
@@ -122,6 +129,12 @@ pub(super) async fn dispatch(
                 .endpoint()
                 .send_idempotent(compose, input.idempotency_key, intent)
                 .await;
+            if let Err(error) = &queued_send
+                && error.outcome() == Outcome::PolicyDenied
+                && let Some(reason) = stopped(&endpoint, input.space).await
+            {
+                return Err(Error::refused(Outcome::PolicyDenied, reason));
+            }
             // A one-command client shuts its daemon down as soon as we reply. Let the
             // resumed local sequencer acknowledge the message while it is still running. Whoever
             // asks to wake somebody waits for a remote one too: only its answer says whether it
@@ -204,21 +217,23 @@ pub(super) async fn dispatch(
         (OperationId::MessageEdit, Request::MessageEdit(input)) => {
             let intent = intent_digest(operation, &input)?;
             let entry = entry(&endpoint, input.message).await?;
-            queued(
-                operation,
-                endpoint
-                    .endpoint()
-                    .edit_idempotent(
-                        input.message,
-                        entry.thread,
-                        input.text,
-                        input.idempotency_key,
-                        intent,
-                    )
-                    .await,
-                &context,
-            )
-            .await
+            let edited = endpoint
+                .endpoint()
+                .edit_idempotent(
+                    input.message,
+                    entry.thread,
+                    input.text,
+                    input.automatic,
+                    input.idempotency_key,
+                    intent,
+                )
+                .await;
+            if let Err(error) = &edited
+                && error.outcome() == Outcome::BurnConflictsRetentionFloor
+            {
+                return crate::api::reported(operation, error.outcome(), None, Some(ENDS_TOO_SOON));
+            }
+            queued(operation, edited, &context).await
         }
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
@@ -416,11 +431,13 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
+            // Refused here where the message may not be burned, before anything ends.
             let signed = endpoint
                 .endpoint()
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
+            crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             crate::api::completed(
@@ -745,6 +762,24 @@ async fn progress_send(
     .await
 }
 
+/// Why nothing can be sent to `space` from here, where its state says so.
+async fn stopped(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> Option<&'static str> {
+    use rtk_sdk::SpaceState;
+    match endpoint.endpoint().space_info(space).await.ok()?.state {
+        SpaceState::Removed | SpaceState::Leaving => {
+            Some("you left this space or were removed from it. A member has to invite you again")
+        }
+        SpaceState::Closed => Some("this space was closed for good"),
+        SpaceState::Contradicted => Some(
+            "this space stopped, because what this device received of it does not fit together. `rtk space recovery SPACE` shows the evidence and how to go on",
+        ),
+        SpaceState::Rejoining => {
+            Some("this device was restored and waits until a member lets it into the space again")
+        }
+        SpaceState::Active | SpaceState::PendingPublication => None,
+    }
+}
+
 pub(super) fn intent_digest<T: serde::Serialize>(
     operation: OperationId,
     input: &T,
@@ -784,11 +819,24 @@ pub(super) async fn queued_changes(
                     Some("PRD §7.7: queued; it is sent once a comparison verifies the space"),
                 );
             }
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            crate::api::reported(
+                operation,
+                Outcome::DurablyQueued,
+                None,
+                Some(
+                    "saved here, and it goes out by itself: do not send it again. `rtk daemon status` shows whether the broker runs",
+                ),
+            )
         }
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
         }
+        Err(rtk_sdk::SdkError::SpaceIsPublic) => crate::api::reported(
+            operation,
+            Outcome::PolicyDenied,
+            None,
+            Some(SPACE_IS_PUBLIC),
+        ),
         Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
             crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
         }
@@ -796,10 +844,18 @@ pub(super) async fn queued_changes(
     }
 }
 
+/// What an agent is told once, before it writes to a transparent space that is public (§6.2).
+const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can search what is said in it and read it in a feed. Nothing was sent; send it again if everyone may read it.";
+
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
-    (`rtk send --directed`)";
+    their limit, and so have edits of answered messages. Ask your controller; send what a person \
+    asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
+    `rtk message edit`";
+
+/// What the author is told whose message ends too soon to be edited (§8.3).
+const ENDS_TOO_SOON: &str = "PRD §8.3: an edit ends when the message it replaces does, and that is \
+    sooner than this conversation has to keep a message. Write a new message instead";
 
 pub(super) async fn entry(
     endpoint: &EndpointRuntime,

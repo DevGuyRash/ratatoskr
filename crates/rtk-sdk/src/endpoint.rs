@@ -111,11 +111,11 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
-    /// The spaces that the session under way has read to where they stood when it resumed them.
-    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
     /// How far this machine's clock was ahead of the broker's when the last session began, in
     /// milliseconds.
     pub clock_ahead: std::sync::atomic::AtomicI64,
+    /// The spaces that the session under way has read to where they stood when it resumed them.
+    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
     duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
@@ -125,6 +125,9 @@ pub(crate) struct Inner {
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// The spaces whose agent was told that they are public and has not written there since. After
+    /// a restart it is told again.
+    pub told_public: Mutex<BTreeSet<SpaceId>>,
     /// When the pending quorum wakes are read next (§6.6).
     pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
@@ -180,6 +183,8 @@ pub(crate) struct Ctx<'a> {
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
     /// have applied it.
     pub unjudged: std::cell::Cell<bool>,
+    /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
+    pub waiting: std::cell::Cell<crate::receive::Waiting>,
 }
 
 impl Ctx<'_> {
@@ -303,6 +308,59 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         ids.insert(def.capability_id());
     }
     ids
+}
+
+/// Install `identity` as this device's own, and record its principal's device set where none is held.
+pub(crate) fn install(
+    ctx: &Ctx<'_>,
+    identity: &Identity,
+    proof: Option<facts::KtProof>,
+) -> Result<()> {
+    let certificate = identity
+        .certificate
+        .verify(&identity.certificate_signer)?
+        .clone();
+    if certificate.device != ctx.inner.device
+        || certificate.device_key != ctx.inner.keys().verifying_key()
+    {
+        return Err(SdkError::Outcome(Outcome::SignatureInvalid));
+    }
+    let credential = crate::trust::verify_credential(
+        ctx.tx,
+        &ctx.inner.trust,
+        &identity.credential,
+        &identity.authority,
+        ctx.now,
+    )?;
+    if credential.principal_id != certificate.principal {
+        return Err(SdkError::Outcome(Outcome::NotAdmitted));
+    }
+    if proof.is_some() && ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
+        let existing = ctx.identity()?;
+        if existing != *identity {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    let sponsored = proof.is_some();
+    let facts = PrincipalFacts {
+        credential: identity.credential.clone(),
+        authority: identity.authority.clone(),
+        chain: vec![facts::ChainEntry {
+            certificate: identity.certificate.clone(),
+            signer: identity.certificate_signer,
+        }],
+        recovery_key: None,
+        recovery_binding: None,
+        recovery_changes: Vec::new(),
+        kt: proof.into_iter().collect(),
+        removals: Vec::new(),
+        rotations: Vec::new(),
+    };
+    match facts::load(ctx.tx, credential.principal_id)? {
+        Some(_) if !sponsored => {}
+        _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
+    }
+    ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
 impl Endpoint {
@@ -535,12 +593,13 @@ impl Endpoint {
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
-                read_to_end: Default::default(),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
+                read_to_end: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                told_public: Default::default(),
                 quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
                 opened_at,
@@ -639,6 +698,11 @@ impl Endpoint {
     /// This device's public key.
     pub fn device_key(&self) -> VerifyingKey {
         self.inner.keys().verifying_key()
+    }
+
+    /// The transparency log this endpoint pins.
+    pub fn kt_trust(&self) -> &crate::KtTrust {
+        &self.inner.trust.kt
     }
 
     /// The decision time now.
@@ -759,59 +823,17 @@ impl Endpoint {
         identity: Identity,
         proof: Option<facts::KtProof>,
     ) -> Result<()> {
-        let device = self.inner.device;
-        let key = self.device_key();
-        self.run_changed(move |ctx| {
-            let certificate = identity
-                .certificate
-                .verify(&identity.certificate_signer)?
-                .clone();
-            if certificate.device != device || certificate.device_key != key {
-                return Err(SdkError::Outcome(Outcome::SignatureInvalid));
-            }
-            let credential = crate::trust::verify_credential(
-                ctx.tx,
-                &ctx.inner.trust,
-                &identity.credential,
-                &identity.authority,
-                ctx.now,
-            )?;
-            if credential.principal_id != certificate.principal {
-                return Err(SdkError::Outcome(Outcome::NotAdmitted));
-            }
-            if proof.is_some() && ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
-                let existing = ctx.identity()?;
-                if existing != identity {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-            }
-            let sponsored = proof.is_some();
-            let facts = PrincipalFacts {
-                credential: identity.credential.clone(),
-                authority: identity.authority.clone(),
-                chain: vec![facts::ChainEntry {
-                    certificate: identity.certificate.clone(),
-                    signer: identity.certificate_signer,
-                }],
-                recovery_key: None,
-                recovery_binding: None,
-                recovery_changes: Vec::new(),
-                kt: proof.into_iter().collect(),
-                removals: Vec::new(),
-                rotations: Vec::new(),
-            };
-            match facts::load(ctx.tx, credential.principal_id)? {
-                Some(_) if !sponsored => {}
-                _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
-            }
-            ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
-            Ok(())
-        })
-        .await?;
+        self.run_changed(move |ctx| install(ctx, &identity, proof))
+            .await?;
+        self.enrolled();
+        Ok(())
+    }
+
+    /// This endpoint has an identity now.
+    pub(crate) fn enrolled(&self) {
         if self.startup_state() == StartupState::NotEnrolled {
             self.set_startup(StartupState::Normal);
         }
-        Ok(())
     }
 
     /// The installed identity.
@@ -1023,6 +1045,7 @@ impl Inner {
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,
                 unjudged: std::cell::Cell::new(false),
+                waiting: std::cell::Cell::default(),
             };
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.

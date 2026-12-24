@@ -745,6 +745,14 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
+        (OperationId::OutboxDrop, Request::OutboxDrop(input)) => {
+            endpoint
+                .endpoint()
+                .drop_unsent(input.space, input.idempotency_key)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, true)
+        }
         (OperationId::RequestRedrive, Request::RequestRedrive(input)) => {
             endpoint
                 .sequencer()
@@ -847,12 +855,10 @@ pub(super) async fn dispatch(
             }
             if let Some(attempt) = input.attempt
                 && runner
-                    .attempt_records(space, input.request)
+                    .latest_attempt(space, input.request)
                     .await
                     .map_err(domain)?
-                    .iter()
-                    .max_by_key(|record| record.statement.time)
-                    .is_none_or(|record| record.statement.attempt_id != attempt)
+                    != Some(attempt)
             {
                 return Err(Error::refused(
                     Outcome::NotFound,
@@ -916,5 +922,6 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         result,
         outcome,
         accepted,
+        waiting: None,
     }
 }

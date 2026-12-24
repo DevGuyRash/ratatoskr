@@ -143,7 +143,9 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move {
                 let client = endpoint.sequencer().await.ok()?;
-                Some((client, endpoint.kt_reader().await.ok()))
+                // Without the log an exchange waits: nothing else says who the others are.
+                let kt = endpoint.kt_reader().await.ok()?;
+                Some((client, Some(kt)))
             }
         });
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
@@ -176,9 +178,13 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 }
 
 pub fn domain(error: impl HasOutcome) -> Error {
-    match error.proposal() {
-        Some(proposal) => Error::Ceremony(proposal),
-        None => Error::refused(error.outcome(), "daemon operation"),
+    match (error.proposal(), error.explanation()) {
+        (Some(proposal), _) => Error::Ceremony(proposal),
+        (None, Some(reason)) => Error::Explained {
+            outcome: error.outcome(),
+            reason,
+        },
+        (None, None) => Error::refused(error.outcome(), "daemon operation"),
     }
 }
 
@@ -402,7 +408,7 @@ pub async fn dispatch_with_caller(
         // Recording a call starts media at this endpoint, so the call driver completes it.
         #[cfg(all(unix, feature = "calls"))]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
-            return call::dispatch(operation, request, context).await;
+            return apart(move || call::dispatch(operation, request, context)).await;
         }
         if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } = decision {
             let confirmation = input
@@ -567,6 +573,7 @@ pub async fn dispatch_with_caller(
         | RequestResolve
         | RequestRedrive
         | OutboxRedrive
+        | OutboxDrop
         | Claim
         | ClaimRenew
         | ClaimRelease
@@ -649,7 +656,10 @@ pub async fn dispatch_with_caller(
     joins.resume_joins().await;
     // §6.7 rule 6: an agent whose automatic replies stop asks its controller.
     if let Some(principal) = activated
-        && operation == OperationId::MessageSend
+        && matches!(
+            operation,
+            OperationId::MessageSend | OperationId::MessageEdit
+        )
         && let Ok(answer) = &result
         && answer["reply"]["reason"] == message::REPLIES_STOPPED
     {
@@ -722,8 +732,13 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
                 rtk_api::dto::SpaceConfirmation::Unchecked { source, since }
             }
         },
+        agents_held: info.agents_held.then(|| {
+            "This device never read something that was sent in this space. It may have been an emergency stop or a changed right, so its agents start nothing here. You can read and write as before. It ends by itself once another member is seen to hold the same, which they compare after the next member joins or leaves.".into()
+        }),
         verification: verification_view(info),
+        introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),
+        removed: info.state == rtk_sdk::SpaceState::Removed,
         closed: info.closed.map(|closed| rtk_api::dto::SpaceClosed {
             by: closed.closer,
             at: closed.at,

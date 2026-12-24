@@ -80,6 +80,7 @@ where
             envelope: envelope.clone(),
         }],
         policy: vec![7, 1, 0, 4],
+        authority: None,
     };
     let thread = creator
         .endpoint

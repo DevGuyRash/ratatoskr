@@ -440,6 +440,164 @@ async fn a_lost_head_answer_is_resolved_and_a_late_write_cannot_commit() {
     let _ = task.await;
 }
 
+/// Whoever holds the bucket's write credential can put an older head or an older list of scopes
+/// back in its place, code and all, or hide the present one. A process that starts afterwards
+/// refuses both, and so does the one that runs.
+#[tokio::test]
+async fn an_older_version_put_back_in_its_place_is_refused() {
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let open = || ObjectJournalStore::new(&endpoint, client.clone(), server::key());
+    let journal = open().await.unwrap();
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    let first = Scope::Space(SpaceId::from_bytes([1; 16]));
+    let second = Scope::Space(SpaceId::from_bytes([2; 16]));
+    let append = async |scope: Scope, head: rtk_proto::JournalHead| {
+        let key = head.position as u8 + 1;
+        let appended = journal
+            .append_cas(
+                scope,
+                head.position + 1,
+                lease,
+                head.hash,
+                DedupKey([key; 32]),
+                vec![key],
+            )
+            .await
+            .unwrap();
+        let AppendOutcome::Committed(head) = appended else {
+            panic!("a new entry commits");
+        };
+        head
+    };
+    journal
+        .advance_generation(first, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let head = append(first, rtk_proto::JournalHead::genesis(first)).await;
+    let earlier = state.objects.lock().unwrap().clone();
+    // The removal that somebody would rather conceal, and a scope of its own.
+    let head = append(first, head).await;
+    journal
+        .advance_generation(second, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let whole = state.objects.lock().unwrap().clone();
+    let name = |suffix: &str| {
+        let mut names = earlier.keys().filter(|name| name.ends_with(suffix));
+        names.next().unwrap().clone()
+    };
+    let (head_name, scopes_name) = (name("/head"), name("/scopes"));
+
+    let sound = open().await.unwrap();
+    assert_eq!(sound.head(first).await.unwrap(), head);
+    assert_eq!(sound.scopes().await.unwrap(), vec![first, second]);
+
+    let put_back = |name: &String| {
+        let mut objects = whole.clone();
+        objects.insert(name.clone(), earlier[name].clone());
+        *state.objects.lock().unwrap() = objects;
+    };
+    put_back(&head_name);
+    for store in [&open().await.unwrap(), &sound] {
+        let refused = store.head(first).await;
+        assert!(matches!(refused, Err(StoreError::Forged(name)) if name.ends_with("/head")));
+    }
+    put_back(&scopes_name);
+    for store in [&open().await.unwrap(), &sound] {
+        let refused = store.scopes().await;
+        assert!(matches!(refused, Err(StoreError::Forged(name)) if name == "scopes"));
+    }
+    // Nor does it help to hide the head, or the number that gives the older one away.
+    let numbers = head_name.replace("/head", "/revision/");
+    let successor = whole
+        .keys()
+        .find(|name| name.starts_with(&numbers) && !earlier.contains_key(*name))
+        .unwrap();
+    for (older, hidden) in [(None, &head_name), (Some(&head_name), successor)] {
+        *state.objects.lock().unwrap() = whole.clone();
+        if let Some(name) = older {
+            put_back(name);
+        }
+        state.hidden.lock().unwrap().insert(hidden.clone());
+        let refused = open().await.unwrap().head(first).await;
+        assert!(matches!(refused, Err(StoreError::Forged(_))));
+        state.hidden.lock().unwrap().clear();
+    }
+    task.abort();
+    let _ = task.await;
+}
+
+/// A caller that gives up while the head is on its way to the store leaves a write that may still
+/// land. The next read of the head settles it, so what was read stays true.
+#[tokio::test]
+async fn an_abandoned_head_write_cannot_land_after_the_head_was_read() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let _serial = SERIAL.lock().await;
+    let (endpoint, _state, task, client) = fake_s3().await;
+    let scope = Scope::Deployment;
+    let armed = std::sync::Arc::new(AtomicBool::new(false));
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (landed, late) = tokio::sync::oneshot::channel();
+    let landed = std::sync::Arc::new(std::sync::Mutex::new(Some(landed)));
+    let journal = {
+        let (armed, release) = (armed.clone(), release.clone());
+        let transport = move |request: http::Request<Vec<u8>>| {
+            let held = request.method() == http::Method::PUT
+                && request.uri().path().ends_with("/head")
+                && armed.swap(false, SeqCst);
+            let (client, release, landed) = (client.clone(), release.clone(), landed.clone());
+            Box::pin(async move {
+                if held {
+                    // The network has the request, whatever becomes of its sender.
+                    tokio::spawn(async move {
+                        release.notified().await;
+                        let status = client(request).await.unwrap().status();
+                        let landed = landed.lock().unwrap().take().unwrap();
+                        landed.send(status).unwrap();
+                    });
+                    return std::future::pending().await;
+                }
+                client(request).await
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn Future<Output = rtk_store::StoreResult<http::Response<Vec<u8>>>> + Send,
+                    >,
+                >
+        };
+        ObjectJournalStore::new(&endpoint, transport, server::key())
+            .await
+            .unwrap()
+    };
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    armed.store(true, SeqCst);
+    let append = journal.append_cas(
+        scope,
+        1,
+        lease,
+        EntryHash::GENESIS,
+        DedupKey([1; 32]),
+        vec![1],
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), append)
+            .await
+            .is_err()
+    );
+    assert!(!armed.load(SeqCst), "the head was on its way");
+    assert_eq!(journal.head(scope).await.unwrap().position, 0);
+    release.notify_one();
+    assert_eq!(late.await.unwrap(), http::StatusCode::PRECONDITION_FAILED);
+    assert_eq!(journal.head(scope).await.unwrap().position, 0);
+    task.abort();
+    let _ = task.await;
+}
+
 /// An append whose answer is lost may be followed by another holder's before the store is asked:
 /// the entry is in the chain, so its writer hears that it is committed.
 #[tokio::test]

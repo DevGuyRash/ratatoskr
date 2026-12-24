@@ -24,7 +24,8 @@ pub(super) async fn dispatch(
                         .map(|item| AirlockItemView {
                             space: item.space,
                             sender: item.inviter,
-                            org: item.org,
+                            org: item.who.credential.map(|(_, org)| org),
+                            who: item.who.to_string(),
                             introduction: item.introduction,
                             direct: item.direct,
                             name: item.name,
@@ -61,6 +62,7 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
             IntroductionStatus::Ended(outcome) => Some(outcome),
             _ => None,
         },
+        ended_by: sent.ended_by,
         notice: sent.replaces.then(|| REPLACES.to_owned()),
     }
 }
@@ -74,6 +76,22 @@ const REPLACES: &str = "This member was added before and nothing was heard of it
 const IDLE_BEATS: u32 = 10;
 
 impl DispatchContext {
+    /// Wait until `peer` can be reached by strangers, where this daemon serves it: an agent that was
+    /// added a moment ago has not left its card at the broker yet, and the broker then knows nobody
+    /// of that identity.
+    pub(super) async fn introducible(&self, peer: rtk_types::PrincipalId) {
+        let Some(local) = self.agents.local(peer).await else {
+            return;
+        };
+        let ready = async {
+            while !local.endpoint().takes_introductions().await.unwrap_or(true) {
+                self.lifecycle.introductions.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), ready).await;
+    }
+
     /// Where what `endpoint` just sent `peer` about `space` stands. Where both are served by this
     /// daemon, what the peer's consent decides is known at once and waited for: unless it asks
     /// its controller, or takes longer than a caller should be kept. Another machine takes a few
@@ -159,9 +177,12 @@ impl DispatchContext {
             let Ok(client) = runtime.sequencer().await else {
                 return None;
             };
-            let kt = runtime.kt_reader().await.ok();
+            let kt = match runtime.kt_reader().await {
+                Ok(kt) => kt,
+                Err(error) => return Some(error.outcome()),
+            };
             let endpoint = runtime.endpoint();
-            let pass = endpoint.drive_introductions(&client, kt.as_ref()).await;
+            let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
             let outcome = pass.err()?.outcome();
             tracing::debug!(%outcome, "an introduction waits for the next pass");
             Some(outcome)

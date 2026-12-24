@@ -15,6 +15,8 @@ mod enrollment {
         Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
     }
 }
+#[path = "common/gifts.rs"]
+mod gifts;
 #[path = "common/mod.rs"]
 mod sdk;
 use deployment::Deployment;
@@ -27,7 +29,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{AuthorityRules, BrokerClient, RejoinRequest, SpaceKind, SpaceState};
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp};
-use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
+use sdk::{Member, Pki, WAIT, close_broker_client, confirm_growth, eventually, introduce};
 use std::sync::Arc;
 
 async fn member(world: &Deployment, seed: u64) -> Member {
@@ -409,6 +411,41 @@ async fn a_request_the_device_did_not_sign_or_without_an_old_leaf_changes_nothin
     close_broker_client(b).await;
 }
 
+/// Bob's restored device takes its place again. The invitation in its Welcome was a yes to that
+/// device alone: his other one does not come in by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_invitation_of_a_return_lets_no_other_device_in() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7171).await;
+    let mut bob = member(&world, 7172).await;
+    let phone = bob.link_device(&world.pki, 7173).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &phone).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let b = restore(&world, &mut bob, b, space).await;
+    let request = bob.endpoint.rejoin_request(space, alice.principal).await;
+    let pending = alice.endpoint.readmit(request.unwrap()).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let kept = welcome.invitation.clone();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+
+    let decided = phone.endpoint.consider_invitation(kept).await.unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = decided else {
+        panic!("his manifest allows it");
+    };
+    let refused = alice.endpoint.admit(*offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.devices, [alice.device, bob.device].into());
+    // Invited, it comes in.
+    world.join(&alice, &a, &phone, space).await;
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_readmission_holds_up_no_other_and_waits_before_its_next_try() {
     let world = Deployment::start().await;
@@ -755,4 +792,112 @@ async fn a_member_that_changes_its_spaces_still_refreshes_its_authority() {
     }
     close_broker_client(a).await;
     close_broker_client(b).await;
+}
+
+/// SEC-7.11-REVOKE-BURN, §4.6: a device that was restored and came back may have forgotten what it
+/// had ended, so what it gave before is over for every holder, also for one that was away all the
+/// while and finds it in the space as if it had never left. Its own secrets stay its own, and what
+/// it gives now stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
+    use rtk_sdk::{SecretEnd, SecretStanding};
+    let world = Deployment::start().await;
+    let alice = member(&world, 7191).await;
+    let mut bob = member(&world, 7192).await;
+    let carol = member(&world, 7193).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let space = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], true).await;
+    let (_, given) = gifts::give((&bob, &b), space, 1, 1, &[&carol]).await;
+    let backup = bob.snapshot();
+    let (_, forgotten) = gifts::give((&bob, &b), space, 3, 1, &[&carol]).await;
+    gifts::read((&carol, &c), &bob, space).await;
+    for gift in [given, forgotten] {
+        assert!(matches!(
+            gifts::standing(&carol, gift).await,
+            SecretStanding::Stands { .. }
+        ));
+    }
+
+    close_broker_client(c).await;
+    close_broker_client(b).await;
+    bob.restore(&world.pki, &backup).await;
+    let b = world.client(&bob).await;
+    eventually(&bob.endpoint, || async {
+        state(&bob, space).await == SpaceState::Rejoining
+    })
+    .await;
+    returned((&bob, &b), &[(&alice, &a)], &[space]).await;
+    let after = given.after;
+    assert!(
+        !bob.endpoint
+            .secret_maker_stayed(space, after)
+            .await
+            .unwrap(),
+        "it knows that its copies are over"
+    );
+    b.refresh_authority().await.unwrap();
+    assert!(matches!(
+        gifts::standing(&bob, given).await,
+        SecretStanding::Stands { .. }
+    ));
+    let (_, new) = gifts::give((&bob, &b), space, 2, 1, &[&carol]).await;
+
+    let c = world.client(&carol).await;
+    gifts::read((&carol, &c), &bob, space).await;
+    for gift in [given, forgotten] {
+        assert_eq!(
+            gifts::standing(&carol, gift).await,
+            SecretStanding::Ended(SecretEnd::CreatorAway)
+        );
+    }
+    assert!(matches!(
+        gifts::standing(&carol, new).await,
+        SecretStanding::Stands { .. }
+    ));
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}
+
+/// A device that was removed after its backup finds nobody to readmit it. It can give the space up,
+/// though it was not alone there, and its other work goes on (§4.6 step 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_removed_since_its_backup_can_give_the_space_up() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7195).await;
+    let mut bob = member(&world, 7196).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let backup = bob.snapshot();
+    let removal = alice
+        .endpoint
+        .remove_device(space, bob.device)
+        .await
+        .unwrap();
+    a.wait_accepted(removal, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        state(&bob, space).await == SpaceState::Removed
+    })
+    .await;
+    close_broker_client(b).await;
+    bob.restore(&world.pki, &backup).await;
+    let b = world.client(&bob).await;
+    assert_eq!(state(&bob, space).await, SpaceState::Rejoining);
+    assert!(!bob.endpoint.abandon_rejoin(space).await.unwrap());
+    assert_eq!(state(&bob, space).await, SpaceState::Removed);
+    eventually(&bob.endpoint, || async {
+        let _ = bob.endpoint.drive_rejoin(&b).await;
+        !bob.endpoint.resync_pending().await.unwrap()
+    })
+    .await;
+    for client in [a, b] {
+        close_broker_client(client).await;
+    }
 }

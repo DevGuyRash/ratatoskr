@@ -223,6 +223,23 @@ impl OrgRoot {
         }
     }
 
+    /// Whether the org vouched at `at`, when something was journaled, for the key `certificate` names,
+    /// as this root tells it now. A later root certified the org's keys again, and one declared stolen
+    /// since then still vouches for what came before the theft: neither takes back what the org said.
+    /// `at` has to be the sequencer's time, because a thief dates what they sign as they like.
+    pub fn vouched(
+        &self,
+        certificate: &IdentityAuthorityKeyCertificate,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let root = if self.statement_is_suspect(at) {
+            self.clone()
+        } else {
+            self.clone().for_history()
+        };
+        root.certified(certificate).verify(&root, at)
+    }
+
     /// This root for reading what it certified, whether or not it was declared compromised since.
     /// Admissions are decided with the root itself.
     pub fn for_history(mut self) -> Self {
@@ -500,8 +517,10 @@ impl SignedOrgRootRotation {
         self.complete()
     }
 
-    /// Verifies every signature the rotation needs by its own words: both roots', and those of
-    /// distinct signers up to their threshold.
+    /// Verifies every signature the rotation carries by its own words: both roots', and those of at
+    /// least the threshold of the signers it names. A signature that nobody named made, or that one
+    /// of them made twice, is refused with the whole: whoever passes a rotation on could otherwise
+    /// swell it until its readers refuse it.
     fn complete(&self) -> Result<(), IdentityError> {
         let rotation = &self.rotation;
         for (root, class, signature) in [
@@ -520,18 +539,15 @@ impl SignedOrgRootRotation {
                 .map_err(|_| IdentityError::SignatureInvalid)?;
         }
         let signers = &rotation.agreed_by;
-        let agreed: std::collections::BTreeSet<_> = self
-            .signer_signatures
-            .iter()
-            .take(64)
-            .filter(|(key, signature)| {
-                signers.keys.contains(key)
-                    && key
-                        .verify(ORG_ROOT_ROTATION_SIGNER, &self.rotation, signature)
-                        .is_ok()
-            })
-            .map(|(key, _)| key.to_bytes())
-            .collect();
+        let mut agreed = std::collections::BTreeSet::new();
+        for (key, signature) in &self.signer_signatures {
+            // The named keys are few, so this ends before a long list costs anything.
+            if !signers.keys.contains(key) || !agreed.insert(key.to_bytes()) {
+                return Err(IdentityError::PolicyDenied);
+            }
+            key.verify(ORG_ROOT_ROTATION_SIGNER, rotation, signature)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+        }
         if agreed.len() < usize::from(signers.threshold) {
             return Err(IdentityError::PolicyDenied);
         }

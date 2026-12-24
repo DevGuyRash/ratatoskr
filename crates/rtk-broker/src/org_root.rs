@@ -15,8 +15,8 @@
 //!
 //! Every statement kept took the root's own signature, and a rotation its signers' too, so their
 //! number is the org's own doing: one for each rotation and one compromise for each root. None is
-//! ever dropped. Without one of them this broker would stand on an earlier root again, or forget
-//! that a root was stolen.
+//! ever dropped, but a declaration gives way to one of the same root with an earlier date. Without
+//! one of them this broker would stand on an earlier root again, or forget that a root was stolen.
 
 use crate::authority::{ack, scope_lease};
 use crate::context::Shared;
@@ -37,19 +37,83 @@ pub(crate) fn key(org: OrgId) -> DedupKey {
 pub(crate) struct OrgTrust {
     root: OrgRoot,
     authorities: Vec<IdentityAuthorityKeyCertificate>,
-    compromised: bool,
+    /// Since when the root is declared compromised, if it is.
+    compromised: Option<Timestamp>,
 }
 
 impl OrgTrust {
     /// The anchor alone, before any statement.
     fn pinned(anchor: &TrustAnchor) -> BrokerResult<Self> {
         Ok(Self {
-            root: anchor
-                .org_root()
-                .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?,
+            root: anchor.org_root().map_err(|_| {
+                BrokerError::Failed("its pinned trust does not verify under its pinned root")
+            })?,
             authorities: anchor.authorities.clone(),
-            compromised: false,
+            compromised: None,
         })
+    }
+
+    /// The trust `statements` lead to from `anchor`. Each was checked when this broker took it, so a
+    /// rotation is followed at its own date: a clock that was set back since takes none away.
+    ///
+    /// The operator may have pinned a root past some of them, or over all: those change nothing.
+    /// Statements that lead on from the anchor and cannot be followed are an error, because the
+    /// root this would stop at is one the org gave up.
+    fn rebuilt(anchor: &TrustAnchor, statements: &[OrgRootStatement]) -> BrokerResult<Self> {
+        let mut trust = Self::pinned(anchor)?;
+        loop {
+            let root = trust.root.clone();
+            // Wherever it is kept: one that came before the rotation to its root counts as well.
+            for statement in statements {
+                if let OrgRootStatement::Compromise(declared) = statement
+                    && declared.statement.root == root.key()
+                {
+                    trust.apply(statement, declared.statement.compromised_since)?;
+                }
+            }
+            let mut onward = statements
+                .iter()
+                .filter_map(|statement| match statement {
+                    OrgRootStatement::Rotation { rotation }
+                        if rotation.rotation.old_root == root.key()
+                            && rotation.rotation.generation > root.generation() =>
+                    {
+                        Some((statement, rotation.rotation.issued_at))
+                    }
+                    _ => None,
+                })
+                .peekable();
+            if onward.peek().is_none() {
+                break;
+            }
+            // One of them may be an invention that names other signers.
+            if !onward.any(|(statement, at)| matches!(trust.apply(statement, at), Ok(true))) {
+                return Err(BrokerError::Failed(
+                    "a rotation of the pinned root that this server knows cannot be followed; pin the organization's present root",
+                ));
+            }
+        }
+        let generation = trust.root.generation();
+        // Where they name another root for this generation, the operator pinned over them.
+        let over = statements.iter().any(|statement| match statement {
+            OrgRootStatement::Rotation { rotation } => {
+                let rotation = &rotation.rotation;
+                (rotation.generation == generation && rotation.new_root != trust.root.key())
+                    || generation.checked_add(1) == Some(rotation.generation)
+            }
+            OrgRootStatement::Compromise(_) => false,
+        });
+        if !over
+            && statements
+                .iter()
+                .filter_map(leads_to)
+                .any(|to| to > generation)
+        {
+            return Err(BrokerError::Failed(
+                "the pinned root is older than the rotations this server knows, and one between them is missing; pin the organization's present root",
+            ));
+        }
+        Ok(trust)
     }
 
     /// Whether `statement` changed the root. One about a root this anchor does not lead to, as
@@ -59,13 +123,20 @@ impl OrgTrust {
         let refused = |_| BrokerError::refused(Outcome::PolicyDenied);
         match statement {
             // Kept beside the root, so what was accepted before it can still be checked.
-            OrgRootStatement::Compromise(_) => {
+            OrgRootStatement::Compromise(declared) => {
                 root.apply(statement, now).map_err(refused)?;
-                Ok(!std::mem::replace(&mut self.compromised, true))
+                // The earliest date the root itself gave counts: one declared too late would leave
+                // out what the thief did first.
+                let since = declared.statement.compromised_since;
+                let news = self.compromised.is_none_or(|held| since < held);
+                if news {
+                    self.compromised = Some(since);
+                }
+                Ok(news)
             }
             OrgRootStatement::Rotation { .. } => {
-                if self.compromised || !root.apply(statement, now).map_err(refused)? {
-                    return if self.compromised {
+                if self.compromised.is_some() || !root.apply(statement, now).map_err(refused)? {
+                    return if self.compromised.is_some() {
                         Err(BrokerError::refused(Outcome::PolicyInputStale))
                     } else {
                         Ok(false)
@@ -82,7 +153,7 @@ impl OrgTrust {
     /// signed (§4.1): what a replaced root had renewed counts no more, and a compromised one
     /// extends nothing.
     fn renew(&mut self, renewals: Vec<IdentityAuthorityKeyCertificate>) {
-        if self.compromised {
+        if self.compromised.is_some() {
             return;
         }
         for later in renewals {
@@ -101,7 +172,7 @@ impl OrgTrust {
 
     /// The root and online keys anything new is checked under.
     pub(crate) fn current(&self) -> BrokerResult<(&OrgRoot, &[IdentityAuthorityKeyCertificate])> {
-        if self.compromised {
+        if self.compromised.is_some() {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         Ok((&self.root, &self.authorities))
@@ -120,23 +191,58 @@ impl OrgTrust {
     }
 }
 
-/// How many rotations that end in the same root are kept for members who pin an earlier one. The
-/// org makes one. Whoever holds a retired root's key can invent others, and none of them may keep
-/// the genuine one out or fill the store.
+/// How many rotations to one generation are kept for members who pin an earlier root. The org makes
+/// one. Whoever holds a retired root's key can invent others that end in it, each from a root of
+/// their own that takes inventions again, so the limit is for the generation and not for each root:
+/// what every member reads stays small. That leaves one way to keep the genuine one out: a broker
+/// pinned past that root before it saw how it began, given this many inventions first. Nothing it
+/// holds tells them from the genuine one. No root in force changes by it; members who pin a root
+/// before that one then repin by hand (`docs/FOLLOWUPS.md`).
 const ALTERNATIVES: usize = 4;
+
+/// The generation `statement` leads to, if it is a rotation.
+fn leads_to(statement: &OrgRootStatement) -> Option<u64> {
+    match statement {
+        OrgRootStatement::Rotation { rotation } => Some(rotation.rotation.generation),
+        OrgRootStatement::Compromise(_) => None,
+    }
+}
 
 /// Whether `statement` is a rotation on the way to `root`, continuing `held` backwards: a broker
 /// pinned past a rotation before it saw it still hands it on, because members pin the roots before.
 fn led_to(root: &OrgRoot, held: &[OrgRootStatement], statement: &OrgRootStatement) -> bool {
-    let mut ending = held.iter().filter(|held| root.ends_here(held));
-    if root.ends_here(statement) {
-        return ending.count() < ALTERNATIVES;
+    let Some(generation) = leads_to(statement) else {
+        return false;
+    };
+    let of = |generation| {
+        held.iter()
+            .filter(move |held| leads_to(held) == Some(generation))
+    };
+    if of(generation).count() >= ALTERNATIVES {
+        return false;
     }
-    // Each step goes to an earlier generation, so this ends.
-    ending.any(|last| match last {
-        OrgRootStatement::Rotation { rotation } => led_to(&root.before(rotation), held, statement),
-        OrgRootStatement::Compromise(_) => false,
-    })
+    // The roots that lead to the one in force, one generation back at a time. Each generation keeps
+    // few rotations, so there are few roots.
+    let mut roots = vec![root.clone()];
+    let mut at = root.generation();
+    while at > generation && !roots.is_empty() {
+        let mut before: Vec<OrgRoot> = Vec::new();
+        for last in of(at) {
+            let OrgRootStatement::Rotation { rotation } = last else {
+                continue;
+            };
+            if let Some(root) = roots.iter().find(|root| root.ends_here(last))
+                && before
+                    .iter()
+                    .all(|known| known.key() != rotation.rotation.old_root)
+            {
+                before.push(root.before(rotation));
+            }
+        }
+        roots = before;
+        at -= 1;
+    }
+    roots.iter().any(|root| root.ends_here(statement))
 }
 
 async fn statements<P, J>(shared: &Shared<P, J>, org: OrgId) -> BrokerResult<Vec<OrgRootStatement>>
@@ -165,17 +271,31 @@ where
         .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
     let statements = statements(shared, org).await?;
     let renewals = shared.renewals(org);
-    let now = shared.now();
     crate::space::run_compute(shared, move || {
-        let mut trust = OrgTrust::pinned(&anchor)?;
-        for statement in &statements {
-            // One of a root the operator has since pinned past, or over, no longer applies.
-            let _ = trust.apply(statement, now);
-        }
+        let mut trust = OrgTrust::rebuilt(&anchor, &statements)?;
         trust.renew(renewals.clone());
         Ok(trust)
     })
     .await
+}
+
+/// Rebuild the trust in every pinned org before anybody is served, so that a server which cannot
+/// says why and does not start.
+pub(crate) async fn check<P, J>(shared: &Shared<P, J>) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Without its journals the broker admits nobody on this trust, and says so itself.
+    if shared.journals.mode() != crate::ServingMode::Serving {
+        return Ok(());
+    }
+    for anchor in &shared.trust {
+        trust(shared, anchor.org).await.map_err(|error| {
+            BrokerError::Config(format!("the root of organization {}: {error}", anchor.org))
+        })?;
+    }
+    Ok(())
 }
 
 /// Take a rotation or compromise of a pinned org's root.
@@ -264,7 +384,8 @@ async fn stored<T: ApplyTxn>(tx: &mut T, org: OrgId) -> Result<Vec<OrgRootStatem
 }
 
 /// Apply a committed statement. Rotations are kept in the order they happened, so that whoever
-/// reads them can follow one after another.
+/// reads them can follow one after another. A declaration takes the place of the one about the same
+/// root, which it dates earlier.
 pub(crate) async fn apply<T: ApplyTxn>(
     tx: &mut T,
     org: OrgId,
@@ -273,11 +394,13 @@ pub(crate) async fn apply<T: ApplyTxn>(
     let invalid = |e: rtk_codec::Error| StoreError::Invalid(e.to_string());
     let mut kept = stored(tx, org).await?;
     let statement: OrgRootStatement = rtk_codec::from_slice(statement).map_err(invalid)?;
-    let generation = |statement: &OrgRootStatement| match statement {
-        OrgRootStatement::Rotation { rotation } => Some(rotation.rotation.generation),
-        OrgRootStatement::Compromise(_) => None,
-    };
-    let later = |held: &OrgRootStatement| match (generation(held), generation(&statement)) {
+    if let OrgRootStatement::Compromise(declared) = &statement {
+        kept.retain(|held| {
+            !matches!(held, OrgRootStatement::Compromise(held)
+                if held.statement.root == declared.statement.root)
+        });
+    }
+    let later = |held: &OrgRootStatement| match (leads_to(held), leads_to(&statement)) {
         (Some(held), Some(new)) => held > new,
         _ => false,
     };
@@ -287,16 +410,18 @@ pub(crate) async fn apply<T: ApplyTxn>(
         .await
 }
 
-/// Every statement held for a pinned org, oldest first. All of it proves itself.
+/// Every statement held for a pinned org, oldest first, each of which proves itself, and the root
+/// this broker stands on.
 pub(crate) async fn read<P, J>(shared: &Shared<P, J>, org: OrgId) -> BrokerResult<OrgRoots>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    shared
-        .anchor(org)
-        .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = trust(shared, org).await?;
     Ok(OrgRoots {
         statements: statements(shared, org).await?,
+        root: trust.root.key(),
+        generation: trust.root.generation(),
+        compromised: trust.compromised.is_some(),
     })
 }

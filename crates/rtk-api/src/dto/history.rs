@@ -64,12 +64,12 @@ pub struct ArchiveEpochView {
 pub enum BackupHistory {
     #[default]
     None,
-    /// These messages of the backup's space.
+    /// These messages.
     Messages {
         #[schemars(with = "Vec<Via<MessageRef>>", length(min = 1, max = 1024))]
         messages: Vec<MessageRef>,
     },
-    /// The newest 1024 messages this endpoint holds of the backup's space.
+    /// The newest 1024 messages this endpoint holds of each space, or of the named one.
     Recent,
 }
 
@@ -78,16 +78,19 @@ pub enum BackupHistory {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BackupCreateRequest {
-    /// The space whose ledger records the backup, and whose history it may carry; the solo space
-    /// when none is named.
+    /// The space whose ledger records the backup, and the only one `recent` history is taken
+    /// from. When none is named the solo space records it and history comes from every space. A
+    /// space history is taken from records the backup too.
     #[serde(default)]
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub space: Option<SpaceId>,
     #[serde(default)]
     pub history: BackupHistory,
-    /// The recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits.
-    pub recovery_key: String,
-    /// A completed private transfer holding a passphrase that also opens it.
+    /// A recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits. No command
+    /// makes one yet, so a passphrase is how a backup is opened.
+    #[serde(default)]
+    pub recovery_key: Option<String>,
+    /// A completed private transfer holding a passphrase that opens it. One of the two is needed.
     #[serde(default)]
     pub passphrase: Option<TransferId>,
     /// When the backup, and every copy restored from it, stops being readable.
@@ -103,6 +106,40 @@ pub struct BackupView {
     pub expires: Timestamp,
     /// What the user must know about it, in the PRD's words.
     pub notices: Vec<String>,
+    /// What it holds of each space this device has, and why it holds no more.
+    pub spaces: Vec<BackupSpaceView>,
+}
+
+/// What a backup holds of one space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupSpaceView {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub name: String,
+    /// Messages of the space in the backup, or, after a restore, readable from it.
+    pub messages: u64,
+    pub omitted: Vec<BackupOmittedView>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupOmittedView {
+    pub reason: BackupOmission,
+    pub messages: u64,
+}
+/// Why messages are not in a backup (§7.9), or did not come back from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackupOmission {
+    /// The space's history was not asked for.
+    NotRequested,
+    BurnClass,
+    Secret,
+    /// Burned, past its retention, or its content is not held here.
+    Gone,
+    /// The principal no longer reads in the space, so its ledger cannot record the backup.
+    NotMember,
+    SizeLimit,
+    /// Expired, burned since, or not as its author signed it.
+    NotRestored,
 }
 
 /// Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a
@@ -135,6 +172,8 @@ pub struct BackupRestoreView {
     pub consent: bool,
     /// Messages readable through `backup.read` until the backup expires.
     pub messages: u64,
+    /// What came back of each space the backup names, and what it does not hold.
+    pub spaces: Vec<BackupSpaceView>,
     #[schemars(with = "Via<Timestamp>")]
     pub expires: Timestamp,
 }
@@ -174,6 +213,9 @@ pub struct AirlockItemView {
     pub sender: PrincipalId,
     #[schemars(with = "Option<Via<OrgId>>")]
     pub org: Option<OrgId>,
+    /// Who the sender is, in the words the confirmation uses: one's own agent by its name here,
+    /// anybody else with their org and how far their name is verified.
+    pub who: String,
     /// Whether the sender shares no space with this principal.
     pub introduction: bool,
     /// Whether it proposes a direct space.
@@ -210,6 +252,9 @@ pub struct SentIntroductionView {
     /// How it ended without the recipient in the space; none while it waits, whatever it waits for.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
+    /// Who ended it through the space: its administrator, or the sender on another device.
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub ended_by: Option<PrincipalId>,
     /// What happens to the recipient before it is asked, where that is more than the invitation.
     pub notice: Option<String>,
 }

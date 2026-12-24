@@ -191,7 +191,7 @@ pub async fn gap<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J, c
     };
     let (gaps, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(
-            mark_evidence_gaps(&watching, journal, s, Timestamp::UNIX_EPOCH, None),
+            mark_evidence_gaps(&watching, s, Timestamp::UNIX_EPOCH),
             async {
                 begin.notified().await;
                 writer.commit().await.unwrap();

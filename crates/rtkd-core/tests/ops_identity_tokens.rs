@@ -801,12 +801,20 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
         )
     };
     refuse(
-        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
+        .await,
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
     refuse(
-        bob.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
+        .await,
         Outcome::LeavePending,
     );
     assert_eq!(
@@ -891,12 +899,22 @@ async fn a_non_admin_peer_commits_the_creators_self_remove() {
         )
     };
     refuse(
-        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        alice
+            .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
+            .await,
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
     refuse(
-        alice.call::<ops::SpaceLeave>(&SpaceRequest { space }).await,
+        alice
+            .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
+            .await,
         Outcome::LeavePending,
     );
     assert_eq!(

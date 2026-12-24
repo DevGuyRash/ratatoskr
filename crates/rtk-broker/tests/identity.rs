@@ -612,6 +612,8 @@ async fn authority_journal(env: Env) {
                 announcement,
                 authority: Some(env.org.anchor.authorities[0].clone()),
                 certificate: None,
+                controllers: None,
+                code: None,
             }
             .encode()
             .unwrap(),
@@ -798,17 +800,18 @@ async fn earlier_frames(env: Env) {
 /// days ahead is another matter: going on from its last entry would date the journal in the future.
 async fn clock_set_back(env: Env) {
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
-    let broker = env
-        .start(Start {
-            clock: Some(clock.clone()),
-            ..Start::default()
-        })
-        .await;
+    let days = DurationMs::from_days(40);
+    let mut options = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    // One session throughout: a client's own clock is right, so none begins while this one is ahead.
+    options.limits.session_ttl_ms = 2 * days.as_millis();
+    let broker = env.start(options).await;
     let alice = env.org.identity();
     let mut laptop = Client::connect(broker.addr, &env.ca, &alice).await;
     let mut times = Vec::new();
     let start = clock.now();
-    let days = DurationMs::from_days(40);
     for (byte, at) in [
         (1, start),
         (
@@ -908,11 +911,14 @@ async fn removed_device(env: Env) {
     open_or_refusal::<IdentityReceipt>(&guest.call(&submit).await).unwrap();
     let add = commit(&owner.id, space, 0, Generation(1), &[&guest.id], &[]);
     assert_eq!(refused(&owner.call(&add).await), Outcome::NotAdmitted);
+    // It is out here as well, on a broker without an enrollment service too (§4.7).
+    assert_eq!(guest.ended(WAIT).await, Some(Some(Outcome::PolicyDenied)));
+    let again = Client::establish(broker.addr, &env.ca, &guest.id, Binding::Exporter).await;
+    assert_eq!(again.err(), Some(Outcome::PolicyDenied));
     // The principal's other device is none the worse for it.
     let other = env.org.device_of(guest.id.principal);
     let add = commit(&owner.id, space, 0, Generation(1), &[&other], &[]);
     open_or_refusal::<SendAccepted>(&owner.call(&add).await).unwrap();
     owner.close().await;
-    guest.close().await;
     broker.stop().await;
 }

@@ -174,20 +174,24 @@ pub struct LinkRedemption {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkParty {
     pub principal: PrincipalId,
+    /// Its handle, if the key-transparency log confirms it.
     pub handle: Option<String>,
+    /// Who that is, for the person who decides.
+    pub who: crate::Who,
     pub org: OrgId,
     pub kind: rtk_proto::PrincipalKind,
 }
 fn party(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<LinkParty>> {
-    let facts = crate::facts::load(ctx.tx, principal)?;
-    Ok(facts.map(|facts| {
-        let credential = facts.credential.statement;
-        LinkParty {
-            principal,
-            handle: credential.handle,
-            org: credential.org,
-            kind: credential.kind,
-        }
+    let who = crate::Who::of(ctx, principal)?;
+    Ok(who.credential.map(|(kind, org)| LinkParty {
+        principal,
+        handle: match &who.name {
+            crate::Name::Logged(name, _) => Some(name.clone()),
+            _ => None,
+        },
+        org,
+        kind,
+        who,
     }))
 }
 pub(crate) fn redemption_view(
@@ -866,7 +870,7 @@ impl Endpoint {
     /// guest that left and was invited back as a member did not come by the link.
     pub(crate) async fn remove_guests(&self) -> Result<()> {
         let jobs = self
-            .run(|ctx| Ok(ctx.tx.scan::<(SpaceId, LinkId)>(REMOVAL, &[])?))
+            .run(|ctx| ctx.tx.scan::<(SpaceId, LinkId)>(REMOVAL, &[]))
             .await?;
         for (key, (space, link)) in jobs {
             self.run_changed(move |ctx| {

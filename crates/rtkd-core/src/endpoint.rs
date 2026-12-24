@@ -40,6 +40,12 @@ pub(crate) const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
 const ORG_FILE: &str = "daemon.org";
 
+/// The identity authority a runtime serves, once it has one, with the key that goes with it.
+type AuthorityInUse = Option<(
+    Arc<crate::identity_authority::LocalAuthority>,
+    Option<Arc<SigningKey>>,
+)>;
+
 /// One persistent SDK endpoint owned by the `run` process.
 #[derive(Clone)]
 pub struct EndpointRuntime {
@@ -77,14 +83,9 @@ pub struct EndpointRuntime {
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
     installed: bool,
-    pub(crate) identity_authority: Arc<
-        Mutex<
-            Option<(
-                Arc<crate::identity_authority::LocalAuthority>,
-                Option<Arc<SigningKey>>,
-            )>,
-        >,
-    >,
+    pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
+    /// Held while a device is removed from this principal.
+    pub(crate) removals: Arc<Mutex<()>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -98,6 +99,8 @@ pub struct PublicBootstrap {
 
 pub use rtk_sdk::provision::RemoteBrokerProvision;
 
+/// How long after a failed read of the authority feeds the next one is tried.
+const AUTHORITY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often it looks for messages that time alone made due.
@@ -170,6 +173,7 @@ impl BrokerSession {
         let follow = endpoint.clone();
         let mut roots: Option<tokio::time::Instant> = None;
         let mut requests: Option<tokio::time::Instant> = None;
+        let mut authority: Option<tokio::time::Instant> = None;
         let links = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -188,6 +192,11 @@ impl BrokerSession {
                     tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
                 }
                 if client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && let Err(error) = client.burn_copies().await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+                }
+                if client.connected(std::time::Duration::ZERO).await.is_ok()
                     && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
                 {
                     tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
@@ -196,6 +205,17 @@ impl BrokerSession {
                     requests = Some(tokio::time::Instant::now());
                     if let Err(error) = follow.settle_due_burns().await {
                         tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
+                    }
+                }
+                // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
+                // that was read at the start would be too old after five quiet minutes.
+                if authority.is_none_or(|read| read.elapsed() >= AUTHORITY_RETRY)
+                    && client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && follow.authority_due().await.unwrap_or(false)
+                {
+                    authority = Some(tokio::time::Instant::now());
+                    if let Err(error) = client.refresh_authority().await {
+                        tracing::debug!(outcome = %error.outcome(), "current authority was not read");
                     }
                 }
                 // A device that shares no space with whoever changed the org's root learns of it
@@ -277,6 +297,8 @@ impl EndpointRuntime {
     /// is never changed by a later call, except that what certifies it is renewed when that is
     /// due. `clock` tells the time to everything this endpoint decides.
     pub async fn open_at(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
+        #[cfg(any(unix, windows))]
+        crate::server::require_original(state_dir)?;
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
@@ -319,7 +341,7 @@ impl EndpointRuntime {
         };
         let remote = load_remote_provision(state_dir)?;
         let pins = state_dir.join("kt-trust.rce");
-        let pinned = if remote.is_some() && pins.try_exists()? {
+        let log_pins = if remote.is_some() && pins.try_exists()? {
             let kt = crate::read_trust_bundle(&pins)
                 .map_err(|o| Error::refused(o, "enrollment KT pins"))?;
             if monitoring.as_ref().is_some_and(|config| config.kt != kt) {
@@ -340,7 +362,7 @@ impl EndpointRuntime {
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
-                kt: pinned.as_ref().unwrap_or(&local_trust.kt).clone(),
+                kt: log_pins.as_ref().unwrap_or(&local_trust.kt).clone(),
                 org_roots: provision_root.clone().into_iter().collect(),
                 broker: provision.broker,
                 release_signers: local_trust.release_signers.clone(),
@@ -498,7 +520,7 @@ impl EndpointRuntime {
             runtime.save_bootstrap(identity)?;
         }
         // Only a daemon with another org's broker and log pinned enrolls there.
-        if pinned.is_some() && !own_org {
+        if log_pins.is_some() && !own_org {
             runtime.enrollment = remote.map(Arc::new);
         }
         if let Some(config) = monitoring {
@@ -531,7 +553,15 @@ impl EndpointRuntime {
                     .map_err(|_| Error::malformed("principal id"))?,
             ),
         };
-        let session = client.map(|client| BrokerSession::new(&endpoint, client, None, None, None));
+        // A client of a standalone broker reaches it as its provisioning says.
+        let remote = load_remote_provision(&state_dir)?.map(|provision| RemoteRoute {
+            endpoint: provision.endpoint,
+            ca: provision.ca,
+            addresses: provision.addresses,
+            identity: None,
+        });
+        let session =
+            client.map(|client| BrokerSession::new(&endpoint, client, None, None, remote));
         Ok(Self {
             principal,
             enrollment: None,
@@ -557,6 +587,7 @@ impl EndpointRuntime {
             monitor: Default::default(),
             kt_reader: Default::default(),
             identity_authority: Default::default(),
+            removals: Default::default(),
         })
     }
 
@@ -1187,6 +1218,9 @@ impl EndpointRuntime {
                 None => false,
             };
             if !(on_its_way && alive) || started.elapsed() >= crate::supervisor::START_PATIENCE {
+                // Why it was refused is asked of the broker too, which takes this lock.
+                drop(session);
+                drop(slot);
                 return Err(crate::renewal::session_refusal(
                     self,
                     error,
@@ -1450,6 +1484,8 @@ impl EndpointRuntime {
             connector,
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            // Why it was refused is asked of the broker too, which takes this lock.
+            drop(slot);
             return Err(crate::renewal::session_refusal(self, error, "agent broker session").await);
         }
         crate::renewal::catch_up(self, &client).await?;
@@ -1543,6 +1579,8 @@ impl EndpointRuntime {
             connector,
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
+            // Why it was refused is asked of the broker too, which takes this lock.
+            drop(slot);
             return Err(
                 crate::renewal::session_refusal(self, error, "remote broker session").await,
             );

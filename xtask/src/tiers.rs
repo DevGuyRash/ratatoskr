@@ -70,7 +70,7 @@ pub const TIERS: [(&str, &[&str]); 6] = [
             "rtk-ffi",
         ],
     ),
-    ("Dev", &["rtk-harness", "rtk-testkit", "rtk-e2e", "xtask"]),
+    ("Dev", &["rtk-harness", "rtk-testkit", "xtask", "rtk-e2e"]),
 ];
 
 const SURFACES: usize = 4;

@@ -19,7 +19,7 @@ use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
     IdentitySubmit, JoinEvidence, KtPublication, KtPublish, KtPublished, ParentProof,
-    PeerDirectoryRead, PeerDirectoryResult, RevokeSubmit,
+    PeerDirectoryRead, PeerDirectoryResult, RevokeSubmit, SecretRevocationAck,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -133,8 +133,12 @@ async fn secret_entitlement(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
+    // An answer of its own: the asker's departure ended there what it gave.
     let reply = outside.call(&request()).await;
-    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    assert_eq!(
+        open_or_refusal::<SecretRevocationAck>(&reply).unwrap(),
+        SecretRevocationAck::NoneOfYours
+    );
     assert!(
         !broker
             .running
@@ -144,7 +148,10 @@ async fn secret_entitlement(env: Env) {
             .unwrap()
     );
     let reply = client.call(&request()).await;
-    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&reply).unwrap();
+    assert!(matches!(
+        open_or_refusal::<SecretRevocationAck>(&reply).unwrap(),
+        SecretRevocationAck::Committed { position } if position > 0
+    ));
     assert!(broker.running.authority().revoked(target).await.unwrap());
     client.close().await;
     outside.close().await;
@@ -168,7 +175,7 @@ async fn secret_stays_home(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
-    open_or_refusal::<AuthorityAck>(&client.call(&revoke(secret.clone())).await).unwrap();
+    open_or_refusal::<SecretRevocationAck>(&client.call(&revoke(secret.clone())).await).unwrap();
     // What follows it on the same link arrives, so the link stood.
     let binding = |byte| RevocationTarget::ExternalBinding {
         principal: owner.principal,
@@ -868,7 +875,27 @@ async fn priority_lane_full(env: Env) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     const REVOKED: usize = 300;
     let mut revoked = BTreeSet::new();
-    for _ in 0..REVOKED {
+    // One of them is a removal in the principal's journal, which nothing else announces.
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: erin_id.principal,
+        device: rtk_types::DeviceId::from_bytes(random16()),
+        removed_at: now(),
+    };
+    revoked.insert(removal.device);
+    let removed = rtk_identity::DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &erin_id.key).unwrap(),
+        signer: erin_id.key.verifying_key(),
+    };
+    let submit = IdentitySubmit {
+        event: rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceSet(
+            removed,
+        ))
+        .to_authority()
+        .unwrap(),
+        authority: None,
+    };
+    open_or_refusal::<IdentityReceipt>(&erin.call(&submit).await).unwrap();
+    for _ in 1..REVOKED {
         let spare = rtk_types::DeviceId::from_bytes(random16());
         let revoke = RevokeSubmit {
             id: RevocationId::from_bytes(random16()),
@@ -2909,8 +2936,8 @@ async fn fail_closed_relay(env: Env) {
             .unwrap(),
         ])
         .await;
-    let recovered: rtk_broker::blob::BlobChunk = open_or_refusal(&frames[0]).unwrap();
-    assert_eq!(recovered.chunk, chunk);
+    // The broker between them relays cursor reads only until its own journals are complete.
+    assert_eq!(refused(&frames[0]), restore_refusal);
     alice.close().await;
     h.stop().await;
     r.stop().await;

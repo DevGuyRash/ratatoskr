@@ -245,6 +245,7 @@ pub(crate) fn record_unresolved(
 
 /// What this endpoint knows of one mention in a message it holds: its own result where one was
 /// recorded, else valid for a member, and for a role whose holders at that version are known.
+#[cfg(feature = "surface")]
 pub(crate) fn held_result(
     tx: &Tx<'_>,
     message: MessageRef,

@@ -82,6 +82,13 @@ impl RestoreDecision {
         matches!(self, Self::FailClosed { failures, .. } if !failures.is_empty() && failures.iter().all(|failure| *failure == (JournalKind::Evidence, RestoreFailure::LocalOnly)))
     }
 
+    /// Whether the journals are whole as far as they go, and only lack an independent store that
+    /// could show that they go to the end. A broker inside its owner's own daemon then lets
+    /// messages flow (§5.1).
+    pub fn local_only(&self) -> bool {
+        matches!(self, Self::FailClosed { failures, .. } if !failures.is_empty() && failures.iter().all(|(_, f)| *f == RestoreFailure::LocalOnly))
+    }
+
     /// Refusal for fresh authority and E2/E3 work; ordinary operations remain available where
     /// [`Self::evidence_gap_only`] holds. Unprovable history, including a restore without an
     /// independent store, is `outcome-unknown: evidence-gap` (spec 03 §8). Only an actual journal outage is
@@ -258,21 +265,17 @@ pub fn evidence_gap_id(request: RequestId) -> crate::DedupKey {
     bytes.extend_from_slice(request.as_bytes());
     crate::DedupKey(rtk_crypto::sha256(&bytes))
 }
-/// Persists every unprovable candidate from actual primary claims. Attempt submission checks
+/// Persists every unprovable candidate from actual primary claims of a space whose evidence the
+/// caller could not show complete. Whoever inspected the journal decides that: only it knows how
+/// far the primary had applied it and what its witnesses hold. Attempt submission checks
 /// these marks; a broker's authorized reconciliation handler clears them after resolution.
-pub async fn mark_evidence_gaps<P: crate::JournalApplier, J: JournalStore>(
+pub async fn mark_evidence_gaps<P: crate::JournalApplier>(
     primary: &P,
-    journal: &J,
     space: rtk_types::SpaceId,
     since: Timestamp,
-    witness: Option<JournalHead>,
 ) -> crate::StoreResult<Vec<EvidenceGap>> {
     use crate::ApplyTxn;
     let scope = Scope::Space(space);
-    let health = inspect_journal(journal, scope, 0, witness).await;
-    if health.complete() && matches!(journal.qualification(), Qualification::Independent { .. }) {
-        return Ok(Vec::new());
-    }
     let mut tx = primary
         .begin_apply(JournalKind::Evidence, scope, None)
         .await?;

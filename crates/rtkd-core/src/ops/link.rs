@@ -105,7 +105,7 @@ pub(super) async fn dispatch(
                     return crate::api::completed(
                         operation,
                         LocatorView::Space {
-                            space: space_view(&info),
+                            space: Box::new(space_view(&info)),
                         },
                     );
                 }
@@ -356,6 +356,7 @@ pub(super) fn party_view(party: rtk_sdk::LinkParty) -> rtk_api::dto::LinkPartyVi
     rtk_api::dto::LinkPartyView {
         principal: party.principal,
         handle: party.handle,
+        who: party.who.to_string(),
         org: party.org,
         kind: super::governance::requester_kind(party.kind),
     }
@@ -475,9 +476,21 @@ async fn create(
         rtk_policy::LinkVerb::View => return Err(Error::malformed("a quota is for a drop box")),
         rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll => None,
     };
+    // A link that names no thread lets its guests write in the space's main thread.
+    let main_thread = match &input.join {
+        Some(join) if join.threads.is_empty() => Some(
+            endpoint
+                .endpoint()
+                .space_info(input.space)
+                .await
+                .map_err(domain)?
+                .main_thread,
+        ),
+        _ => None,
+    };
     let join = match (input.verb, &input.join) {
         (rtk_policy::LinkVerb::JoinGuest, Some(join)) => Some(rtk_sdk::links::JoinSpec {
-            threads: join.threads.iter().copied().collect(),
+            threads: join.threads.iter().copied().chain(main_thread).collect(),
             approve_on_redeem: join.approve_on_redeem,
             uses: input.uses.unwrap_or(1),
             projection: join.projection,
@@ -500,10 +513,10 @@ async fn create(
                 ));
             }
             let org_ticket = match &enroll.org_ticket {
-                Some(input) => Some(hold_org_ticket(input, &endpoint, context).await?),
+                Some(input) => Some(hold_org_ticket(input, endpoint, context).await?),
                 None => {
                     // Only who keeps the org's identity authority can enroll whoever redeems it.
-                    crate::identity::org_authority(&endpoint).await?;
+                    crate::identity::org_authority(endpoint).await?;
                     None
                 }
             };

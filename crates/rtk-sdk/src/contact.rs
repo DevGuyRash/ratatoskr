@@ -106,9 +106,20 @@ pub struct SentIntroduction {
     pub recipient: PrincipalId,
     pub until: Timestamp,
     pub status: IntroductionStatus,
+    /// Who ended it through the space, if somebody did.
+    pub ended_by: Option<PrincipalId>,
     /// The recipient was added before and nothing was heard of it since: unless something is, its
     /// device is removed before it is asked again.
     pub replaces: bool,
+}
+
+/// Where an invitation that was withdrawn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawn {
+    /// At this device, and no other one's is heard about it.
+    Here,
+    /// At every device that may have sent one, once the space's sequencer has the word.
+    OnItsWay,
 }
 
 /// What this device sent one principal about one space.
@@ -125,6 +136,9 @@ struct Sent {
     /// The recipient is in the space; what goes on is for its other devices.
     joined: bool,
     phase: Phase,
+    /// Who ended it through the space.
+    #[serde(default)]
+    ended_by: Option<PrincipalId>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Phase {
@@ -184,6 +198,7 @@ impl Sent {
             note: statement.note.clone(),
             joined,
             phase: Phase::Seal(Box::new(invitation)),
+            ended_by: None,
         })
     }
     fn at(self, phase: Phase) -> Self {
@@ -202,7 +217,7 @@ impl Sent {
     fn status(&self, ctx: &mut Ctx<'_>) -> Result<Option<IntroductionStatus>> {
         let (space, recipient) = (self.space, self.recipient);
         match &self.phase {
-            Phase::Close(Next::Forget) => return Ok(None),
+            Phase::Close(Next::Forget) | Phase::Remove(_, Next::Forget) => return Ok(None),
             Phase::Done(status @ IntroductionStatus::Ended(_))
             | Phase::Close(Next::Report(status @ IntroductionStatus::Ended(_)))
             | Phase::Remove(_, Next::Report(status)) => return Ok(Some(status.clone())),
@@ -217,15 +232,17 @@ impl Sent {
                     | Phase::Unheard(_)
             );
         let replaced = matches!(self.phase, Phase::Remove(..));
-        Ok(Some(if !is_member(ctx, space)? && came {
-            IntroductionStatus::Accepted
-        } else if !replaced && !members_of(ctx, space, recipient)?.is_empty() {
-            IntroductionStatus::Accepted
-        } else if permission::is_open(ctx, space, recipient, &self.invitation)? {
-            IntroductionStatus::Pending
-        } else {
-            IntroductionStatus::Ended(Outcome::NotAdmitted)
-        }))
+        Ok(Some(
+            if (!is_member(ctx, space)? && came)
+                || (!replaced && !members_of(ctx, space, recipient)?.is_empty())
+            {
+                IntroductionStatus::Accepted
+            } else if permission::is_open(ctx, space, recipient, &self.invitation)? {
+                IntroductionStatus::Pending
+            } else {
+                IntroductionStatus::Ended(Outcome::NotAdmitted)
+            },
+        ))
     }
     fn open(&self) -> bool {
         !matches!(self.phase, Phase::Done(_) | Phase::Unheard(_))
@@ -397,6 +414,7 @@ fn open(
     id: IntroductionId,
     from: PrincipalId,
     bytes: &[u8],
+    shown: Option<facts::KtProof>,
 ) -> Result<(DeviceId, X25519Public, JoinHandoff)> {
     let sealed: SealedStep = rtk_codec::from_slice(bytes)?;
     let Some(share) = sealed.shares.get(&ctx.inner.device) else {
@@ -425,7 +443,10 @@ fn open(
             .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
     ));
     let bytes = key.open(&AeadNonce(sealed.nonce), &aad, &sealed.body)?;
-    let step: Step = rtk_codec::from_slice(&bytes)?;
+    let mut step: Step = rtk_codec::from_slice(&bytes)?;
+    if let Some(proof) = shown {
+        step.card.principal.shown_by(proof);
+    }
     let (device, key) = accept_card(ctx, step.card, from)?;
     Ok((device, key, step.handoff))
 }
@@ -452,6 +473,22 @@ pub(crate) fn carries(ctx: &Ctx<'_>, invitation: &InvitationDigest) -> Result<bo
         }
         Received::Refusing(_) | Received::Done => false,
     }))
+}
+/// `by` ended the invitation this device sent `person`: whoever sent it reads by whom.
+pub(crate) fn note_ended(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    by: PrincipalId,
+) -> Result<()> {
+    let key = sent_key(space, person);
+    if let Some(sent) = ctx.tx.get::<Sent>(SENT, &key)?
+        && permission::is_open(ctx, space, person, &sent.invitation)?
+    {
+        let ended_by = Some(by);
+        ctx.tx.put(SENT, &key, &Sent { ended_by, ..sent })?;
+    }
+    Ok(())
 }
 fn put_received(ctx: &Ctx<'_>, id: IntroductionId, state: &Received) -> Result<()> {
     ctx.tx.put(RECEIVED, id.as_bytes(), state)
@@ -497,7 +534,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<O
     let (invitation, phase) = match inside {
         // It never joined, so it is taken out first.
         Some(device) if unheard && !has_spoken(ctx, space, device)? => (
-            space::invite_instead(ctx, space, recipient, note.clone(), device)?,
+            space::invite(ctx, space, recipient, note.clone())?,
             Phase::Remove(device, Next::Again),
         ),
         _ if matches!(sent.phase, Phase::Unheard(_)) => return Ok(None),
@@ -524,6 +561,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<O
         note,
         joined: members.iter().any(|member| Some(*member) != replaced),
         phase,
+        ended_by: None,
     }))
 }
 /// The devices of `principal` in `space`, where this device is a member.
@@ -704,22 +742,52 @@ impl Endpoint {
 
     /// Withdraw what this device sent `recipient` about `space`: nothing it answers from now on is
     /// admitted. `cas-conflict` once its admission is under way.
-    pub async fn withdraw_invitation(&self, space: SpaceId, recipient: PrincipalId) -> Result<()> {
+    /// What this principal's other devices sent them ends with it, and with `space:admin` what
+    /// anybody did, as soon as that is sequenced.
+    pub async fn withdraw_invitation(
+        &self,
+        space: SpaceId,
+        recipient: PrincipalId,
+    ) -> Result<Withdrawn> {
         self.run_changed(move |ctx| {
             let sent = ctx
                 .tx
                 .get::<Sent>(SENT, &sent_key(space, recipient))?
-                .filter(|sent| !matches!(sent.phase, Phase::Close(Next::Forget)) && sent.open())
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if !matches!(
-                sent.phase,
-                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer | Phase::Close(_)
-            ) {
-                return Err(Outcome::CasConflict.into());
-            }
+                .filter(|sent| {
+                    let forgotten = matches!(
+                        sent.phase,
+                        Phase::Close(Next::Forget) | Phase::Remove(_, Next::Forget)
+                    );
+                    sent.open() && !forgotten
+                });
+            let Some(sent) = sent else {
+                // Another device may have invited them.
+                if !is_member(ctx, space)? {
+                    return Err(Outcome::NotFound.into());
+                }
+                permission::end_elsewhere(ctx, space, recipient)?;
+                return Ok(Withdrawn::OnItsWay);
+            };
+            let phase = match sent.phase {
+                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer | Phase::Close(_) => {
+                    Phase::Close(Next::Forget)
+                }
+                // The device that never joined goes, and nobody is asked after that.
+                Phase::Remove(device, Next::Again) => Phase::Remove(device, Next::Forget),
+                _ => return Err(Outcome::CasConflict.into()),
+            };
             ctx.tx
                 .delete(crate::store::kind::DIRECT_PROPOSAL, space.as_bytes())?;
-            put_sent(ctx, &sent.at(Phase::Close(Next::Forget)))
+            put_sent(ctx, &sent.at(phase))?;
+            // Others may have invited them too, and whoever may end that means all of it.
+            if !space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational()) {
+                return Ok(Withdrawn::Here);
+            }
+            match permission::end_elsewhere(ctx, space, recipient) {
+                Ok(()) => Ok(Withdrawn::OnItsWay),
+                Err(error) if error.outcome() == Outcome::NotFound => Ok(Withdrawn::Here),
+                Err(error) => Err(error),
+            }
         })
         .await
     }
@@ -736,6 +804,9 @@ impl Endpoint {
                         space: sent.space,
                         recipient: sent.recipient,
                         until: sent.until,
+                        ended_by: sent
+                            .ended_by
+                            .filter(|_| matches!(status, IntroductionStatus::Ended(_))),
                         status,
                         replaces: matches!(sent.phase, Phase::Remove(_, Next::Again)),
                     });
@@ -762,6 +833,11 @@ impl Endpoint {
             && let Err(error) = self.refresh_own_lookup(kt).await
         {
             failure = Some(error);
+        }
+        // Whoever receives a card that the log does not show yet refuses it for good, and what it
+        // came with. Everything of this pass carries this endpoint's card, so all of it waits.
+        if kt.is_some() && !self.run(|ctx| IdentityCard::own_in_log(ctx)).await? {
+            return Err(failure.unwrap_or(Outcome::PolicyInputStale.into()));
         }
         self.publish_introduction_card(client).await?;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
@@ -827,6 +903,12 @@ impl Endpoint {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Whether the broker has this device's card, so that strangers can introduce themselves to it.
+    pub async fn takes_introductions(&self) -> Result<bool> {
+        self.run(|ctx| ctx.tx.exists(crate::store::kind::SINGLETON, PUBLISHED))
+            .await
     }
 
     async fn publish_introduction_card(&self, client: &BrokerClient) -> Result<()> {
@@ -929,9 +1011,24 @@ impl Endpoint {
                 let Some(bytes) = read().await?.introduction else {
                     return settle(Received::Done).await;
                 };
-                let (device, key, handoff) = self
-                    .run_changed(move |ctx| open(ctx, id, sender, &bytes))
-                    .await?;
+                let sealed = bytes.clone();
+                let opened = self
+                    .run_changed(move |ctx| open(ctx, id, sender, &sealed, None))
+                    .await;
+                let (device, key, handoff) = match (opened, kt) {
+                    // Its sender may have sent it before it knew that the log shows it. What the
+                    // log says now decides, not how old the proof in the card is.
+                    (Err(error), Some(kt)) if error.outcome() == Outcome::NotAdmitted => {
+                        let asked = rtk_kt::LookupIdentifier::Principal(sender);
+                        let asked = rtk_codec::to_vec(&asked)?;
+                        let proof =
+                            crate::transparency::fetch_proof_of(&kt.network, &kt.broker, asked)
+                                .await?;
+                        self.run_changed(move |ctx| open(ctx, id, sender, &bytes, Some(proof)))
+                            .await?
+                    }
+                    (opened, _) => opened?,
+                };
                 let JoinHandoff::Invitation(invitation, cards) = handoff else {
                     return Err(Outcome::Malformed.into());
                 };
@@ -970,7 +1067,7 @@ impl Endpoint {
                 };
                 let joined = async {
                     let (_, _, handoff) = self
-                        .run_changed(move |ctx| open(ctx, id, sender, &bytes))
+                        .run_changed(move |ctx| open(ctx, id, sender, &bytes, None))
                         .await?;
                     let JoinHandoff::Welcome(welcome) = handoff else {
                         return Err(Outcome::Malformed.into());
@@ -978,7 +1075,7 @@ impl Endpoint {
                     if space::invitation_digest(&welcome.invitation)? != asked.invitation {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    self.meet_members(&welcome, client).await?;
+                    self.meet_members(&welcome, client, kt).await?;
                     self.run_changed(move |ctx| {
                         // A Welcome accepted before this step was recorded is not accepted again.
                         if !is_member(ctx, asked.space)? {
@@ -1055,6 +1152,24 @@ impl Endpoint {
             };
             return self
                 .settle_introduction(joined.at(Phase::Close(Next::Again)))
+                .await;
+        }
+        // What was asked ended here: the other side is not left with a question nobody waits for.
+        let (invitation, asks) = (
+            sent.invitation,
+            matches!(
+                sent.phase,
+                Phase::Seal(_) | Phase::Submit(_) | Phase::Answer
+            ),
+        );
+        if asks
+            && !self
+                .run(move |ctx| permission::is_open(ctx, space, recipient, &invitation))
+                .await?
+        {
+            let over = sent.ended(Outcome::NotAdmitted);
+            return self
+                .settle_introduction(sent.at(Phase::Close(Next::Report(over))))
                 .await;
         }
         let next = match &sent.phase {
@@ -1189,7 +1304,7 @@ impl Endpoint {
                 };
                 let refused = self
                     .run_changed(move |ctx| {
-                        let (from, _, handoff) = open(ctx, id, recipient, &refusal)?;
+                        let (from, _, handoff) = open(ctx, id, recipient, &refusal, None)?;
                         Ok(from == device && matches!(handoff, JoinHandoff::Declined))
                     })
                     .await?;
@@ -1214,7 +1329,7 @@ impl Endpoint {
                         return self.ask_again(joined).await;
                     }
                 }
-                match self.remove_unjoined(client, space, recipient, device).await {
+                match self.remove_unjoined(client, &sent, device).await {
                     // This device may invite but not remove. Who may sees the member that never
                     // joined, and has to remove it before it can be invited again.
                     Err(error) if error.outcome() == Outcome::PolicyDenied => {
@@ -1270,6 +1385,12 @@ impl Endpoint {
             if held.id != sent.id || matches!(held.phase, Phase::Close(Next::Forget)) {
                 return Ok(Some(held));
             }
+            if matches!(held.phase, Phase::Remove(_, Next::Forget)) {
+                // Withdrawn, and the device it would have replaced is in after all.
+                let forgotten = held.at(Phase::Close(Next::Forget));
+                put_sent(ctx, &forgotten)?;
+                return Ok(Some(forgotten));
+            }
             let (note, asked) = (held.note, held.invitation);
             let joined = if asked == sent.invitation {
                 sent.joined
@@ -1280,7 +1401,8 @@ impl Endpoint {
                 Ok(invitation) => Sent::new(ctx, invitation, joined)?,
                 Err(outcome) => {
                     let over = sent.ended(outcome);
-                    sent.at(Phase::Done(over))
+                    let ended_by = held.ended_by;
+                    Sent { ended_by, ..sent }.at(Phase::Done(over))
                 }
             };
             put_sent(ctx, &next)?;
@@ -1301,7 +1423,7 @@ impl Endpoint {
         let (id, recipient) = (sent.id, sent.recipient);
         let digest = rtk_crypto::sha256(&answer);
         let (device, key, handoff) = self
-            .run_changed(move |ctx| open(ctx, id, recipient, &answer))
+            .run_changed(move |ctx| open(ctx, id, recipient, &answer, None))
             .await?;
         let JoinHandoff::Offer(offer) = handoff else {
             return Err(Outcome::Malformed.into());
@@ -1361,15 +1483,22 @@ impl Endpoint {
     async fn remove_unjoined(
         &self,
         client: &BrokerClient,
-        space: SpaceId,
-        principal: PrincipalId,
+        sent: &Sent,
         device: DeviceId,
     ) -> Result<()> {
-        let present = self
-            .run(move |ctx| Ok(members_of(ctx, space, principal)?.contains(&device)))
+        let (space, recipient, invitation) = (sent.space, sent.recipient, sent.invitation);
+        let commit = self
+            .run_changed(move |ctx| {
+                if !members_of(ctx, space, recipient)?.contains(&device) {
+                    return Ok(None);
+                }
+                let commit = crate::space_management::queue_removal(ctx, space, device)?;
+                // Whoever is invited again is taken out by that same decision.
+                permission::order(ctx, space, recipient, &invitation, commit)?;
+                Ok(Some(commit))
+            })
             .await?;
-        if present {
-            let commit = self.queue_native_removal(space, device).await?;
+        if let Some(commit) = commit {
             client.flush();
             self.commit_native_change(client, commit).await?;
         }
@@ -1412,7 +1541,13 @@ impl Endpoint {
                 invitation: held.invitation,
                 until: held.until,
                 note: held.note,
+                ended_by: held.ended_by,
                 ..sent
+            };
+            // Withdrawn while its dead device was taken out.
+            let sent = match held.phase {
+                Phase::Remove(_, Next::Forget) => sent.at(Phase::Close(Next::Forget)),
+                _ => sent,
             };
             put_sent(ctx, &sent)?;
             Ok(Some(sent))

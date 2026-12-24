@@ -146,7 +146,7 @@ where
             .outcome(),
         Outcome::PolicyDenied
     );
-    // Whoever takes the named member along decides that by name, and is told what it means.
+    // Nor does the named member go on because somebody lists it.
     let along = alice
         .endpoint
         .propose_reinitialization(
@@ -155,14 +155,8 @@ where
             vec![],
             pki.template(rtk_policy::SpaceTemplate::Direct),
         )
-        .await
-        .unwrap();
-    assert_eq!(along.plan.excluded, None);
-    let shown = alice.endpoint.proposal(along.proposal).await.unwrap().text;
-    assert!(
-        shown.contains(&format!("Principal {} goes on all the same", bob.principal)),
-        "{shown}"
-    );
+        .await;
+    assert_eq!(along.unwrap_err().outcome(), Outcome::PolicyDenied);
     let proposed = alice
         .endpoint
         .propose_reinitialization(space, None, vec![carried], solo())
@@ -372,4 +366,248 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
     for client in [a, b] {
         client.close().await;
     }
+}
+
+/// PRD §4.5, §7.7: a statement counts with the key it was signed with. A member that rotates its
+/// key still agrees with what it said before, and cannot take a lie back by rotating.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_rotation_neither_spoils_an_honest_view_nor_hides_a_lie() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4321, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4322, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let level = || async {
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        info.cursor == bob.endpoint.space_info(space).await.unwrap().cursor
+    };
+    eventually(&alice.endpoint, level).await;
+    let first = bob.endpoint.comparison(space).await.unwrap();
+    assert!(matches!(
+        alice.endpoint.compare_peer(first.clone()).await.unwrap(),
+        rtk_kt::VerificationState::Verified { .. }
+    ));
+
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    let rotate = rtk_sdk::identity_ops::IdentityDecision::RotateDevice { device: bob.device };
+    let proposal = bob
+        .endpoint
+        .prepare_identity_decision(rotate)
+        .await
+        .unwrap();
+    let confirmation = common::confirmed(&bob, proposal).await;
+    let rotated = || async { alice.endpoint.space_info(space).await.unwrap().epoch > epoch };
+    // This broker keeps no identity journal, so the rotation gets as far as the space.
+    tokio::select! {
+        _ = bob.endpoint.confirm_identity(&b, proposal, confirmation) => {}
+        () = eventually(&alice.endpoint, rotated) => {}
+    }
+    eventually(&alice.endpoint, rotated).await;
+    eventually(&alice.endpoint, level).await;
+    let next = bob
+        .keystore
+        .signing_key("rtk-sdk.device.next")
+        .unwrap()
+        .expect("the new key");
+
+    let later = bob.endpoint.comparison(space).await.unwrap();
+    let signed = |statement| rtk_kt::ComparisonArtifacts {
+        checkpoint: Signed::sign(statement, &next).unwrap(),
+        kt_checkpoint: later.kt_checkpoint.clone(),
+    };
+    for view in [later.clone(), signed(later.checkpoint.statement.clone())] {
+        assert!(matches!(
+            alice.endpoint.compare_peer(view).await.unwrap(),
+            rtk_kt::VerificationState::Verified { .. }
+        ));
+    }
+    let mut lie = first.checkpoint.statement;
+    lie.epoch_authenticator[0] ^= 1;
+    alice.endpoint.compare_peer(signed(lie)).await.unwrap();
+    assert!(matches!(
+        alice.endpoint.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::MemberReinitialize { member, .. } if member == bob.principal
+    ));
+    a.close().await;
+    b.close().await;
+}
+
+/// PRD §7.7: the broker lost its record. Alice helps it: she goes on from an older copy of her state
+/// and invites Bob into an epoch he was in before. What he signed of it then and what he would sign now would name him,
+/// so his device does not go in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_is_not_readmitted_into_an_epoch_it_was_in() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 4341, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4342, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let (snapshot, keystore) = alice.snapshot_with_keystore();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let removal = alice.endpoint.remove_device(space, bob.device).await;
+    a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
+    })
+    .await;
+    let left = bob.endpoint.space_info(space).await.unwrap().cursor;
+    a.close().await;
+    b.close().await;
+
+    alice.db = alice.dir.path().join("older.db");
+    std::fs::write(&alice.db, snapshot).unwrap();
+    alice.keystore = keystore;
+    let store = rtk_store::EndpointStore::open(&alice.db).unwrap();
+    let config = pki.config(alice.keystore.clone(), 4343);
+    alice.endpoint = rtk_sdk::Endpoint::open(store, config).await.unwrap();
+    // Nothing tells the older copy that it is one.
+    alice.reopen(&pki).await;
+    assert_eq!(
+        alice.endpoint.startup_state(),
+        rtk_sdk::StartupState::Normal
+    );
+    let broker = pki.sqlite_broker();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    // The Add comes after everything Bob applied, so its position alone does not tell.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    loop {
+        let id = alice
+            .endpoint
+            .send_text(space, thread, "again".into())
+            .await;
+        if a.wait_accepted(id.unwrap(), WAIT).await.unwrap() >= left {
+            break;
+        }
+    }
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&bob, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("Bob's manifest allows the join"),
+    };
+    alice
+        .endpoint
+        .prepare_introductions(&a, None, space, bob.principal)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    let refused = bob.endpoint.accept_welcome(welcome).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::EpochStale);
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Removed
+    );
+    a.close().await;
+}
+
+/// PRD §7.7: Carol's device stopped without knowing who conflicted, and she plans to go on with
+/// everybody. Alice's device learns that Bob conflicted while her decision about that plan waits:
+/// it agrees to no plan with him in it, whatever its human confirms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_agrees_to_go_on_with_a_member_its_own_evidence_names() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4351, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4352, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 4353, PrincipalKind::Human).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let clients = [&alice, &bob, &carol]
+        .map(|member| BrokerClient::start(member.endpoint.clone(), broker.connector()));
+    for client in &clients {
+        client.connected(WAIT).await.unwrap();
+    }
+    let team = || pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = alice
+        .endpoint
+        .create_space(team(), rtk_sdk::SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &clients[0], &bob, space).await;
+    common::join(&pki, &alice, &clients[0], &carol, space).await;
+    let cursor = async |member: &Member| {
+        let info = member.endpoint.space_info(space).await.unwrap();
+        info.cursor
+    };
+    eventually(&alice.endpoint, || async {
+        let at = cursor(&alice).await;
+        at == cursor(&bob).await && at == cursor(&carol).await
+    })
+    .await;
+    for client in clients {
+        client.close().await;
+    }
+    // A view of `member`'s that is not what it holds, in its own name.
+    let lie = async |member: &Member| {
+        let mut view = member.endpoint.comparison(space).await.unwrap();
+        let mut statement = view.checkpoint.statement;
+        statement.epoch_authenticator[0] ^= 1;
+        let key = member.keystore.signing_key(rtk_sdk::DEVICE_KEY);
+        view.checkpoint = Signed::sign(statement, &key.unwrap().unwrap()).unwrap();
+        view
+    };
+    let told = lie(&alice).await;
+    carol.endpoint.compare_peer(told).await.unwrap();
+    assert!(carol.endpoint.fork_response(space).await.is_err());
+
+    let everybody = [alice.principal, bob.principal, carol.principal];
+    let proposed = carol
+        .endpoint
+        .propose_reinitialization(space, Some(everybody.into()), vec![], team())
+        .await
+        .unwrap();
+    let (_, invited) = proposed
+        .invitations
+        .iter()
+        .find(|(to, _)| *to == alice.principal)
+        .unwrap();
+    let asked = alice
+        .endpoint
+        .answer_reinitialization(invited.clone())
+        .await;
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = asked else {
+        panic!("Alice's human decides");
+    };
+    let true_view = bob.endpoint.comparison(space).await.unwrap();
+    alice.endpoint.compare_peer(true_view).await.unwrap();
+    alice.endpoint.compare_peer(lie(&bob).await).await.unwrap();
+    assert!(matches!(
+        alice.endpoint.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::MemberReinitialize { member, .. } if member == bob.principal
+    ));
+    let confirmation = common::confirmed(&alice, proposal).await;
+    let agreed = alice
+        .endpoint
+        .confirm_recovery(proposal, confirmation)
+        .await;
+    assert_eq!(agreed.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let answered = alice
+        .endpoint
+        .answer_reinitialization(invited.clone())
+        .await;
+    assert_eq!(
+        answered.map(|_| ()).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
 }

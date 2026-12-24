@@ -42,6 +42,13 @@ impl ListenerConfig {
 }
 /// The address a request's connection came from.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "notify"),
+    allow(
+        dead_code,
+        reason = "only the listeners that judge their callers read it, and those come with `notify`"
+    )
+)]
 pub(crate) struct Caller(pub std::net::IpAddr);
 
 /// The addresses that call one listener, by what a verifier found of their signatures (PRD §17.3).

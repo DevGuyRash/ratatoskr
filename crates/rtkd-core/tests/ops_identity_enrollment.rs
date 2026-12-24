@@ -685,31 +685,48 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
     };
-    reported(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
-            admission: Rce::new(&rtk_identity::RecoveryAdmission {
-                announcement: Signed::sign(
-                    rtk_identity::RecoveryAnnouncement::recovered(&stolen),
-                    &thief,
-                )
-                .unwrap(),
-                certificate: Signed {
-                    signature: code.sign(&stolen).unwrap(),
-                    statement: stolen,
-                },
-                device_signature: thief
-                    .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &again)
-                    .unwrap(),
-                rotation: Signed {
-                    signature: code.sign(&again).unwrap(),
-                    statement: again,
-                },
-            })
+    let admission = |code: &RecoveryCode, rotation: &RecoveryKeyRotation| {
+        let admission = rtk_identity::RecoveryAdmission {
+            announcement: Signed::sign(
+                rtk_identity::RecoveryAnnouncement::recovered(&stolen),
+                &thief,
+            )
             .unwrap(),
-        }))
-        .await,
+            controllers: None,
+            certificate: Signed {
+                signature: code.sign(&stolen).unwrap(),
+                statement: stolen.clone(),
+            },
+            device_signature: thief
+                .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, rotation)
+                .unwrap(),
+            rotation: Signed {
+                signature: code.sign(rotation).unwrap(),
+                statement: rotation.clone(),
+            },
+        };
+        enroll(EnrollLink::AdmitRecovery {
+            admission: Rce::new(&admission).unwrap(),
+        })
+    };
+    reported(
+        a.call::<ops::Enroll>(&admission(&code, &again)).await,
         Outcome::NotAdmitted,
     );
+    // The code in force admits nobody either where it cannot be replaced in the same step, as with
+    // a change dated before the last one. Nothing of it is announced, and that code stays good.
+    let backdated = RecoveryKeyRotation {
+        rotated_at: rtk_types::Timestamp::from_millis(now.as_millis() - 1),
+        ..again
+    };
+    reported(
+        a.call::<ops::Enroll>(&admission(&next, &backdated)).await,
+        Outcome::PolicyInputStale,
+    );
+    assert!(!kt_devices(&f, principal).await.contains(&stolen));
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let after = d_runtime.endpoint().identity_state().await.unwrap();
+    assert_eq!(after.recoveries.len(), state.recoveries.len());
 
     // The new device takes on the recovered identity. Until its announcement reaches the
     // sequencer, and then until the objection window closes, its high-risk rights are withheld.
@@ -722,10 +739,28 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
             .await
             .unwrap()
     );
+    // The principal has a code, which this device never held and does not make again.
+    let made = n_runtime.endpoint().prepare_recovery_handoff().await;
+    assert_eq!(made.unwrap(), None);
+    // Nobody is asked into a conversation this device could not open, and the refusal says why.
+    let refused = async || {
+        let template = n_runtime.release_template(rtk_policy::SpaceTemplate::Direct);
+        let asked = n_runtime
+            .endpoint()
+            .open_direct(template.unwrap(), f.members[0].principal(), true, None)
+            .await;
+        match asked {
+            Err(rtk_sdk::SdkError::Withheld(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    };
     rtkd_core::identity::maintain(&n_runtime).await.unwrap();
     let state = n_runtime.endpoint().identity_state().await.unwrap();
     let record = state.recoveries.last().unwrap();
-    assert!(matches!(record.state, RecoveryState::WindowOpen { .. }));
+    let RecoveryState::WindowOpen { until: over } = record.state else {
+        panic!("{record:?}");
+    };
+    assert_eq!(refused().await, rtk_sdk::Withheld::Until(over));
     let event = record.event.clone().unwrap();
     assert_eq!(
         rtk_identity::member_visible_text_named(&event, "Alice", None),
@@ -770,6 +805,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
                 })
     })
     .await;
+    assert_eq!(refused().await, rtk_sdk::Withheld::Objected);
     n.close().await;
     d.close().await;
     a.close().await;

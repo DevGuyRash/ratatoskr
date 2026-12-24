@@ -70,13 +70,33 @@ pub(crate) fn policy_changed(
     if is_public(before) || author == ctx.inner.device {
         return Ok(());
     }
+    ask(ctx, space)
+}
+
+/// This device became a member of `space`, or is one again, under the policy `now`. `known` is the
+/// policy its human confirmed or it was in the space with, if there is one. A space that is public
+/// now and was not then is told like one that became public before this device's eyes.
+pub(crate) fn joined(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    known: Option<&SpacePolicy>,
+    now: &SpacePolicy,
+) -> Result<()> {
+    if is_public(now) && !known.is_some_and(is_public) {
+        return ask(ctx, space);
+    }
+    Ok(())
+}
+
+fn ask(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     let last = crate::outbox::entries(ctx.tx, space)?
         .last()
         .map_or(0, |entry| entry.order);
     ctx.tx.put(BEFORE_PUBLIC, space.as_bytes(), &last)
 }
 
-/// Whether somebody else made `space` public and this device's human has not decided about it.
+/// Whether `space` is public without this device's human having decided about it, or its agent
+/// having been told.
 pub(crate) fn went_public(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     ctx.tx.exists(BEFORE_PUBLIC, space.as_bytes())
 }

@@ -256,6 +256,13 @@ pub(crate) fn misses_any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.all().next().is_some())
 }
 
+/// Whether this device missed a control of `space` and nobody has been seen to hold the same state
+/// since. Any member can cause that by one control that opens for nobody. It ends when the members
+/// compare after the next membership change, the removal of that member among them.
+pub(crate) fn may_be_behind(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(gaps(tx, space)?.open().is_some())
+}
+
 /// This device's own bookkeeping, which no digest covers.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct View {
@@ -430,12 +437,13 @@ fn put_admissions(
 
 /// A commit was applied in full: follow the admissions it opened and closed, and keep the digest
 /// of the state that starts the new epoch. A device readmitted with a fresh leaf (§4.6) is in both
-/// `adds` and `removes`.
+/// `adds` and `removes`. `own` is the commit's entry if this device made it.
 pub(crate) fn epoch_started(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     (seq, at): (Seq, Timestamp),
     committer: &DeviceCertificate,
+    own: Option<crate::OutboxId>,
     adds: &[DeviceId],
     removes: &[DeviceCertificate],
 ) -> Result<()> {
@@ -463,6 +471,7 @@ pub(crate) fn epoch_started(
             },
         );
     }
+    crate::secret_standing::roster_changed(ctx, space, seq, &group.members, adds)?;
     let mut record = space::load(ctx.tx, space)?;
     settle(
         &crate::join_link::holders(&record.policy, &group.members),
@@ -472,7 +481,7 @@ pub(crate) fn epoch_started(
     crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
     crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
-    crate::permission::follow_roster(ctx, space, committer.device, &group.members, removes)?;
+    crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members)?;
     let digest = capture(ctx, space)?.digest()?;

@@ -12,10 +12,10 @@
 //! 3. The proposer **completes**: with every agreement in hand the space is created and each
 //!    answer admitted as any join is. Each member gets a Welcome back, and **joins**.
 //!
-//! A member the proposer's evidence names stays out, and cannot be invited later, unless the
-//! proposer takes it along by name. Where the evidence names nobody the proposer says who goes on.
-//! A device whose own copy of the space was not stopped can answer, too: one that was misled stops
-//! alone.
+//! A member the proposer's evidence names stays out, and cannot be invited later. No device proposes
+//! or agrees to go on with a member its own evidence names. Where the evidence names nobody the
+//! proposer says who goes on. A device whose own copy of the space was not stopped can answer, too:
+//! one that was misled stops alone.
 //!
 //! Only messages from before the fork carry over, as history. No claim, approval, grant, role,
 //! effect key or ratchet does. When the broker equivocated no plan can be made here: the space
@@ -94,6 +94,8 @@ pub struct ReinitializationDecision {
     pub proven: bool,
     /// The other members who are not to go on. They can be invited later.
     pub left_out: BTreeSet<PrincipalId>,
+    /// Where this device's own evidence names nobody, whose statement or change it disagreed with.
+    pub disputed: BTreeSet<PrincipalId>,
     /// The kind of this device's own evidence; empty when its copy of the space was not stopped.
     pub kind: String,
     pub evidence: [u8; 32],
@@ -133,6 +135,7 @@ fn digest(plan: &ReinitializationPlan) -> Result<[u8; 32]> {
 /// What this device's own evidence about `source` shows.
 struct Found {
     named: Option<PrincipalId>,
+    disputed: BTreeSet<PrincipalId>,
     /// The last position before the space stopped here.
     before: rtk_types::Seq,
     kind: String,
@@ -143,11 +146,13 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
     let Some(fork) = crate::contradiction::fork(ctx, source)? else {
         return Ok(Found {
             named: None,
+            disputed: BTreeSet::new(),
             before: cursor,
             kind: String::new(),
             evidence: [0; 32],
         });
     };
+    let disputed = crate::contradiction::disputed(ctx.tx, source, fork.response.as_ref())?;
     let (named, before) = match fork.response {
         Some(ForkResponse::MemberReinitialize { member, checkpoint }) => (Some(member), checkpoint),
         // No local acknowledgment replaces a valid succession (§18.4).
@@ -159,6 +164,7 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
     };
     Ok(Found {
         named,
+        disputed,
         before,
         kind: fork.kind,
         evidence: fork.evidence,
@@ -227,6 +233,15 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         }
         None => false,
     };
+    // Whom this device's own evidence names stays out for good. A plan names one member. Where it
+    // proves that it was another one, this one is only left out: two that conflicted could otherwise
+    // keep everybody else from going on.
+    if let Some(named) = found.named
+        && plan.excluded != Some(named)
+        && (!proven || plan.survivors.contains(&named))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let mut left_out: BTreeSet<_> = source.policy.rights.keys().copied().collect();
     left_out.retain(|member| Some(*member) != plan.excluded && !plan.survivors.contains(member));
     Ok(ReinitializationDecision {
@@ -235,6 +250,7 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         named: found.named,
         proven,
         left_out,
+        disputed: found.disputed,
         kind: found.kind,
         evidence: found.evidence,
     })
@@ -318,8 +334,9 @@ fn member_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
 impl Endpoint {
     /// Propose to go on from a contradicted space. `survivors` are the members to go on with. When
     /// they are not given it is everybody but the member the evidence names, so where it names
-    /// nobody they have to be. Nothing is created: the caller's own
-    /// decision waits for its ceremony, and each other member gets an invitation to answer.
+    /// nobody they have to be. A list with the named member in it is refused. Nothing is created:
+    /// the caller's own decision waits for its ceremony, and each other member gets an invitation to
+    /// answer.
     pub async fn propose_reinitialization(
         &self,
         source: SpaceId,
@@ -345,7 +362,7 @@ impl Endpoint {
                 }
                 (None, None) => return Err(Outcome::PolicyDenied.into()),
             };
-            let excluded = found.named.filter(|named| !survivors.contains(named));
+            let excluded = found.named;
             let position = found.before.min(record.cursor);
             let checkpoint = crate::verification::held_at(ctx, source, position)?
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -357,14 +374,20 @@ impl Endpoint {
                 evidence: found.evidence,
             };
             let planned = space::plan_reinitialized(ctx, template.clone(), membership)?;
+            // Another member may have signed two conflicting statements since, or before. They are no
+            // proof against this one, and every member would refuse the plan for them.
+            let mut proof = crate::verification::conflicting(ctx.tx, source)?;
+            if let Some(claims) = &proof
+                && (excluded.is_none()
+                    || crate::verification::convicts(ctx, source, claims)? != excluded)
+            {
+                proof = None;
+            }
             let plan = ReinitializationPlan {
                 source,
                 destination: planned.space,
                 excluded,
-                proof: match excluded {
-                    Some(_) => crate::verification::conflicting(ctx.tx, source)?,
-                    None => None,
-                },
+                proof,
                 checkpoint,
                 survivors,
                 carry,

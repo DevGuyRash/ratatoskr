@@ -20,7 +20,11 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => {
-            crate::api::completed(operation, held(&endpoint, input.space).await?)
+            let mut view = held(&endpoint, input.space).await?;
+            let sdk = endpoint.endpoint();
+            let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
+            view.introductions_held = holds.into_iter().map(introduction_hold).collect();
+            crate::api::completed(operation, view)
         }
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
             guided(
@@ -239,6 +243,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::SpaceInvite, Request::SpaceInvite(input)) => {
             let principal = super::handle::target(&context, &endpoint, input.target).await?;
+            context.introducible(principal).await;
             endpoint
                 .endpoint()
                 .invite_member(input.space, principal, input.note)
@@ -251,22 +256,45 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::airlock::sent_view(sent))
         }
         (OperationId::SpaceInviteWithdraw, Request::SpaceInviteWithdraw(input)) => {
-            endpoint
+            let withdrawn = endpoint
                 .endpoint()
                 .withdraw_invitation(input.space, input.principal)
                 .await
                 .map_err(domain)?;
             context.lifecycle.introductions.notify_one();
+            if withdrawn == rtk_sdk::Withdrawn::OnItsWay {
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            }
             crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::SpaceSearch, Request::SpaceSearch(input)) => {
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            remove(operation, input.space, input.principal, &endpoint).await
+            remove(operation, input.space, input.principal, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
-            remove(operation, input.space, endpoint.principal(), &endpoint).await
+            let sdk = endpoint.endpoint();
+            if !input.leave_unadministered
+                && sdk.administers_alone(input.space).await.map_err(domain)?
+            {
+                return crate::api::reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some(
+                        "nothing changed: you are the only one who administers this space, and once you left nobody could invite, remove members or change roles there. Give somebody a role with the right `space:admin` first (`rtk role create`), or leave all the same with `rtk space leave SPACE --unadministered`",
+                    ),
+                );
+            }
+            remove(
+                operation,
+                input.space,
+                endpoint.principal(),
+                &context,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::SpaceClose, Request::SpaceClose(input)) => {
             close(operation, input.space, &endpoint).await
@@ -283,6 +311,7 @@ pub(super) async fn dispatch(
                 }
                 DmRequest::Direct { target, new, note } => {
                     let peer = super::handle::target(&context, &endpoint, target).await?;
+                    context.introducible(peer).await;
                     let sdk = endpoint.endpoint();
                     if !new && sdk.direct_space(peer).await.map_err(domain)?.is_none() {
                         // They started it: this side joins theirs instead of opening another.
@@ -443,10 +472,39 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
     })
 }
 
+/// A member nobody new can be introduced to, and what ends that.
+fn introduction_hold(
+    (principal, why): (rtk_types::PrincipalId, rtk_sdk::HoldReason),
+) -> rtk_api::dto::IntroductionHoldView {
+    use rtk_api::dto::IntroductionHoldReason as Reason;
+    let (reason, way_out) = match why {
+        rtk_sdk::HoldReason::DeviceNotListed => (
+            Reason::DeviceNotListed,
+            "it ends when the key-transparency log lists the member's devices, or when an \
+             administrator removes from the space the device it does not list",
+        ),
+        rtk_sdk::HoldReason::LogNotRead => (
+            Reason::LogNotRead,
+            "it ends when this daemon reaches the key-transparency log; the next request to join \
+             asks it",
+        ),
+        rtk_sdk::HoldReason::OrgNotTrusted => (
+            Reason::OrgNotTrusted,
+            "it ends when the member's organization is pinned again under a root nobody stole",
+        ),
+    };
+    rtk_api::dto::IntroductionHoldView {
+        principal,
+        reason,
+        way_out: way_out.into(),
+    }
+}
+
 /// What a creator without controller separation is told: both ways to a group space (§25 F1).
 const SEPARATE_OR_ACCEPT: &str = "whoever administers this space needs a controller its agents \
-    cannot reach: link a second device of yours, or create the space with `rtk space create --name \
-    NAME --without-separation`, which its label and every invitation to it then say";
+    cannot reach: run `rtk enroll --add-device` here and `rtkd device join` on another machine of \
+    yours, or create the space with `rtk space create --name NAME --without-separation`, which its \
+    label and every invitation to it then say";
 
 /// Search a transparent space's posts at its broker (PRD §6.10, §13.1).
 async fn search(
@@ -587,11 +645,23 @@ async fn introduced(
             ),
         );
     }
+    if let rtk_sdk::IntroductionStatus::Ended(outcome) = sent.status {
+        return crate::api::reported(
+            operation,
+            outcome,
+            None,
+            Some(
+                "the introduction ended without a conversation. Who or what ended it is not told. Repeat this command with `--new` to ask again",
+            ),
+        );
+    }
     crate::api::reported(
         operation,
         Outcome::CeremonyRequired,
         Some(proposal),
-        Some("PRD §6.11 and §20.1: recipient contact consent precedes admission"),
+        Some(
+            "they are asked first, and nothing tells their silence from a no. The conversation opens by itself once they accept: `rtk airlock list` shows whether they did, and repeating this command opens it or goes on waiting",
+        ),
     )
 }
 
@@ -823,12 +893,18 @@ async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
     principal: rtk_types::PrincipalId,
+    context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
-    // Counted before anything is taken away here.
+    // Counted before anything is taken away here, with what an earlier try could not publish.
+    let ending = if principal == endpoint.principal() {
+        crate::secret_ends::ending_in(context, space)?
+    } else {
+        Default::default()
+    };
     let ended_secrets = endpoint
         .endpoint()
-        .shared_secrets(space, principal)
+        .shared_secrets(space, principal, ending)
         .await
         .map_err(domain)?;
     if principal == endpoint.principal() {
@@ -848,22 +924,43 @@ async fn remove(
             );
         }
         if info.state == rtk_sdk::SpaceState::Rejoining {
-            // Nothing can be signed into the space without a fresh leaf (PRD §4.6).
-            endpoint
+            // Nothing can be signed into the space without a fresh leaf (PRD §4.6). The ends of what
+            // this device knows it gave are written now, and the daemon goes on publishing them.
+            let published = crate::secret_ends::end_all_in(context, endpoint, space)
+                .await?
+                .is_ok();
+            let alone = endpoint
                 .endpoint()
                 .abandon_rejoin(space)
                 .await
                 .map_err(domain)?;
+            if !alone {
+                let known = if published {
+                    "have ended for everybody"
+                } else {
+                    "are stopped here, and the daemon goes on publishing that"
+                };
+                return crate::api::reported(
+                    operation,
+                    Outcome::LeavePending,
+                    None,
+                    Some(&format!(
+                        "This device gave the space up. It was restored from a backup, so its old place there stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                    )),
+                );
+            }
             return crate::api::completed(
                 operation,
                 rtk_api::dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
-                    // Its old leaf stays in the group, so to everybody else it is still there.
+                    // Nobody else was there.
                     ended_secrets: 0,
                 },
             );
         }
+        // While this principal is still in the space, its journal takes the ends of what it gave.
+        crate::secret_ends::end_all_in(context, endpoint, space).await??;
         if info.state != rtk_sdk::SpaceState::Leaving {
             let outbox = endpoint
                 .endpoint()
@@ -887,7 +984,7 @@ async fn remove(
             Outcome::LeavePending,
             None,
             Some(&format!(
-                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space then end for everybody, since nobody else can revoke them"
+                "you left: nothing is sent or read here any more. Another member's device takes you off the list when it is online. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them. To come back you need a new invitation"
             )),
         );
     }
@@ -897,6 +994,13 @@ async fn remove(
         .await
         .map_err(domain)?;
     let client = endpoint.sequencer().await?;
+    // Whoever is being invited again is taken out as well: this decision is the later one, also
+    // where the removal that invitation ordered is under way already.
+    endpoint
+        .endpoint()
+        .end_invitations(space, principal)
+        .await
+        .map_err(domain)?;
     let generation = endpoint
         .endpoint()
         .space_info(space)

@@ -9,8 +9,14 @@
 //! over its own key and its content, under a key the store never sees, and nothing is read
 //! without it. An object's key names its scope, and an entry's also its position and hash; its
 //! content names the hash before it. So an object that was changed, moved to another place or
-//! taken from another journal is refused as [`StoreError::Forged`]. An older version put back in
-//! its own place still carries its MAC: the witnessed heads and the primary show that.
+//! taken from another journal is refused as [`StoreError::Forged`].
+//!
+//! An older version put back in its own place still carries its MAC. So each version of the two
+//! objects that change, a scope's head and the list of scopes, is counted, and before a write is
+//! acknowledged its number is left in the store as an object of its own (`mark`). The writer's
+//! credential cannot take such a number away again: a locked version stays, and S3 says when it
+//! is hidden behind a delete marker. A version whose successor's number is there is refused
+//! (`latest`). What the store itself withholds, only the witnessed heads and the primary reveal.
 use crate::{
     AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
     Scope, SequencerLease, StoreError, StoreResult, encode_scope,
@@ -27,6 +33,9 @@ use std::sync::{Arc, Mutex};
 pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 /// Objects that only test the store. They say nothing about the journal and carry no MAC.
 const PROBE: &str = "_rtk_";
+/// The list of scopes, and the numbers of its versions: it only grows, so its length counts them.
+const SCOPES: &str = "scopes";
+const SCOPES_SERIES: &str = "scopes-revision";
 const MAC_BYTES: usize = 32;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 /// The secret a journal's objects are authenticated with. The authority and the evidence journal
@@ -91,6 +100,27 @@ struct Known {
     waypoints: BTreeMap<Scope, BTreeMap<u64, JournalHead>>,
     /// Scopes whose last head write may still land.
     unresolved: BTreeSet<Scope>,
+    /// By series of numbers, the newest version this process knows.
+    seen: BTreeMap<String, u64>,
+    /// By series, the newest version whose number is known to be in the store.
+    marked: BTreeMap<String, u64>,
+}
+/// A head write without a definite answer. Dropping it, with its caller or after a lost answer,
+/// leaves the scope unresolved.
+struct OpenWrite<'a> {
+    known: &'a Mutex<Known>,
+    scope: Option<Scope>,
+}
+impl Drop for OpenWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope {
+            self.known
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unresolved
+                .insert(scope);
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
@@ -346,8 +376,16 @@ where
                 "object response exceeds journal limit".into(),
             ));
         }
-        if read && authenticated && status.is_success() {
-            body = self.key.open(key, &body)?;
+        if read && authenticated {
+            if status.is_success() {
+                body = self.key.open(key, &body)?;
+            } else if response_headers
+                .get("x-amz-delete-marker")
+                .is_some_and(|value| value.as_bytes() == b"true")
+            {
+                // The journal deletes nothing.
+                return Err(StoreError::Forged(key.to_owned()));
+            }
         }
         if status.is_success()
             && let Some(until) = retain_until
@@ -427,12 +465,76 @@ where
         Ok(())
     }
 
-    async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
-        let object = self
-            .request(Method::GET, &self.object(scope, "head")?, None, None)
+    /// Whether version `count` of the object with this series is the newest that the store ever
+    /// acknowledged. If not, either a writer was faster than this read, or somebody put an older
+    /// version back: reading again tells which.
+    async fn latest(&self, series: &str, count: u64) -> StoreResult<bool> {
+        let seen = self.known().seen.get(series).copied();
+        if seen.is_some_and(|seen| seen > count) {
+            return Ok(false);
+        }
+        if seen != Some(count) {
+            let next = count.saturating_add(1);
+            let successor = self
+                .request(Method::GET, &format!("{series}/{next}"), None, None)
+                .await?;
+            if successor.status.is_success() {
+                return Ok(false);
+            }
+            if successor.status != StatusCode::NOT_FOUND {
+                return Err(StoreError::Unavailable);
+            }
+            self.saw(series, count);
+        }
+        Ok(true)
+    }
+    fn saw(&self, series: &str, count: u64) {
+        let mut known = self.known();
+        let seen = known.seen.entry(series.to_owned()).or_default();
+        *seen = count.max(*seen);
+    }
+    /// Leave the number of version `count` in the store, for good. The numbers must have no gap
+    /// below the newest: whoever writes a version first marks the one it replaces, which a writer
+    /// that died may not have done.
+    async fn mark(&self, series: &str, count: u64) -> StoreResult<()> {
+        let marked = self.known().marked.get(series).copied();
+        if count == 0 || marked.is_some_and(|marked| marked >= count) {
+            return Ok(());
+        }
+        let name = format!("{series}/{count}");
+        let absent = Some(("if-none-match", "*".into()));
+        let mut there = self
+            .request(Method::PUT, &name, Some(Vec::new()), absent)
             .await?;
+        if there.status == StatusCode::PRECONDITION_FAILED {
+            there = self.request(Method::GET, &name, None, None).await?;
+        }
+        if !there.status.is_success() {
+            return Err(StoreError::Unavailable);
+        }
+        self.known().marked.insert(series.to_owned(), count);
+        self.saw(series, count);
+        Ok(())
+    }
+    async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
+        let mut outdated = None;
+        for _ in 0..8 {
+            if let Some(loaded) = self.try_load_head(scope, &mut outdated).await? {
+                return Ok(loaded);
+            }
+        }
+        Err(StoreError::Unavailable)
+    }
+    /// `None` when a newer version than the one read exists, whose number `outdated` keeps.
+    async fn try_load_head(
+        &self,
+        scope: Scope,
+        outdated: &mut Option<u64>,
+    ) -> StoreResult<Option<(HeadDocument, Option<String>)>> {
+        let name = self.object(scope, "head")?;
+        let object = self.request(Method::GET, &name, None, None).await?;
         let mut sound = !self.known().unresolved.contains(&scope);
-        let document = if object.status == StatusCode::NOT_FOUND {
+        let mut document = if object.status == StatusCode::NOT_FOUND {
             HeadDocument {
                 head: JournalHead::genesis(scope),
                 holder: BrokerId::from_bytes([0; 32]),
@@ -450,6 +552,13 @@ where
         } else {
             return Err(StoreError::Unavailable);
         };
+        let series = self.object(scope, "revision")?;
+        if !self.latest(&series, document.revision).await? {
+            if outdated.replace(document.revision) == Some(document.revision) {
+                return Err(StoreError::Forged(name));
+            }
+            return Ok(None);
+        }
         if !sound {
             // An earlier write of the head may still be on its way: writing the head again
             // makes that write's condition fail for good, so what is read here stays true.
@@ -460,9 +569,10 @@ where
                 .save_head(&document, object.tag)
                 .await?
                 .ok_or(StoreError::CommitUnknown)?;
-            return Ok((document, Some(tag)));
+            document.revision = document.revision.saturating_add(1);
+            return Ok(Some((document, Some(tag))));
         }
-        Ok((document, object.tag))
+        Ok(Some((document, object.tag)))
     }
     async fn entry(&self, head: JournalHead) -> StoreResult<JournalEntry> {
         let key = self.object(
@@ -558,22 +668,26 @@ where
         }
         Err(StoreError::CommitUnknown)
     }
-    /// Write the head under its ETag. While the outcome of a write is unknown, the next read of
-    /// the head writes it again first (`load_head`).
+    /// Write the head under its ETag. While the outcome of a write is unknown, because its answer
+    /// was lost or its caller was dropped, the next read of the head writes it again first
+    /// (`load_head`).
     async fn save_head(
         &self,
         document: &HeadDocument,
         tag: Option<String>,
     ) -> StoreResult<Option<String>> {
+        let scope = document.head.scope;
+        let mut open = OpenWrite {
+            known: &self.known,
+            scope: Some(scope),
+        };
         let written = self.write_head(document, tag).await;
-        match &written {
-            Ok(_) => {
-                self.known().unresolved.remove(&document.head.scope);
-            }
-            Err(StoreError::CommitUnknown) => {
-                self.known().unresolved.insert(document.head.scope);
-            }
-            Err(_) => {}
+        if !matches!(written, Err(StoreError::CommitUnknown)) {
+            open.scope = None;
+        }
+        // Either way the head is no longer the one that an earlier write was conditional on.
+        if matches!(written, Ok(_) | Err(StoreError::Fenced)) {
+            self.known().unresolved.remove(&scope);
         }
         written
     }
@@ -585,8 +699,13 @@ where
         let document = HeadDocument {
             head: document.head,
             holder: document.holder,
-            revision: document.revision.saturating_add(1),
+            revision: document
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Invalid("head revision overflow".into()))?,
         };
+        let series = self.object(document.head.scope, "revision")?;
+        self.mark(&series, document.revision - 1).await?;
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -600,47 +719,61 @@ where
             .await?;
         match response.status {
             StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
-            s if s.is_success() => Ok(response.tag),
+            s if s.is_success() => {
+                // Committed, but not to be acknowledged while an older head could take its place.
+                self.mark(&series, document.revision)
+                    .await
+                    .map_err(|_| StoreError::CommitUnknown)?;
+                Ok(response.tag)
+            }
             s if s.is_server_error() => Err(StoreError::CommitUnknown),
             _ => Err(StoreError::Unavailable),
         }
+    }
+    async fn load_scopes(&self) -> StoreResult<(BTreeSet<Scope>, Option<String>)> {
+        let mut outdated = None;
+        for _ in 0..8 {
+            let object = self.request(Method::GET, SCOPES, None, None).await?;
+            let scopes: BTreeSet<Scope> = if object.status == StatusCode::NOT_FOUND {
+                BTreeSet::new()
+            } else if object.status.is_success() {
+                if object.tag.is_none() {
+                    return Err(StoreError::Invalid("scope registry missing ETag".into()));
+                }
+                decode(&object.body)?
+            } else {
+                return Err(StoreError::Unavailable);
+            };
+            let count = scopes.len() as u64;
+            if self.latest(SCOPES_SERIES, count).await? {
+                return Ok((scopes, object.tag));
+            }
+            if outdated.replace(count) == Some(count) {
+                return Err(StoreError::Forged(SCOPES.to_owned()));
+            }
+        }
+        Err(StoreError::Unavailable)
     }
     async fn register_scope(&self, scope: Scope) -> StoreResult<()> {
         if self.known().registered.contains(&scope) {
             return Ok(());
         }
         for _ in 0..16 {
-            let object = self.request(Method::GET, "scopes", None, None).await?;
-            let mut scopes: BTreeSet<Scope> = if object.status == StatusCode::NOT_FOUND {
-                BTreeSet::new()
-            } else if object.status.is_success() {
-                decode(&object.body)?
-            } else {
-                return Err(StoreError::Unavailable);
-            };
+            let (mut scopes, tag) = self.load_scopes().await?;
+            let count = scopes.len() as u64;
+            self.mark(SCOPES_SERIES, count).await?;
             if !scopes.insert(scope) {
                 self.known().registered = scopes;
                 return Ok(());
             }
-            let condition = if object.status == StatusCode::NOT_FOUND {
-                ("if-none-match", "*".into())
-            } else {
-                (
-                    "if-match",
-                    object
-                        .tag
-                        .ok_or_else(|| StoreError::Invalid("scope registry missing ETag".into()))?,
-                )
-            };
+            let condition = tag
+                .map(|tag| ("if-match", tag))
+                .unwrap_or(("if-none-match", "*".into()));
             let result = self
-                .request(
-                    Method::PUT,
-                    "scopes",
-                    Some(encode(&scopes)?),
-                    Some(condition),
-                )
+                .request(Method::PUT, SCOPES, Some(encode(&scopes)?), Some(condition))
                 .await?;
             if result.status.is_success() {
+                self.mark(SCOPES_SERIES, count + 1).await?;
                 self.known().registered = scopes;
                 return Ok(());
             }
@@ -657,14 +790,7 @@ where
     F: Future<Output = StoreResult<Response<Vec<u8>>>> + Send,
 {
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
-        let object = self.request(Method::GET, "scopes", None, None).await?;
-        if object.status == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
-        }
-        if !object.status.is_success() {
-            return Err(StoreError::Unavailable);
-        }
-        let scopes: BTreeSet<Scope> = decode(&object.body)?;
+        let (scopes, _) = self.load_scopes().await?;
         Ok(scopes.into_iter().collect())
     }
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {

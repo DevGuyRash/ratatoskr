@@ -18,7 +18,8 @@
 //!   request since the last witnessed head `outcome-unknown: evidence-gap` (step 4). A restore
 //!   from a backup (`restored = true`) over a `LocalOnly` authority journal, which can never prove
 //!   its completeness, is fail-closed too. Over a complete authority journal and a `LocalOnly`
-//!   evidence journal, E2/E3 work and authority changes stay closed while messages flow.
+//!   evidence journal, and in a member's own daemon over two `LocalOnly` journals (§5.1), E2/E3
+//!   work and authority changes stay closed while messages flow.
 //!   Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
 //!   heads, completeness is judged against the primary's applied positions, and the gap window
 //!   starts at the epoch (over-marking, never under-marking).
@@ -50,6 +51,9 @@ use crate::wire::{decode, encode, state_key};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
     pub(crate) sequenced_at: Option<Timestamp>,
+    /// With the announcement of a recovery: the principal's devices immediately before it, as the
+    /// transparency log named them. Each may object to it, also once it is removed (§4.6).
+    pub(crate) present: Option<Vec<rtk_proto::DeviceCertificate>>,
     pub(crate) legacy_encoding: bool,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
@@ -68,7 +72,10 @@ pub(crate) struct AuthorityData {
 impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let legacy = self.legacy_encoding && self.burn_proof.is_none() && self.retention.is_none();
+        let legacy = self.legacy_encoding
+            && self.burn_proof.is_none()
+            && self.retention.is_none()
+            && self.present.is_none();
         let mut fields = match legacy {
             true => serializer.serialize_struct(
                 "AuthorityDataV1",
@@ -77,6 +84,7 @@ impl Serialize for AuthorityData {
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
                 4 + usize::from(self.retention.is_some())
+                    + usize::from(self.present.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
         };
@@ -85,6 +93,9 @@ impl Serialize for AuthorityData {
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
             fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        if self.present.is_some() {
+            fields.serialize_field("present", &self.present)?;
         }
         if self.retention.is_some() {
             fields.serialize_field("retention", &self.retention)?;
@@ -116,9 +127,18 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut burn_proof = None;
                 let mut retention = None;
                 let mut sequenced_at = None;
+                let mut present = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "sequenced_at" => sequenced_at = map.next_value()?,
+                        "present" => {
+                            let value =
+                                map.next_value::<Option<Vec<rtk_proto::DeviceCertificate>>>()?;
+                            if value.is_none() {
+                                return Err(serde::de::Error::custom("empty device extension"));
+                            }
+                            present = value;
+                        }
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -138,6 +158,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                                     "credential",
                                     "delivery",
                                     "burn_proof",
+                                    "present",
                                     "retention",
                                     "sequenced_at",
                                 ],
@@ -147,6 +168,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 }
                 Ok(AuthorityData {
                     sequenced_at,
+                    present,
                     legacy_encoding: burn_proof.is_none(),
                     retention,
                     card: card.ok_or_else(|| serde::de::Error::missing_field("card"))?,
@@ -195,8 +217,10 @@ pub enum ServingMode {
     /// Both journals are complete.
     Serving,
     /// Restored from a backup with a complete authority journal, over an execution-evidence
-    /// journal that nothing shows to be complete (§19 step 4): the evidence-gap requests are `outcome-unknown: evidence-gap`,
-    /// and new E2/E3 attempts and authority events are refused; messages flow.
+    /// journal that nothing shows to be complete (§19 step 4), or embedded in a member's own
+    /// daemon without an independent store (§5.1): the evidence-gap requests are
+    /// `outcome-unknown: evidence-gap`, and new E2/E3 attempts and authority events are refused;
+    /// messages flow.
     EvidenceGap,
     /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
     /// head, or a backup was restored over an authority journal with no independent store, which
@@ -951,14 +975,16 @@ where
     }
 
     /// Startup: repair every scope, inspect both journals against their last witnessed heads
-    /// (when given), and decide the serving mode.
+    /// (when given), and decide the serving mode. An error is a start that cannot tell its operator
+    /// every evidence gap, so the broker does not serve.
     pub(crate) async fn restore(
         &self,
         restored: bool,
+        embedded: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
-    ) -> RestoreReport {
-        let registry = self.registry().await.unwrap_or_default();
+    ) -> BrokerResult<RestoreReport> {
+        let registry = self.registry().await?;
         let mut failures = Vec::new();
         let mut healths = Vec::new();
         let mut unwitnessed = Vec::new();
@@ -969,7 +995,8 @@ where
                 .into_iter()
                 .any(|kind| witnessed.verified(kind, now).values().any(Option::is_some))
         });
-        let mut evidence_heads = std::collections::BTreeMap::new();
+        // Whether the evidence of each scope inspected is complete.
+        let mut evidence = std::collections::BTreeMap::new();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
             let heads = witnessed.map(|w| w.verified(kind, now)).unwrap_or_default();
@@ -1007,6 +1034,9 @@ where
                     Some(None) => {
                         failures.push((kind, scope, RestoreFailure::BehindWitness));
                         healths.push((kind, JournalHealth::unavailable()));
+                        if kind == JournalKind::Evidence {
+                            evidence.insert(scope, false);
+                        }
                         continue;
                     }
                     Some(Some(head)) => self.repair_scope(kind, scope, Some(*head)).await,
@@ -1020,10 +1050,10 @@ where
                 for failure in health.failures() {
                     failures.push((kind, scope, failure.clone()));
                 }
+                if kind == JournalKind::Evidence {
+                    evidence.insert(scope, health.complete());
+                }
                 healths.push((kind, health));
-            }
-            if kind == JournalKind::Evidence {
-                evidence_heads = heads;
             }
             self.registered
                 .lock()
@@ -1077,7 +1107,7 @@ where
                 ));
             }
         }
-        let mode = if decision.evidence_gap_only() {
+        let mode = if decision.evidence_gap_only() || embedded && decision.local_only() {
             ServingMode::EvidenceGap
         } else if matches!(decision, RestoreDecision::Serve) {
             ServingMode::Serving
@@ -1097,17 +1127,25 @@ where
         };
         let mut evidence_gaps = Vec::new();
         if evidence_incomplete {
-            evidence_gaps = self.mark_gaps(&evidence_heads).await;
+            // A space keeps its requests only where an independent journal shows its evidence
+            // whole, and nothing is wrong with the journal as such.
+            let mut found = failures.iter().filter(|f| f.0 == JournalKind::Evidence);
+            let some_scopes_only = found.clone().next().is_some()
+                && found.all(|(_, scope, _)| *scope != Scope::Deployment)
+                && self.evidence.qualification() != Qualification::LocalOnly;
+            evidence_gaps = self
+                .mark_gaps(some_scopes_only.then_some(&evidence))
+                .await?;
         }
         self.set_mode(mode);
-        RestoreReport {
+        Ok(RestoreReport {
             mode,
             failures,
             evidence_gaps,
             unwitnessed,
             // `crate::kt::recover` decides, once the journals are repaired.
             kt_complete: false,
-        }
+        })
     }
 
     /// Replay one scope past `applied_through` and inspect its chain, against its last
@@ -1160,31 +1198,33 @@ where
 
     /// Mark every E2/E3 request with an open claim in a space whose evidence journal cannot be
     /// shown complete `outcome-unknown: evidence-gap` (INV-RST-5): no witnessed head is
-    /// configured, so the window starts at the epoch.
+    /// configured, so the window starts at the epoch. `inspected` says which scopes' evidence this
+    /// start found complete; without it no space's is.
     async fn mark_gaps(
         &self,
-        witnessed: &std::collections::BTreeMap<Scope, Option<rtk_proto::JournalHead>>,
-    ) -> Vec<(SpaceId, EvidenceGap)> {
-        let mut spaces = BTreeSet::new();
-        if let Ok(claims) = self.primary.claims_since(Timestamp::UNIX_EPOCH).await {
-            spaces.extend(claims.into_iter().map(|(space, _)| space));
-        }
+        inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
+    ) -> BrokerResult<Vec<(SpaceId, EvidenceGap)>> {
+        let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
+        let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
         let mut gaps = Vec::new();
         for space in spaces {
-            let witness = witnessed.get(&Scope::Space(space)).copied().flatten();
-            if let Ok(marked) = mark_evidence_gaps(
-                &self.primary,
-                &self.evidence,
-                space,
-                Timestamp::UNIX_EPOCH,
-                witness,
-            )
-            .await
-            {
-                gaps.extend(marked.into_iter().map(|gap| (space, gap)));
+            let scope = Scope::Space(space);
+            let complete = match inspected.map(|inspected| inspected.get(&scope)) {
+                None => false,
+                Some(Some(complete)) => *complete,
+                // Neither the journal nor the primary names this scope: nothing was attempted.
+                Some(None) => self
+                    .repair_scope(JournalKind::Evidence, scope, None)
+                    .await
+                    .complete(),
+            };
+            if complete {
+                continue;
             }
+            let marked = mark_evidence_gaps(&self.primary, space, Timestamp::UNIX_EPOCH).await?;
+            gaps.extend(marked.into_iter().map(|gap| (space, gap)));
         }
-        gaps
+        Ok(gaps)
     }
 }
 
@@ -1213,11 +1253,54 @@ pub(crate) fn revoked_principal_key() -> rtk_proto::DedupKey {
     state_key("revoked-principal", &[])
 }
 
+/// The removal of a device that an identity record carries, signed as the record says.
+pub(crate) fn removal_in(
+    event: &AuthorityEvent,
+) -> Option<rtk_proto::Signed<rtk_identity::DeviceSetRemoval>> {
+    use rtk_identity::{DeviceSetChange, IdentityRecord};
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return None;
+    };
+    match IdentityRecord::decode(record) {
+        Ok(IdentityRecord::DeviceSet(DeviceSetChange::Removed { removal, signer }))
+            if removal.verify(&signer).is_ok() =>
+        {
+            Some(removal)
+        }
+        _ => None,
+    }
+}
+
+/// The revocation that a removal amounts to, for whoever does not read the principal's journal.
+pub(crate) fn revocation_by(
+    removal: &rtk_proto::Signed<rtk_identity::DeviceSetRemoval>,
+) -> BrokerResult<AuthorityEvent> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", removal)?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    let removal = &removal.statement;
+    Ok(AuthorityEvent::Revocation {
+        id: rtk_proto::RevocationId::from_bytes(id),
+        target: RevocationTarget::Device {
+            principal: removal.principal,
+            device: removal.device,
+        },
+        compromised_since: None,
+        at: removal.removed_at,
+    })
+}
+
 pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::DedupKey) {
     let key = match target {
         RevocationTarget::Device { device, .. } => revoked_device_key(*device),
         RevocationTarget::Principal(_) => revoked_principal_key(),
         RevocationTarget::Secret { handle, .. } => state_key("revoked-secret", handle.as_bytes()),
+        RevocationTarget::SecretThrough {
+            handle, through, ..
+        } => state_key(
+            "ended-secret-generations",
+            &[handle.as_bytes().as_slice(), &through.0.to_be_bytes()].concat(),
+        ),
         RevocationTarget::ExternalBinding { key, .. } => {
             state_key("revoked-binding", key.as_bytes())
         }
@@ -1226,7 +1309,9 @@ pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::
         RevocationTarget::Device { principal, .. }
         | RevocationTarget::ExternalBinding { principal, .. }
         | RevocationTarget::Principal(principal) => Scope::Principal(*principal),
-        RevocationTarget::Secret { space, .. } => Scope::Space(*space),
+        RevocationTarget::Secret { space, .. } | RevocationTarget::SecretThrough { space, .. } => {
+            Scope::Space(*space)
+        }
     };
     (scope, key)
 }
@@ -1597,19 +1682,22 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::DeviceRemoval { device, .. } => {
                 tx.put(removed_device_key(*device), Vec::new()).await
             }
-            // What a principal's own device journals of a removal (§4.6). Who may sign one is for
-            // the readers of the journal to judge; a principal can only shut out its own device.
-            AuthorityEvent::IdentityRecord { record, .. } => {
-                match rtk_identity::IdentityRecord::decode(record) {
-                    Ok(rtk_identity::IdentityRecord::DeviceSet(
-                        rtk_identity::DeviceSetChange::Removed { removal, signer },
-                    )) if removal.verify(&signer).is_ok() => {
-                        tx.put(removed_device_key(removal.statement.device), Vec::new())
-                            .await
-                    }
-                    _ => Ok(()),
+            // What a principal's own device journals of a removal (§4.6). The entry is also the
+            // device's revocation, so that neither is ever without the other (§4.7). Whether the
+            // submitter may remove the device was decided before it was journaled.
+            AuthorityEvent::IdentityRecord { .. } => match removal_in(&event) {
+                Some(removal) => {
+                    let removal = &removal.statement;
+                    tx.put(removed_device_key(removal.device), Vec::new())
+                        .await?;
+                    tx.put(
+                        revoked_device_key(removal.device),
+                        store_encode(&removal.removed_at)?,
+                    )
+                    .await
                 }
-            }
+                None => Ok(()),
+            },
             // Hosted services replay every event through Authority::committed. The journal
             // retains independent objects and their ordering; a latest-per-category row
             // cannot represent that state and must not be treated as a restore projection.

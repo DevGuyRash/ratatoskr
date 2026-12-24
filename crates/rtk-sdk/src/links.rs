@@ -26,6 +26,7 @@ use rtk_links::{
 use rtk_proto::{Payload, Signed};
 use rtk_types::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
@@ -600,6 +601,24 @@ fn mint_own_capability(
     crate::space::own_capability(ctx, &record, required, DurationMs::from_mins(10))
 }
 
+/// Whether the link lets somebody in, as a join or enrollment link does, and discloses nothing.
+fn admits(declaration: &Declaration) -> bool {
+    matches!(declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+}
+
+/// Read the registry's entry for `operation` by the link it creates, if it creates one that
+/// admits (§13.8): the core entry is that of a snapshot link.
+pub(crate) fn amend_registry(
+    registry: &mut Cow<'_, rtk_policy::OperationRegistry>,
+    operation: &rtk_policy::OperationRequest,
+) {
+    if rtk_codec::from_slice::<Declaration>(&operation.args).is_ok_and(|declaration| {
+        admits(&declaration) && operation.op == format!("link:create:{:?}", declaration.level)
+    }) {
+        registry.to_mut().admit_by_link(&operation.op);
+    }
+}
+
 /// The registry's descriptor for `op`, with the requirements §13.8 makes conditional on the
 /// link rather than on the level: the creation approval applies to L3 when space policy asks
 /// for it (not to every L1 and L2 disclosure), and only a `view` snapshot is a declassification.
@@ -620,13 +639,8 @@ pub(crate) fn request_descriptor(
         descriptor.approval_required =
             declaration.level == LinkLevel::L3 && record.policy.policy.approvals_on_e3;
         descriptor.ceremony_required &= descriptor.approval_required;
-        if matches!(declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
-            descriptor
-                .required_rights
-                .retain(|right| right.as_str() != "declassify");
-            descriptor
-                .required_rights
-                .extend(crate::space::rights(&["invite"]));
+        if admits(&declaration) {
+            descriptor = descriptor.admitting();
         }
     }
     descriptor

@@ -210,6 +210,10 @@ pub struct StateConfig {
     /// witness (§5.1, §7.6): the broker dates its own checkpoints.
     #[serde(default)]
     pub member_operated_log: bool,
+    /// This broker runs inside a member's own daemon (§5.1). Restored without independent journals,
+    /// it still lets messages flow; a server for others leaves this out and does not.
+    #[serde(default)]
+    pub embedded: bool,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -357,9 +361,11 @@ pub enum JournalTarget {
     },
 }
 
-/// How to make the key file of a cluster's object-store journals.
-pub(crate) const MAKE_KEY: &str = "Make it once with `(umask 077; openssl rand -hex 32 > \
-     journal.key)` and copy the file to each node, but never into the bucket";
+/// Where the key file of a cluster's object-store journals comes from.
+pub(crate) const MAKE_KEY: &str = "If a single broker already wrote these journals, export the key \
+     they carry with `rtk-broker --export-journal-key STATE_DIR journal.key`. For new journals make \
+     one with `(umask 077; openssl rand -hex 32 > journal.key)`. Copy the file to each node, but \
+     never into the bucket";
 
 /// The sequencer lease coordinator (§18.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]

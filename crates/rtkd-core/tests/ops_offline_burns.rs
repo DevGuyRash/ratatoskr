@@ -26,6 +26,34 @@ impl Away {
             f: Fixture::new().await,
         }
     }
+    /// With a third member in the space.
+    async fn of_three() -> Self {
+        let away = Self {
+            f: Fixture::with_members(3).await,
+        };
+        let space = away.f.space;
+        let (host, third) = (away.endpoint(0), away.endpoint(2));
+        let principal = away.f.members[2].principal();
+        let invitation = host.invite(space, principal).await.unwrap();
+        let rtk_sdk::JoinDecision::Offer(offer) =
+            third.consider_invitation(invitation).await.unwrap()
+        else {
+            panic!("test manifest allows admission")
+        };
+        let pending = host.admit(*offer).await.unwrap();
+        let client = away.f.members[0].sequencer().await.unwrap();
+        client.wait_accepted(pending.commit, WAIT).await.unwrap();
+        let welcome = host.welcome(pending).await.unwrap();
+        third.accept_welcome(welcome).await.unwrap();
+        for member in 0..3 {
+            until(async || {
+                let info = away.endpoint(member).space_info(space).await.unwrap();
+                info.members.contains(&principal)
+            })
+            .await;
+        }
+        away
+    }
     /// After the burn of `gone`: the member returns, gets what followed, and its space goes on.
     async fn returns_past(&self, gone: MessageRef) {
         let after = self.send(self.compose("after").await).await;
@@ -385,6 +413,12 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
             if source == away.f.members[1].principal() && since <= changed),
         "{missed:?}"
     );
+    // Its person reads in `rtk space get` why its agents start nothing there.
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let shown = api::completed(member.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let why = shown.agents_held.expect("its agents are held");
+    assert!(why.contains("never read something"), "{why}");
+    member.close().await;
     // The other member's daemon is gone: asking changes nothing, and nothing is assumed.
     owner_client.stop().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -529,13 +563,11 @@ async fn a_burn_after_the_senders_key_rotation_contradicts_nothing() {
 /// out before the member returned burned with every right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
-    let away = Away {
-        f: Fixture::with_members(3).await,
-    };
+    let away = Away::of_three().await;
     let space = away.f.space;
     let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let expires = now.saturating_add(DurationMs::from_secs(20));
+    let expires = now.saturating_add(DurationMs::from_secs(60));
     let moderator = api::Api::start(away.f.dirs[2].path(), away.f.members[2].clone()).await;
     let holder = away.f.members[2].principal();
     moderate(&owner, &[&moderator], space, holder, Some(expires)).await;
@@ -546,7 +578,9 @@ async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
     let request = away.endpoint(2).request_burn(gone).await.unwrap();
     let client = away.f.members[2].sequencer().await.unwrap();
     client.burn(request).await.unwrap();
-    until(async || rtk_env::Clock::now(&rtk_env::SystemClock) > expires).await;
+    while rtk_env::Clock::now(&rtk_env::SystemClock) <= expires {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     away.returns_past(gone).await;
     owner.close().await;
     moderator.close().await;
@@ -557,9 +591,7 @@ async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
 /// the right meanwhile is judged once the member has applied what gave it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
-    let away = Away {
-        f: Fixture::with_members(3).await,
-    };
+    let away = Away::of_three().await;
     let space = away.f.space;
     let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
     let moderator = api::Api::start(away.f.dirs[2].path(), away.f.members[2].clone()).await;

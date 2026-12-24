@@ -273,6 +273,29 @@ pub(crate) fn conflicting(
         .filter(|pair| pair.left_device.device == pair.right_device.device)
         .map(|pair| (pair.left, pair.right)))
 }
+/// `member` with the key it signed `claim` with: its present one, or one from before a rotation
+/// (§4.5), which its statements from then keep. None where no key of this device signed it.
+fn signed_by(
+    ctx: &Ctx<'_>,
+    member: &DeviceCertificate,
+    claim: &Signed<Checkpoint>,
+) -> Result<Option<DeviceCertificate>> {
+    if claim.verify(&member.device_key).is_ok() {
+        return Ok(Some(member.clone()));
+    }
+    let earlier = crate::receive::verdict(crate::evidence::historical_signer(
+        ctx,
+        member.device,
+        claim,
+    ))?;
+    Ok(earlier
+        .ok()
+        .filter(|key| claim.verify(key).is_ok())
+        .map(|device_key| DeviceCertificate {
+            device_key,
+            ..member.clone()
+        }))
+}
 /// Whose claims `left` and `right` are, if one member of `space` signed both and they cannot both
 /// be true.
 pub(crate) fn convicts(
@@ -290,12 +313,18 @@ pub(crate) fn convicts(
     if claim.space != space || right.checkpoint.statement.signer != claim.signer {
         return Ok(None);
     }
+    let (Some(left_device), Some(right_device)) = (
+        signed_by(ctx, &signer, &left.checkpoint)?,
+        signed_by(ctx, &signer, &right.checkpoint)?,
+    ) else {
+        return Ok(None);
+    };
     let pair = Compared {
         at: ctx.now,
         left: left.clone(),
         right: right.clone(),
-        left_device: signer.clone(),
-        right_device: signer,
+        left_device,
+        right_device,
     };
     Ok(match compare(ctx, &pair, ctx.now)? {
         VerificationState::Contradicted { evidence } => match evidence.attributed_party() {
@@ -362,6 +391,15 @@ fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint
     sign_checkpoint(ctx, space, position, (epoch, authenticator))?
         .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
 }
+/// The last epoch this device was in, in any stay in `space`, and its authenticator there.
+pub(crate) fn last_epoch(tx: &Tx<'_>, space: SpaceId) -> Result<Option<(u64, [u8; 32])>> {
+    tx.last::<[u8; 32]>(AUTHENTICATORS, space.as_bytes())?
+        .map(|(key, authenticator)| {
+            let epoch = crate::store::exact(&key[16..], "epoch authenticator key")?;
+            Ok((u64::from_be_bytes(epoch), authenticator))
+        })
+        .transpose()
+}
 /// What this device held after everything up to `position`, whatever it applied since: the state
 /// members who go on without another compare (§7.7). At the position a member was found at fault it
 /// is the state kept then. `None` when it no longer knows, or was not there.
@@ -388,14 +426,7 @@ pub(crate) fn held_at(
             .tx
             .get::<[u8; 32]>(AUTHENTICATORS, &seq_key(space, Seq(epoch)))?
             .map(|authenticator| (epoch, authenticator)),
-        None => ctx
-            .tx
-            .last::<[u8; 32]>(AUTHENTICATORS, space.as_bytes())?
-            .map(|(key, authenticator)| {
-                let epoch = crate::store::exact(&key[16..], "epoch authenticator key")?;
-                Ok::<_, SdkError>((u64::from_be_bytes(epoch), authenticator))
-            })
-            .transpose()?,
+        None => last_epoch(ctx.tx, space)?,
     };
     match known {
         Some(state) => sign_checkpoint(ctx, space, position, state),
@@ -546,12 +577,12 @@ pub(crate) fn observe(
         return Ok(previous);
     }
     let roster = crate::space::roster(ctx, space)?;
-    let certificate = roster
+    let member = roster
         .iter()
         .find(|c| c.device == device)
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .clone();
-    remote.checkpoint.verify(&certificate.device_key)?;
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let certificate = signed_by(ctx, member, &remote.checkpoint)?
+        .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
     let guest = crate::space::load(ctx.tx, space)?
         .policy
         .is_guest(certificate.principal);
@@ -562,11 +593,15 @@ pub(crate) fn observe(
     let earlier = ctx.tx.scan::<ComparisonArtifacts>(PEER, &own_claims)?;
     let mut repeated = None;
     for (_, left) in earlier.iter().rev() {
+        // One that can't be checked any more convicts nobody, and hides nothing either.
+        let Some(left_device) = signed_by(ctx, member, &left.checkpoint)? else {
+            continue;
+        };
         let pair = Compared {
             at: ctx.now,
             left: left.clone(),
             right: remote.clone(),
-            left_device: certificate.clone(),
+            left_device,
             right_device: certificate.clone(),
         };
         if let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)?

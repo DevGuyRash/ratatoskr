@@ -254,7 +254,8 @@ impl SignedOrgCustody {
         if self.authority.org != root.org() || custody.principal != principal {
             return Err(IdentityError::PolicyDenied);
         }
-        self.authority.verify(root, custody.at)?;
+        // It stays the org's word after the root was rotated.
+        root.certified(&self.authority).verify(root, custody.at)?;
         self.custody
             .verify(&self.authority.key)
             .map_err(|_| IdentityError::SignatureInvalid)
@@ -371,6 +372,14 @@ impl CustodyRecords {
 
 /// What limits a class that rests on a device of the principal: who linked it.
 const LINKED_BY: &str = "This is that installation's own word: a daemon that runs under the account of its agents cannot tell a device they linked from the person's";
+
+/// What a person reads before they remove `device` of their principal `owner` (§4.6). The broker
+/// that records the removal knows by these words that exactly this was confirmed.
+pub fn render_device_removal(owner: PrincipalId, device: DeviceId) -> String {
+    format!(
+        "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code.\n"
+    )
+}
 
 /// On what the class of one controller key rests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

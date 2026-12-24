@@ -273,6 +273,38 @@ pub(crate) fn keep_denials(
     Ok(next)
 }
 
+/// Take the withdrawals that `opt_in` answers out of `rules`: those of the same bridge, no wider
+/// than the opt-in. Whoever opts in again on this device has changed their mind; one that this
+/// device added and the signer elsewhere may not know of stays.
+pub(crate) fn lift_withdrawals(
+    ctx: &Ctx<'_>,
+    statement: &SignedControllerStatement,
+    opt_in: &ConsentRule,
+    rules: &mut Vec<ConsentRule>,
+) -> Result<()> {
+    use rtk_proto::ConsentScope::{Global, Space, Thread};
+    let answered = |rule: &ConsentRule| {
+        rule.decision() == ConsentDecision::Deny
+            && (rule.subject(), rule.action(), rule.bridge())
+                == (opt_in.subject(), opt_in.action(), opt_in.bridge())
+            && match (opt_in.scope(), rule.scope()) {
+                (Global, _) => true,
+                (Space(opted), Space(held) | Thread(held, _)) => opted == held,
+                _ => false,
+            }
+    };
+    let mut denials: Vec<ConsentRule> = ctx
+        .tx
+        .get(kind::SINGLETON, DENIED_HERE)?
+        .unwrap_or_default();
+    if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
+        denials.retain(|rule| !answered(rule));
+        ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
+    }
+    rules.retain(|rule| !answered(rule) || denials.contains(rule));
+    Ok(())
+}
+
 /// Whether a loosening or replacement waits out its objection window.
 fn awaited(ctx: &Ctx<'_>) -> Result<bool> {
     Ok(crate::identity_journal::settle(ctx)?
@@ -577,11 +609,12 @@ impl Endpoint {
                 crate::identity_bindings::retain_manifest(ctx, held)?;
             }
             reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
-            issue(ctx, held.as_ref(), next)?;
-            // What waited for this decision is decided by it.
-            crate::space::reconsider_airlock(ctx)
+            issue(ctx, held.as_ref(), next)
         })
-        .await
+        .await?;
+        // What waited for this decision is decided by it.
+        self.reconsider_airlock().await;
+        Ok(())
     }
 
     /// Take a controller-signed manifest that needs no objection window (F1): the first one, or

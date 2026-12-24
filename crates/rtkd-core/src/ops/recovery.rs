@@ -94,7 +94,8 @@ async fn status(
             .into_iter()
             .map(|(of, acknowledged_at)| BrokerRegressionView {
                 guidance: match (of.space, acknowledged_at) {
-                    (_, None) => "PRD §4.6, §19: the broker's record is older than what this device holds. Nothing goes out through it and no work with outside effects starts until the broker has its record again, or a person confirms the step `acknowledge-regression`.",
+                    (Some(_), None) => "PRD §4.6, §19: the broker's record of this space is older than what this device holds. Nothing is sent in this space until the broker has its record again. Messages in other spaces go on, but no work with outside effects starts until then, or until a person confirms the step `acknowledge-regression`.",
+                    (None, None) => "PRD §4.6, §19: the broker's record of this device is older than the device's own state. Nothing is sent in any space and no work with outside effects starts until the broker has its record again, or a person confirms the step `acknowledge-regression`.",
                     (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the broker has its record again. Other spaces go on. To go on without it, start a new space with its members.",
                     (None, Some(_)) => "PRD §4.6: the broker is told of this device's present state when it is attached again.",
                 }
@@ -142,7 +143,7 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str)
         ),
         None => (
             ForkFault::Unattributed,
-            "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
+            "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. `disputed_with` lists whose statement or change this device disagreed with; that proves nothing against them. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
         ),
     }
 }

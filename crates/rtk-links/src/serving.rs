@@ -268,11 +268,15 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .transpose()
     }
     pub async fn inspect(&self, id: LinkId) -> Result<LinkRecord> {
+        self.find(id).await?.ok_or_else(Error::hidden)
+    }
+    /// [`Self::inspect`] for a caller that must tell a link that is not there from one it could
+    /// not read.
+    pub async fn find(&self, id: LinkId) -> Result<Option<LinkRecord>> {
         let mut tx = self.current().await?;
-        let bytes = tx
-            .get_sequenced(StateTable::Registers, row_key(id))
-            .await?
-            .ok_or_else(Error::hidden)?;
+        let Some(bytes) = tx.get_sequenced(StateTable::Registers, row_key(id)).await? else {
+            return Ok(None);
+        };
         let mut row: LinkRecord = decode(&bytes)?;
         if let Some(bytes) = tx
             .get_sequenced(StateTable::Receipts, fetch_key(id))
@@ -284,7 +288,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 *row.ips.entry(ip).or_default() += count;
             }
         }
-        Ok(row)
+        Ok(Some(row))
     }
     /// Returns a uniform response after the same fixed response-time floor for all hidden
     /// states. Server bindings must not log request bodies, Authorization or fragments.

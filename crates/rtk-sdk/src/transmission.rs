@@ -95,9 +95,11 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether `id` was ever handed to a transport, so that it may have been sequenced.
+/// Whether `id` was ever handed to a transport, so that it may have been sequenced. A redrive
+/// counts its attempts from nothing again; that it was exhausted before stays on record.
 pub(crate) fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
-    Ok(current(ctx, id)?.is_some_and(|retry| retry.attempts > 0))
+    Ok(current(ctx, id)?.is_some_and(|retry| retry.attempts > 0)
+        || ctx.tx.exists(EXHAUSTED_AT, &id.0)?)
 }
 
 pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {

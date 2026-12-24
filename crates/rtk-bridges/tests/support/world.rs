@@ -158,6 +158,13 @@ pub struct Base {
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+/// Serves the members fresh feeds until it is dropped.
+pub struct Fresh(tokio::task::JoinHandle<()>);
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 impl Base {
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
@@ -167,11 +174,23 @@ impl Base {
         acknowledge_pending(&self.alice, space).await;
         late
     }
-    /// The same, with nothing confirmed yet: what Alice sends waits. The newcomer's own manifest
+    /// The same, with nothing confirmed yet: what the others send waits. The newcomer's own manifest
     /// opts in to this world's bridge. `others` are members beside the world's own.
     #[allow(dead_code)]
     pub async fn joins_late(
         &self,
+        space: SpaceId,
+        seed: u64,
+        others: &[&sdk::Member],
+    ) -> (sdk::Member, Arc<BrokerClient>) {
+        self.admits_late(&self.alice, space, seed, others).await
+    }
+    /// The same, admitted by `host`, one of this world's humans: the only one with nothing to
+    /// confirm.
+    #[allow(dead_code)]
+    pub async fn admits_late(
+        &self,
+        host: &sdk::Member,
         space: SpaceId,
         seed: u64,
         others: &[&sdk::Member],
@@ -192,8 +211,11 @@ impl Base {
             sdk::introduce(member, &late).await;
         }
         let client = self.world.client(&late).await;
-        self.world.join(&self.alice, &self.a, &late, space).await;
+        // It reads nothing before this, and so never learns that it was admitted.
         client.flush();
+        self.world
+            .join(host, self.client_of(host), &late, space)
+            .await;
         (late, client)
     }
 }
@@ -322,16 +344,27 @@ impl Base {
     /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
     /// every endpoint depends on are delivered afresh, as a live deployment's would be.
     pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
-        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
         clock.advance(by);
-        let position = FEEDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
-            member
-                .endpoint
-                .apply_feeds(self.world.pki.feeds(position))
-                .await
-                .unwrap();
-        }
+        deployment::serve_feeds(&self.endpoints(), clock)
+            .await
+            .unwrap();
+    }
+    fn endpoints(&self) -> [rtk_sdk::Endpoint; 4] {
+        [&self.alice, &self.bob, &self.carol, &self.member].map(|member| member.endpoint.clone())
+    }
+    /// Keep every member's authority fresh for as long as the returned guard lives. A journey on a
+    /// busy machine takes longer than the five minutes a feed is good for (PRD §3.9).
+    #[allow(dead_code)]
+    pub fn stay_fresh(&self) -> Fresh {
+        let endpoints = self.endpoints();
+        let clock = self.world.pki.clock.clone();
+        Fresh(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_mins(1)).await;
+                // An endpoint that is closing takes none.
+                let _ = deployment::serve_feeds(&endpoints, &*clock).await;
+            }
+        }))
     }
     /// A change of the space's policy, published and held by every member.
     pub async fn change_policy(&self, change: rtk_sdk::space_management::PolicyChange) {

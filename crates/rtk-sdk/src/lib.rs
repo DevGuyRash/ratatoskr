@@ -85,7 +85,7 @@ mod acceptance;
 mod acknowledgment;
 mod activation;
 pub use activation::{
-    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage, WokenMessage,
 };
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
@@ -182,7 +182,7 @@ mod join;
 mod join_flow;
 mod join_packages;
 mod space_archive;
-pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
+pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction, Withdrawn};
 mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
@@ -252,6 +252,7 @@ pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
+mod secret_standing;
 mod space;
 mod space_close;
 pub use space_close::SpaceClosure;
@@ -259,6 +260,7 @@ pub mod space_management;
 mod store;
 mod trust;
 mod verification;
+mod who;
 mod withdrawal;
 pub use broker_consent::BrokerConsentDisclosure;
 mod wss;
@@ -275,8 +277,9 @@ pub use authority::{
     AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
 };
 pub use backup::{
-    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupRestored, BackupSystem,
-    MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupOmission, BackupPlan, BackupRestored,
+    BackupSystem, CreatedBackup, MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
+    SpaceContents,
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
@@ -309,7 +312,7 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{Result, SdkError};
+pub use error::{Result, SdkError, Withheld};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{
@@ -325,7 +328,7 @@ pub use governance::{
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
-pub use identity_card::{IdentityCard, StoredIntroductions};
+pub use identity_card::{HoldReason, IdentityCard, StoredIntroductions};
 pub use identity_confirm::IdentityOutcome;
 pub use identity_journal::{IdentityNotice, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};
@@ -340,7 +343,7 @@ pub use ops::{
     web_locator,
 };
 pub use outbound::OutboundEvent;
-pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
+pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader, Unsent};
 pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use push::{PushPlatform, PushStatus};
@@ -367,17 +370,19 @@ pub use reputation::{
     ReputationView, SignalId, SignalKind,
 };
 pub use rtk_broker::quorum::QuorumTarget;
-pub use rtk_broker::wire::PostOrder;
+pub use rtk_broker::wire::{PostOrder, SecretRevocationAck};
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
-pub use secret_consent::{OfferedSecret, SecretConsent, SecretNotice, SecretRecipient};
-pub use secret_gate::SecretStanding;
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_gate::SecretGateState;
+pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use space::{
     AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
     SpacePolicy, SpacePosition, SpaceState, Welcome,
 };
-pub use trust::OrgRootStatement;
+pub use trust::{OrgRootStatement, RootDifference};
 pub use verification::VerifiedWithin;
+pub use who::{Name, Who};
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

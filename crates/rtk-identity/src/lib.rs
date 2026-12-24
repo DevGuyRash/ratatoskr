@@ -29,6 +29,7 @@
 
 mod admission;
 mod controller;
+mod controller_recovery;
 mod core;
 mod enrollment;
 mod error;
@@ -45,6 +46,7 @@ mod recovery;
 mod renewal;
 mod rotation;
 mod separation;
+mod settlement;
 mod successor;
 mod workspace;
 
@@ -64,6 +66,7 @@ pub use controller::{
     objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
     valid_controller_signature_count, valid_controller_signers,
 };
+pub use controller_recovery::{CONTROLLER_RECOVERY, ControllerRecovery, RecoveredControllers};
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
@@ -92,8 +95,8 @@ pub use journal::{
     AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
     RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
-    RecoveryRecord, RecoveryState, RevocationState, StatementRecord, StatementState,
-    replay_custody, replay_identity, replay_recoveries,
+    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
+    StatementState, replay_custody, replay_identity, replay_recoveries, void_changes,
 };
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
@@ -123,8 +126,9 @@ pub use separation::{
     CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
     DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian, DeviceStanding, HostMark,
     KeyCustodyClass, ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SignedOrgCustody,
-    controller_custody,
+    controller_custody, render_device_removal,
 };
+pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
 
