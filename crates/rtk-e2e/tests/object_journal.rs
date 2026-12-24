@@ -91,7 +91,7 @@ async fn published_heads(path: &Path, before: Option<&[u8]>) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_store_recorded() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let access = ["AK", "IATESTJOURNALROLE"].concat();
+    let access = rtk_testkit::credential_api::S3_ACCESS_KEY;
     let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
     let (endpoint, store, _s3) = rtk_testkit::s3::serve_s3(
         &env.ca,
@@ -508,9 +508,9 @@ async fn checkpoint(env: &Env, broker: std::net::SocketAddr) -> rtk_kt::Checkpoi
 
 /// Write a private credentials file and return the store's transport secret.
 fn credentials(state: &Path) -> String {
-    let access = ["AK", "IATESTJOURNALROLE"].concat();
+    let access = rtk_testkit::credential_api::S3_ACCESS_KEY;
     let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
-    write_credentials(state, &access, &secret);
+    write_credentials(state, access, &secret);
     secret
 }
 fn write_credentials(state: &Path, access: &str, secret: &str) {
@@ -626,7 +626,7 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
     // Another broker of the same org, with a seed of its own, revoked the phone in its journal.
     let other = env.dir.path().join("other");
     broker_directory(&other);
-    write_credentials(&other, &["AK", "IATESTJOURNALROLE"].concat(), &secret);
+    write_credentials(&other, rtk_testkit::credential_api::S3_ACCESS_KEY, &secret);
     let other_config = configure(&env, &other, &object_store(&endpoint));
     let text = std::fs::read_to_string(&other_config).unwrap();
     let primary = text
@@ -768,7 +768,7 @@ async fn a_cluster_over_an_object_store_shares_one_key() {
     // The second node: a disk and a seed of its own.
     let second = env.dir.path().join("second");
     broker_directory(&second);
-    write_credentials(&second, &["AK", "IATESTJOURNALROLE"].concat(), &secret);
+    write_credentials(&second, rtk_testkit::credential_api::S3_ACCESS_KEY, &secret);
     let own_primary = |config: &Path| {
         let text = std::fs::read_to_string(config).unwrap();
         let primary = text
