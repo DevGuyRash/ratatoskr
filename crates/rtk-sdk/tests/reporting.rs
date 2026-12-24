@@ -6,8 +6,8 @@ use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Payload, PrincipalKind};
 use rtk_sdk::{
-    AuthorityRules, BrokerClient, EffectOutcome, EffectRunner, EncryptedReport, REPORT_OPERATION,
-    ReportPlan, ReportingPolicy, RequestSpec, SdkError, SpaceKind,
+    AuthorityRules, BrokerClient, ClientStatus, EffectOutcome, EffectRunner, EncryptedReport,
+    REPORT_OPERATION, ReportPlan, ReportingPolicy, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
@@ -20,7 +20,7 @@ where
     let alice = Member::enroll(pki, 6401, PrincipalKind::Human).await;
     let bob = Member::enroll(pki, 6402, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let mut a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
@@ -332,12 +332,22 @@ where
         assert!(matches!(error, SdkError::Store(_)), "{what}: {error:?}");
         damage.lift();
     }
-    // Alice's session may have met the damage as well and be connecting again. Without one the
-    // attempt can't be journaled, so none was made, and it is asked for again.
+    // Alice's session may have met the damage as well. Then her client holds, and does not connect
+    // again by itself (§10.1): she starts it once the storage reads. Without a session the attempt
+    // can't be journaled, so none was made, and it is asked for again.
     let outcome = tokio::time::timeout(WAIT, async {
         loop {
             match runner.run(&a, space, request, &system).await {
                 Err(error) if error.outcome() == Outcome::JournalUnavailable => {
+                    let status = a.status().borrow().clone();
+                    if let ClientStatus::DeliveryHeld { outcome, .. }
+                    | ClientStatus::SendHeld { outcome, .. }
+                    | ClientStatus::SessionHeld { outcome, .. } = status
+                    {
+                        assert_eq!(outcome, Outcome::Failed, "a fault of the storage");
+                        let again = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+                        std::mem::replace(&mut a, again).close().await;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 outcome => break outcome.unwrap(),
