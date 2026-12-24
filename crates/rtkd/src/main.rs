@@ -1677,7 +1677,10 @@ async fn run(
                 };
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
                 // Its unit started first; without it nothing here can serve (§17.5).
-                veiled_unavailable = peer.describe().await?.veiled_unavailable().is_some();
+                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
+                    tracing::warn!(%reason, "veiled use is unavailable");
+                    veiled_unavailable = true;
+                }
                 (peer, Vec::new())
             }
             None => {

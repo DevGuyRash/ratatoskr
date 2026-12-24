@@ -1152,12 +1152,9 @@ async fn custody(world: &World, report: &mut Report) {
     unusable("another account can change it");
     chown("/opt/ratatoskr/rtkd", Some(0), None).unwrap();
     usable();
-    veiled(api, value);
     report.step(
         "under each kind of damage the installation reports SC-3 with the reason and refuses the credential's use, until it is repaired; a missing file is repaired by the installer",
     );
-    report.step("a veiled use runs its program in a fresh KVM cell the installed custodian starts");
-
     // ---- A process that is not the custodian, on its socket ----
     systemctl(&["stop", "rtkd-custodian.service"]);
     // Started without its custodian the endpoint does not serve (§17.5: fail closed). Left alone,
@@ -1220,6 +1217,8 @@ async fn custody(world: &World, report: &mut Report) {
     earns_sc2("endpoint");
     use_once();
     report.step("a killed or restarted custodian comes back with its secrets, and SC-2 with it");
+    veiled(api, value);
+    report.step("a veiled use runs its program in a fresh KVM cell the installed custodian starts");
 }
 
 async fn upgrades(world: &World, report: &mut Report) {
@@ -1343,11 +1342,13 @@ async fn upgrades(world: &World, report: &mut Report) {
             b"",
         );
         refused(&asked, "target-unavailable");
+        // Once all of it is in place the receipt is whole, and only the service is not there.
         assert!(
-            asked["reply"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("run it again as root"),
+            point == "install.complete"
+                || asked["reply"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("run it again as root"),
             "{asked}"
         );
     }
