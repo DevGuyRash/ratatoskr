@@ -1748,6 +1748,22 @@ where
                 }
                 None => break,
             };
+            let claimed = &credential.statement;
+            match crate::identity::of_another_org(&worker, claimed.principal_id, claimed.org).await
+            {
+                Ok(false) => {}
+                // Neither kept nor passed on. The link stands: the peer may only relay what another
+                // org made up.
+                Ok(true) => {
+                    tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, ?peer, "a peer's revocation could not be judged; link reset");
+                    worker_reset.cancel();
+                    break;
+                }
+            }
             let relayed = (credential.clone(), event.clone());
             let applied =
                 crate::authority::apply_foreign(&worker, &sessions, &credential, event).await;
