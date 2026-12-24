@@ -1678,7 +1678,7 @@ async fn run(
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
                 // Its unit started first; without it nothing here can serve (§17.5).
                 if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
+                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
                     veiled_unavailable = true;
                 }
                 (peer, Vec::new())
@@ -1690,7 +1690,7 @@ async fn run(
                 // Veiled use is reported unavailable, with the custodian's reason, where this
                 // host constructs no T-CELL (§7.11).
                 if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
+                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
                     veiled_unavailable = true;
                 }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
