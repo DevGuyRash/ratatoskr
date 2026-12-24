@@ -108,6 +108,42 @@ async fn refused_start(mut command: Command) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
+/// Run `named`, a command for the Slack bridge of `state`, in a shell, until that daemon listens.
+async fn starts_as_written(state: &Path, named: &str) {
+    use nix::sys::signal::{Signal, killpg};
+    let program = daemon_binary().await;
+    let config = state.join("bridge.toml");
+    let line = named
+        .replace("rtkd bridge", &format!("{} bridge", program.display()))
+        .replace("PLATFORM", "slack")
+        .replace("DIRECTORY", state.to_str().unwrap())
+        .replace("FILE", config.to_str().unwrap());
+    let mut shell = tokio::process::Command::new("sh")
+        .args(["-c", &line])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let group = nix::unistd::Pid::from_raw(shell.id().unwrap().cast_signed());
+    let socket = state.join("api/rtkd.sock");
+    tokio::time::timeout(Duration::from_secs(180), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            assert_eq!(shell.try_wait().unwrap(), None, "{line}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the bridge listens");
+    killpg(group, Signal::SIGTERM).unwrap();
+    shell.wait().await.unwrap();
+    // The shell may be gone before its bridge is.
+    while killpg(group, None).is_ok() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 struct Daemon {
     child: Child,
     client: LocalClient,
@@ -1061,11 +1097,21 @@ async fn a_bridges_state_is_opened_by_a_bridge_alone() {
         command.arg("run").args(person.then_some("--person"));
         command.arg("--state-dir").arg(bridges.path());
         let said = refused_start(command).await;
-        assert!(
-            said.contains("belongs to a bridge") && said.contains("rtkd bridge PLATFORM"),
-            "{said}"
-        );
+        assert!(said.contains("belongs to a bridge"), "{said}");
+        // The command it names works as it stands there.
+        let named = said.split('`').find(|named| named.contains("rtkd bridge"));
+        starts_as_written(bridges.path(), named.unwrap()).await;
     }
+    // Its configuration names somebody else than its spaces were told.
+    let config = bridges.path().join("bridge.toml");
+    let named = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, named.replace("Acme Bridges", "Somebody Else")).unwrap();
+    let said = refused_start(bridge_command(bridges.path()).await).await;
+    assert!(
+        said.contains("operated by `Acme Bridges`") && said.contains("`Somebody Else`"),
+        "{said}"
+    );
+    std::fs::write(&config, named).unwrap();
     std::fs::copy(
         bridges.path().join("bridge.toml"),
         agents.path().join("bridge.toml"),

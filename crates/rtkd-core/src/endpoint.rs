@@ -374,11 +374,12 @@ impl EnrollAs {
     /// §17.5), so the command that starts it does not decide it.
     fn standing(asked: Option<&Self>, identity: &Identity) -> Result<Self> {
         let kind = identity.credential.statement.kind;
+        let custody = &identity.certificate.statement.key_custody;
         // Every service is one an operator holds the keys of.
         let bridge = kind == PrincipalKind::Service;
         match asked {
             Some(Self::Agent | Self::Person) if bridge => Err(Error::denied(
-                "this state directory belongs to a bridge: start its installed service, or `rtkd bridge PLATFORM --state-dir DIRECTORY --config FILE`",
+                "this state directory belongs to a bridge: start its installed service, or `head -c 32 /dev/urandom | rtkd bridge PLATFORM --state-dir DIRECTORY --config FILE --token-stdin`",
             )),
             Some(Self::Bridge(_)) if !bridge => Err(Error::denied(
                 "this state directory belongs to an endpoint that is no bridge: start it with `rtk daemon run`, and give the bridge a new state directory",
@@ -386,8 +387,19 @@ impl EnrollAs {
             Some(Self::Person) if kind != PrincipalKind::Human => Err(Error::denied(
                 "this installation already belongs to an agent: a person starts with a new state directory",
             )),
-            Some(asked) => Ok(asked.clone()),
-            None => Ok(match &identity.certificate.statement.key_custody {
+            Some(asked) => match (asked, custody) {
+                // Everybody in its spaces is told the certified name (§17.6).
+                (Self::Bridge(named), KeyCustody::OperatedBy(certified)) if named != certified => {
+                    Err(Error::Explained {
+                        outcome: Outcome::PolicyDenied,
+                        reason: format!(
+                            "this bridge is certified as operated by `{certified}`, and its configuration names the operator `{named}`: name `{certified}` there, or give the bridge of `{named}` a new state directory"
+                        ),
+                    })
+                }
+                _ => Ok(asked.clone()),
+            },
+            None => Ok(match custody {
                 KeyCustody::OperatedBy(operator) if bridge => Self::Bridge(operator.clone()),
                 _ => Self::Agent,
             }),
