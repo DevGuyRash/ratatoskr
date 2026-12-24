@@ -950,7 +950,15 @@ impl Custodian {
                     )?;
                     txn.registry_mut().record_importer(version, importer);
                     txn.verifier = Some(verifier);
-                    if let Some(ledger) = txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
+                    // A value that joined another lineage lowers that one's ceiling once its secret
+                    // is accepted, and never the ceiling of the lineage its policy only proposes.
+                    let own = txn
+                        .registry()
+                        .version(version)
+                        .is_some_and(|registered| registered.lineage == policy.lineage);
+                    if own
+                        && let Some(ledger) =
+                            txn.registry_mut().ledgers_mut().get_mut(&policy.lineage)
                     {
                         crate::accept::apply_policy_cap(ledger, policy, new_lineage)?;
                     }
