@@ -21,7 +21,8 @@ use tokio::time::Instant;
 
 /// How often it looks for calls nobody knows the end of.
 const TICK: Duration = Duration::from_secs(20);
-/// The wait after the first answer that settled nothing. It doubles with every further one.
+/// The wait after the first answer that settled nothing, which doubles with every further one, and
+/// after a call that nobody could be asked about, for example without the broker.
 const FIRST_WAIT: Duration = Duration::from_secs(30);
 /// How often one call is asked about while the daemon runs: for about two hours. Each question to
 /// a shortener spends a use of its key, and an answer that late rarely changes.
@@ -31,7 +32,24 @@ const MOST_QUESTIONS: u32 = 8;
 /// `rtk run`.
 const SECRET_USE: &str = "secret.use";
 
-/// The calls that were asked about without an answer: how often, and when again.
+/// What became of one unknown outcome in one pass.
+pub(crate) enum Pass {
+    Settled,
+    /// Somebody was asked, and the answer settled nothing.
+    Unanswered,
+    NotAsked,
+}
+impl Pass {
+    fn asked(settled: bool) -> Self {
+        if settled {
+            Self::Settled
+        } else {
+            Self::Unanswered
+        }
+    }
+}
+
+/// The calls that are still open: how often each was asked about, and when again.
 #[derive(Default)]
 struct Waits(BTreeMap<RequestId, (u32, Instant)>);
 impl Waits {
@@ -44,6 +62,10 @@ impl Waits {
         let (asked, next) = self.0.entry(request).or_insert((0, Instant::now()));
         *next = Instant::now() + FIRST_WAIT * 2u32.pow(*asked);
         *asked += 1;
+    }
+    fn not_asked(&mut self, request: RequestId) {
+        let (_, next) = self.0.entry(request).or_insert((0, Instant::now()));
+        *next = Instant::now() + FIRST_WAIT;
     }
 }
 
@@ -123,14 +145,15 @@ async fn secret_uses(
                 .await
                 .map_err(domain)?
             else {
-                return Ok(false);
+                return Ok(Pass::NotAsked);
             };
             let AttemptReport::Done { .. } = custodian_report(context, &permit).await? else {
-                return Ok(false);
+                return Ok(Pass::Unanswered);
             };
             runner
                 .settle_shown(&client, &permit, answered(None))
                 .await
+                .map(Pass::asked)
                 .map_err(domain)
         }
         .await;
@@ -169,7 +192,7 @@ async fn shortenings(
                 .ended(&call, &permit)
                 .await?
                 else {
-                    return Ok(false);
+                    return Ok(Pass::Unanswered);
                 };
                 runner
                     .settle_shown(&client, &permit, shown)
@@ -177,7 +200,13 @@ async fn shortenings(
                     .map_err(domain)?;
             }
             // Also one that somebody else settled, or whose end was recorded just before a crash.
-            sdk.keep_settled_shortening(&call).await.map_err(domain)
+            Ok(
+                if sdk.keep_settled_shortening(&call).await.map_err(domain)? {
+                    Pass::Settled
+                } else {
+                    Pass::NotAsked
+                },
+            )
         }
         .await;
         note(context, waits, call.request, settled);
@@ -201,19 +230,20 @@ async fn exchanges(
     Ok(())
 }
 
-fn note(context: &DispatchContext, waits: &mut Waits, request: RequestId, settled: Result<bool>) {
+fn note(context: &DispatchContext, waits: &mut Waits, request: RequestId, settled: Result<Pass>) {
     match settled {
-        Ok(true) => {
+        Ok(Pass::Settled) => {
             waits.0.remove(&request);
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
             tracing::info!(%request, "an unknown outcome was settled");
         }
-        Ok(false) => waits.unanswered(request),
+        Ok(Pass::Unanswered) => waits.unanswered(request),
+        Ok(Pass::NotAsked) => waits.not_asked(request),
         Err(error) => {
             tracing::debug!(%request, outcome = %error.outcome(), "an unknown outcome stays open");
-            waits.unanswered(request);
+            waits.not_asked(request);
         }
     }
 }

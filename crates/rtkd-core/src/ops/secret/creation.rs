@@ -15,6 +15,7 @@
 //! made before these paths existed still decode.
 use super::*;
 use crate::custody::{CustodianPeer, ExchangeTarget};
+use crate::reconciler::Pass;
 use crate::secret_state::{self, Exchanging, Record};
 use rtk_custodian::protocol::{
     AttemptReport, CreatorContext, ExchangeEnd, GenerateSpec, IngestAnswer,
@@ -196,25 +197,26 @@ fn target_of(record: &Record) -> Result<ExchangeTarget> {
     }
 }
 
-/// Go on with the exchange `request` of the secret `handle` (§10.6), and say whether it is over:
-/// the secret is installed, or it is known that this exchange leaves no credential behind.
+/// Go on with the exchange `request` of the secret `handle` (§10.6). It is settled once the secret
+/// is installed, or it is known that this exchange leaves no credential behind.
 pub(crate) async fn finish_exchange(
     handle: SecretHandleId,
     request: rtk_types::RequestId,
     context: &Arc<DispatchContext>,
     endpoint: &Arc<crate::endpoint::EndpointRuntime>,
-) -> Result<bool> {
+) -> Result<Pass> {
     let _write = secret_state::lock(handle).await;
     let Some(mut record) = secret_state::load_exchanging(&context.state_dir, handle, request)?
     else {
         // The activation finished it meanwhile.
-        return Ok(true);
+        return Ok(Pass::Settled);
     };
     if record.creator.principal != endpoint.principal() {
-        return Ok(false);
+        return Ok(Pass::NotAsked);
     }
     let answer = match how_ended(&record, request, context, endpoint).await? {
-        Ended::Unknown => return Ok(false),
+        Ended::Unknown { asked: true } => return Ok(Pass::Unanswered),
+        Ended::Unknown { asked: false } => return Ok(Pass::NotAsked),
         Ended::Created(answer) => Some(*answer),
         Ended::Nothing => None,
     };
@@ -233,14 +235,17 @@ pub(crate) async fn finish_exchange(
         }
         _ => secret_state::save_waiting(&context.state_dir, &record)?,
     }
-    Ok(true)
+    Ok(Pass::Settled)
 }
 
 enum Ended {
     Created(Box<IngestAnswer>),
     /// It leaves no credential behind.
     Nothing,
-    Unknown,
+    /// Whether somebody was asked about it.
+    Unknown {
+        asked: bool,
+    },
 }
 
 /// How the exchange `request` of `record` ended, after asking whoever knows it.
@@ -252,14 +257,15 @@ async fn how_ended(
 ) -> Result<Ended> {
     let runner = EffectRunner::new(endpoint.endpoint().clone());
     let client = endpoint.sequencer().await?;
-    if let Some(permit) = runner
+    let question = runner
         .open_question(&client, record.space, request)
         .await
-        .map_err(domain)?
-        && let Some(shown) = shown(&target_of(record)?, &permit, context, endpoint).await?
+        .map_err(domain)?;
+    if let Some(permit) = &question
+        && let Some(shown) = shown(&target_of(record)?, permit, context, endpoint).await?
     {
         runner
-            .settle_shown(&client, &permit, shown)
+            .settle_shown(&client, permit, shown)
             .await
             .map_err(domain)?;
     }
@@ -280,7 +286,9 @@ async fn how_ended(
                 _ => Ended::Nothing,
             },
             EffectStanding::NotDone | EffectStanding::Ended => Ended::Nothing,
-            EffectStanding::Started | EffectStanding::AwaitsReconciler => Ended::Unknown,
+            EffectStanding::Started | EffectStanding::AwaitsReconciler => Ended::Unknown {
+                asked: question.is_some(),
+            },
         },
     )
 }
@@ -359,7 +367,7 @@ async fn exchange(
         match how_ended(record, earlier.request, context, &endpoint).await? {
             Ended::Created(answer) => return Ok(*answer),
             Ended::Nothing => {}
-            Ended::Unknown => {
+            Ended::Unknown { .. } => {
                 return Err(Error::refused(
                     Outcome::OutcomeUnknown { reason: None },
                     "the issuer may have issued a credential",
