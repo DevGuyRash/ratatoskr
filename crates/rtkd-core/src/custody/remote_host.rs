@@ -187,11 +187,7 @@ pub async fn init(
         .ok_or_else(|| Error::malformed("the custodian's host name"))?;
     let name = name.trim_matches(['[', ']']).to_owned();
     rtk_ipc::ensure_secure_socket_dir(state)?;
-    for (source, target) in [(release_trust, RELEASE_TRUST), (conformance, CONFORMANCE)] {
-        if let Some(source) = source {
-            write(&files.join(target), &std::fs::read(source)?)?;
-        }
-    }
+    keep_records(&files, release_trust, conformance)?;
 
     // The authority signs these two server keys and is then gone: another server key means
     // connecting the daemon again.
@@ -235,6 +231,29 @@ pub async fn init(
         &rtk_codec::to_vec(&host).map_err(domain)?,
     )?;
     status(state)
+}
+
+/// On the custodian's machine, after an update of the program or where [`init`] had none: take the
+/// release signers' records for the build that runs now, and show the class it states with them. A
+/// running custodian states it when it restarts.
+pub fn records(state: &Path, release_trust: Option<&Path>, conformance: &Path) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    keep_records(&files, release_trust, Some(conformance))?;
+    status(state)
+}
+
+fn keep_records(
+    files: &Path,
+    release_trust: Option<&Path>,
+    conformance: Option<&Path>,
+) -> Result<()> {
+    for (source, target) in [(release_trust, RELEASE_TRUST), (conformance, CONFORMANCE)] {
+        if let Some(source) = source {
+            write(&files.join(target), &std::fs::read(source)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// On the custodian's machine: its keys, to compare with what others show for it, and the class it

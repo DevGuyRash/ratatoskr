@@ -440,7 +440,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await;
 
     // ---- A custodian brought back from before all that is told again (§7.11 "Backups") ----
-    let (c_custodian, c_peer) = separate_custodian(before.path()).await;
+    let (c_custodian, c_peer) = separate_custodian(before.path(), true).await;
     assert!(!ended(&c_custodian, revoked).await, "it knows of no end");
     let (member, state) = c.stop().await;
     let c = Party::resume(&world, member, state, Some(apart(c_peer))).await;

@@ -1025,22 +1025,9 @@ impl CustodianPeer {
     pub async fn gate(&self, request: GateCall) -> Result<GateAnswer> {
         #[cfg(feature = "remote-custodian")]
         if let Self::Remote(remote) = self {
-            // Reading what it holds, and ending it, need no class. Everything else puts a value
-            // into its custody or uses one there.
-            let needs_class = !matches!(
-                request,
-                GateCall::Inventory { .. }
-                    | GateCall::Explain { .. }
-                    | GateCall::Ledger { .. }
-                    | GateCall::AdapterClasses { .. }
-                    | GateCall::Conformance
-                    | GateCall::ReserveStatus { .. }
-                    | GateCall::Revoke { .. }
-                    | GateCall::Burn { .. }
-                    | GateCall::Retire { .. }
-                    | GateCall::DestroyCell { .. }
-            );
-            if needs_class && let Some(reason) = self.withheld() {
+            if request.needs_class()
+                && let Some(reason) = self.withheld()
+            {
                 return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
             }
             return remote.call(request).await;
@@ -1906,7 +1893,6 @@ fn recorded(
     }
 }
 
-/// What a user install's custodian states: it runs as the agents' own user (§17.5).
 /// When this build's statement was first made here: KT carries its digest, so a restart of the
 /// same build states the same thing.
 fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {

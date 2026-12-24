@@ -1028,8 +1028,8 @@ async fn shared_ping() {
 /// anything is sent, and the value is in nothing the endpoint keeps. A reply that the adapter
 /// rejects leaves the outcome unknown on the custodian's record as on the endpoint's, and a use
 /// that began is never answered as one that did not happen because the secret has ended since.
-/// SC-1 is in force only for a custodian that stands on another machine (§17.5): with the same one,
-/// that nobody has placed, nothing is used.
+/// SC-1 is in force only for a custodian that stands on another machine (§17.5): with the same one
+/// on the daemon's own machine, nothing is used.
 #[cfg(feature = "test-support")]
 #[test]
 fn a_caller_uses_a_bound_secret_through_the_local_api() {
@@ -1060,9 +1060,9 @@ async fn local_use() {
         .await;
     let mut context = (*r.alice.context).clone();
     let peer = |remote| Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(remote)));
-    context.custodian = peer(custody.remote(&context.state_dir).await);
-    let unplaced = Arc::new(context.clone());
-    context.custodian = peer(custody.remote(&context.state_dir).await.assume_apart());
+    context.custodian = peer(custody.remote(&context.state_dir, false).await);
+    let beside = Arc::new(context.clone());
+    context.custodian = peer(custody.remote(&context.state_dir, true).await);
     let context = Arc::new(context);
     let fresh = || {
         r.base
@@ -1108,7 +1108,7 @@ async fn local_use() {
 
     let body = br#"{"built":true}"#;
     let refused = asked(
-        unplaced,
+        beside,
         fresh(),
         9,
         "bound:webhook-v1:deliver_event",

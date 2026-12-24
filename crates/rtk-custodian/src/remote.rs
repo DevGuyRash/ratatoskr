@@ -6,8 +6,10 @@
 //!
 //! SC-1 needs a different machine (§7.11). Both sides compare marks of the machines they run on at
 //! every exchange, made under a name the client draws at random, so that they tell nobody which
-//! machine it is. The custodian withholds its class from a call unless the marks prove two
-//! machines and the client has read this statement's digest in its principal's KT entry (§25 F2).
+//! machine it is. The custodian refuses a call that needs its class ([`GateCall::needs_class`])
+//! unless the marks prove two machines and the client has read this statement's digest in its
+//! principal's KT entry (§25 F2). It decides that for each call by itself, so that no other call
+//! changes the answer.
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
 use rtk_identity::HostMark;
@@ -159,8 +161,10 @@ impl RemoteClient {
 }
 
 /// The use API as `rtkd remote-custodian serve` serves it. Every client must both chain to a selected
-/// CA and match a pinned SPKI. The listener is owned by this future; every child is cancelled
-/// and joined on shutdown, including peers stalled before authentication or in a frame.
+/// CA and match a pinned SPKI. The custodian stands apart from its endpoint from here on, whatever
+/// class it can state: no client gets a value out of it. The listener is owned by this future; every
+/// child is cancelled and joined on shutdown, including peers stalled before authentication or in a
+/// frame.
 pub async fn serve_remote(
     custodian: Custodian,
     listener: tokio::net::TcpListener,
@@ -173,6 +177,7 @@ pub async fn serve_remote(
     if client_pins.is_empty() || client_pins.len() > 256 {
         return Err(Error::malformed("remote custodian clients"));
     }
+    custodian.stand_apart();
     let statement = custodian.statement()?;
     let digest = statement.statement.digest()?;
     let config =
@@ -201,8 +206,13 @@ pub async fn serve_remote(
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
                         let Call { published, call } = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
-                        custodian.establish_conformance(separate && published == Some(digest));
-                        let answer = crate::serve::answer_gate(&custodian, call).await;
+                        let established = separate && published == Some(digest);
+                        if established { custodian.establish_conformance(true); }
+                        let answer = if established || !call.needs_class() {
+                            crate::serve::answer_gate(&custodian, call).await
+                        } else {
+                            GateAnswer::Refused(Outcome::UnsupportedForRecipient)
+                        };
                         rtk_ipc::write_frame(&mut stream, &rtk_codec::to_vec(&answer)?, MAX_CALL_BYTES).await?;
                         Ok::<_, Error>(())
                     }).await;

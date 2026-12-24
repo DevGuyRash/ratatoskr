@@ -278,6 +278,18 @@ enum RemoteStep {
         #[arg(long, requires = "release_trust")]
         conformance: Option<PathBuf>,
     },
+    /// On the custodian's machine, after each update of this program: take the release signers'
+    /// conformance record for the new build. A running custodian states its class with it when it
+    /// restarts.
+    Records {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        conformance: PathBuf,
+        /// The release trust, where `init` had none or its signers changed.
+        #[arg(long)]
+        release_trust: Option<PathBuf>,
+    },
     /// On the custodian's machine: show its keys and the class it states.
     Status {
         #[arg(long)]
@@ -785,43 +797,12 @@ fn entry() -> Result<()> {
             }
         }),
         #[cfg(feature = "remote-custodian")]
-        Command::RemoteCustodian { step } => runtime()?.block_on(async {
-            use rtkd_core::custody::remote_host;
-            match step {
-                RemoteStep::Init {
-                    state_dir,
-                    url,
-                    addresses,
-                    listen,
-                    release_trust,
-                    conformance,
-                } => {
-                    remote_host::init(
-                        &state_dir,
-                        &url,
-                        addresses,
-                        listen,
-                        release_trust.as_deref(),
-                        conformance.as_deref(),
-                    )
-                    .await
-                }
-                RemoteStep::Status { state_dir } => remote_host::status(&state_dir),
-                RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
-                RemoteStep::Admit { state_dir, code } => {
-                    remote_host::admit(&state_dir, &code).await
-                }
-                RemoteStep::Connect { state_dir, code } => {
-                    remote_host::connect(&state_dir, &code).await
-                }
-                RemoteStep::Serve { state_dir } => {
-                    remote_host::serve(&state_dir, async {
-                        let _ = shutdown_signal().await;
-                    })
-                    .await
-                }
-            }
-        }),
+        Command::RemoteCustodian { step } => {
+            // Its keys and secrets are in no core dump, and no other process of its user reads them.
+            #[cfg(target_os = "linux")]
+            rtkd_core::process::prepare_service()?;
+            runtime()?.block_on(remote_custodian(step))
+        }
         #[cfg(any(unix, windows))]
         Command::Recovery { step } => runtime()?.block_on(async {
             match step {
@@ -1540,6 +1521,45 @@ fn install(args: InstallArgs) -> Result<()> {
         Outcome::CapabilityAbsent,
         "system service installation on this platform",
     ))
+}
+#[cfg(feature = "remote-custodian")]
+async fn remote_custodian(step: RemoteStep) -> Result<()> {
+    use rtkd_core::custody::remote_host;
+    match step {
+        RemoteStep::Init {
+            state_dir,
+            url,
+            addresses,
+            listen,
+            release_trust,
+            conformance,
+        } => {
+            remote_host::init(
+                &state_dir,
+                &url,
+                addresses,
+                listen,
+                release_trust.as_deref(),
+                conformance.as_deref(),
+            )
+            .await
+        }
+        RemoteStep::Records {
+            state_dir,
+            conformance,
+            release_trust,
+        } => remote_host::records(&state_dir, release_trust.as_deref(), &conformance),
+        RemoteStep::Status { state_dir } => remote_host::status(&state_dir),
+        RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
+        RemoteStep::Admit { state_dir, code } => remote_host::admit(&state_dir, &code).await,
+        RemoteStep::Connect { state_dir, code } => remote_host::connect(&state_dir, &code).await,
+        RemoteStep::Serve { state_dir } => {
+            remote_host::serve(&state_dir, async {
+                let _ = shutdown_signal().await;
+            })
+            .await
+        }
+    }
 }
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
