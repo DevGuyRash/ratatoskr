@@ -560,6 +560,19 @@ impl Member {
         Self::enroll_with_feeds(pki, seed, kind, pki.feeds(1)).await
     }
 
+    /// As [`Member::enroll`], with one more rule in its first consent manifest.
+    pub async fn enroll_with_rule(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        rule: ConsentRule,
+    ) -> Member {
+        let (feeds, custody) = (pki.feeds(1), KeyCustody::PrincipalHeld);
+        let member = Self::enroll_undecided(pki, seed, kind, feeds, custody, false).await;
+        configure_first_consent(pki, &member.endpoint, member.principal, Some(rule)).await;
+        member
+    }
+
     /// As [`Member::enroll`], with the authority feeds this endpoint starts from.
     pub async fn enroll_with_feeds(
         pki: &Pki,
@@ -925,15 +938,26 @@ impl Member {
 /// The enrollment consent manifest: everyone is allowed every inbound action for 30 days, and an
 /// agent's operator policy names its own org.
 async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
+    configure_first_consent(pki, endpoint, principal, None).await;
+}
+
+async fn configure_first_consent(
+    pki: &Pki,
+    endpoint: &Endpoint,
+    principal: PrincipalId,
+    extra: Option<ConsentRule>,
+) {
     let now = pki.now();
     let expires = now.saturating_add(DurationMs::from_days(30));
+    let mut rules = default_rules(expires, ConsentDecision::Allow);
+    rules.extend(extra);
     endpoint
         .configure_consent(
             Some(ConsentManifest {
                 principal,
                 version: 1,
                 base_version: None,
-                rules: default_rules(expires, ConsentDecision::Allow),
+                rules,
                 issued_at: now,
             }),
             Some(rtk_policy::AgentConsentPolicy {

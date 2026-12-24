@@ -270,45 +270,21 @@ async fn a_bridge_opt_in_from_a_newly_linked_device_withdraws_nothing() {
     new.close().await;
 }
 
-/// Bob opted in to a bridge. While his laptop is away he withdraws that on his phone. What the laptop had
-/// written meanwhile, copied from its old decision, does not bring the bridge back, and what it takes
-/// back besides is not lost. Opting in from the manifest stays as easy as the first time (§12.9).
+/// Bob opted in to a bridge on his laptop. While that is away, his phone, whose own manifest does not
+/// opt in, withdraws it from what he published. What the laptop had written meanwhile, copied from its
+/// old decision, does not bring the bridge back, and what it takes back besides is not lost. Opting in
+/// from the manifest stays as easy as the first time (§12.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawn_bridge_opt_in_does_not_return_with_what_an_absent_device_wrote() {
     use rtk_types::HasOutcome;
     let mut new = NewPhone::after(501, 1).await;
     let space = new.space;
-    let bridge = rtk_types::RegistrationId::from_bytes([9; 16]);
     let candidates = || {
         vec![rtk_sdk::BridgeCandidate::new(
-            bridge,
+            BRIDGE,
             "slack".into(),
             "acme",
         )]
-    };
-    // The manifest of one device, with the opt-in or without it.
-    let decides = async |member: &Member, version: u64, opts_in: bool| {
-        let now = member.endpoint.now();
-        let rule = rtk_proto::ConsentRule::new(
-            rtk_proto::ConsentSubject::ViaBridge,
-            rtk_proto::ConsentAction::Derivatives,
-            rtk_proto::ConsentDecision::Allow,
-            None,
-            rtk_proto::ConsentScope::Space(space),
-            Some(now.saturating_add(rtk_types::DurationMs::from_days(7))),
-            false,
-            Some(rtk_proto::BridgeTarget::Attachment(bridge)),
-            None,
-        );
-        let manifest = rtk_proto::ConsentManifest {
-            principal: member.principal,
-            version,
-            base_version: None,
-            rules: opts_in.then(|| rule.unwrap()).into_iter().collect(),
-            issued_at: now,
-        };
-        let endpoint = &member.endpoint;
-        endpoint.configure_consent(Some(manifest), None).await
     };
     let holds = async |member: &Member, value: DerivativeValue, bridged: bool| {
         eventually(&member.endpoint, || async {
@@ -319,15 +295,12 @@ async fn a_withdrawn_bridge_opt_in_does_not_return_with_what_an_absent_device_wr
             decided
                 .fresh(new.bob.principal, space, endpoint.now(), day)
                 .is_some_and(|held| {
-                    held.value == value && held.bridge_attachments.contains(&bridge) == bridged
+                    held.value == value && held.bridge_attachments.contains(&BRIDGE) == bridged
                 })
         })
         .await;
     };
     let allow = DerivativeValue::Allow;
-    for member in [&new.bob, &new.phone] {
-        decides(member, 2, true).await.unwrap();
-    }
     let opted = new.bob.endpoint.sync_bridge_consent(space, candidates());
     let opted = opted.await.unwrap().expect("the first opt-in");
     new.b.wait_accepted(opted, WAIT).await.unwrap();
@@ -336,7 +309,6 @@ async fn a_withdrawn_bridge_opt_in_does_not_return_with_what_an_absent_device_wr
     }
 
     // Twice the same, so that the second one passes the number of the withdrawal.
-    decides(&new.phone, 3, false).await.unwrap();
     for values in [
         [DerivativeValue::Allow, DerivativeValue::Allow],
         [DerivativeValue::WithinSpace, DerivativeValue::Deny],
@@ -391,6 +363,8 @@ async fn a_withdrawn_bridge_opt_in_does_not_return_with_what_an_absent_device_wr
     new.close().await;
 }
 
+const BRIDGE: rtk_types::RegistrationId = rtk_types::RegistrationId::from_bytes([9; 16]);
+
 /// Alice and Bob in a space where Bob published `allow`, and a phone he linked and brought in after.
 struct NewPhone {
     alice: Member,
@@ -408,7 +382,23 @@ impl NewPhone {
         let pki = common::system_pki();
         let broker = pki.sqlite_broker();
         let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-        let mut bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+        // On his laptop he opted in to one bridge, wherever it is attached.
+        let opts_in = rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::ViaBridge,
+            rtk_proto::ConsentAction::Derivatives,
+            rtk_proto::ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            Some(
+                pki.now()
+                    .saturating_add(rtk_types::DurationMs::from_days(7)),
+            ),
+            false,
+            Some(rtk_proto::BridgeTarget::Attachment(BRIDGE)),
+            None,
+        );
+        let human = PrincipalKind::Human;
+        let mut bob = Member::enroll_with_rule(&pki, seed + 1, human, opts_in.unwrap()).await;
         common::introduce(&alice, &bob).await;
         let connect =
             |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
@@ -439,8 +429,7 @@ impl NewPhone {
                 member.endpoint.space_info(space).await.unwrap().epoch == epoch
             })
             .await;
-            let known = member.endpoint.acknowledge_membership(space, None).await;
-            known.ok();
+            accepts_everybody(member, space).await;
         }
         let new = NewPhone {
             alice,
@@ -635,8 +624,7 @@ async fn a_narrowed_consent_is_widened_by_a_new_decision_and_by_nothing_else() {
             member.endpoint.space_info(space).await.unwrap().epoch == epoch
         })
         .await;
-        let known = member.endpoint.acknowledge_membership(space, None).await;
-        known.ok();
+        accepts_everybody(member, space).await;
     }
     let author = bob.principal;
     let held = async |member: &Member| {
@@ -785,8 +773,7 @@ async fn a_narrowed_consent_is_widened_by_a_new_decision_and_by_nothing_else() {
             member.endpoint.space_info(space).await.unwrap().epoch == epoch
         })
         .await;
-        let known = member.endpoint.acknowledge_membership(space, None).await;
-        known.ok();
+        accepts_everybody(member, space).await;
     }
     // She holds nothing of Bob's, and still takes no widening that his controllers did not sign.
     let one_key = sign(&to_sign(DerivativeValue::Allow).await, &his[..1]);
@@ -934,6 +921,18 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
     }
     a.close().await;
     b.close().await;
+}
+
+/// The member accepts who joined since it last did. Until then what it says waits, unless it only takes
+/// something back.
+async fn accepts_everybody(member: &Member, space: rtk_types::SpaceId) {
+    match member.endpoint.acknowledge_membership(space, None).await {
+        Ok(_) => {}
+        Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
+            confirm(member, space, proposal).await
+        }
+        Err(error) => panic!("{error}"),
+    }
 }
 
 /// The member confirms `proposal` in a ceremony on a separated device.
