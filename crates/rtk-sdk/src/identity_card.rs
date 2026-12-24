@@ -181,7 +181,11 @@ impl IdentityCard {
         record: impl FnOnce(PrincipalFacts) -> Result<()>,
     ) -> Result<()> {
         let principal = self.principal();
-        let held = facts::load(ctx.tx, principal)?;
+        // What another org claimed of this person is no part of their history, and its log says
+        // nothing about this one. Which of the two stands is for the record to decide.
+        let org = self.facts.credential.statement.org;
+        let held =
+            facts::load(ctx.tx, principal)?.filter(|held| held.credential.statement.org == org);
         if !self
             .facts
             .in_log(ctx.tx, held.as_ref(), ctx.now, &ctx.inner.trust)?

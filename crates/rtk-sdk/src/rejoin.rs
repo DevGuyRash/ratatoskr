@@ -304,14 +304,12 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
 
 /// The broker of `partner` saw a later state of this device than the one it has: the database is an
 /// older copy. That is the word of one partner. So it ends this device's part in the spaces that
-/// partner sequences, where a readmission brings it back, and in no other (§4.6, §18.1). A space
-/// already given up since the start is not given up again.
+/// partner sequences, where a readmission brings it back, and in no other (§4.6, §18.1).
 pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner) -> Result<()> {
     for record in space::all(ctx.tx)? {
         let space = record.space;
         if record.state != SpaceState::Active
             || crate::sequencer::partner(ctx.tx, space)?.as_ref() != Some(partner)
-            || ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true)
         {
             continue;
         }
@@ -321,6 +319,7 @@ pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner
         views_unknown(ctx.tx, Some(space))?;
         ctx.tx.delete(FLOW, space.as_bytes())?;
         ctx.tx.delete(READMITTERS, space.as_bytes())?;
+        crate::permission::forget_in(ctx.tx, space)?;
         ctx.tx.put(PARTNER_HELD, space.as_bytes(), &true)?;
         rejoin_anew(ctx.tx, record)?;
     }

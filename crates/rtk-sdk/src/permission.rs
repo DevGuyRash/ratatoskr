@@ -350,6 +350,11 @@ pub(crate) fn forget(tx: &crate::store::Tx<'_>) -> Result<()> {
     tx.delete_prefix(PERMISSION, &[])
 }
 
+/// [`forget`] for one space.
+pub(crate) fn forget_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete_prefix(PERMISSION, space.as_bytes())
+}
+
 /// A commit was applied that took out the leaves in `removes`; `own` names it if this device made
 /// it. Nobody whose device was taken out comes back by a yes from before, and a yes the new state no
 /// longer allows ends.
