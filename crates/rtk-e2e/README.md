@@ -22,7 +22,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [evidence_gap](tests/evidence_gap.rs) | A restored broker's evidence-gap mark, an ordinary restart, and a token that cannot settle the marked effect |
 | [network_lifecycle](tests/network_lifecycle.rs) | Certificate issuance, renewal, replacement, restart and relay failure |
 | [release_channel](tests/release_channel.rs) | Native installer verification of delivered bytes and persisted downgrade authority |
-| [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, attacks, damage, restart, upgrade and removal |
+| [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, a veiled use, attacks, damage, restart, upgrade and removal |
 | [remote_custodian](tests/remote_custodian.rs) | A custodian on another machine, for which a disposable guest stands: setup, SC-1 and its absence on the same machine, a signing key put there from a second computer, its use and its end |
 | [wording](tests/wording.rs) | Appendix F wording in CLI strings, rendered labels and six counterexamples |
 
@@ -38,16 +38,16 @@ The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordere
 
 [system_install](tests/system_install.rs) needs root, distinct accounts and systemd, so it boots a disposable QEMU/KVM guest as an ordinary user. The guest runs the host's own kernel image and read-only `/usr` over 9p, keeps every write in memory, has no network, and is gone when the test ends. It needs `/dev/kvm`, `qemu-system-x86_64`, `cpio`, systemd and a readable `/usr/lib/modules/<version>/vmlinuz` with its 9p modules; `RTK_GUEST_KERNEL=<version>` picks one. Without them the test fails, unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
 
-A base installs the services and brings them to SC-2. The parts `custody`, `upgrades`, `organization` and `removal` then each start from what the base left, two guests at a time. While you work on one, name it after `--`: only that part runs, on the base an earlier run left for the same builds of `rtkd`, `rtk-broker` and `rtk-cell-init`. That proves nothing by itself.
+A base installs the services and brings them to SC-2. The parts `custody`, `veiled`, `upgrades`, `organization` and `removal` then each start from what the base left, two guests at a time. While you work on one, name it after `--`: only that part runs, on the base an earlier run left for the same builds of `rtkd`, `rtk-broker` and `rtk-cell-init`. That proves nothing by itself.
 
-Two parts do not pass yet and run only by name: `veiled`, a veiled use in a hardware cell, and `journey`, the installed `rtkd run` and `rtkd bridge slack` posting by themselves. The proof lists both under `not_covered`, and a record that names an `rtk-cell-init` cannot be signed with it.
+One part does not pass yet and runs only by name: `journey`, the installed `rtkd run` and `rtkd bridge slack` posting by themselves. The proof lists it under `not_covered`.
 
 A passing run of all of it writes `target/system-install-proof.json`, which names the build it proved. The `release-records` tool turns that into the records an installation needs, signed by whoever ships the build:
 
 ```sh
 cargo test --locked -p rtk-e2e --test system_install
 cargo run --locked -p rtk-e2e --example release-records -- trust DESK OUTPUT
-cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION target/debug/rtkd target/system-install-proof.json OUTPUT
+cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION target/debug/rtkd target/system-install-proof.json OUTPUT CELL-INIT
 ```
 
 [remote_custodian](tests/remote_custodian.rs) boots the same guest as a second machine with one forwarded port, and writes `target/remote-custodian-proof.json`. Sign its record the same way, without the cell init, and give `release-trust.rce` and `conformance.rce` to `rtkd remote-custodian init`. A guest is run by this host, so the test shows that the parts work between two kernels, not that such a guest separates anything.
