@@ -5566,6 +5566,26 @@
         ],
         "type": "object"
       },
+      "DerivativeConsentView": {
+        "description": "The published decision, and what it means for what its author writes.",
+        "properties": {
+          "explanation": {
+            "default": "",
+            "type": "string"
+          },
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "seq": {
+            "$ref": "#/components/schemas/Seq"
+          }
+        },
+        "required": [
+          "generation",
+          "seq"
+        ],
+        "type": "object"
+      },
       "DerivativePolicy": {
         "properties": {
           "bridge_platforms": {
@@ -8447,6 +8467,30 @@
         ],
         "type": "object"
       },
+      "GatewayClosedAuthors": {
+        "description": "Members whose messages no delegate can read, because they have not allowed them to leave the\nspace. The delegate is told only `not-found`.",
+        "properties": {
+          "authors": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "explanation": {
+            "description": "What that means and who can change it.",
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "authors",
+          "explanation"
+        ],
+        "type": "object"
+      },
       "GatewayExaminationView": {
         "description": "What an assistant has been shown to do, never what it is assumed to do.",
         "properties": {
@@ -8559,6 +8603,13 @@
       "GatewayView": {
         "description": "Public gateway declaration and delegates, never their credentials.",
         "properties": {
+          "closed": {
+            "description": "Whose messages the delegates cannot read, for each space where that is so (§12.9).",
+            "items": {
+              "$ref": "#/components/schemas/GatewayClosedAuthors"
+            },
+            "type": "array"
+          },
           "delegates": {
             "items": {
               "$ref": "#/components/schemas/PrincipalId"
@@ -18530,6 +18581,79 @@
           }
         ]
       },
+      "Reply_DerivativeConsentView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/DerivativeConsentView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DerivativeConsentView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_DeviceView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -26623,6 +26747,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_Departure"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_DerivativeConsentView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_DerivativeConsentView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -44015,7 +44159,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Committed"
+                      "$ref": "#/components/schemas/Response_DerivativeConsentView"
                     },
                     {
                       "properties": {
