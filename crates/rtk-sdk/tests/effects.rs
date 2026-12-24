@@ -3934,6 +3934,31 @@ async fn an_executors_result_does_not_hide_its_unknown_outcome_from_others() {
     t.c.close().await;
 }
 
+/// Bob's disk goes back to `snapshot`. He is readmitted and reads the journal again.
+async fn restored(p: &mut Pair, snapshot: &[u8]) -> BrokerClient {
+    p.bob.restore(&p.pki, snapshot).await;
+    assert_eq!(
+        p.bob.endpoint.startup_state(),
+        rtk_sdk::StartupState::Restored
+    );
+    let b = BrokerClient::start(p.bob.endpoint.clone(), p.broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let request = p
+        .bob
+        .endpoint
+        .rejoin_request(p.space, p.alice.principal)
+        .await
+        .unwrap();
+    let pending = p.alice.endpoint.readmit(request).await.unwrap();
+    p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
+    p.bob.endpoint.accept_welcome(welcome).await.unwrap();
+    p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
+    p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
+    p.bob.endpoint.complete_resync().await.unwrap();
+    b
+}
+
 /// §§4.6, 10.6. The disk goes back to where an attempt was logged and its append not acknowledged.
 /// The device had journaled it and called since. The journal shows the attempt, so the restored
 /// device does not take its old log for one that never got as far as the call.
@@ -3961,26 +3986,7 @@ async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
     assert_eq!(fake.counts().requests, 1);
     p.b.close().await;
 
-    p.bob.restore(&p.pki, &snapshot).await;
-    assert_eq!(
-        p.bob.endpoint.startup_state(),
-        rtk_sdk::StartupState::Restored
-    );
-    let b = BrokerClient::start(p.bob.endpoint.clone(), p.broker.connector());
-    b.connected(WAIT).await.unwrap();
-    let request = p
-        .bob
-        .endpoint
-        .rejoin_request(p.space, p.alice.principal)
-        .await
-        .unwrap();
-    let pending = p.alice.endpoint.readmit(request).await.unwrap();
-    p.a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let welcome = p.alice.endpoint.welcome(pending).await.unwrap();
-    p.bob.endpoint.accept_welcome(welcome).await.unwrap();
-    p.bob.endpoint.apply_feeds(p.pki.feeds(2)).await.unwrap();
-    p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
-    p.bob.endpoint.complete_resync().await.unwrap();
+    let b = restored(&mut p, &snapshot).await;
 
     let runner = EffectRunner::new(p.bob.endpoint.clone());
     for _ in 0..2 {
@@ -3997,6 +4003,104 @@ async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
             .iter()
             .any(|effect| effect.request == p.request)
     );
+    p.a.close().await;
+    b.close().await;
+}
+
+/// §§4.6, 10.2. What a restored device knows of an attempt is that the journal has it. Whether its
+/// backup lies before the append or behind it, the call may have been made since: it is not
+/// reported as not done, and it can be handed to a reconciler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_attempt_counts_as_possibly_made() {
+    let _serial = FAILPOINTS.lock().await;
+    for (boundary, seed) in [("executor.pb1", 4261), ("executor.pb2", 4271)] {
+        let mut p = pair(NOTIFY_E3, seed).await;
+        let ca = TestCa::new();
+        let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+        let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+        let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+        let runner = EffectRunner::new(p.bob.endpoint.clone());
+        failpoints::set(boundary, Action::Error);
+        let stopped = runner.run(&p.b, p.space, p.request, &system).await;
+        failpoints::remove(boundary);
+        assert!(stopped.is_err(), "{boundary}");
+        let snapshot = p.bob.snapshot();
+        fake.queue(Disposition::FailAfter(503));
+        assert_eq!(
+            runner.run(&p.b, p.space, p.request, &system).await.unwrap(),
+            EffectOutcome::OutcomeUnknown { reason: None },
+            "{boundary}"
+        );
+        p.b.close().await;
+
+        let b = restored(&mut p, &snapshot).await;
+        let runner = EffectRunner::new(p.bob.endpoint.clone());
+        assert_eq!(
+            runner.standing(p.space, p.request).await.unwrap(),
+            rtk_sdk::EffectStanding::Started,
+            "{boundary}"
+        );
+        assert_eq!(
+            runner.hand_over(p.space, p.request).await.unwrap(),
+            rtk_sdk::EffectStanding::AwaitsReconciler,
+            "{boundary}"
+        );
+        p.a.close().await;
+        b.close().await;
+    }
+}
+
+/// A second restore is one of its own, even if the clock says the same as at the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_restore_at_the_same_time_repeats_no_call_either() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let broker = pki.sqlite_broker();
+    let mut p = pair_at(pki, broker, NOTIFY_E3, 4251).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let snapshot = p.bob.snapshot();
+    let thread = p
+        .bob
+        .endpoint
+        .space_info(p.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let sent = p
+        .bob
+        .endpoint
+        .send_text(p.space, thread, "after the first backup".into())
+        .await
+        .unwrap();
+    p.b.wait_accepted(sent, WAIT).await.unwrap();
+    p.b.close().await;
+    let b = restored(&mut p, &snapshot).await;
+
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    failpoints::set("executor.pb1", Action::Error);
+    let logged = runner.run(&b, p.space, p.request, &system).await;
+    failpoints::remove("executor.pb1");
+    assert!(logged.is_err());
+    let snapshot = p.bob.snapshot();
+    fake.queue(Disposition::FailAfter(503));
+    let unknown = EffectOutcome::OutcomeUnknown { reason: None };
+    assert_eq!(
+        runner.run(&b, p.space, p.request, &system).await.unwrap(),
+        unknown
+    );
+    assert_eq!(fake.counts().requests, 1);
+    b.close().await;
+
+    let b = restored(&mut p, &snapshot).await;
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    assert_eq!(
+        runner.run(&b, p.space, p.request, &system).await.unwrap(),
+        unknown
+    );
+    assert_eq!(fake.counts().requests, 1, "the call is not made again");
     p.a.close().await;
     b.close().await;
 }

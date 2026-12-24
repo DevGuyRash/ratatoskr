@@ -2188,6 +2188,13 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
             .as_ref()
             .is_some_and(|record| record.statement.attempt_id == attempt);
         if same && log.record_acked {
+            // It was journaled before the snapshot, and may have been called after it.
+            if standing(ctx, log.space, log.request)? == EffectStanding::NotDone
+                && log.not_sent != Some(attempt)
+            {
+                log.call_started = Some(attempt);
+                persist_log(ctx, &mut log)?;
+            }
             continue;
         }
         if !same {
@@ -2200,7 +2207,8 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>) -> Result<()> {
         )?;
         log.record = Some(latest);
         log.record_acked = true;
-        log.call_started = None;
+        // Nothing here says that the call was not made.
+        log.call_started = Some(attempt);
         log.not_sent = None;
         log.outcome = None;
         log.outcome_acked = false;

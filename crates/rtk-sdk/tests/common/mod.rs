@@ -850,7 +850,15 @@ impl Member {
     /// Restore a disk snapshot under the same key store (whose monotonic counter moved on) and
     /// start the endpoint from it.
     pub async fn restore(&mut self, pki: &Pki, snapshot: &[u8]) {
-        let restored = self.dir.path().join(format!("restored-{}.db", self.seed));
+        // Each restore has a file of its own: the endpoint still runs on the last one.
+        let restored = (0..)
+            .map(|n| {
+                self.dir
+                    .path()
+                    .join(format!("restored-{}-{n}.db", self.seed))
+            })
+            .find(|path| !path.exists())
+            .unwrap();
         std::fs::write(&restored, snapshot).unwrap();
         self.db = restored;
         self.reopen(pki).await;
