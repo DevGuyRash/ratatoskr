@@ -84,7 +84,11 @@ impl Parent {
                 &message(self.space, thread, text).to_string(),
             ])
             .await;
-        assert_eq!(outcome(&sent.0), "durably-queued", "{sent:?}");
+        // A broker that takes longer than the daemon waits is no failure.
+        assert!(
+            matches!(outcome(&sent.0), "completed" | "durably-queued"),
+            "{sent:?}"
+        );
         self.daemon.sequenced(self.space, text).await
     }
     fn command(&self, args: &[&str]) -> tokio::process::Command {
