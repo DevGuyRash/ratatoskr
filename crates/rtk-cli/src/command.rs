@@ -5365,6 +5365,10 @@ async fn run_daemon(cli: &Cli) -> i32 {
         .state_dir
         .clone()
         .unwrap_or_else(crate::default_state_dir);
+    let Ok(mut stop) = crate::Stop::listen() else {
+        eprintln!("this system does not tell the daemon when to stop, so it does not start");
+        return 4;
+    };
     let mut lease = match crate::session::connect(
         &state,
         None,
@@ -5394,20 +5398,8 @@ async fn run_daemon(cli: &Cli) -> i32 {
         "the daemon for {} is running; stop it with Ctrl-C",
         state.display()
     );
-    #[cfg(unix)]
-    let terminated = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminated = std::future::pending::<()>();
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = terminated => {}
+        () = stop.asked() => {}
         () = lease.ended() => {
             eprintln!("the daemon ended by itself; what it wrote is above. Start it again with `rtk daemon run`");
             return 4;

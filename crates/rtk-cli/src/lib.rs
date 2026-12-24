@@ -746,14 +746,7 @@ impl DaemonLease {
         binary: &Path,
         start: session::Start,
     ) -> Result<Self, SurfaceError> {
-        #[cfg(unix)]
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .map_err(|_| SurfaceError::Startup)?;
-        #[cfg(unix)]
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|_| SurfaceError::Startup)?;
+        let mut stop = Stop::listen().map_err(|_| SurfaceError::Startup)?;
         let state_dir = state_dir.to_owned();
         #[cfg(windows)]
         rtk_crypto::private_fs::directory(&state_dir).map_err(|error| {
@@ -821,16 +814,9 @@ impl DaemonLease {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         };
-        #[cfg(windows)]
         let ready = tokio::select! {
             ready = patiently("The daemon is starting", startup) => ready,
-            _ = tokio::signal::ctrl_c() => Err(SurfaceError::Startup),
-        };
-        #[cfg(unix)]
-        let ready = tokio::select! {
-            ready = patiently("The daemon is starting", startup) => ready,
-            _ = interrupt.recv() => Err(SurfaceError::Startup),
-            _ = terminate.recv() => Err(SurfaceError::Startup),
+            () = stop.asked() => Err(SurfaceError::Startup),
         };
         if let Err(error) = ready {
             let _ = child.kill().await;
@@ -867,6 +853,44 @@ impl DaemonLease {
             let _ = self.child.kill().await;
             let _ = self.child.wait().await;
         }
+    }
+}
+
+/// Ctrl-C, and on Unix SIGTERM. From the first [`Stop::listen`] on, neither ends this process by
+/// itself any more: one that nobody listens to is lost. So whoever starts a daemon listens from
+/// before that until its end.
+pub(crate) struct Stop {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
+}
+
+impl Stop {
+    pub(crate) fn listen() -> io::Result<Self> {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            #[cfg(unix)]
+            interrupt: signal(SignalKind::interrupt())?,
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate())?,
+            #[cfg(windows)]
+            interrupt: tokio::signal::windows::ctrl_c()?,
+        })
+    }
+
+    /// Until this program is asked to end, since it began to listen.
+    pub(crate) async fn asked(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+        }
+        #[cfg(windows)]
+        self.interrupt.recv().await;
     }
 }
 

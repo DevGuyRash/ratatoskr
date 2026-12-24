@@ -94,8 +94,20 @@ fn held(state: &Path) -> bool {
 }
 
 /// Start a daemon, or join the one another program started, which may still be on its way. A
-/// daemon also fails to start while the one before it is still stopping.
+/// daemon also fails to start while the one before it is still stopping. Whoever interrupts this
+/// ends it at every point, between two starts too.
 async fn start_or_join(
+    state: &Path,
+    start: Start,
+) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+    let mut stop = crate::Stop::listen().map_err(|_| SurfaceError::Startup)?;
+    tokio::select! {
+        reached = start_or_wait(state, start) => reached,
+        () = stop.asked() => Err(SurfaceError::Startup),
+    }
+}
+
+async fn start_or_wait(
     state: &Path,
     start: Start,
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
