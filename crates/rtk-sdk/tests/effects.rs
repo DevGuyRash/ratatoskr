@@ -36,8 +36,8 @@ use rtk_proto::{
     ResultStatus,
 };
 use rtk_sdk::{
-    BrokerClient, EffectOutcome, EffectRunner, EffectTarget, ExternalDeclaration, HttpSystem,
-    RequestSpec, SdkError, SpaceKind,
+    BrokerClient, EffectOutcome, EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse,
+    HttpSystem, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_testkit::{Disposition, ExternalFake, ExternalMode, TestCa};
 use rtk_types::{
@@ -4418,6 +4418,135 @@ async fn a_request_taken_back_is_not_called_again_once_it_was_confirmed_done() {
         EffectOutcome::Done { .. }
     ));
     assert_eq!(fake.counts().requests, 1, "the call is not made again");
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §10.2, §10.6: an executor that lost the answer asks by the effect's own external key. What it is
+/// shown settles the attempt as a reconciler's resolution, for one who holds `reconcile`, and the
+/// outside system is not called again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_effect_is_settled_by_its_own_key_and_never_called_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(371, PrincipalKind::Agent).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let space = t.space;
+    let runner = EffectRunner::new(t.alice.endpoint.clone());
+    let shown = |resolution, response| rtk_sdk::Shown {
+        resolution,
+        response,
+        note: "the outside system says so".into(),
+    };
+
+    let request = effect_request(&t.alice, &[&t.bob], &t.a, space, NOTIFY_E3, 1).await;
+    runner
+        .claim(&t.a, space, request, Generation(1))
+        .await
+        .unwrap();
+    assert!(
+        runner
+            .open_question(&t.a, space, request)
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing was attempted"
+    );
+    failpoints::set("executor.pb3", Action::Error);
+    assert!(runner.run(&t.a, space, request, &system).await.is_err());
+    failpoints::remove("executor.pb3");
+    let asked = runner
+        .open_question(&t.a, space, request)
+        .await
+        .unwrap()
+        .expect("the call was made and its answer lost");
+    let key: String = asked
+        .ext_key
+        .0
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        fake.performed_for(&key),
+        1,
+        "the key asked by is the one the outside system was called with"
+    );
+    let kept = ExternalResponse {
+        status: Some(200),
+        body: b"kept".to_vec(),
+    };
+    let done = shown(Resolution::ConfirmedDone, Some(kept.clone()));
+    assert!(
+        runner
+            .settle_shown(&t.a, &asked, done.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        runner.standing(space, request).await.unwrap(),
+        rtk_sdk::EffectStanding::Done
+    );
+    assert_eq!(
+        runner.done_response(space, request).await.unwrap(),
+        Some(kept.clone())
+    );
+    assert!(
+        !runner.settle_shown(&t.a, &asked, done).await.unwrap(),
+        "a settled attempt is no question any more"
+    );
+    let outcome = runner.run(&t.a, space, request, &system).await.unwrap();
+    assert!(
+        matches!(&outcome, EffectOutcome::Done { response, .. } if *response == kept),
+        "{outcome:?}"
+    );
+    assert_eq!(fake.counts().requests, 1);
+
+    // What somebody else decided meanwhile stands: an older question settles nothing, and only
+    // their word allowed the one further call.
+    let decided = effect_request(&t.alice, &[&t.bob], &t.a, space, NOTIFY_E3, 2).await;
+    runner
+        .claim(&t.a, space, decided, Generation(1))
+        .await
+        .unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        runner.run(&t.a, space, decided, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    let asked = runner
+        .open_question(&t.a, space, decided)
+        .await
+        .unwrap()
+        .expect("an ambiguous answer leaves the question open");
+    reconcile(&t.alice, &t.a, space, decided, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    assert!(
+        !runner
+            .settle_shown(&t.a, &asked, shown(Resolution::ConfirmedDone, None))
+            .await
+            .unwrap()
+    );
+    assert_eq!(fake.counts().requests, 2);
+
+    // Bob does not hold `reconcile`: his unknown effect waits for somebody who does.
+    let bobs = effect_request(&t.alice, &[&t.bob], &t.a, space, NOTIFY_E3, 3).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, space, bobs, Generation(1)).await.unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        bob.run(&t.b, space, bobs, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    assert!(
+        bob.open_question(&t.b, space, bobs)
+            .await
+            .unwrap()
+            .is_none()
+    );
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
