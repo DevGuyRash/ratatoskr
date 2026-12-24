@@ -40,6 +40,12 @@ async fn rtk(daemon: &Daemon, args: &[&str]) -> Value {
     reply["reply"]["result"].clone()
 }
 
+/// What `rtk link get` shows of `link`, once the daemon has its session again after a start.
+async fn link_seen(daemon: &Daemon, link: &str) -> Option<Value> {
+    let (status, reply) = daemon.cli(&["link", "get", link], None).await;
+    status.success().then(|| reply["reply"]["result"].clone())
+}
+
 fn message(space: SpaceId, thread: Option<ThreadId>, text: &str, key: u8) -> MessageSendRequest {
     MessageSendRequest {
         space,
@@ -161,11 +167,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     guest.restart().await;
     host.restart().await;
     let waiting = until("the redeemer reaches the creator", async || {
-        let view = rtk(
-            &host,
-            &["link", "get", "--args", &json!({"link": link}).to_string()],
-        )
-        .await;
+        let view = link_seen(&host, &link).await?;
         view["join"]["redeemers"].get(0).cloned()
     })
     .await;
