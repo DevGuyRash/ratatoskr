@@ -114,7 +114,7 @@ async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey() {
             .is_none()
     );
     // The code lapses after five minutes.
-    clock.advance(DurationMs::from_mins(10));
+    s.pass_time(&clock, DurationMs::from_mins(10)).await;
     assert_eq!(
         attempt(code, CeremonyChannel::SeparateDevice).await,
         Some(Outcome::PolicyDenied),
@@ -261,12 +261,13 @@ async fn an_unlinked_accounts_operation_journey() {
         rights.retain(|right| right.as_str() != "approval:sign");
     })
     .await;
-    // The bridge asks whom its own view of the policy names.
+    // The bridge asks whom its own view of the policy names, itself left out: like every member, it
+    // holds the right.
     let named = [s.bob.principal, s.carol.principal].into();
     sdk::eventually(&s.member.endpoint, || async {
         s.member
             .endpoint
-            .approvers(s.space, vec![])
+            .approvers(s.space, vec![bridge])
             .await
             .is_ok_and(|held| held == named)
     })
@@ -389,7 +390,7 @@ async fn an_unlinked_accounts_operation_journey() {
     sdk::eventually(&s.member.endpoint, || async {
         s.member
             .endpoint
-            .approvers(s.space, vec![])
+            .approvers(s.space, vec![bridge])
             .await
             .is_ok_and(|named| named.is_empty())
     })
