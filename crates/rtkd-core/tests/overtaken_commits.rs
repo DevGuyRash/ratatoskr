@@ -1,8 +1,9 @@
 #![cfg(unix)]
-//! What the daemon's local API answers when another member's commit ends the epoch in which this
-//! device made its own (PRD §7.4), and what becomes of that decision.
+//! What the daemon's local API answers when the broker does not take a commit of this device,
+//! because another member's ended its epoch (PRD §7.4) or because no answer came, and what becomes
+//! of that decision.
 //!
-//! The delay these tests need holds up every broker of the process, so they have a program of their
+//! The delays these tests need hold up every broker of the process, so they have a program of their
 //! own.
 #[path = "support/ops_l_api.rs"]
 mod api;
@@ -15,25 +16,68 @@ use identity::{approve_link, confirmation, install, new_device, posture, propose
 use rtk_api::{dto::*, ops};
 use rtk_env::failpoints;
 use rtk_types::Outcome;
-use rtkd_core::endpoint::EndpointRuntime;
+use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
 use std::sync::Arc;
 use support::{Fixture, WAIT, admit, until};
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// While it lives, every broker holds still for four seconds at one place.
+/// While it lives, every broker holds still for four seconds at one place, or fails there.
 struct Held(&'static str);
 impl Held {
     /// Every device hears late what the broker took.
     const UNHEARD: &str = "broker.before_fanout";
+    /// The broker takes late a commit that a device made in a space.
+    const UNTAKEN: &str = "broker.before_membership_commit";
     fn at(place: &'static str) -> Self {
         failpoints::set(place, failpoints::Action::Sleep(4000));
         Self(place)
+    }
+    /// The broker takes no commit that a device makes in a space.
+    fn failing() -> Self {
+        failpoints::set(Self::UNTAKEN, failpoints::Action::Error);
+        Self(Self::UNTAKEN)
     }
 }
 impl Drop for Held {
     fn drop(&mut self) {
         failpoints::remove(self.0);
+    }
+}
+
+/// A road to the fixture's broker that can be cut.
+struct Road {
+    open: tokio::sync::watch::Sender<bool>,
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Road {
+    async fn to(target: u16) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (open, cut) = tokio::sync::watch::channel(true);
+        let task = tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let mut cut = cut.clone();
+                tokio::spawn(async move {
+                    if !*cut.borrow() {
+                        return;
+                    }
+                    let to = ("127.0.0.1", target);
+                    let mut far = tokio::net::TcpStream::connect(to).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        _ = cut.wait_for(|open| !open) => {}
+                    }
+                });
+            }
+        });
+        Self { open, port, task }
+    }
+}
+impl Drop for Road {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -244,6 +288,129 @@ async fn every_lost_device_is_revoked_although_a_space_refuses_the_removal_of_th
     assert!(!lost.is_in(lost.apart).await);
     lost.maintain_until_out().await;
     lost.close().await;
+}
+
+/// What stands between Alice's device and an answer about the removal it sent.
+enum Unanswered {
+    /// The broker fails to take it, which is no answer for good.
+    Failed,
+    /// The connection is lost while the broker is at the first removal.
+    Cut,
+}
+/// Whose decision takes the devices out.
+#[derive(Clone, Copy)]
+enum By {
+    Confirm,
+    Revoke,
+}
+
+/// A removal the broker gave no final answer to is finished by maintenance, and what Alice writes
+/// in those spaces goes out after it.
+async fn a_removal_without_an_answer_is_finished(by: By, unanswered: Unanswered) {
+    let _serial = FAILPOINTS.lock().await;
+    let lost = Lost::new().await;
+    let (f, a, alice) = (&lost.f, &lost.a, lost.alice());
+    let spaces = [f.space, lost.apart];
+    // Alice's device comes back over a road that can be cut.
+    let target = f.broker.local_addr().port();
+    let road = Road::to(target).await;
+    let path = f.dirs[0].path().join("remote-broker.rce");
+    let provision: RemoteBrokerProvision =
+        rtk_codec::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let endpoint = format!("wss://127.0.0.1:{}/v1/ws", road.port);
+    let provision = RemoteBrokerProvision {
+        endpoint: endpoint.clone(),
+        ..provision
+    };
+    std::fs::write(&path, rtk_codec::to_vec(&provision).unwrap()).unwrap();
+    support::connect(&f.members[0], &endpoint).await;
+
+    let confirm = lost.recovery().await;
+    let first = DeviceRequest {
+        device: lost.first.device(),
+    };
+    let decide = async {
+        match by {
+            By::Confirm => reported(
+                a.client
+                    .call::<ops::Confirm>(&confirm, WAIT * 3)
+                    .await
+                    .unwrap(),
+                Outcome::DurablyQueued,
+            ),
+            By::Revoke => {
+                api::completed(
+                    a.client
+                        .call::<ops::DeviceRevoke>(&first, WAIT * 3)
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+    };
+    match unanswered {
+        Unanswered::Failed => {
+            let failing = Held::failing();
+            decide.await;
+            assert!(lost.is_in(lost.apart).await && lost.is_in(f.space).await);
+            drop(failing);
+        }
+        Unanswered::Cut => {
+            let held = Held::at(Held::UNTAKEN);
+            let cut = async {
+                // Every step before the spaces has its answer by then.
+                match by {
+                    By::Confirm => {
+                        until(async || {
+                            !alice.identity_state().await.unwrap().recoveries.is_empty()
+                        })
+                        .await;
+                    }
+                    By::Revoke => {
+                        until(async || !lost.left().await.contains(&first.device)).await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                road.open.send_replace(false);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                road.open.send_replace(true);
+            };
+            tokio::join!(decide, cut);
+            drop(held);
+        }
+    }
+    // The decision stands, whether or not the spaces have followed it.
+    assert!(!lost.left().await.contains(&first.device));
+    let mut written = Vec::new();
+    for space in spaces {
+        let thread = alice.space_info(space).await.unwrap().main_thread;
+        let text = "after the loss".to_owned();
+        written.push(alice.send_text(space, thread, text).await.unwrap());
+    }
+
+    lost.maintain_until_out().await;
+    let client = f.members[0].sequencer().await.unwrap();
+    for message in written {
+        client.wait_accepted(message, WAIT).await.unwrap();
+    }
+    lost.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_that_the_broker_failed_to_take_is_finished() {
+    a_removal_without_an_answer_is_finished(By::Confirm, Unanswered::Failed).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_whose_connection_was_lost_is_finished() {
+    a_removal_without_an_answer_is_finished(By::Confirm, Unanswered::Cut).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_that_the_broker_failed_to_take_is_finished() {
+    a_removal_without_an_answer_is_finished(By::Revoke, Unanswered::Failed).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_whose_connection_was_lost_is_finished() {
+    a_removal_without_an_answer_is_finished(By::Revoke, Unanswered::Cut).await;
 }
 
 /// Another device of Alice's removed the first lost one before. That is no reason to leave the

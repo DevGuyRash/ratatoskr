@@ -486,6 +486,13 @@ fn open(
 fn sent_key(space: SpaceId, recipient: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), recipient.as_bytes()].concat()
 }
+/// Whether an introduction to `space` admits its recipient with `commit`, and so sees to it itself.
+pub(crate) fn admits_with(ctx: &Ctx<'_>, space: SpaceId, commit: crate::OutboxId) -> Result<bool> {
+    let sent = ctx.tx.scan::<Sent>(SENT, space.as_bytes())?;
+    Ok(sent.iter().any(
+        |(_, sent)| matches!(&sent.phase, Phase::Commit { pending, .. } if pending.commit == commit),
+    ))
+}
 /// Keep where an exchange stands. One that is over lets nobody in any more.
 fn put_sent(ctx: &Ctx<'_>, sent: &Sent) -> Result<()> {
     if sent.over() {

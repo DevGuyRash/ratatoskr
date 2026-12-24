@@ -299,6 +299,11 @@ async fn publish_with(
         .sync_member_identities(client)
         .await
         .map_err(domain)?;
+    // A change of a space whose answer never came holds up everything else there. It goes first,
+    // because the removals below wait for it too.
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
+    }
     // A member that those journals say was revoked leaves the spaces this device may remove it from
     // (§4.7). What stops that now is tried again next round.
     if let Err(error) = endpoint.remove_departed(client).await {
