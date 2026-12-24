@@ -198,6 +198,9 @@ pub struct Handover {
     pub journal: Vec<rtk_sdk::IdentityNotice>,
     /// While the change of the set waits out its objection window: when that ends.
     pub pending: Option<rtk_types::Timestamp>,
+    /// The first recovery code that counts and that nobody confirmed, for the person to decide about
+    /// on the device this goes to (§4.6).
+    pub unconfirmed: Option<rtk_kt::MonitorAlert>,
 }
 impl Statement for Handover {
     fn statement_class(&self) -> StatementClass {
@@ -550,7 +553,9 @@ pub async fn object_as_root(
 
 /// Only a device that is alone makes the first recovery code, and it counts only where the identity's
 /// journal has it before every further device (§4.6). So this comes before one is let in; without it
-/// the principal would have no code that everybody accepts, and could never get one.
+/// the principal would have no code that everybody accepts, and could never get one. Where the
+/// journal goes by a code that nobody confirmed, a further device changes nothing about that, and the
+/// person needs one to decide about the code.
 pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> {
     let journaled = async {
         crate::recovery::prepare_handoff(runtime).await?;
@@ -560,13 +565,7 @@ pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> 
         journaled.map_err(domain)
     };
     let outcome = match tokio::time::timeout(CODE_PATIENCE, journaled).await {
-        Ok(Ok(true)) => return Ok(()),
-        Ok(Ok(false)) => {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "another recovery code than this device's stands first in the journal of this identity, so somebody else may have this device's key. No further device is let in. `rtk device alerts` says what you can do",
-            ));
-        }
+        Ok(Ok(_)) => return Ok(()),
         Ok(Err(error)) => error.outcome(),
         Err(_) => Outcome::TimedOut,
     };
@@ -670,11 +669,19 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
             note.push_str(" The recovery code this machine made is destroyed. The new device shows you another in the next step: write it down.");
         }
     }
+    let unconfirmed = endpoint.foreign_first_code().await.map_err(domain)?;
+    if let Some(code) = &unconfirmed {
+        note.push_str(&format!(
+            " No recovery code was made for it. {}",
+            crate::recovery::unconfirmed(code)
+        ));
+    }
     let handover = Handover {
         answer: answer.digest()?,
         approval,
         journal: endpoint.identity_notices().await.map_err(domain)?,
         pending,
+        unconfirmed,
     };
     Ok(Admitted {
         handover: text(&Signed::sign(handover, &device_key(runtime)?).map_err(domain)?)?,
@@ -806,7 +813,7 @@ pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let text = carried(&mut input).await?;
     let runtime = second_device(state).await?;
-    take_on(&runtime, &text).await?;
+    let unconfirmed = take_on(&runtime, &text).await?;
     let endpoint = runtime.endpoint();
     let set = endpoint.controller_set().await;
     let own: Vec<_> = held(&runtime)?.iter().map(material).collect();
@@ -827,6 +834,9 @@ pub async fn finish(state: &Path) -> Result<()> {
             .map(|key| Ok(rtk_api::dto::ControllerKeyId::from(id(key)?)))
             .collect::<Result<Vec<_>>>()?,
     });
+    if let Some(code) = &unconfirmed {
+        done["unconfirmed_code"] = crate::recovery::unconfirmed(code).into();
+    }
     let Some(code) = endpoint.unsaved_recovery_code().await.map_err(domain)? else {
         return print(&done);
     };
@@ -852,8 +862,12 @@ pub async fn finish(state: &Path) -> Result<()> {
 
 /// Take on the identity and the journal in `handover`, the text [`admit`] gave for this device's own
 /// answer. It is refused before anything changes unless the daemon that made the invitation
-/// signed it, and unless this device's keys are the controllers in force.
-pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
+/// signed it, and unless this device's keys are the controllers in force. Gives back the first
+/// recovery code that counts and that nobody confirmed, if there is one.
+pub async fn take_on(
+    runtime: &EndpointRuntime,
+    handover: &str,
+) -> Result<Option<rtk_kt::MonitorAlert>> {
     let answered = answered(runtime.state_directory())?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
     let invited = &answered.invitation.statement;
@@ -898,7 +912,7 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
         .await
         .map_err(domain)?;
     if answered.changes.is_empty() {
-        return Ok(());
+        return Ok(handover.unconfirmed);
     }
     let set = endpoint.controller_set().await.map_err(domain)?;
     if !answered.keys().all(|key| set.keys().contains(key)) {
@@ -907,7 +921,7 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
             "this device's keys are not the controllers of this principal",
         ));
     }
-    Ok(())
+    Ok(handover.unconfirmed)
 }
 
 pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {

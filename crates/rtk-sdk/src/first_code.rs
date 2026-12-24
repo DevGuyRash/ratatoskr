@@ -17,7 +17,7 @@ use rtk_identity::{
 };
 use rtk_kt::MonitorAlert;
 use rtk_proto::Signed;
-use rtk_types::{DeviceId, Outcome, PrincipalId};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Timestamp};
 
 use crate::endpoint::Ctx;
 use crate::facts::{PrincipalFacts, check_binding};
@@ -144,8 +144,19 @@ pub(crate) fn contradicted(ctx: &Ctx<'_>, facts: &PrincipalFacts) -> Result<bool
     })
 }
 
-/// Take on the first code that `principal`'s journal names, where none is held here, or where the
-/// owner of this device accepted it in the place of the one made here.
+/// Whether `principal` is this device's own, and its journal goes by a first code that nobody
+/// accepted here although this device made another. Then somebody else has had this device's key, and
+/// this device lets nobody in with that code.
+pub(crate) fn displaced(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    Ok(principal == ctx.principal()?
+        && foreign(ctx)?.is_some()
+        && crate::recovery_handoff::made_here(ctx, principal)?.is_some())
+}
+
+/// Take on the first code that `principal`'s journal names, where none is held here. A device of the
+/// principal goes by the journal also where it made another code or was told of one: it sees what the
+/// others accept, and its owner can object to a recovery with a code that is not theirs. The alert
+/// about that code stays until they accept it.
 ///
 /// What followed the code in the journal rests on it: a later code did not check without it, and a
 /// change after that one is held in its place already. So the changes are taken again in the order of
@@ -165,10 +176,8 @@ pub(crate) fn take_on(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
         return Ok(());
     };
     let binding = *binding;
-    let replaces = own
-        && held.recovery_changes.is_empty()
-        && held.recovery_binding.as_ref() != Some(&binding)
-        && is_accepted(ctx, binding.statement.key)?;
+    let replaces =
+        own && held.recovery_changes.is_empty() && held.recovery_binding.as_ref() != Some(&binding);
     if (held.recovery_binding.is_some() && !replaces)
         || ahead(ctx, &journal(ctx, &held)?, principal)?
     {
@@ -212,31 +221,24 @@ pub(crate) fn take_on(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
 }
 
 /// Keep the change of a device's key that was held here, where the journal has not brought it. It
-/// stays in its place, which the later cards of the principal name too, or else comes last.
+/// stays in its place, which the later cards of the principal name too.
 fn keep_rotation(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     change: &crate::facts::KeyRotationRecord,
 ) -> Result<()> {
-    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(());
     };
     let mut known = facts.rotations.iter();
     if known.any(|known| known.rotation == change.rotation) {
         return Ok(());
     }
-    for after_certificates in [change.after_certificates, facts.chain.len()] {
-        let mut facts = facts.clone();
-        facts.rotations.push(crate::facts::KeyRotationRecord {
-            after_certificates,
-            rotation: change.rotation.clone(),
-        });
-        let kept = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts);
-        if crate::receive::verdict(kept)?.is_ok() {
-            return Ok(());
-        }
+    facts.rotations.push(change.clone());
+    let kept = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts);
+    if let Err(outcome) = crate::receive::verdict(kept)? {
+        tracing::warn!(target: "rtk_sdk", %principal, device = %change.rotation.device, %outcome, "a change of a device's key does not fit the journal of its identity and is dropped");
     }
-    tracing::warn!(target: "rtk_sdk", %principal, device = %change.rotation.device, "a change of a device's key does not fit the journal of its identity and is dropped");
     Ok(())
 }
 
@@ -264,11 +266,9 @@ fn report_foreign(ctx: &Ctx<'_>, facts: &PrincipalFacts, journaled: &FirstCode) 
     Ok(())
 }
 
-/// The owner said that the first code `key` is theirs. Where the journal goes by it, so does this
-/// device from now on.
+/// The owner said that the first code `key` is theirs.
 pub(crate) fn accept(ctx: &Ctx<'_>, key: VerifyingKey) -> Result<()> {
-    ctx.tx.put(ACCEPTED, &key.to_bytes(), &())?;
-    take_on(ctx, ctx.principal()?)
+    ctx.tx.put(ACCEPTED, &key.to_bytes(), &())
 }
 
 pub(crate) fn is_accepted(ctx: &Ctx<'_>, key: VerifyingKey) -> Result<bool> {
@@ -312,11 +312,11 @@ fn queue(ctx: &Ctx<'_>) -> Result<()> {
     )
 }
 
-/// Whether the journal goes by a first code that this device did not make and its owner did not
-/// accept.
-fn foreign(ctx: &Ctx<'_>) -> Result<bool> {
-    let alerts = crate::transparency::raised(ctx.tx)?;
-    Ok(alerts.iter().any(|alert| {
+/// The alert about a first code that the journal goes by, that this device did not make and that its
+/// owner did not accept.
+pub(crate) fn foreign(ctx: &Ctx<'_>) -> Result<Option<MonitorAlert>> {
+    let mut alerts = crate::transparency::raised(ctx.tx)?.into_iter();
+    Ok(alerts.find(|alert| {
         matches!(
             alert,
             MonitorAlert::UnexpectedRecoveryKey { counts: true, .. }
@@ -368,15 +368,47 @@ impl Endpoint {
         self.run(|ctx| queue(ctx)).await
     }
 
-    /// Whether the journal of this principal goes by a first recovery code that this device did not
-    /// make and nobody accepted here: somebody else may have the first device's key.
-    pub async fn first_code_is_foreign(&self) -> Result<bool> {
+    /// The alert about a first recovery code that the journal of this principal goes by, that this
+    /// device did not make and nobody accepted here: somebody else may have the first device's key.
+    pub async fn foreign_first_code(&self) -> Result<Option<MonitorAlert>> {
         self.run(|ctx| foreign(ctx)).await
+    }
+
+    /// When the server recorded the recovery code that is in force for this principal, with its key.
+    pub async fn recovery_code_recorded(&self) -> Result<Option<(VerifyingKey, Timestamp)>> {
+        self.run(|ctx| {
+            let principal = ctx.principal()?;
+            let Some(key) = crate::recovery_handoff::in_force(ctx, principal)? else {
+                return Ok(None);
+            };
+            let journal = crate::identity_journal::entries(ctx.tx, principal, true)?;
+            let recorded = journal.iter().find(|entry| {
+                let IdentityEvent::Record(record) = &entry.event else {
+                    return false;
+                };
+                let put_in_force = match record {
+                    IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding }) => {
+                        binding.statement.key
+                    }
+                    IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
+                        rotation,
+                        ..
+                    }) => rotation.statement.new_key,
+                    IdentityRecord::Recovery {
+                        code: Some(code), ..
+                    } => code.rotation.statement.new_key,
+                    _ => return false,
+                };
+                put_in_force == key
+            });
+            Ok(recorded.map(|entry| (key, entry.sequenced_at)))
+        })
+        .await
     }
 
     /// Have this principal's first recovery code in its journal, as has to be before a further device
     /// is let in. `false` where the journal goes by a foreign one
-    /// ([`Self::first_code_is_foreign`]). Nothing is left to do where the principal has a further
+    /// ([`Self::foreign_first_code`]), which no further device changes. Nothing is left to do where the principal has a further
     /// device, or no code. A server that took the code and does not show it in the journal has not
     /// recorded it (`policy-input-stale`).
     pub async fn journal_first_code(&self, client: &BrokerClient) -> Result<bool> {
@@ -396,7 +428,7 @@ impl Endpoint {
             self.submit_device_set_changes(client).await?;
             self.sync_identity(client).await?;
         }
-        if self.first_code_is_foreign().await? {
+        if self.foreign_first_code().await?.is_some() {
             return Ok(false);
         }
         if self.run(settled).await? {

@@ -739,19 +739,20 @@ impl Met {
         self.alice.endpoint.record_posture(declared).await.unwrap();
     }
 
-    /// Alice accepts `alerts` in a shell of her computer. Returns what she read before.
-    async fn accept_in_shell(&self, alerts: &[rtk_kt::MonitorAlert]) -> rtk_sdk::Result<String> {
+    /// Alice accepts `alerts` in a shell of her computer.
+    async fn accept_in_shell(
+        &self,
+        alerts: &[rtk_kt::MonitorAlert],
+    ) -> rtk_sdk::Result<rtk_sdk::IdentityOutcome> {
         let endpoint = &self.alice.endpoint;
         let accept = rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts {
             alerts: alerts.to_vec(),
         };
         let proposal = endpoint.prepare_identity_decision(accept).await?;
-        let read = endpoint.proposal(proposal).await?.text;
         let mut shell = common::confirmed(&self.alice, proposal).await.statement;
         shell.channel = rtk_proto::CeremonyChannel::SharedShell;
         let shell = Signed::sign(shell, &self.first_device().0).unwrap();
-        endpoint.confirm_identity(&self.a, proposal, shell).await?;
-        Ok(read)
+        endpoint.confirm_identity(&self.a, proposal, shell).await
     }
 
     /// When the server recorded `code` in Alice's journal.
@@ -1013,7 +1014,8 @@ async fn a_first_code_heard_of_out_of_turn_waits_for_the_journal() {
 }
 
 /// §4.6, §7.6: somebody has the key of Alice's only device and journals a first code before hers. The
-/// others go by that one. She is shown it, hers never counts, and no further device is let in on it.
+/// others go by that one. She is shown it, and hers never counts. It stays with her until she decided,
+/// since nobody would take another in its place, and she can object to a recovery with the foreign one.
 /// Where she says that it is her own after all, as after a restore from an older backup, it takes the
 /// place of the one made here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1030,6 +1032,11 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     assert_eq!(held.recovery_key, Some(foreign.verifying_key()));
 
     let alice = &met.alice;
+    let handoff = alice.endpoint.prepare_recovery_handoff().await;
+    assert_eq!(handoff.unwrap(), None);
+    let next = other_code(9_594).verifying_key();
+    let replaced = alice.endpoint.replace_unreleased_code(&met.a, next).await;
+    assert!(!replaced.unwrap());
     let alerts = alice.endpoint.transparency_status().await.unwrap().alerts;
     let accept = rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts { alerts };
     let proposal = alice.endpoint.prepare_identity_decision(accept).await;
@@ -1049,14 +1056,50 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     assert!(journaled.unwrap());
 }
 
-/// §4.6, §20.1: Alice has one computer, which her agents reach, and she put it back from a copy older
-/// than her first code. She says in its shell that the journal's code is hers, after she read when it
-/// was recorded and what accepting it means. No other alert goes along with it, and once she has a
-/// device that decides, the shell does not.
+/// §4.6: somebody recovers with the code of theirs that Alice's journal goes by, while her computer
+/// keeps the one it made. The others take the device on. She sees the recovery all the same, and her
+/// objection counts for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_person_with_one_computer_accepts_their_code_in_its_shell() {
+async fn a_person_objects_to_a_recovery_with_a_code_that_is_not_theirs() {
+    let mut met = Met::new([9_595, 9_596]).await;
+    let (key, since) = met.first_device();
+    with_code(&mut met.alice).await;
+    let foreign = other_code(9_597);
+    met.bind(&foreign, &key, since).await;
+    let thief = Device::new(52);
+    met.recover(&foreign, &thief).await;
+    assert!(devices(&met.read_by(0).await).contains(&thief.id));
+
+    let alice = &met.alice;
+    alice.endpoint.sync_identity(&met.a).await.unwrap();
+    assert_eq!(met.alerts().await, [(foreign.verifying_key(), true)]);
+    let known = alice.endpoint.identity_events(alice.principal).await;
+    let known = known.unwrap().recoveries;
+    let [recovery] = &known[..] else {
+        panic!("{known:?}");
+    };
+    assert_eq!(recovery.announcement.statement.device, Some(thief.id));
+    let digest = recovery.event.as_ref().unwrap().digest().unwrap();
+    let objected = alice
+        .endpoint
+        .veto_as_device(&met.a, rtk_sdk::proposal_id(&digest))
+        .await;
+    objected.unwrap();
+    met.read_by(0).await;
+    let bob = &met.others[0].0.endpoint;
+    let seen = bob.identity_events(alice.principal).await.unwrap();
+    assert_eq!(
+        seen.recoveries[0].state,
+        rtk_identity::RecoveryState::Vetoed
+    );
+}
+
+/// §4.6, §20.1: Alice has one computer, which her agents reach, and her journal goes by a code that
+/// was not made there. She reads when it was recorded and what it does. No shell accepts it, whether
+/// she has a device that decides or not, because an agent could do that alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_accepts_a_code_in_a_shell() {
     let met = Met::new([9_641]).await;
-    met.declare(2, ControllerSeparation::Cc3).await;
     let (key, since) = met.first_device();
     let written = other_code(30);
     met.bind(&written, &key, since).await;
@@ -1064,43 +1107,60 @@ async fn a_person_with_one_computer_accepts_their_code_in_its_shell() {
     let alice = &met.alice.endpoint;
     let code = alice.transparency_status().await.unwrap().alerts;
     assert_eq!(met.alerts().await, [(written.verifying_key(), true)]);
-
-    // Key transparency lists a device under her name that she did not add either.
-    let known = met.alice.facts.kt[0].clone();
-    alice.expect_kt_entry(known.lookup.entry).await.unwrap();
-    let mut stranger = met.alice.facts.chain[0].certificate.statement.clone();
-    stranger.device = DeviceId::from_bytes([198; 16]);
-    let listed = met.pki.kt(stranger);
-    let note = &listed.checkpoint;
-    let direct = ["w1", "w2"].map(|witness| (witness.to_owned(), note.clone()));
-    let since_then = met.pki.kt_consistency(known.checkpoint.head());
-    let both = alice
-        .monitor_transparency(note.clone(), since_then, listed.lookup, direct.into())
-        .await;
-    let both = both.unwrap().alerts;
-    assert_eq!(both.len(), 2);
-    let device = both.iter().filter(|alert| !code.contains(alert));
-    let device: Vec<_> = device.cloned().collect();
-
-    let needs_device = Outcome::SeparationRequired;
-    for alerts in [&both, &device] {
-        let refused = met.accept_in_shell(alerts).await;
-        assert_eq!(refused.unwrap_err().outcome(), needs_device);
-    }
-    met.declare(3, ControllerSeparation::Cc1).await;
-    let refused = met.accept_in_shell(&code).await;
-    assert_eq!(refused.unwrap_err().outcome(), needs_device);
-    met.declare(4, ControllerSeparation::Cc3).await;
-    let read = met.accept_in_shell(&code).await.unwrap();
+    let read = rtk_sdk::describe_alert(&code[0]);
     let recorded = met.recorded_at(&written).await.rfc3339();
-    for told in [&*recorded, "take over", "on paper", "do not accept"] {
+    for told in [&*recorded, "takes effect", "check-code", "do not accept"] {
         assert!(read.contains(told), "{told}: {read}");
     }
+    for (generation, separation) in [
+        (2, ControllerSeparation::Cc3),
+        (3, ControllerSeparation::Cc1),
+    ] {
+        met.declare(generation, separation).await;
+        let refused = met.accept_in_shell(&code).await;
+        assert_eq!(refused.unwrap_err().outcome(), Outcome::SeparationRequired);
+    }
+    assert_eq!(alice.transparency_status().await.unwrap().alerts, code);
+}
 
-    assert_eq!(alice.transparency_status().await.unwrap().alerts, device);
-    let own = alice.identity_facts(met.alice.principal).await.unwrap();
-    assert_eq!(own.recovery_key, Some(written.verifying_key()));
-    assert!(alice.journal_first_code(&met.a).await.unwrap());
+/// §20.1: once Alice had a device that her agents cannot reach, a shell links no other for her. That
+/// holds also where only her org said so of that device, and it was removed since or its declaration
+/// ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_separate_device_that_is_gone_still_counts() {
+    let mut met = Met::new([9_741]).await;
+    met.declare(2, ControllerSeparation::Cc3).await;
+    let had = async |met: &Met| met.alice.endpoint.had_separate_device().await.unwrap();
+    let phone = met.link(9_742).await;
+    assert!(!had(&met).await);
+    let enforcement = rtk_types::EnforcementClass::X0;
+    let posture = met.pki.posture(&phone.endpoint, 1, enforcement).await;
+    met.alice.endpoint.record_posture(posture).await.unwrap();
+    assert!(had(&met).await);
+    let (key, _) = met.first_device();
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: met.alice.principal,
+        device: phone.device,
+        removed_at: met.pki.now().saturating_add(DurationMs::from_millis(1)),
+    };
+    met.submit(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &key).unwrap(),
+        signer: key.verifying_key(),
+    }))
+    .await;
+    let facts = met.alice.endpoint.identity_facts(met.alice.principal).await;
+    assert_eq!(facts.unwrap().removals.len(), 1);
+    assert!(had(&met).await);
+
+    let met = Met::new([9_751]).await;
+    met.declare(2, ControllerSeparation::Cc3).await;
+    assert!(!had(&met).await);
+    let mut posture = met.pki.posture(&met.alice.endpoint, 3, enforcement).await;
+    posture.statement.expires = met.pki.now().saturating_add(DurationMs::from_millis(2_000));
+    let posture = Signed::sign(posture.statement, &met.pki.root).unwrap();
+    met.alice.endpoint.record_posture(posture).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    assert!(had(&met).await);
 }
 
 /// §4.5, §4.6: Alice's only device announces its new key to Bob and is lost before it journals that.

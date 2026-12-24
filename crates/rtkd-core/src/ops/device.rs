@@ -191,20 +191,15 @@ pub(super) async fn dispatch(
                         .ok_or_else(|| Error::refused(Outcome::NotFound, "identity alert"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let decision = IdentityDecision::AcceptAlerts { alerts };
-            if !decision.decided_in_shell() {
-                return prepare(operation, endpoint, decision).await;
+            if let Some(refusal) = super::needs_device(operation, &runtime).await? {
+                return Ok(refusal);
             }
-            let proposal = endpoint.prepare_identity_decision(decision).await;
-            let proposal = proposal.map_err(domain)?;
-            crate::api::reported(
+            prepare(
                 operation,
-                Outcome::CeremonyRequired,
-                Some(proposal),
-                Some(&format!(
-                    "Nothing is accepted yet. Read what it means with `rtk confirm {proposal}` and confirm it with the code that prints. If you have a device that decides, confirm it there."
-                )),
+                endpoint,
+                IdentityDecision::AcceptAlerts { alerts },
             )
+            .await
         }
         (OperationId::Recover, Request::Recover(input)) => {
             prepare(

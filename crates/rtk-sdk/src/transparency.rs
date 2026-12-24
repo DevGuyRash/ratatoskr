@@ -167,12 +167,14 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
         } => {
             let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
             let then = if *counts {
-                "Whoever has it can take over this identity: a recovery with it takes effect after 72 hours. Accept it only if you have this code on paper, or know that this computer was put back from a copy older than the code. It then takes the place of one that was made here since. If it is not yours, do not accept it: somebody else has the key of this identity's first device. Object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
+                format!(
+                    "Nobody confirmed it on a device of yours yet, and it is the code that counts for this identity: a recovery with it takes effect after 72 hours. `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says whether the code on your paper is this one. Accept it if it is, or if you know that your first computer was put back from a copy older than the code. You accept it on a device of yours that your agents cannot reach, and `rtk enroll --add-device` links one. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity. If that computer was never put back from a copy, somebody else has had its key, so do not accept the code. Link a device of yours, then give that computer a new key with `rtk device rotate`, object to every recovery that you did not begin, which `rtk` then tells you how to do, and ask whoever runs your organization to issue this identity anew"
+                )
             } else {
-                "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none"
+                "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none".to_owned()
             };
             format!(
-                "recovery code with the key {key}, recorded in the identity journal at {}, which was not made on this device. {then}",
+                "recovery code with the key {key}, recorded in the identity journal at {}, which the device that reports this did not make. {then}",
                 recorded_at.rfc3339()
             )
         }

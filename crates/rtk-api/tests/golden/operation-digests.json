@@ -517,7 +517,7 @@
   },
   "device.accept-alerts": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
-    "request": "7bf543d54cee2e3a2a6445a5abb604673f6a286a8c5a506f13b87d16c93bfee8",
+    "request": "e98dcb4776c9735f9eca76c0b632c58f5cb69a76bdfd36bf7215a7d93c118ba8",
     "response": "68a07a053727b804b7b2e95c2b4d7dc792507b006894ea789aa9216f1332ff38",
     "schema": "cli.json.device.accept-alerts/1"
   },

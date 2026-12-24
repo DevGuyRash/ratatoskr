@@ -108,6 +108,7 @@ fn checked(
             .void_codes
             .contains(&signer)
         || crate::first_code::contradicted(ctx, facts)?
+        || crate::first_code::displaced(ctx, facts.principal())?
     {
         return Err(Outcome::NotAdmitted.into());
     }

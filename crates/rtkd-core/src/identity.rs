@@ -1728,6 +1728,12 @@ pub(crate) async fn enroll_link(
                 .map_err(|_| Error::malformed("link invitation"))?;
             let offer = offer.decode().map_err(|_| Error::malformed("link offer"))?;
             crate::second_device::code_before_device(runtime).await?;
+            let mut compare =
+                "PRD §4.3: compare the device-linking code in a separated ceremony".to_owned();
+            if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
+                compare.push_str(". ");
+                compare.push_str(&crate::recovery::unconfirmed(&code));
+            }
             match endpoint
                 .propose_link(invitation, offer)
                 .await
@@ -1737,7 +1743,7 @@ pub(crate) async fn enroll_link(
                     operation,
                     Outcome::CeremonyRequired,
                     Some(proposal),
-                    Some("PRD §4.3: compare the device-linking code in a separated ceremony"),
+                    Some(&compare),
                 ),
                 LinkProposal::Approved(approval) => completed(
                     operation,
