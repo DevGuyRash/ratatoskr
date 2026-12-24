@@ -25,7 +25,7 @@ use rtk_proto::{
     ConsentSubject, Deliver, ReceiptKind, SendAccepted, StateChange,
 };
 use rtk_types::{
-    DurationMs, EffectClass, Generation, Kind, OpClass, Outcome, PrincipalId, QuietHours,
+    DeviceId, DurationMs, EffectClass, Generation, Kind, OpClass, Outcome, PrincipalId, QuietHours,
     RequestId, Seq, SpaceId, WakeLevel, WakeReason,
 };
 use rtk_wake::QuorumDecision;
