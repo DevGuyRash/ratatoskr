@@ -1679,6 +1679,18 @@ pub fn render_activation(
     }
     text.push_str("The uses below need no further confirmation until then. Revoking the secret ends them sooner.\n");
     use std::fmt::Write;
+    if policy
+        .recipients
+        .iter()
+        .any(|recipient| recipient.principal != policy.creator)
+    {
+        let _ = writeln!(
+            text,
+            "Whoever else has it stops within {} minutes after you take it back on the device you share it from. A server that hides this from them on purpose can keep them going for up to {} hours. They also have to stop when that device was off for that long.",
+            rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis() / 60_000,
+            rtk_sdk::SECRET_WORD_LASTS.as_millis() / 3_600_000,
+        );
+    }
     for clause in &policy.uses {
         let _ = writeln!(
             text,
@@ -2139,6 +2151,7 @@ fn grant_facts(
 async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result<Value> {
     let endpoint = context.endpoint()?;
     let _write = crate::secret_state::lock(handle).await;
+    let mut made_elsewhere = None;
     let (space, generation) = match crate::secret_state::load(&context.state_dir, handle) {
         Ok(record) => (record.space, record.policy.generation),
         // Another device of this principal made it.
@@ -2155,6 +2168,7 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
                     "only whoever created a secret revokes it",
                 ));
             }
+            made_elsewhere = Some(given.gift);
             (given.gift.space, given.gift.generation)
         }
         Err(error) => return Err(error),
@@ -2170,6 +2184,21 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
     };
     let (outcome, elsewhere) = match ending.published {
         Ok(crate::secret_state::Published::At(position)) if ending.stopped.is_ok() => {
+            // The device that made it vouches for it until it hears of this.
+            if let Some(gift) = made_elsewhere
+                && !crate::secret_ends::confirmed_by_maker(&endpoint, gift).await?
+            {
+                return crate::api::reported(
+                    OperationId::SecretRevoke,
+                    Outcome::DurablyQueued,
+                    None,
+                    Some(&format!(
+                        "{here} The server says that the revocation is published. Device {}, which made the secret, has not confirmed it yet: ask again once it is online. A server that hides the revocation could let others go on using the secret until {}. To be certain now, or if that device is lost, change the credential at the service that issued it.",
+                        gift.device,
+                        gift.expires.rfc3339()
+                    )),
+                );
+            }
             return crate::api::completed(
                 OperationId::SecretRevoke,
                 rtk_api::dto::Committed {

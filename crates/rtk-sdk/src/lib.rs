@@ -257,6 +257,7 @@ mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
 mod secret_standing;
+mod secret_word;
 mod space;
 mod space_close;
 pub use space_close::SpaceClosure;
@@ -381,6 +382,7 @@ pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use secret_gate::SecretGateState;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
+pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{
     AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,

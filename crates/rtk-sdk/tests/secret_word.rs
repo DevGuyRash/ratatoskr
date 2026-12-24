@@ -1,0 +1,390 @@
+//! How a holder learns that a shared secret is over from a broker that keeps silent about it (PRD
+//! §7.11 "Revoke and burn", §3.9, §18.5). The broker here signs, for as long as it is asked, that its
+//! authority journal is complete and holds no end. Each test takes away more of what else it carries.
+#[path = "common/gifts.rs"]
+mod gifts;
+#[path = "common/mod.rs"]
+mod sdk;
+use gifts::{sealed, standing, vouched};
+use rtk_broker::wire::Notice;
+use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_proto::PrincipalKind;
+use rtk_sdk::{BrokerClient, SecretEnd, SecretGift, SecretStanding, SpaceState};
+use rtk_types::{DurationMs, RequestId, Seq, SpaceId, Timestamp};
+use sdk::{Member, Pki, SqliteBroker, WAIT, confirm_growth, eventually, introduce, join};
+use std::sync::Arc;
+
+const REVOKED: SecretStanding = SecretStanding::Ended(SecretEnd::Revoked { burned: false });
+
+struct World {
+    pki: Pki,
+    broker: SqliteBroker,
+    clock: ManualClock,
+}
+impl World {
+    fn start() -> Self {
+        // Days pass in these tests, and OpenMLS compares a leaf's lifetime with the host's clock too.
+        let past = DurationMs::from_days(10).as_millis();
+        let start = Timestamp::from_millis(SystemClock.now().as_millis() - past);
+        let clock = ManualClock::new(start);
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        broker.keep_silent_about_ends();
+        Self { pki, broker, clock }
+    }
+
+    async fn client(&self, member: &Member) -> BrokerClient {
+        let client = BrokerClient::start(member.endpoint.clone(), self.broker.connector());
+        client.connected(WAIT).await.unwrap();
+        client
+    }
+
+    /// A team space of `creator` with `others`, each of whom knows who is in it.
+    async fn team(
+        &self,
+        creator: (&Member, &BrokerClient),
+        others: &[(&Member, &BrokerClient)],
+    ) -> SpaceId {
+        let space = creator
+            .0
+            .endpoint
+            .create_space(
+                self.pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        for (other, _) in others {
+            join(&self.pki, creator.0, creator.1, other, space).await;
+        }
+        for (member, _) in others.iter().chain([&creator]) {
+            eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(space).await.unwrap();
+                info.devices.len() == others.len() + 1
+            })
+            .await;
+            confirm_growth(member, space).await;
+        }
+        space
+    }
+
+    /// `creator` gives `to` a secret, and it is in use there.
+    async fn given(
+        &self,
+        creator: (&Member, &BrokerClient),
+        space: SpaceId,
+        nonce: u8,
+        to: (&Member, &BrokerClient),
+    ) -> SecretGift {
+        let (payload, gift) = sealed(creator.0, space, nonce, 1, &[to.0]).await;
+        gifts::post(creator, space, payload).await;
+        read(to, cursor(creator.0, space).await, space).await;
+        goes_on(to.0, gift).await;
+        gift
+    }
+
+    /// The word `creator` gave last: it is the last of its messages.
+    async fn last_word(&self, creator: &Member, space: SpaceId) -> Seq {
+        let log = self.broker.log(space).await;
+        let last = log
+            .iter()
+            .rev()
+            .find(|item| item.header.statement.sender_device == creator.device)
+            .unwrap();
+        last.annotation.statement.seq
+    }
+}
+
+async fn cursor(member: &Member, space: SpaceId) -> Seq {
+    member.endpoint.space_info(space).await.unwrap().cursor
+}
+async fn stands(member: &Member, gift: SecretGift) -> bool {
+    matches!(standing(member, gift).await, SecretStanding::Stands { .. })
+}
+/// `gift` stands for `member` once it has read what it was told of.
+async fn goes_on(member: &Member, gift: SecretGift) {
+    eventually(&member.endpoint, || stands(member, gift)).await;
+}
+/// `member` reads the log up to `head`, and then the feeds, whose answer is always fresh.
+async fn read(member: (&Member, &BrokerClient), head: Seq, space: SpaceId) {
+    eventually(&member.0.endpoint, || async {
+        cursor(member.0, space).await >= head
+    })
+    .await;
+    member.1.refresh_use_authority().await.unwrap();
+}
+
+/// SEC-7.11-SILENT-BROKER: the broker leaves the end out of the journal. The creator's own word in
+/// the space ends the secret, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_left_out_of_the_journal_is_read_in_the_space() {
+    let world = World::start();
+    let creator = Member::enroll(&world.pki, 7401, PrincipalKind::Human).await;
+    let agent = Member::enroll(&world.pki, 7402, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let (from, to) = ((&creator, &creators), (&agent, &agents));
+    let space = world.team(from, &[to]).await;
+    let over = world.given(from, space, 1, to).await;
+    let kept = world.given(from, space, 2, to).await;
+
+    creator
+        .endpoint
+        .withdraw_secret(space, over.handle, None)
+        .await
+        .unwrap();
+    vouched(from).await;
+    read(to, cursor(&creator, space).await, space).await;
+    assert_eq!(standing(&agent, over).await, REVOKED);
+    assert!(stands(&agent, kept).await, "the other one is still good");
+
+    // A member who gave nothing says the same of somebody else's secret: nothing comes of it.
+    agent
+        .endpoint
+        .withdraw_secret(space, kept.handle, None)
+        .await
+        .unwrap();
+    assert_eq!(vouched(to).await, 0, "it has no word to give");
+    assert!(stands(&agent, kept).await);
+    for client in [creators, agents] {
+        client.close().await;
+    }
+}
+
+/// SEC-7.11-SILENT-BROKER, §8.6: the broker puts something else in the place of the word that ends
+/// the secret. The creator's next message shows that, and the space stops, with every use in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_word_left_out_as_well_breaks_the_creators_chain() {
+    let world = World::start();
+    let creator = Member::enroll(&world.pki, 7411, PrincipalKind::Human).await;
+    let agent = Member::enroll(&world.pki, 7412, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let from = (&creator, &creators);
+    let space = world.team(from, &[(&agent, &agents)]).await;
+    let gift = world.given(from, space, 1, (&agent, &agents)).await;
+
+    agents.close().await;
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    vouched(from).await;
+    let word = world.last_word(&creator, space).await;
+    let other = Notice::BudgetSettled {
+        request: RequestId::from_bytes([1; 16]),
+        ledger: "tokens".into(),
+        settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+    };
+    let other = world.broker.notice_at(space, word, other, None);
+    world.broker.tell_instead(space, word, Some(other));
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let text = creator
+        .endpoint
+        .send_text(space, thread, "something else".into())
+        .await
+        .unwrap();
+    creators.wait_accepted(text, WAIT).await.unwrap();
+
+    let agents = world.client(&agent).await;
+    eventually(&agent.endpoint, || async {
+        let info = agent.endpoint.space_info(space).await.unwrap();
+        info.state == SpaceState::Contradicted
+    })
+    .await;
+    agents.refresh_use_authority().await.unwrap();
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+    for client in [creators, agents] {
+        client.close().await;
+    }
+}
+
+/// SEC-7.11-SILENT-BROKER: the broker shows nothing the creator's device sends any more. Its last
+/// word runs out, and uses wait. While its words arrive the secret goes on, however old it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creator_that_is_not_heard_any_more_lets_its_secrets_run_out() {
+    let world = World::start();
+    let creator = Member::enroll(&world.pki, 7421, PrincipalKind::Human).await;
+    let agent = Member::enroll(&world.pki, 7422, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let space = world
+        .team((&creator, &creators), &[(&agent, &agents)])
+        .await;
+    let gift = world
+        .given((&creator, &creators), space, 1, (&agent, &agents))
+        .await;
+    assert_eq!(
+        vouched((&creator, &creators)).await,
+        0,
+        "one word is enough for now"
+    );
+
+    // ---- Heard again after two days, it holds for more than three ----
+    let two_days = DurationMs::from_days(2);
+    agents.close().await;
+    creators.close().await;
+    world.clock.advance(two_days);
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    creators.refresh_use_authority().await.unwrap();
+    assert_eq!(vouched((&creator, &creators)).await, 1);
+    let head = cursor(&creator, space).await;
+    read((&agent, &agents), head, space).await;
+    agents.close().await;
+    world.clock.advance(two_days);
+    let agents = world.client(&agent).await;
+    agents.refresh_use_authority().await.unwrap();
+    goes_on(&agent, gift).await;
+
+    // ---- Ended, and the broker says that the space's log ends before that ----
+    agents.close().await;
+    world.broker.end_record(space, Some(head));
+    creators.close().await;
+    let creators = world.client(&creator).await;
+    creators.refresh_use_authority().await.unwrap();
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    vouched((&creator, &creators)).await;
+    let agents = world.client(&agent).await;
+    agents.refresh_use_authority().await.unwrap();
+    // Nothing it can see speaks against the secret yet.
+    goes_on(&agent, gift).await;
+    agents.close().await;
+    world.clock.advance(two_days);
+    let agents = world.client(&agent).await;
+    agents.refresh_use_authority().await.unwrap();
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+
+    // ---- Whatever the broker shows in the end, the secret does not come back ----
+    agents.close().await;
+    world.broker.end_record(space, None);
+    let agents = world.client(&agent).await;
+    read(
+        (&agent, &agents),
+        world.last_word(&creator, space).await,
+        space,
+    )
+    .await;
+    assert_eq!(standing(&agent, gift).await, REVOKED);
+    for client in [creators, agents] {
+        client.close().await;
+    }
+}
+
+/// SEC-7.11-SILENT-BROKER: the maker's clock runs ten days ahead, and the broker dates its answers so
+/// that it does not notice. Its words, held back, would look new for as long. They vouch for nothing,
+/// and an end in one still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_word_dated_after_its_delivery_vouches_for_nothing() {
+    let mut world = World::start();
+    let fast = ManualClock::new(world.clock.now());
+    let right = std::mem::replace(&mut world.pki.clock, Arc::new(fast.clone()));
+    let creator = Member::enroll(&world.pki, 7441, PrincipalKind::Human).await;
+    world.pki.clock = right;
+    world.broker.flatter(creator.device, fast.clone());
+    let agent = Member::enroll(&world.pki, 7442, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let space = world
+        .team((&creator, &creators), &[(&agent, &agents)])
+        .await;
+    let gift = world
+        .given((&creator, &creators), space, 1, (&agent, &agents))
+        .await;
+
+    agents.close().await;
+    creators.close().await;
+    fast.advance(DurationMs::from_days(14));
+    world.clock.advance(DurationMs::from_days(4));
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    assert_eq!(vouched((&creator, &creators)).await, 1, "it gives its word");
+    read((&agent, &agents), cursor(&creator, space).await, space).await;
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+
+    creator
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    vouched((&creator, &creators)).await;
+    read((&agent, &agents), cursor(&creator, space).await, space).await;
+    assert_eq!(standing(&agent, gift).await, REVOKED);
+    for client in [creators, agents] {
+        client.close().await;
+    }
+}
+
+/// SEC-7.11-SILENT-BROKER: a person ends a secret on another device than the one that made it. That
+/// device says so itself. The maker does not vouch for it any more, and its word would not count.
+/// Somebody who came into the space unconfirmed holds up no such word (§4.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_from_another_device_of_the_creator_wins_over_the_makers_word() {
+    let world = World::start();
+    let owner = Member::enroll(&world.pki, 7435, PrincipalKind::Human).await;
+    let mut creator = Member::enroll(&world.pki, 7431, PrincipalKind::Human).await;
+    let phone = creator.link_device(&world.pki, 7432).await;
+    let agent = Member::enroll(&world.pki, 7433, PrincipalKind::Agent).await;
+    let late = Member::enroll(&world.pki, 7434, PrincipalKind::Agent).await;
+    for (a, b) in [
+        (&owner, &creator),
+        (&owner, &phone),
+        (&owner, &agent),
+        (&owner, &late),
+        (&creator, &agent),
+        (&phone, &agent),
+        (&creator, &late),
+        (&phone, &late),
+        (&agent, &late),
+    ] {
+        introduce(a, b).await;
+    }
+    let (creators, phones) = (world.client(&creator).await, world.client(&phone).await);
+    let (owners, agents) = (world.client(&owner).await, world.client(&agent).await);
+    let (from, to) = ((&creator, &creators), (&agent, &agents));
+    let space = world
+        .team((&owner, &owners), &[from, (&phone, &phones), to])
+        .await;
+    let gift = world.given(from, space, 1, to).await;
+    read(
+        (&phone, &phones),
+        world.last_word(&creator, space).await,
+        space,
+    )
+    .await;
+
+    let lates = world.client(&late).await;
+    join(&world.pki, &owner, &owners, &late, space).await;
+    eventually(&phone.endpoint, || async {
+        let info = phone.endpoint.space_info(space).await.unwrap();
+        info.devices.len() == 5
+    })
+    .await;
+    phone
+        .endpoint
+        .withdraw_secret(space, gift.handle, None)
+        .await
+        .unwrap();
+    vouched((&phone, &phones)).await;
+    let ended = world.last_word(&phone, space).await;
+    read(to, ended, space).await;
+    assert_eq!(standing(&agent, gift).await, REVOKED);
+
+    read(from, ended, space).await;
+    assert_eq!(standing(&creator, gift).await, REVOKED);
+    vouched(from).await;
+    let last = world.last_word(&creator, space).await;
+    read(to, last, space).await;
+    assert_eq!(standing(&agent, gift).await, REVOKED);
+    for client in [owners, creators, phones, agents, lates] {
+        client.close().await;
+    }
+}

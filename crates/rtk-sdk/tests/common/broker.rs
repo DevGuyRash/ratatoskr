@@ -120,6 +120,10 @@ struct Inner<P, J> {
     drop_next_acceptance: AtomicBool,
     unknown_next_acceptance: AtomicBool,
     withhold_evidence: AtomicBool,
+    /// Whether it answers for the authority feeds, and then as if nothing had ended.
+    silent_feeds: AtomicBool,
+    /// The devices whose own clock dates what they are told of the feeds.
+    flattered: StdMutex<BTreeMap<DeviceId, rtk_env::ManualClock>>,
     /// Whether endpoints may replay the journal in their session, and the requests a restore
     /// marked `evidence-gap`.
     serve_evidence: AtomicBool,
@@ -222,6 +226,8 @@ where
                 drop_next_acceptance: AtomicBool::new(false),
                 unknown_next_acceptance: AtomicBool::new(false),
                 withhold_evidence: AtomicBool::new(false),
+                silent_feeds: AtomicBool::new(false),
+                flattered: StdMutex::default(),
                 serve_evidence: AtomicBool::new(false),
                 gaps: StdMutex::new(BTreeSet::new()),
                 shown_journal: StdMutex::new(None),
@@ -406,6 +412,57 @@ where
     /// Take evidence appends and never acknowledge them (a stalled or hostile journal).
     pub fn withhold_evidence_acks(&self) {
         self.inner.withhold_evidence.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer each question about the authority feeds with a fresh statement that they are complete
+    /// and hold no revocation and no burn, whatever ended: a broker that keeps silent on purpose.
+    pub fn keep_silent_about_ends(&self) {
+        self.inner.silent_feeds.store(true, Ordering::SeqCst);
+    }
+
+    /// Date what `device` is told of the feeds by `clock`, its own wrong one, so that it notices
+    /// nothing.
+    pub fn flatter(&self, device: DeviceId, clock: rtk_env::ManualClock) {
+        self.inner.flattered.lock().unwrap().insert(device, clock);
+    }
+
+    async fn silent_feeds(
+        &self,
+        query: &rtk_broker::endpoint_feeds::FeedQuery,
+    ) -> Signed<rtk_broker::endpoint_feeds::FeedSnapshot> {
+        let mut logs = Vec::new();
+        for space in &query.spaces {
+            logs.push((*space, self.read(*space, Seq(0), 100_000, None).await.1));
+        }
+        let head = rtk_proto::FeedHead {
+            position: 1,
+            hash: [1; 32],
+        };
+        let now = {
+            let flattered = self.inner.flattered.lock().unwrap();
+            let clock = flattered.get(&query.device);
+            clock.map_or_else(|| self.inner.clock.now(), |clock| clock.now())
+        };
+        let head = Some((head, now));
+        let feeds = self.signs(rtk_broker::endpoint_feeds::AuthorityFeeds {
+            revocation_head: head,
+            revoked_tokens: Vec::new(),
+            burn_head: head,
+            tombstones: Vec::new(),
+            kt_head: None,
+            kt_at: None,
+        });
+        self.signs(rtk_broker::endpoint_feeds::FeedSnapshot {
+            nonce: query.nonce,
+            device: query.device,
+            spaces: query.spaces.clone(),
+            after: query.cursors.clone(),
+            cursors: Vec::new(),
+            feeds: Some(feeds),
+            revoked_secrets: Vec::new(),
+            burns: Vec::new(),
+            logs,
+        })
     }
 
     /// Sequence results and renewals without checking the claim they name: a faulty or hostile
@@ -1013,6 +1070,16 @@ where
                 continue_before: None,
             };
             return Some(vec![Frame::wrap(frame.corr, &results).ok()?]);
+        }
+        if frame.op == "endpoint.feeds" && self.inner.silent_feeds.load(Ordering::SeqCst) {
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let query: Signed<rtk_broker::endpoint_feeds::FeedQuery> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let answer = self.silent_feeds(query.verify(&key).ok()?).await;
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&answer).ok()?,
+                ..frame
+            }]);
         }
         if frame.op == "endpoint.evidence"
             || frame.op == rtk_broker::endpoint_evidence::EVIDENCE_GAP
