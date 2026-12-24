@@ -3709,6 +3709,21 @@ async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
     assert_eq!((effect.request, effect.attempt), (request, Some(attempt)));
     assert_eq!(effect.executor, Some(t.carol.device));
     assert_eq!(effect.call_started, None, "her log is not here");
+
+    // Bob takes the request back. His own record, never acknowledged, is older than her attempt
+    // and does not send him to the call again.
+    for member in [&t.alice, &t.bob, &t.carol] {
+        member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    }
+    bob.claim(&t.b, t.space, request, Generation(3))
+        .await
+        .unwrap();
+    t.broker.replay_evidence(&t.bob.endpoint, t.space).await;
+    assert_eq!(
+        bob.run(&t.b, t.space, request, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    assert_eq!(fake.counts().performed, 1);
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
@@ -4214,6 +4229,95 @@ async fn a_clock_set_back_hides_no_second_unknown() {
             .collect::<Vec<_>>(),
         [Some(second.attempt_id)]
     );
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §§10.2, 10.4. A first attempt was confirmed not done, and the re-run that allowed has an unknown
+/// outcome. A device that takes the request over has no log of either. The resolution it finds is
+/// about the first attempt only: it allows no third call until somebody settles the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_repeats_no_unknown_rerun() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4281, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, 20).await;
+    let unknown = EffectOutcome::OutcomeUnknown { reason: None };
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    let allows_a_rerun = async || {
+        alice
+            .reconcile(
+                &t.a,
+                t.space,
+                request,
+                Resolution::ConfirmedNotDone,
+                String::new(),
+            )
+            .await
+            .unwrap();
+    };
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        bob.run(&t.b, t.space, request, &system).await.unwrap(),
+        unknown
+    );
+    allows_a_rerun().await;
+    eventually(&t.bob.endpoint, || async {
+        bob.unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        bob.run(&t.b, t.space, request, &system).await.unwrap(),
+        unknown
+    );
+    assert_eq!(fake.counts().requests, 2);
+
+    t.clock.advance(DurationMs::from_mins(11));
+    for member in [&t.alice, &t.bob, &t.carol] {
+        member.endpoint.apply_feeds(t.pki.feeds(2)).await.unwrap();
+    }
+    let carol = EffectRunner::new(t.carol.endpoint.clone());
+    carol
+        .claim(&t.c, t.space, request, Generation(2))
+        .await
+        .unwrap();
+    t.broker.replay_evidence(&t.carol.endpoint, t.space).await;
+    for _ in 0..2 {
+        assert_eq!(
+            carol.run(&t.c, t.space, request, &system).await.unwrap(),
+            unknown
+        );
+    }
+    assert_eq!(fake.counts().requests, 2, "no third call");
+
+    // Once the second is settled as well, she may.
+    allows_a_rerun().await;
+    eventually(&t.carol.endpoint, || async {
+        carol
+            .unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    assert!(matches!(
+        carol.run(&t.c, t.space, request, &system).await.unwrap(),
+        EffectOutcome::Done { .. }
+    ));
+    assert_eq!(fake.counts().requests, 3);
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;
