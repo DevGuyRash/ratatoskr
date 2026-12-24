@@ -68,7 +68,6 @@ No run through the shipped programs had passed for these when this was written. 
 
 ### What is missing
 
-- **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes, are not affected.
 - **Sharing a secret with somebody else.** A secret stays on its creator's own devices.
 - **A space with members on the servers of two organizations.**
 - **Telephones in calls,** and calls on Windows.

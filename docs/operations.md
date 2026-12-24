@@ -138,6 +138,16 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### By a link instead
+
+With a link nothing is carried back and forth: you compare a short code with whoever used it, and say yes. It needs a second device of yours that your agents cannot reach, and a team space in which you may invite.
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator invite SPACE --link --enroll agent    # or: person
+```
+
+It prints the link, what the other side runs, and how you say yes. The link works once, for 24 hours at most, and makes somebody of your organization who is in no space yet.
+
 ### Give people names
 
 Members find each other by principal ID, or by a name in your domain that only you can give:
@@ -388,5 +398,4 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
-- **Nobody can join or enroll by a link.** Use invitations.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.

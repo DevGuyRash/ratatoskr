@@ -101,7 +101,7 @@ The PRD left these open, or a choice had to be made before the owner could be as
 
 ### Limits of this version
 
-- **Join and enrollment links stay switched off** until their journeys pass ([why](#links)). A join link then lasts 24 hours at most, is for people with an identity on the same server, and needs the creator's second device unless `--no-approval` is given. PRD §25 allows 7 days. *Change:* `ADMISSION_LINKS_READY` in `rtkd-core/src/ops/link.rs`; for the limits `rtk-sdk/src/join_link.rs`.
+- **A join link lasts 24 hours at most** ([links](#links)), is for people with an identity on the same server, and needs the creator's second device unless `--no-approval` is given. A person who redeems one also accepts the space in their airlock, because an agent of theirs could have redeemed it. PRD §25 allows 7 days. *Change:* `rtk-sdk/src/join_link.rs`.
 - **No calls on Windows** ([what it takes](#rtk-calls)).
 - **`introduction.send` and `rtk dm` stay two operations** (PRD §6.11, §12.9). The first introduces somebody known to a member of a space you name. The second reaches somebody you share no space with. *Change:* `rtk-sdk/src/introduction.rs`, `contact.rs`.
 - **With SQLite, messages wait for a slow object store,** against the wording of PRD §19 ([why](#broker-and-storage)).
@@ -366,8 +366,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 The daemon creates, lists, opens, revokes and explains handles (L0), snapshots and pastes (L1, L2), L3 links, drop boxes and shortened links.
 
-- **Join and enrollment links are held back** (PRD §13.5). The daemon neither makes nor redeems one and answers `capability-absent`, so `rtk invite SPACE --link` does too. Their journeys are ignored: `join_links` and `join_link_ends` in `rtk-sdk`, `join_links` in `rtk-e2e`, and the enrollment by link in `rtk-e2e` `authority`. On their first runs, on 23 December 2026, an enrollment was answered `not-admitted`, some links could not be made (`policy-denied`), and after a join a message was never accepted. Through the shipped programs a link was made, and then `rtk join` answered `not-admitted`. `rtk enroll --link` answered `policy-denied` for a person's first device, where `ceremony-required` is due. *Change:* `ADMISSION_LINKS_READY` in `rtkd-core/src/ops/link.rs`, once they pass. The two entries below hold from then on.
-- **No short command makes an enrollment link** (PRD §13.5). *By hand:* `rtk link create --args`.
+- **A link that ends before its creator's device heard of a redeemer** tells that redeemer nothing (PRD §13.8). Its request stays open until the link would have expired, and it never comes in. A redeemer the device did hear of is refused at once. To do: have the broker's answer in the exchange say that the link ended (`rtk-broker/src/links/tickets.rs`).
+- **An enrollment link for an agent the organization manages** has no short command (PRD §4.2, §13.5). *By hand:* `rtk link create --org-ticket-bearer-file FILE --args`.
 - **Only its creator and the broker know when an enrollment link ends** (PRD §13.8). A creator that restores its device loses its open ones, and one that stays away for seven days after a link was used loses that enrollment.
 - **Nobody is told that somebody waits to come in** (PRD §13.8, §13.9). *By hand:* `rtk link list`, `rtk link get` and `rtk join list`.
 - **Who may end L3 links** (PRD §13.8; `rtk-broker/src/links.rs`). `link:create:L3` is not among the owner's default rights; a role gives it. A member that a role lets create links ends its own and not others' of that level. An administrator can.
