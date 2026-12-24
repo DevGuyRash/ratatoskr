@@ -726,8 +726,17 @@ async fn round<G: Gate + 'static>(
             }
             Ok(_) => {}
         }
-        if let Err(error) = &attachment.dialogue {
-            tracing::warn!(registration = %attachment.registration, outcome = %error.0, "dialogue pass failed");
+        match &attachment.dialogue {
+            Err(error) => {
+                tracing::warn!(registration = %attachment.registration, outcome = %error.0, "dialogue pass failed");
+            }
+            Ok(dialogue) if dialogue.deferred.is_some() => {
+                tracing::info!(registration = %attachment.registration, outcome = ?dialogue.deferred, "dialogue pass deferred");
+            }
+            Ok(dialogue) if !dialogue.waiting.is_empty() => {
+                tracing::debug!(registration = %attachment.registration, outcomes = ?dialogue.waiting, "consents to bridged pairs wait");
+            }
+            Ok(_) => {}
         }
         if let Err(error) = &attachment.starts {
             tracing::warn!(registration = %attachment.registration, outcome = %error.0, "start pass failed");

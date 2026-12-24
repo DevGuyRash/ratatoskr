@@ -554,12 +554,23 @@ pub async fn admit(
     kt: Option<&rtk_sdk::KtSource>,
     offer: rtk_sdk::JoinOffer,
 ) -> Result<rtk_sdk::Welcome> {
-    let (space, bridge) = (
+    let pending = begin_admission(endpoint, client, kt, offer).await?;
+    finish_admission(endpoint, client, pending).await
+}
+
+/// The first half of [`admit`]: the commit that brings the candidate in is sealed, and not sent.
+pub(crate) async fn begin_admission(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
+    offer: rtk_sdk::JoinOffer,
+) -> Result<rtk_sdk::PendingAdmission> {
+    let (space, candidate) = (
         offer.invitation.statement.space,
         offer.certificate.statement.principal,
     );
     endpoint
-        .prepare_introductions(client, kt, space, bridge)
+        .prepare_introductions(client, kt, space, candidate)
         .await
         .map_err(mapped)?;
     let pending = endpoint.admit(offer).await.map_err(mapped)?;
@@ -567,6 +578,15 @@ pub async fn admit(
         .bind_native_admission(pending)
         .await
         .map_err(mapped)?;
+    Ok(pending)
+}
+
+/// The second half. It can be repeated until the broker's answer is known.
+pub(crate) async fn finish_admission(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    pending: rtk_sdk::PendingAdmission,
+) -> Result<rtk_sdk::Welcome> {
     endpoint
         .commit_native_change(client, pending.commit)
         .await

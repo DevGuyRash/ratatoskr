@@ -464,6 +464,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 
 ## Bridges
 
+- **A conversation somebody started from a platform cannot be started again after it came to nothing** (PRD §17.6; by reading, not tried; `start_talking` in `rtk-bridges/src/dialogue.rs`). Where the other person declined, or their consent ran out untaken, the platform user is told that they cannot be reached. Asking again finds the same empty pair and sends no new invitation.
 - **No bridge has met a real provider.** The journeys (`rtkd-core/tests/bridge_platforms.rs`) run the shipped code inside the test against stand-ins for GitHub, Discord, SMS, Teams, Matrix and Telegram. [The milestones](../crates/rtkd-core/bridge-milestones.json) say what each was tested with.
 - **An ordinary install cannot run one,** because its custodian is SC-3. The journeys declare SC-2. On an installed service only Slack was tried, in the [system install](#linux-system-install)'s guest.
 - **The operator creates a bridge's credential in a space only the bridge belongs to** (PRD §17.3, §17.5): `up`, then `secret put` through the bridge's own API. Sealing it from a space of the operator's own has no journey.

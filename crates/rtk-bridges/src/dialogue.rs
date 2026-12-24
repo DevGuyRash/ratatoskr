@@ -268,6 +268,17 @@ pub struct DialogueReport {
     pub refused: Vec<Outcome>,
     /// Why the pass stopped early.
     pub deferred: Option<Outcome>,
+    /// Consents to bridged pairs that could not be taken yet, each with the reason. They are kept
+    /// for the next pass and hold up nothing else.
+    pub waiting: Vec<Outcome>,
+}
+
+/// The counterpart's consent to a bridged pair, kept until they are in or cannot get in any more.
+#[derive(Clone, Serialize, Deserialize)]
+struct PairConsent {
+    offer: rtk_sdk::JoinOffer,
+    /// The admission that was begun with it.
+    admission: Option<rtk_sdk::PendingAdmission>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -329,7 +340,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     space,
                     offer,
                 }) => {
-                    self.pair_offer(registration, &record, pair, space, offer)
+                    self.keep_consent(registration, &record, pair, space, offer)
                         .await
                 }
                 Some(Dialogue::PairDeclined {
@@ -353,13 +364,15 @@ impl<T: PlatformTransport> Bridge<T> {
             cursor = record.message.seq;
             self.store.put(cursor_key.clone(), cursor).await?;
         }
+        self.take_consents(registration, &mut report).await?;
         Ok(report)
     }
 
-    /// The counterpart's consent to a bridged pair this bridge opened: admit it through the SDK's
-    /// ordinary admission and hand it the Welcome. Only the invitee the invitation names, in a
-    /// pair this bridge made, is admitted, and only once.
-    async fn pair_offer(
+    /// Keep the counterpart's consent to a bridged pair this bridge opened for
+    /// [`take_consents`](Self::take_consents). Only the invitee is heard, about an invitation of
+    /// this bridge that is still open. The latest consent counts, unless they are being admitted by
+    /// an earlier one.
+    async fn keep_consent(
         &self,
         via: &Registration,
         record: &ControlRecord,
@@ -373,28 +386,131 @@ impl<T: PlatformTransport> Bridge<T> {
             || held.config().space != space
             || offer.invitation.statement.space != space
             || offer.invitation.statement.invitee != record.sender
-            || self.store.get::<bool>(done.clone()).await?.unwrap_or(false)
+            || self.store.get::<bool>(done).await?.unwrap_or(false)
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let welcome =
-            crate::attach::admit(&self.endpoint, &self.client, self.kt.as_ref(), offer).await?;
+        let open = self.endpoint.invitation_is_open(&offer.invitation).await;
+        if !open.map_err(mapped)? {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let consent = key("pair-consent", &pair)?;
+        let before: Option<PairConsent> = self.store.get(consent.clone()).await?;
+        if before.is_some_and(|before| before.admission.is_some()) {
+            return Err(Outcome::CasConflict.into());
+        }
+        let admission = None;
+        self.store
+            .put(consent, PairConsent { offer, admission })
+            .await?;
+        let waiting = key("pair-consents", &via.config().id)?;
+        let mut pairs: BTreeSet<RegistrationId> =
+            self.store.get(waiting.clone()).await?.unwrap_or_default();
+        pairs.insert(pair);
+        self.store.put(waiting, pairs).await
+    }
+
+    /// Try to admit everybody whose consent is kept. One that cannot be taken yet is kept for the
+    /// next pass, as long as its invitation is open. Where it cannot be taken any more, the platform
+    /// user is told.
+    async fn take_consents(&self, via: &Registration, report: &mut DialogueReport) -> Result<()> {
+        let waiting = key("pair-consents", &via.config().id)?;
+        let mut pairs: BTreeSet<RegistrationId> =
+            self.store.get(waiting.clone()).await?.unwrap_or_default();
+        for pair in pairs.clone() {
+            // On the heap: it is by far the largest thing a dialogue pass waits for.
+            let taken = match Box::pin(self.take_consent(via, pair)).await {
+                Err(error) if !waits(&error.0) => match self.pair_unreachable(pair).await {
+                    Err(untold) if transient(&untold.0) => Err(untold),
+                    _ => Err(error),
+                },
+                taken => taken,
+            };
+            match taken {
+                Err(error) if waits(&error.0) => {
+                    report.waiting.push(error.0);
+                    continue;
+                }
+                Err(error) => report.refused.push(error.0),
+                Ok(()) => {}
+            }
+            pairs.remove(&pair);
+            self.store.put(waiting.clone(), pairs.clone()).await?;
+            self.store.delete(key("pair-consent", &pair)?).await?;
+        }
+        Ok(())
+    }
+
+    /// Admit the counterpart of `pair` by the consent kept for it, through the SDK's ordinary
+    /// admission, and hand them the Welcome. An admission under way is finished, not begun again.
+    async fn take_consent(&self, via: &Registration, pair: RegistrationId) -> Result<()> {
+        let kept = key("pair-consent", &pair)?;
+        // They declined since.
+        let Some(mut consent) = self.store.get::<PairConsent>(kept.clone()).await? else {
+            return Ok(());
+        };
+        let (endpoint, client) = (&self.endpoint, &self.client);
+        let admission = match consent.admission {
+            Some(admission) if !self.has_failed(admission).await? => admission,
+            _ => {
+                let offer = consent.offer.clone();
+                let open = endpoint.invitation_is_open(&offer.invitation).await;
+                if !open.map_err(mapped)? {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                let kt = self.kt.as_ref();
+                let begun = crate::attach::begin_admission(endpoint, client, kt, offer).await?;
+                consent.admission = Some(begun);
+                self.store.put(kept, consent).await?;
+                begun
+            }
+        };
+        let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
+            Ok(welcome) => welcome,
+            Err(error) if self.has_failed(admission).await? => return Err(error),
+            // Nobody knows yet whether they are in.
+            Err(_) => return Err(Outcome::DurablyQueued.into()),
+        };
         send(
-            &self.endpoint,
-            &self.client,
+            endpoint,
+            client,
             via.config().space,
             &Dialogue::PairWelcome {
                 registration: pair,
-                space,
+                space: admission.space,
                 welcome,
             },
         )
         .await?;
-        self.store.put(done, true).await
+        self.store.put(key("pair-admitted", &pair)?, true).await
     }
 
-    /// The counterpart's consent declined a pair this bridge opened: the platform user is told,
-    /// once, in words that say nothing of why. Only the counterpart the pair names can decline it.
+    /// Whether the broker refused the commit of `admission` for good.
+    async fn has_failed(&self, admission: rtk_sdk::PendingAdmission) -> Result<bool> {
+        let status = self.endpoint.outbox_status(admission.commit).await;
+        Ok(matches!(
+            status.map_err(mapped)?,
+            rtk_sdk::OutboxStatus::Failed(_)
+        ))
+    }
+
+    /// Tell the platform user, once, that whom they wanted to talk to cannot be reached, in words
+    /// that say nothing of why.
+    async fn pair_unreachable(&self, pair: RegistrationId) -> Result<()> {
+        let held = Registration::open(self.store.clone(), pair).await?;
+        let about = statement_about(held.config().space, &("pair-declined", pair))?;
+        self.deliver_direct(
+            &held,
+            about,
+            &held.config().target,
+            Some(crate::start::UNREACHABLE.into()),
+        )
+        .await
+    }
+
+    /// The counterpart's consent declined a pair this bridge opened: the platform user is told. Only
+    /// the counterpart the pair names can decline it. A consent of theirs that was not acted on yet
+    /// goes with it.
     async fn pair_declined(
         &self,
         record: &ControlRecord,
@@ -412,14 +528,12 @@ impl<T: PlatformTransport> Bridge<T> {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let about = statement_about(held.config().space, &("pair-declined", pair))?;
-        self.deliver_direct(
-            &held,
-            about,
-            &held.config().target,
-            Some(crate::start::UNREACHABLE.into()),
-        )
-        .await
+        let consent = key("pair-consent", &pair)?;
+        let kept: Option<PairConsent> = self.store.get(consent.clone()).await?;
+        if kept.is_some_and(|kept| kept.admission.is_none()) {
+            self.store.delete(consent).await?;
+        }
+        self.pair_unreachable(pair).await
     }
 
     async fn link_request(
@@ -643,6 +757,12 @@ impl<T: PlatformTransport> Bridge<T> {
             }
         }
     }
+}
+
+/// Whether a consent that met `outcome` can still be taken later: something this bridge has to know
+/// first is not here yet, or a change of the pair by the bridge itself is under way.
+fn waits(outcome: &Outcome) -> bool {
+    transient(outcome) || *outcome == Outcome::CasConflict
 }
 
 /// A stand-in for the message a statement to a platform user is about when it answers something
