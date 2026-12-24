@@ -89,11 +89,11 @@ impl Drop for Road {
 }
 
 async fn let_bob_administer(f: &Fixture) {
-    let right = rtk_policy::Right::new("space:admin").unwrap();
+    let rights = ["space:admin", "invite"].map(|right| rtk_policy::Right::new(right).unwrap());
     let client = f.members[0].sequencer().await.unwrap();
     let given = f.members[0]
         .endpoint()
-        .extend_authority(&client, f.space, f.members[1].principal(), [right].into())
+        .extend_authority(&client, f.space, f.members[1].principal(), rights.into())
         .await
         .unwrap();
     client.wait_accepted(given, WAIT).await.unwrap();
@@ -351,22 +351,9 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
         info.devices.contains(&device)
     };
     until(async || has(bob, first.device()).await).await;
-    let client = f.members[0].sequencer().await.unwrap();
-
     // Bob hears of two commits one after the other, and tries for five seconds.
     let unheard = Held::until(Held::UNHEARD, 1500);
-    let out = alice.queue_native_removal(f.space, first.device()).await;
-    alice
-        .commit_native_change(&client, out.unwrap())
-        .await
-        .unwrap();
-    let invitation = alice.invite(f.space, f.members[0].principal()).await;
-    let asked = first.endpoint().consider_invitation(invitation.unwrap());
-    let rtk_sdk::JoinDecision::Offer(offer) = asked.await.unwrap() else {
-        panic!("the device's manifest allows the join");
-    };
-    let pending = alice.admit(*offer).await.unwrap();
-    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    removed_and_let_in_again(&f.members[0], first, f.space).await;
     assert!(has(bob, first.device()).await);
     let order = RemoveRequest {
         space: f.space,
@@ -378,6 +365,116 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
     drop(unheard);
     assert!(!has(bob, f.members[0].device()).await);
     assert!(has(bob, first.device()).await);
+    b.close().await;
+    lost.close().await;
+}
+
+/// `by` takes `whom` out of `space` and lets it in again, once the broker has both.
+async fn removed_and_let_in_again(
+    by: &EndpointRuntime,
+    whom: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+) {
+    let client = by.sequencer().await.unwrap();
+    let out = by.endpoint().queue_native_removal(space, whom.device());
+    let out = out.await.unwrap();
+    let out = by.endpoint().commit_native_change(&client, out);
+    out.await.unwrap();
+    let invitation = by.endpoint().invite(space, whom.principal()).await;
+    let asked = whom.endpoint().consider_invitation(invitation.unwrap());
+    let rtk_sdk::JoinDecision::Offer(offer) = asked.await.unwrap() else {
+        panic!("the device's manifest allows the join");
+    };
+    let pending = by.endpoint().admit(*offer).await.unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+}
+
+/// Bob let Carol in again. Alice, who orders her removal, has heard of neither step, and then of the
+/// first alone: she is not told that Carol is out while Carol is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let_bob_administer(&f).await;
+    let [alice, bob, carol] = [0, 1, 2].map(|who| &f.members[who]);
+    admit(alice, carol, bob, f.space).await;
+    // The broker is told of Bob's right.
+    rtkd_core::identity::maintain(alice).await.unwrap();
+    until(async || {
+        let at = async |who: &EndpointRuntime| {
+            let info = who.endpoint().space_info(f.space).await.unwrap();
+            info.cursor
+        };
+        at(bob).await == at(alice).await
+    })
+    .await;
+    let order = RemoveRequest {
+        space: f.space,
+        principal: carol.principal(),
+        device: None,
+    };
+    let unheard = Held::until(Held::UNHEARD, 1500);
+    removed_and_let_in_again(bob, carol, f.space).await;
+    let answer = a.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
+    reported(answer.unwrap(), Outcome::CasConflict);
+    drop(unheard);
+    // Now that she has heard of both, the order is about Carol's new membership.
+    api::completed(a.call::<ops::SpaceRemove>(&order).await);
+    let info = alice.endpoint().space_info(f.space).await.unwrap();
+    assert!(!info.members.contains(&order.principal));
+    a.close().await;
+    f.close().await;
+}
+
+/// Bob removes Alice, who has two devices in the space. The broker does not answer about the first:
+/// his daemon goes on with that one alone and says so, and he takes the other out by asking again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_says_which_removals_the_daemon_goes_on_with() {
+    let _serial = FAILPOINTS.lock().await;
+    let lost = Lost::new().await;
+    let f = &lost.f;
+    let bob = f.members[1].endpoint();
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let hers = [f.members[0].device(), lost.first.device()];
+    let inside = async || {
+        let info = bob.space_info(f.space).await.unwrap();
+        let inside = hers.iter().filter(|device| info.devices.contains(device));
+        inside.count()
+    };
+    until(async || inside().await == 2).await;
+    let order = RemoveRequest {
+        space: f.space,
+        principal: f.members[0].principal(),
+        device: None,
+    };
+    let remove = async || {
+        let answer = b.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
+        answer.unwrap().reply
+    };
+    let failing = Held::failing();
+    let answer = remove().await;
+    drop(failing);
+    let Reply::Reported {
+        outcome: Outcome::OutcomeUnknown { .. },
+        reason: Some(reason),
+        ..
+    } = answer
+    else {
+        panic!("{answer:?}");
+    };
+    assert!(reason.contains("not the others"), "{reason}");
+    let maintain = async || {
+        let _ = rtkd_core::identity::maintain(&f.members[1]).await;
+        inside().await
+    };
+    until(async || maintain().await == 1).await;
+    for _ in 0..3 {
+        assert_eq!(maintain().await, 1);
+    }
+    let answer = remove().await;
+    assert!(matches!(answer, Reply::Completed { .. }), "{answer:?}");
+    assert_eq!(inside().await, 0);
     b.close().await;
     lost.close().await;
 }

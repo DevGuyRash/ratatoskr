@@ -1063,33 +1063,47 @@ async fn remove(
         .await
         .map_err(domain)?
         .policy_generation;
-    let mut seq = rtk_types::Seq(0);
-    for (device, since) in members {
-        let sdk = endpoint.endpoint();
-        let mut tries = 0;
-        seq = loop {
-            let queued = sdk.queue_removal_of(space, device, since).await;
-            let Some(outbox) = queued.map_err(domain)? else {
-                // Somebody else's removal came first.
-                break sdk.space_info(space).await.map_err(domain)?.cursor;
-            };
-            client.flush();
-            match sdk.commit_native_change(&client, outbox).await {
-                // The space's policy or its members changed a moment ago, and the notice of it is on
-                // its way here.
-                Err(error)
-                    if matches!(
-                        error.outcome(),
-                        Outcome::PolicyInputStale | Outcome::EpochStale
-                    ) && tries < 20 =>
-                {
-                    tries += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                Ok(at) => break at,
-                Err(error) => return Err(not_done(sdk, outbox, error).await),
+    let sdk = endpoint.endpoint();
+    // Every device is tried, whatever becomes of another.
+    let mut unfinished = Vec::new();
+    let mut refused = None;
+    for (device, since) in &members {
+        match take_out(sdk, &client, space, *device, *since).await {
+            Ok(()) => {}
+            Err(NotOut::Unanswered) => unfinished.push(*device),
+            Err(NotOut::Refused(error)) => {
+                refused.get_or_insert(error);
             }
-        };
+        }
+    }
+    let left = async || {
+        let inside = sdk.space_info(space).await.map_err(domain)?;
+        let mut left: Vec<_> = members.iter().map(|(device, _)| *device).collect();
+        left.retain(|device| inside.devices.contains(device));
+        Ok::<_, Error>((left, inside.cursor))
+    };
+    let (mut inside, mut seq) = left().await?;
+    if inside.is_empty() {
+        // Somebody may have let one in again, and the notice of it is on its way here.
+        let read = client.read_through(space, std::time::Duration::from_secs(10));
+        if read.await.is_err() {
+            return Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "they were taken out, but the broker did not say in time whether somebody let them in again since. Look at the space again",
+            ));
+        }
+        (inside, seq) = left().await?;
+    }
+    if !inside.is_empty() {
+        let others = inside.iter().any(|device| !unfinished.contains(device));
+        return Err(match (unfinished.is_empty(), others) {
+            (false, false) => unknown(),
+            (false, true) => Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "the broker has not confirmed the removal of one of their devices, so whether it happened is not known yet. This daemon goes on trying that one by itself, and not the others that are still in the space. Look at the space again in a minute or two and remove those again",
+            ),
+            (true, _) => refused.unwrap_or_else(|| domain(Outcome::CasConflict)),
+        });
     }
     let returns = endpoint
         .endpoint()
@@ -1108,6 +1122,50 @@ async fn remove(
             returns_by_rule,
         },
     )
+}
+
+/// Why a member's device is not known to be out of a space.
+enum NotOut {
+    /// The broker gave no answer for good, and this daemon goes on trying.
+    Unanswered,
+    Refused(Error),
+}
+/// Take `device`, which was let in at `since`, out of a space. Somebody else's removal may come first.
+async fn take_out(
+    sdk: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    device: rtk_types::DeviceId,
+    since: Option<rtk_types::Seq>,
+) -> std::result::Result<(), NotOut> {
+    let mut tries = 0;
+    loop {
+        let queued = sdk.queue_removal_of(space, device, since).await;
+        let Some(outbox) = queued.map_err(|error| NotOut::Refused(domain(error)))? else {
+            return Ok(());
+        };
+        client.flush();
+        match sdk.commit_native_change(client, outbox).await {
+            Ok(_) => return Ok(()),
+            // The space's policy or its members changed a moment ago, and the notice of it is on its
+            // way here.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::PolicyInputStale | Outcome::EpochStale
+                ) && tries < 20 =>
+            {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(error) => {
+                return Err(match sdk.is_undecided(outbox).await {
+                    Ok(true) => NotOut::Unanswered,
+                    _ => NotOut::Refused(not_done(sdk, outbox, error).await),
+                });
+            }
+        }
+    }
 }
 
 /// Queue the signed close statement and wait for the broker to sequence it. A closed space
@@ -1156,6 +1214,14 @@ async fn close(
     }
 }
 
+/// The broker gave no answer for good about a change, which this daemon sends again until it does.
+fn unknown() -> Error {
+    Error::refused(
+        Outcome::OutcomeUnknown { reason: None },
+        "the broker has not confirmed this, so whether it happened is not known yet. This daemon goes on trying by itself. Look at the space again in a minute or two before you repeat it",
+    )
+}
+
 /// What a person is told when the change that `commit` makes in a space did not go through.
 async fn not_done(
     sdk: &rtk_sdk::Endpoint,
@@ -1165,10 +1231,7 @@ async fn not_done(
     // A change that needs no commit is a message, which stays queued until the broker answers.
     let queued = error.outcome() == Outcome::DurablyQueued;
     match sdk.is_undecided(commit).await.map(|open| open || queued) {
-        Ok(true) => Error::refused(
-            Outcome::OutcomeUnknown { reason: None },
-            "the broker has not confirmed this, so whether it happened is not known yet. This daemon goes on trying by itself. Look at the space again in a minute or two before you repeat it",
-        ),
+        Ok(true) => unknown(),
         Ok(false) if error.outcome() == Outcome::EpochStale => Error::refused(
             Outcome::EpochStale,
             "somebody else changed this space at the same moment, so this was not carried out to the end. Repeat it in a few seconds",
