@@ -342,9 +342,9 @@ pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
 pub use mention::ALL_MEMBERS_ROLE;
 pub use ops::{
-    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
-    ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
-    web_locator,
+    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, ObservedError, Quoted,
+    RegisterValue, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, WATCH_OPERATION,
+    native_locator, parse_locator, web_locator,
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
