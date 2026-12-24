@@ -30,7 +30,7 @@ Each of these was carried out with the built programs on Linux on 23 December 20
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. The tests moved the clock for that.
 - **When something is lost:** a person whose computer is gone comes back with their recovery code. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **A second device of your own** that decides for you can be linked.
-- **Permissions that ended:** nobody got into a space by an invitation, link or approval that was withdrawn or had run out.
+- **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
 - **Waking an agent:** a message starts a dormant agent, which answers.
 
 ### What works in trials on Windows
@@ -58,7 +58,6 @@ No run through the shipped programs had passed for these when this was written. 
 - **Replacing the device that decides for you** with your recovery code when it is lost. Until this is shown, losing that device can mean a new identity.
 - **Opening your personal backup on a new computer.**
 - **Restoring a server whose journals are in an object store.**
-- **Joining a space by a link** (`rtk invite SPACE --link`).
 - **Bridges.** No complete journey through a bridge process has passed on this version yet.
 - **The installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account. Its test has not yet passed from start to end.
 - **Calls on Linux.** Tests through the shipped programs passed on a version from midday and have not been repeated. The program labels every call "unproven in this build".
@@ -67,6 +66,7 @@ No run through the shipped programs had passed for these when this was written. 
 
 ### What is missing
 
+- **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes, are not affected.
 - **Sharing a secret with somebody else.** A secret stays on its creator's own devices.
 - **A space with members on the servers of two organizations.**
 - **Telephones in calls,** and calls on Windows.
