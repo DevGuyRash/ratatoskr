@@ -150,9 +150,14 @@ async fn carry_out(
         Request::SpaceLeave(input) => {
             let info = gateway.endpoint.space_info(input.space).await?;
             if info.state == rtk_sdk::SpaceState::Removed {
-                return serde_json::to_value(dto::Committed {
+                let me = gateway.principal;
+                let shared = gateway
+                    .endpoint
+                    .shared_secrets(input.space, me, Default::default());
+                return serde_json::to_value(dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
+                    ended_secrets: shared.await?,
                 })
                 .map_err(|_| Error::from(Outcome::Malformed));
             }
