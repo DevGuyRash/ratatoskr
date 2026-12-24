@@ -710,6 +710,46 @@ async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
         }
     }
 }
+/// Bob's endpoint has lost what it knew of Alice, so it cannot tell whether she is revoked. What he
+/// writes then opts in to no platform, and the bridge she attached opens no conversation with him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_cannot_judge_the_attacher_opts_in_to_nothing() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let (bob, space) = (&s.bob.endpoint, s.space);
+    let platforms = || async {
+        let policy = bob.default_derivative_policy(space).await.unwrap();
+        policy.bridge_platforms
+    };
+    let pair = |id| {
+        let pair = rtk_types::SpaceId::from_bytes([id; 16]);
+        bob.keep_bridged_pair(pair, s.id, space, s.member.principal)
+    };
+    assert_eq!(
+        platforms().await,
+        std::collections::BTreeSet::from([s.platform.name().to_owned()])
+    );
+    pair(1).await.unwrap();
+
+    rtk_store::EndpointStore::open(&s.bob.db)
+        .unwrap()
+        .with_txn(|tx| {
+            let alice = s.alice.principal;
+            let forgotten = tx
+                .execute(
+                    "DELETE FROM sdk_records WHERE kind = 'peer' AND key = ?1",
+                    [alice.as_bytes().as_slice()],
+                )
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?;
+            assert_eq!(forgotten, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert!(platforms().await.is_empty());
+    assert_eq!(pair(2).await.unwrap_err().outcome(), Outcome::NotFound);
+    assert!(bob.bridge_attachments(space).await.unwrap().is_empty());
+}
 /// Alice links a second device, and removes with it the one she attached the bridge on.
 async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
     use rtk_identity::{DeviceSetChange, IdentityRecord};

@@ -742,7 +742,7 @@ impl Endpoint {
     }
 
     /// The attachments that stand in `space` now, as every member derives them, without those whose
-    /// attacher this endpoint knows to be revoked. They are the space's own state, no message in it,
+    /// attacher is revoked or cannot be judged here. They are the space's own state, no message in it,
     /// so they ask for no right to read.
     pub async fn bridge_attachments(&self, space: SpaceId) -> Result<Vec<HeldAttachment>> {
         self.run(move |ctx| {
@@ -962,15 +962,16 @@ pub(crate) fn held(
         .collect())
 }
 
-/// The attachments of `space` that stand now, as far as this endpoint knows: the space's state holds
-/// them, and no revocation read here has ended them before the space is told (PRD §4.7).
+/// The attachments of `space` that stand now: the space's state holds them, and this endpoint can tell
+/// that no revocation it has read ended them before the space is told (PRD §4.7). Consent rests on
+/// this, so one it cannot judge is left out.
 pub(crate) fn standing(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
 ) -> Result<Vec<HeldAttachment>> {
     let mut standing = Vec::new();
     for row in held(ctx.tx, space)?.into_values() {
-        if row.stands(ctx.now) && !matches!(row.revoked(ctx)?, Ok(Some(_))) {
+        if row.stands(ctx.now) && matches!(row.revoked(ctx)?, Ok(None)) {
             standing.push(row);
         }
     }
