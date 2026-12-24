@@ -49,6 +49,8 @@ impl Content {
 pub struct HistoricalMessage {
     pub message: MessageRef,
     pub author: PrincipalId,
+    /// The author's delegate that wrote it, where this endpoint knows of one (§12.5).
+    pub on_behalf_of: Option<PrincipalId>,
     pub thread: rtk_types::ThreadId,
     pub kind: rtk_types::Kind,
     pub at: rtk_types::Timestamp,
@@ -126,7 +128,7 @@ impl Endpoint {
         Ok(MessageView {
             message: held.message,
             author: held.author,
-            on_behalf_of: None,
+            on_behalf_of: held.on_behalf_of,
             thread: held.thread,
             kind: held.kind,
             state: MessageStateView::Archived,
@@ -164,7 +166,7 @@ impl Endpoint {
         Ok(MessageView {
             message: message.message,
             author: message.author,
-            on_behalf_of: None,
+            on_behalf_of: message.on_behalf_of,
             thread: message.thread,
             kind,
             state: MessageStateView::LinkSnapshot,
@@ -401,16 +403,10 @@ fn withheld(
 ) -> Result<MessageView> {
     let header = &held.header.statement;
     let space = crate::space::load(ctx.tx, header.space)?;
-    let delegate = crate::delegate::recorded_attribution(
-        ctx,
-        held.reference().space,
-        header.sender_device,
-        header.idempotency_key,
-    )?;
     Ok(MessageView {
         message: held.reference(),
         author: held.sender,
-        on_behalf_of: delegate.map(|signed| signed.statement.principal),
+        on_behalf_of: crate::delegate::writer(ctx, header)?,
         thread: header.thread,
         kind: header.kind.clone(),
         state,

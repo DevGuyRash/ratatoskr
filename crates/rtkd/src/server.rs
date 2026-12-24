@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use rtk_types::Outcome;
 use rtkd_core::{
     Error, Result,
-    server::{self, Certificate, Layout, Restored, Setup, Standing, upkeep},
+    server::{self, Certificate, Layout, Restored, Setup, Standing, peering, upkeep},
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -54,6 +54,11 @@ pub enum Step {
         )]
         witnesses: Vec<String>,
     },
+    /// Peer with a partner organization's server, so that your people and theirs can share spaces.
+    Peer {
+        #[command(subcommand)]
+        step: PeerStep,
+    },
     /// Copy the server to a new directory, while it runs or not.
     Backup {
         #[arg(long)]
@@ -85,6 +90,45 @@ pub enum Step {
         /// The file to write.
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PeerStep {
+    /// Listen for partners' servers, and write the file each partner's operator needs beside your
+    /// connection file.
+    Open {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Where the peer listener listens; a port of its own.
+        #[arg(long)]
+        listen: SocketAddr,
+        /// The IP address and port partners' servers reach it at.
+        #[arg(long)]
+        address: SocketAddr,
+    },
+    /// Pin a partner's server. Its operator does the same with yours.
+    Add {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The partner's connection file.
+        #[arg(long)]
+        connection: PathBuf,
+        /// The file the partner's `rtkd server peer open` wrote.
+        #[arg(long)]
+        peering: PathBuf,
+        /// The fingerprint of the connection file, as the partner's operator told you over a
+        /// channel that did not carry the file.
+        #[arg(long)]
+        fingerprint: String,
+    },
+    /// Peer with an organization's server no longer.
+    Remove {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The organization's ID.
+        #[arg(long)]
+        organization: rtk_types::OrgId,
     },
 }
 
@@ -203,6 +247,7 @@ pub async fn run(step: Step) -> Result<()> {
             required,
             witnesses,
         } => set_witnesses(&dir, required, &witnesses),
+        Step::Peer { step } => peer(step).await,
         Step::Backup { dir, to, last } => back_up(&dir, &to, last),
         Step::Restore {
             from,
@@ -311,6 +356,52 @@ fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
         fingerprint = fingerprint(&connection)?,
         dir = dir.display(),
     );
+    Ok(())
+}
+
+async fn peer(step: PeerStep) -> Result<()> {
+    match step {
+        PeerStep::Open {
+            dir,
+            listen,
+            address,
+        } => {
+            let layout = Layout::new(&dir)?;
+            peering::open(&layout, listen, address)?;
+            println!(
+                "This server will listen for partners' servers at {listen}, once it peers with one.\n\nNext:\n1. Send the partner's operator {file} and {connection}. Both are public. Tell them the fingerprint of the connection file over another channel: {fingerprint}\n2. When you have the same two files from them: rtkd server peer add --dir {dir} --connection THEIRS --peering THEIRS --fingerprint THEIRS",
+                file = layout.peering().display(),
+                connection = layout.connection().display(),
+                fingerprint = fingerprint(&layout.read_connection()?)?,
+                dir = dir.display(),
+            );
+        }
+        PeerStep::Add {
+            dir,
+            connection,
+            peering: file,
+            fingerprint,
+        } => {
+            let layout = Layout::new(&dir)?;
+            let partner = peering::add(&layout, &connection, &file, &fingerprint).await?;
+            println!(
+                "This server peers with the one of {name} ({org}) from its next start.\n\nNot done: your people do not trust that organization yet.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Sign the list of all your partners while the server is stopped: rtkd org-root partners --state-dir {operator} --out partners.rce CONNECTION...\n3. On every machine of your organization, also this one: rtk install --partner-orgs partners.rce, and restart its daemon.",
+                name = partner
+                    .domain()
+                    .unwrap_or("an organization without a domain"),
+                org = partner.broker.anchor.org,
+                dir = dir.display(),
+                operator = layout.operator().display(),
+            );
+        }
+        PeerStep::Remove { dir, organization } => {
+            peering::remove(&Layout::new(&dir)?, organization)?;
+            println!(
+                "This server stops peering with the one of {organization} at its next start.\n\nNext: restart `rtkd server run --dir {}`, and install a list of partners without that organization on every machine of yours.",
+                dir.display()
+            );
+        }
+    }
     Ok(())
 }
 

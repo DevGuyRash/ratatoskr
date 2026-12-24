@@ -412,6 +412,10 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .ledger(handle, after)
             .await
             .map_or_else(refused, GateAnswer::Ledger),
+        GateCall::Attempted { principal, ext_key } => custodian
+            .attempt_report(principal, ext_key)
+            .await
+            .map_or_else(refused, GateAnswer::Attempted),
         GateCall::Conformance => custodian
             .statement()
             .map_or_else(refused, GateAnswer::Conformance),

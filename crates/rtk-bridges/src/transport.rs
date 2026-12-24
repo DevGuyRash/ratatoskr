@@ -461,170 +461,8 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     }
 }
 
-/// Commit every event's SDK receipt before persisting `next_cursor` and polling again.
-pub struct PollBatch {
-    pub events: Vec<crate::ingest::VerifiedEvent>,
-    pub next_cursor: String,
-    /// Typed per-event refusals; they do not hold the batch cursor back.
-    pub skipped: Vec<Outcome>,
-}
-impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
-    pub async fn poll(
-        &self,
-        handle: SecretHandleId,
-        source: &str,
-        namespace: &str,
-        cursor: Option<String>,
-        now: rtk_types::Timestamp,
-    ) -> Result<PollBatch> {
-        let platform = match self.profile.platform.as_str() {
-            "matrix" => Platform::Matrix,
-            "telegram" => Platform::Telegram,
-            _ => return Err(Outcome::CapabilityAbsent.into()),
-        };
-        platform.require(Some(handle))?;
-        let (status, bytes) = self
-            .use_bound(
-                handle,
-                Request::Poll {
-                    cursor: cursor.clone(),
-                },
-                None,
-            )
-            .await?;
-        if status != 200 {
-            return Err(Outcome::TargetUnavailable.into());
-        }
-        let json: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
-        let mut events = vec![];
-        let mut skipped = vec![];
-        let next_cursor = if platform == Platform::Matrix {
-            let next = json
-                .get("next_batch")
-                .and_then(|v| v.as_str())
-                .ok_or(crate::Error(Outcome::Malformed))?
-                .to_owned();
-            if let Some(rooms) = json.pointer("/rooms/join").and_then(|v| v.as_object()) {
-                for (room, state) in rooms {
-                    if let Some(items) =
-                        state.pointer("/timeline/events").and_then(|v| v.as_array())
-                    {
-                        for item in items {
-                            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if kind == "m.room.encrypted" {
-                                skipped.push(Outcome::CapabilityAbsent);
-                                continue;
-                            }
-                            if kind != "m.room.message"
-                                || item
-                                    .pointer("/content/org.ratatoskr.bridge")
-                                    .and_then(|v| v.as_bool())
-                                    == Some(true)
-                                || item.get("sender").and_then(|v| v.as_str())
-                                    == Some(&self.profile.account)
-                            {
-                                continue;
-                            }
-                            let parsed = (|| -> Result<crate::ingest::VerifiedEvent> {
-                                let mut event = item.clone();
-                                event["bridge_workspace"] = namespace.into();
-                                event["room_id"] = room.as_str().into();
-                                if let Some(uri) =
-                                    item.pointer("/content/url").and_then(|v| v.as_str())
-                                {
-                                    let (server, id) = uri
-                                        .strip_prefix("mxc://")
-                                        .and_then(|s| s.split_once('/'))
-                                        .ok_or(crate::Error(Outcome::Malformed))?;
-                                    let enc = |s: &str| {
-                                        url::form_urlencoded::byte_serialize(s.as_bytes())
-                                            .collect::<String>()
-                                    };
-                                    event["attachments"] = serde_json::json!([{"url":format!("{}/_matrix/client/v1/media/download/{}/{}",self.origin.as_str(),enc(server),enc(id)),"name":item.pointer("/content/body"),"content_type":item.pointer("/content/info/mimetype")}]);
-                                }
-                                crate::ingest::connection_event(platform, source, event, None, now)
-                            })();
-                            match parsed {
-                                Ok(event) => events.push(event),
-                                Err(error) => skipped.push(error.0),
-                            }
-                            if events.len() > 128 {
-                                return Err(Outcome::Overloaded.into());
-                            }
-                        }
-                    }
-                }
-            }
-            next
-        } else {
-            if json.get("ok") != Some(&serde_json::Value::Bool(true)) {
-                return Err(Outcome::TargetUnavailable.into());
-            }
-            let items = json
-                .get("result")
-                .and_then(|v| v.as_array())
-                .ok_or(crate::Error(Outcome::Malformed))?;
-            if items.len() > 16 {
-                return Err(Outcome::Overloaded.into());
-            }
-            let mut next = cursor
-                .as_deref()
-                .unwrap_or("0")
-                .parse::<u64>()
-                .map_err(crate::error::malformed)?;
-            for item in items {
-                let id = item
-                    .get("update_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or(crate::Error(Outcome::Malformed))?;
-                next = next.max(id.checked_add(1).ok_or(crate::Error(Outcome::Malformed))?);
-                let message = item
-                    .get("message")
-                    .or_else(|| item.pointer("/callback_query/message"));
-                let Some(message) = message else {
-                    continue;
-                };
-                if item
-                    .pointer("/callback_query/from/is_bot")
-                    .or_else(|| message.pointer("/from/is_bot"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
-                    continue;
-                }
-                let parsed = (|| -> Result<crate::ingest::VerifiedEvent> {
-                    let mut event = item.clone();
-                    event["bridge_workspace"] = namespace.into();
-                    let document = message.get("document").or_else(|| {
-                        message
-                            .get("photo")
-                            .and_then(|v| v.as_array())
-                            .and_then(|v| v.last())
-                    });
-                    if let Some(file) = document {
-                        let id = file
-                            .get("file_id")
-                            .and_then(|v| v.as_str())
-                            .ok_or(crate::Error(Outcome::Malformed))?;
-                        event["attachments"] = serde_json::json!([{"url":format!("https://telegram.invalid/file/{}",url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()),"name":file.get("file_name").and_then(|v|v.as_str()).unwrap_or("attachment"),"content_type":file.get("mime_type").and_then(|v|v.as_str()).unwrap_or("application/octet-stream")}]);
-                    }
-                    crate::ingest::connection_event(platform, source, event, None, now)
-                })();
-                match parsed {
-                    Ok(event) => events.push(event),
-                    Err(error) => skipped.push(error.0),
-                }
-            }
-            next.to_string()
-        };
-        Ok(PollBatch {
-            events,
-            next_cursor,
-            skipped,
-        })
-    }
-}
+mod poll;
+pub use poll::{Known, PollBatch};
 
 #[cfg(feature = "sms")]
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
@@ -739,7 +577,8 @@ pub enum Progress {
     },
     /// The session cannot be resumed: its position is forgotten.
     Ended,
-    Poll(String),
+    /// Where the next poll starts, or nowhere in particular.
+    Poll(Option<String>),
     Mail(u32, u32),
 }
 
@@ -825,16 +664,37 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                 }
             }
             "matrix" | "telegram" => {
+                let known_key = crate::store::key("poll-known", &source)?;
+                let before: poll::Known =
+                    self.store.get(known_key.clone()).await?.unwrap_or_default();
+                let mut known = before.clone();
+                // One bot's updates are read on the turn of any of its attachments.
+                let mut targets = std::collections::BTreeSet::new();
+                for id in self.store.attachments().await? {
+                    match crate::registration::Registration::open(self.store.clone(), id).await {
+                        Ok(held) if held.is_live(now).await => {
+                            targets.insert(held.config().target.clone());
+                        }
+                        Ok(_) | Err(crate::Error(Outcome::NotFound)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 let batch = self
                     .transport
                     .poll(
                         self.credential,
                         &source,
                         &config.namespace,
+                        &targets,
                         position.poll.clone(),
+                        &mut known,
                         now,
                     )
                     .await?;
+                // Kept before the position moves past the message that told of it.
+                if known != before {
+                    self.store.put(known_key, known).await?;
+                }
                 let mut items: Vec<_> = batch
                     .events
                     .into_iter()
@@ -849,7 +709,7 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                 match items.last_mut() {
                     Some(last) => last.1 = Progress::Poll(batch.next_cursor),
                     // Nothing to receipt: the cursor can move at once.
-                    None if position.poll.as_deref() != Some(batch.next_cursor.as_str()) => {
+                    None if position.poll != batch.next_cursor => {
                         self.commit_position(registration, vec![Progress::Poll(batch.next_cursor)])
                             .await?;
                     }
@@ -905,7 +765,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
                         position.resume = resume;
                     }
                 }
-                Progress::Poll(cursor) => position.poll = Some(cursor),
+                Progress::Poll(cursor) => position.poll = cursor,
                 Progress::Mail(uid, validity) => position.mail = Some((uid, validity)),
             }
         }

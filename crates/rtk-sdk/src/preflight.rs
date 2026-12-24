@@ -294,7 +294,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             operation.space = Some(space);
-            let marks = crate::facts::marks(ctx.tx)?;
+            let marks = crate::facts::marks_in(ctx, space)?;
             let token = if let Some(capability) = capability {
                 let token = rtk_policy::CapabilityToken::from_bytes(capability.0)?;
                 Some(rtk_policy::verify_capability(

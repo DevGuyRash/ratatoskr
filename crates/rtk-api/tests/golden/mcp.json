@@ -6696,15 +6696,19 @@
                 }
               ],
               "default": null,
-              "description": "A completed private transfer holding a passphrase that opens it. One of the two is needed."
+              "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
             },
             "recovery_key": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "default": null,
-              "description": "A recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits. No command\nmakes one yet, so a passphrase is how a backup is opened.",
-              "type": [
-                "string",
-                "null"
-              ]
+              "description": "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
             },
             "space": {
               "anyOf": [
@@ -6802,6 +6806,13 @@
           ],
           "type": "object"
         },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
         "Seq": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -6849,15 +6860,19 @@
             }
           ],
           "default": null,
-          "description": "A completed private transfer holding a passphrase that opens it. One of the two is needed."
+          "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
         },
         "recovery_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "description": "A recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits. No command\nmakes one yet, so a passphrase is how a backup is opened.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
         },
         "space": {
           "anyOf": [
@@ -6891,7 +6906,7 @@
           "oneOf": [
             {
               "additionalProperties": false,
-              "description": "A completed transfer holding the 32-byte recovery key seed.",
+              "description": "A completed transfer holding the backup's own 32-byte key, which the recovery code unwraps\non a device of the person's own (`rtkd recovery open-backup`).",
               "properties": {
                 "kind": {
                   "const": "recovery",
@@ -10402,7 +10417,7 @@
   },
   {
     "name": "consent_publish_derivatives",
-    "description": "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.",
+    "description": "Publish a monotone in-group derivative-consent projection; widening it needs the controllers (`rtk consent widen`, or consent.loosen with their statement).",
     "inputSchema": {
       "$defs": {
         "DerivativeConsentRequest": {
@@ -16216,6 +16231,13 @@
             "redirect_uri": {
               "description": "The redirect URI the code was issued for.",
               "type": "string"
+            },
+            "settlement_url": {
+              "description": "The issuer's own endpoint that closes an exchange nobody knows the end of, if it offers\none: an HTTPS URL at the origin of `token_url` (docs/operations.md, \"When an exchange ends\nwithout an answer\"). The daemon then settles such an exchange by itself.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "token_url": {
               "description": "The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.",
@@ -23905,6 +23927,13 @@
               "description": "The redirect URI the code was issued for.",
               "type": "string"
             },
+            "settlement_url": {
+              "description": "The issuer's own endpoint that closes an exchange nobody knows the end of, if it offers\none: an HTTPS URL at the origin of `token_url` (docs/operations.md, \"When an exchange ends\nwithout an answer\"). The daemon then settles such an exchange by itself.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "token_url": {
               "description": "The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.",
               "type": "string"
@@ -25754,21 +25783,35 @@
     "description": "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.",
     "inputSchema": {
       "$defs": {
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
         "SecretBackupRequest": {
           "additionalProperties": false,
-          "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+          "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed for the user's recovery code. No secret with a partitioned budget slice is included.",
           "properties": {
             "declaration": {
               "description": "The opt-in declaration, word for word.",
               "type": "string"
             },
             "recovery_key": {
-              "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
-              "type": "string"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
             }
           },
           "required": [
-            "recovery_key",
             "declaration"
           ],
           "type": "object"
@@ -25777,19 +25820,26 @@
       "$id": "urn:ratatoskr:cli.json.secret.backup/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+      "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed for the user's recovery code. No secret with a partitioned budget slice is included.",
       "properties": {
         "declaration": {
           "description": "The opt-in declaration, word for word.",
           "type": "string"
         },
         "recovery_key": {
-          "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
-          "type": "string"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
         }
       },
       "required": [
-        "recovery_key",
         "declaration"
       ],
       "type": "object"
@@ -25800,7 +25850,7 @@
   },
   {
     "name": "secret_restore",
-    "description": "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.",
+    "description": "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.",
     "inputSchema": {
       "$defs": {
         "Rce": {
@@ -25812,7 +25862,7 @@
         },
         "SecretRestoreRequest": {
           "additionalProperties": false,
-          "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+          "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the backup's own key goes from the CLI\nstraight to the custodian through the handoff this returns.",
           "properties": {
             "backup": {
               "$ref": "#/$defs/Rce",
@@ -25828,7 +25878,7 @@
       "$id": "urn:ratatoskr:cli.json.secret.restore/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+      "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the backup's own key goes from the CLI\nstraight to the custodian through the handoff this returns.",
       "properties": {
         "backup": {
           "$ref": "#/$defs/Rce",
@@ -27995,7 +28045,7 @@
             },
             "secrets": {
               "default": [],
-              "description": "Handles the delegate may have used for it. Refused in this build: a secret's journal and\nledger cannot name a delegate yet.",
+              "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.",
               "items": {
                 "$ref": "#/$defs/SecretHandleId"
               },
@@ -28191,7 +28241,7 @@
         },
         "secrets": {
           "default": [],
-          "description": "Handles the delegate may have used for it. Refused in this build: a secret's journal and\nledger cannot name a delegate yet.",
+          "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.",
           "items": {
             "$ref": "#/$defs/SecretHandleId"
           },
@@ -28338,7 +28388,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.list/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.list/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -28436,7 +28486,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/6:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -28527,7 +28577,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/6:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -28597,7 +28647,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/6:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -28667,7 +28717,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/6:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -28749,7 +28799,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/6:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -28941,7 +28991,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.media_status/1:request",
+      "$id": "urn:ratatoskr:cli.json.call.media_status/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -30695,6 +30745,39 @@
               "required": [
                 "step",
                 "proof"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a device of the principal: the text to carry to the person's recovery client\n(`rtkd recovery change`), which hands over from the recovery code in force to a fresh one\n(§4.6, §4.11).",
+              "properties": {
+                "step": {
+                  "const": "ask-code-change",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On that device: put the fresh code in force with what the recovery client signed.",
+              "properties": {
+                "rotation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code. Its signature is checked against the recovery signer in force."
+                },
+                "step": {
+                  "const": "change-code",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "rotation"
               ],
               "type": "object"
             },

@@ -78,6 +78,8 @@ pub(crate) struct Inner {
     conformance_withheld: std::sync::atomic::AtomicBool,
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
     apart: std::sync::atomic::AtomicBool,
+    /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
+    pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
@@ -215,6 +217,7 @@ impl Custodian {
                     conformance,
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
+                    pins: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
@@ -268,6 +271,7 @@ impl Custodian {
             conformance,
             conformance_withheld: Default::default(),
             apart: Default::default(),
+            pins: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,
@@ -452,32 +456,35 @@ impl Custodian {
         self.inner.conformance.facts.evaluate(self.now())
     }
 
-    /// Whether a value may leave this custodian for a key its endpoint names: another custodian's,
-    /// at the secret's creation or by a relay, or a confirming device's, by a reveal. One that
-    /// stands apart from its endpoint gives none out. The key, and all that is said of whose it
-    /// is, reach it on that endpoint's word, whose breach must not open a value (§7.11 zero-trust
-    /// table), and it holds no key-transparency trust of its own to check them with. One that
-    /// runs as its endpoint's own user (SC-3) keeps nothing from it anyway.
+    /// Whether this custodian takes a key on its endpoint's word: another custodian's, at the
+    /// secret's creation or by a relay, or a confirming device's, by a reveal. One that stands apart
+    /// from its endpoint does not, whose breach must not open a value (§7.11 zero-trust table). One
+    /// that runs as its endpoint's own user (SC-3) keeps nothing from it anyway.
     ///
     /// Being apart decides, not the class in force, which others withhold and grant.
-    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+    pub(crate) fn takes_named_keys(&self) -> bool {
         #[cfg(feature = "test-support")]
         if self
             .inner
             .recipients_vouched
             .load(std::sync::atomic::Ordering::Acquire)
         {
+            return true;
+        }
+        self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
+            && !self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Refuse what rests on a key nobody showed evidence for: everything where [`crate::named`]
+    /// checks none.
+    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+        if self.takes_named_keys() {
             return Ok(());
         }
-        if self.inner.conformance.facts.claimed != rtk_types::CustodianClass::Sc3
-            || self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(Error::new(
-                Outcome::CapabilityAbsent,
-                "a custodian apart from its endpoint cannot verify whose key it was named",
-            ));
-        }
-        Ok(())
+        Err(Error::new(
+            Outcome::CapabilityAbsent,
+            "a custodian apart from its endpoint cannot verify whose key it was named",
+        ))
     }
 
     /// This custodian is installed to stand apart from its endpoint, whatever class it can state:

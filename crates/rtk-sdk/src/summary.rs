@@ -84,7 +84,7 @@ impl Endpoint {
             // The outbox expands the authenticated lineage of these actual inputs. Inherited
             // foreign references describe an earlier export, not a new cross-space read.
             compose.derived_from = selected;
-            compose.burn = Some(burn);
+            compose.inherit(burn);
             crate::outbox::queue(ctx, compose)
         })
         .await

@@ -248,7 +248,12 @@ pub(super) async fn dispatch(
                 .endpoint()
                 .invite_member(input.space, principal, input.note)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| match error.outcome() {
+                    Outcome::CapabilityAbsent => Error::absent(
+                        "a space holds people of at most two organizations in this version",
+                    ),
+                    _ => domain(error),
+                })?;
             let elsewhere = std::time::Duration::ZERO;
             let sent = context
                 .decided(&endpoint, principal, input.space, elsewhere)
@@ -591,11 +596,12 @@ async fn create(
     };
     let space = match created {
         Err(error) if error.outcome() == Outcome::SeparationRequired => {
+            let reason = format!("{SEPARATE_OR_ACCEPT}.{}", reachable_keys(endpoint).await);
             return crate::api::reported(
                 operation,
                 Outcome::SeparationRequired,
                 None,
-                Some(SEPARATE_OR_ACCEPT),
+                Some(&reason),
             );
         }
         created => created.map_err(domain)?,
@@ -641,7 +647,7 @@ async fn introduced(
             Outcome::NotFound,
             Some(proposal),
             Some(
-                "nobody with this identity takes introductions at your server; this version cannot invite people whose server is another organization's",
+                "nobody with this identity takes introductions at your server or at a partner organization's. If their server is another organization's, whoever runs yours can list it as a partner with `rtkd org-root partners`",
             ),
         );
     }
@@ -687,7 +693,16 @@ pub(super) async fn guided(
     if error.outcome() != Outcome::SeparationRequired {
         return Err(error);
     }
-    let mut reason = "PRD §12.9: this principal's controller keys must be where its agents cannot reach them. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.".to_owned();
+    let reason = format!(
+        "PRD §12.9: this principal's controller keys must be where its agents cannot reach them. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.{}",
+        reachable_keys(endpoint).await
+    );
+    crate::api::reported(operation, Outcome::SeparationRequired, None, Some(&reason))
+}
+
+/// Which of this principal's controller keys its agents can reach, and where each is.
+async fn reachable_keys(endpoint: &EndpointRuntime) -> String {
+    let mut reason = String::new();
     if let Ok(custody) = endpoint
         .endpoint()
         .controller_custody(endpoint.principal(), endpoint.device())
@@ -702,7 +717,7 @@ pub(super) async fn guided(
             reason.push('.');
         }
     }
-    crate::api::reported(operation, Outcome::SeparationRequired, None, Some(&reason))
+    reason
 }
 
 fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
@@ -1029,17 +1044,27 @@ async fn remove(
         .policy_generation;
     let mut seq = rtk_types::Seq(0);
     for device in devices {
-        let outbox = endpoint
-            .endpoint()
-            .queue_native_removal(space, device)
-            .await
-            .map_err(domain)?;
-        client.flush();
-        seq = endpoint
-            .endpoint()
-            .commit_native_change(&client, outbox)
-            .await
-            .map_err(|error| pending_error(operation, error))?;
+        let mut tries = 0;
+        seq = loop {
+            let outbox = endpoint
+                .endpoint()
+                .queue_native_removal(space, device)
+                .await
+                .map_err(domain)?;
+            client.flush();
+            match endpoint
+                .endpoint()
+                .commit_native_change(&client, outbox)
+                .await
+            {
+                // The space's policy changed a moment ago, and the notice of it is on its way here.
+                Err(error) if error.outcome() == Outcome::PolicyInputStale && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                done => break done.map_err(|error| pending_error(operation, error))?,
+            }
+        };
     }
     let returns = endpoint
         .endpoint()

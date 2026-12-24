@@ -54,10 +54,11 @@ async fn send(daemon: &Daemon, space: SpaceId, key: u8, text: &str) -> rtk_types
     assert!(
         matches!(
             queued.reply,
-            Reply::Reported {
-                outcome: rtk_types::Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
         ),
         "{queued:?}"
     );

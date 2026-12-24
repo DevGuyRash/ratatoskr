@@ -189,9 +189,9 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         1,
     )?;
     if let Some((_, (left, right))) = pairs.first() {
-        let evidence =
-            rtk_kt::ContradictionEvidence::broker_sequences(left, right, &ctx.inner.trust.broker)
-                .map_err(|_| crate::store::corrupt("sequence conflict"))?;
+        let sequencer = crate::sequencer::key(ctx, space)?;
+        let evidence = rtk_kt::ContradictionEvidence::broker_sequences(left, right, &sequencer)
+            .map_err(|_| crate::store::corrupt("sequence conflict"))?;
         return Ok(Some(Fork {
             kind: "broker-signed-sequence-conflict".into(),
             response: Some(evidence.response()?),
@@ -202,7 +202,7 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         .tx
         .get::<(SignedAnnotation, SignedAnnotation)>(crate::receive::MISDATED, space.as_bytes())?;
     if let Some((earlier, later)) = misdated {
-        let broker = ctx.inner.trust.broker;
+        let broker = crate::sequencer::key(ctx, space)?;
         let [earlier, later] = [&earlier, &later].map(|signed| signed.verify(&broker));
         let (Ok(earlier), Ok(later)) = (earlier, later) else {
             return Err(crate::store::corrupt("misdated item"));

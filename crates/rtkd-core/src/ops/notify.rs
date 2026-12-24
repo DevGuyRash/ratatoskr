@@ -4,11 +4,13 @@ use super::*;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use enabled::saved_preferences;
 
-/// Whether `platform`'s ingest and mirror stage has its recorded evidence (PRD §25 E3).
+/// Whether this build has `platform`, and its ingest and mirror stage its recorded evidence (PRD
+/// §25 E3).
 #[cfg(feature = "notify")]
 pub(super) fn bridge_milestone_present(platform: rtk_bridges::Platform) -> bool {
-    milestones()
-        .is_ok_and(|records| records.has(platform, rtk_bridges::platform::Stage::IngestMirror))
+    platform.compiled()
+        && milestones()
+            .is_ok_and(|records| records.has(platform, rtk_bridges::platform::Stage::IngestMirror))
 }
 
 pub(super) fn notify_milestone_present(platform: rtk_api::dto::Platform) -> bool {
@@ -191,6 +193,8 @@ pub(crate) mod enabled {
             B::Sms => Platform::Sms,
             B::Teams => Platform::Teams,
             B::Voice => Platform::Voice,
+            B::Matrix => Platform::Matrix,
+            B::Telegram => Platform::Telegram,
         };
         let view = records(state)
             .await?

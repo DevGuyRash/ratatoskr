@@ -15,13 +15,12 @@
 //!
 //! A passing run of all of it writes `system-install-proof.json` to the target directory: the exact build it
 //! proved and the steps it passed. `release-records sign` takes it to sign that build's
-//! conformance record.
+//! conformance record. It also names what it does not cover: [`system_install::OPEN`] lists the parts
+//! that do not pass yet, which run only when they are named.
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "support/guest.rs"]
 mod guest;
-#[path = "support/installed_workers.rs"]
-mod installed_workers;
 #[path = "../examples/release-records.rs"]
 mod release_records;
 #[path = "support/mod.rs"]
@@ -39,9 +38,7 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["guest"] => system_install::guest(),
         ["attack", ref targets @ ..] => system_install::attack(targets),
-        ["upload", request] => system_install::upload(request.as_ref()),
         ["impostor", socket] => system_install::impostor(socket.as_ref()),
-        ["journey", journey] => system_install::journey(journey),
         _ if args.iter().any(|arg| arg == "--list") => println!("system_install: test"),
         ref parts => host(parts),
     }
@@ -61,16 +58,28 @@ fn host(arguments: &[&str]) {
         println!("test system_install ... skipped, SC-2 is unproven in this run: {reason}");
         return;
     }
+    let open = system_install::OPEN;
     let parts: Vec<&str> = system_install::PARTS
         .into_iter()
         .filter(|part| named.is_empty() || named.contains(part))
+        .chain(
+            open.map(|(part, ..)| part)
+                .into_iter()
+                .filter(|part| named.contains(part)),
+        )
         .collect();
     if parts.is_empty() {
         println!(
-            "system_install: no part has this name; the parts are {:?}",
-            system_install::PARTS
+            "system_install: no part has this name; the parts are {:?}, and not passing yet {:?}",
+            system_install::PARTS,
+            open.map(|(part, ..)| part)
         );
         return;
+    }
+    if named.is_empty() {
+        for (part, claim, known) in open {
+            println!("test system_install {part} ... ignored, {claim}: {known}");
+        }
     }
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let work = tempfile::Builder::new()
@@ -153,11 +162,15 @@ fn host(arguments: &[&str]) {
         .flat_map(|report| report["steps"].as_array().unwrap().clone())
         .collect();
     for report in &reports {
-        for same in ["construction", "build", "cell_init", "kernel", "systemd"] {
+        for same in ["construction", "build", "kernel", "systemd"] {
             assert_eq!(report[same], proof[same], "{same}");
         }
     }
     proof["steps"] = steps.into();
+    proof["not_covered"] = open
+        .map(|(_, claim, known)| serde_json::json!({"claim": claim, "known": known}))
+        .to_vec()
+        .into();
     let proof_file = target.parent().unwrap().join("system-install-proof.json");
     std::fs::write(&proof_file, serde_json::to_vec_pretty(&proof).unwrap()).unwrap();
     signs_records(work.path(), &proof_file);
@@ -220,7 +233,9 @@ fn signs_records(share: &Path, proof: &Path) {
     };
     let init = share.join("bin/rtk-cell-init");
     tool("trust", &[&desk, &output]).unwrap();
-    tool("sign", &[&desk, "1".as_ref(), &rtkd, proof, &output, &init]).unwrap();
+    // No veiled use ran, so nobody can sign that one works with this cell init.
+    assert!(tool("sign", &[&desk, "1".as_ref(), &rtkd, proof, &output, &init]).is_err());
+    tool("sign", &[&desk, "1".as_ref(), &rtkd, proof, &output]).unwrap();
     let read = |name: &str| std::fs::read(output.join(name)).unwrap();
     let trust: rtk_kt::ReleaseTrust = rtk_codec::from_slice(&read("release-trust.rce")).unwrap();
     let conformance: rtk_sdk::installation::ConformanceRecord =

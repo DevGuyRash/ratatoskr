@@ -138,11 +138,7 @@ impl<T> Bridge<T> {
 
     /// Attachments this bridge holds, adopted and not yet detached.
     pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
-        Ok(self
-            .store
-            .get::<Vec<RegistrationId>>(key("bridge-attachments", &())?)
-            .await?
-            .unwrap_or_default())
+        self.store.attachments().await
     }
     pub(crate) async fn remember(&self, id: RegistrationId) -> Result<()> {
         self.store
@@ -298,6 +294,7 @@ impl<T> Bridge<T> {
         self.store
             .put(key("standing-grant", &id)?, approved.reach_bound)
             .await?;
+        self.store.put(key("adopted-at", &id)?, now).await?;
         let registration = match Registration::adopt(
             &declaration,
             self.provision.platform,
@@ -403,6 +400,23 @@ impl<T> Bridge<T> {
         self.store.put(key("bridge-ready", &config.id)?, true).await
     }
 
+    /// Whether this bridge may act for `registration` now: it is live, declared to the space, and
+    /// whoever attached it still may attach one. An attachment ends with the right it came from
+    /// (PRD §4.7).
+    pub async fn serving(&self, registration: &Registration) -> bool {
+        let config = registration.config();
+        registration.is_live(self.clock.now()).await
+            && self.ready(config.id).await.unwrap_or(false)
+            && self
+                .endpoint
+                .authority_view(config.space, config.registrant)
+                .await
+                .is_ok_and(|view| {
+                    view.rights
+                        .iter()
+                        .any(|right| right.as_str() == "bridge:attach")
+                })
+    }
     pub(crate) async fn ready(&self, id: RegistrationId) -> Result<bool> {
         Ok(self
             .store

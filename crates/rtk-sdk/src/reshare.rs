@@ -180,7 +180,7 @@ pub(crate) fn record(
         return Ok(());
     };
     let copy = annotation.statement.message_ref();
-    let annotated = original.annotation.verify(&ctx.inner.trust.broker)?;
+    let annotated = crate::sequencer::verify_item(ctx, &original.annotation)?;
     let source = annotated.message_ref();
     if source.space != copy.space
         || original.header.statement.space != copy.space

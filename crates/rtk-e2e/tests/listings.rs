@@ -20,7 +20,9 @@ struct Org {
     outsider: Daemon,
     _founder: Daemon,
     /// Holds the owner's controller keys, which a space for several people asks for.
-    _phone: second_device::SecondDevice,
+    phone: second_device::SecondDevice,
+    /// The address of the founder's broker.
+    endpoint: String,
     _place: tempfile::TempDir,
 }
 impl Org {
@@ -40,7 +42,8 @@ impl Org {
             owner_id: up.principal,
             outsider,
             _founder: founder,
-            _phone: phone,
+            phone,
+            endpoint,
             _place: place,
         }
     }
@@ -220,6 +223,63 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     let hidden: ListingView = done(owner, &["directory", "unlist"], json!({"space": space})).await;
     assert_eq!(hidden.visibility, Discoverability::Unlisted);
     assert!(search(outsider, "").await.is_empty());
+}
+
+/// Into a space that its host must not read, somebody comes by asking once the owner compared a code
+/// with them and confirmed that on another device (§13.9 step 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_into_a_host_confidential_space_is_let_in_by_a_compared_code() {
+    let org = Org::start().await;
+    let (owner, outsider) = (&org.owner, &org.outsider);
+    let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
+    assert_eq!(policy.min_label, ConfidentialityLabel::HostConfidential);
+    policy.discoverability = Discoverability::Unlisted;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    let space = org_daemons::completes(
+        owner,
+        &["space", "create"],
+        &json!({"name": "Vault", "template": "template.team", "confidentiality": "sealed",
+            "discoverability": "unlisted", "required_capabilities": [], "retention": null,
+            "policy": policy, "profile": "standard", "history_policy": "none",
+            "archive_custodians": [], "witnesses": null, "kt_max_staleness": null}),
+    )
+    .await;
+    let space = serde_json::from_value::<SpaceView>(space).unwrap().space;
+
+    // The card of an unlisted space may still be on its way to the broker.
+    let ask = json!({"space": space, "note": "it is me", "introduction": null});
+    let asked = org_daemons::completes(outsider, &["join"], &ask).await;
+    let asked: JoinView = serde_json::from_value(asked).unwrap();
+    let request = asked.request;
+    eventually(async || {
+        let page: Page<JoinRequestView> = done(owner, &["join", "list"], requests(space)).await;
+        page.items.into_iter().find(|item| item.request == request)
+    })
+    .await;
+    let id = json!({"request": request});
+    let theirs: JoinRequestView = done(outsider, &["join", "get"], id.clone()).await;
+    let code = theirs.comparison_code.expect("a code to compare");
+    assert_eq!(asked.code.as_ref(), Some(&code));
+
+    let approve = json!({"request": request, "approve": true, "proposal": null});
+    let (outcome, _) = rtk(owner, &["join", "approve"], approve.clone()).await;
+    assert_eq!(outcome, Some(Outcome::CeremonyRequired));
+    let ours: JoinRequestView = done(owner, &["join", "get"], id).await;
+    assert_eq!(ours.comparison_code.as_ref(), Some(&code));
+    assert!(ours.proposal.is_some() && !ours.approved);
+    let (outcome, _) = rtk(outsider, &["space", "get"], json!({"space": space})).await;
+    assert!(
+        outcome.is_some(),
+        "nobody is in before the codes are compared"
+    );
+
+    let approve = approve.to_string();
+    let approve = ["join", "approve", "--args", &approve];
+    let shown = org_daemons::decided(owner, &org.phone, &org.endpoint, &approve).await;
+    let rendered = org_daemons::text(&shown["rendered"]);
+    assert!(rendered.contains(&code), "{rendered}");
+    admitted(outsider, space, request).await;
+    let _: SpaceView = done(outsider, &["space", "get"], json!({"space": space})).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

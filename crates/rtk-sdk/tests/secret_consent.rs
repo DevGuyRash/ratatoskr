@@ -5,7 +5,7 @@ mod common;
 use common::{Member, WAIT, eventually, introduce, system_pki};
 use rtk_kt::{KtAttribute, KtEntry};
 use rtk_policy::SpaceTemplate;
-use rtk_proto::PrincipalKind;
+use rtk_proto::{PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, Endpoint, JoinDecision, OfferedSecret, SecretConsent, SpaceKind};
 use rtk_types::{
     CustodianClass, DurationMs, EnforcementClass, Generation, HasOutcome, MraClass, Outcome,
@@ -279,6 +279,60 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         recipient(agent.principal).await,
         Err(Outcome::UnsupportedForRecipient),
         "a class without its conformance digest"
+    );
+    publish(&creator.endpoint, entry.clone()).await;
+    assert_eq!(
+        recipient(agent.principal).await,
+        Err(Outcome::PolicyInputStale),
+        "so far only the log says so"
+    );
+    // The device signs for its custodian in its principal's journal, and tells its spaces.
+    let device_key = rtk_crypto::KeyStore::signing_key(&*agent.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let certificate = Signed::sign(entry.custodian_keys[0].clone(), &device_key).unwrap();
+    let stated = rtk_identity::DeviceCustodian {
+        principal: agent.principal,
+        certificate,
+        statement_key: agent.endpoint.device_key(),
+        earlier: Vec::new(),
+        conformance: [5; 32],
+    };
+    let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Custodian(
+        Signed::sign(stated, &device_key).unwrap(),
+    ))
+    .to_authority()
+    .unwrap();
+    let receipt = rtk_broker::wire::IdentitySequenced {
+        principal: agent.principal,
+        position: 1,
+        event: event.dedup_key().unwrap().0,
+        sequenced_at: pki.now(),
+    };
+    let receipt = Signed::sign(receipt, &pki.broker).unwrap();
+    agent
+        .endpoint
+        .take_identity_notices(vec![rtk_sdk::IdentityNotice { receipt, event }])
+        .await
+        .unwrap();
+    eventually(&creator.endpoint, || async {
+        recipient(agent.principal).await.is_ok()
+    })
+    .await;
+    // SEC-7.6-LOG-NAMES-A-KEY: whoever runs the log puts a key of theirs beside the genuine device.
+    let theirs = rtk_crypto::X25519Public::from_bytes([6; 32]);
+    let mut forged = entry.clone();
+    forged.custodian_keys[0].custodian_key = theirs;
+    for attribute in &mut forged.attributes {
+        if let KtAttribute::CustodianConformance { custodian_key, .. } = attribute {
+            *custodian_key = theirs;
+        }
+    }
+    publish(&creator.endpoint, forged).await;
+    assert_eq!(
+        recipient(agent.principal).await,
+        Err(Outcome::PolicyInputStale),
+        "nothing is sealed to a key the device did not sign for"
     );
     publish(&creator.endpoint, entry).await;
     let found = recipient(agent.principal).await.unwrap();

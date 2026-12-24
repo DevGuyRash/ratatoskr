@@ -84,6 +84,28 @@ pub(crate) struct Record {
     /// This device's custodian took this generation in once.
     #[serde(default)]
     pub held: bool,
+    /// The exchange its activation started, until the secret is installed or the exchange is known
+    /// to have created none (§10.6).
+    #[serde(default)]
+    pub exchanging: Option<Exchanging>,
+}
+
+/// An activated exchange: its journaled request, and what the person confirmed, which finishes the
+/// secret once it is known what the issuer did.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Exchanging {
+    pub request: rtk_types::RequestId,
+    pub activation: Activation,
+}
+
+/// A person's activation of a secret, as this endpoint checked it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Activation {
+    pub confirmation: Signed<CeremonyConfirmation>,
+    /// The controllers' grants it was confirmed with.
+    pub signed: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
+    /// Those to this principal, with their evidence.
+    pub own: Vec<GrantFacts>,
 }
 
 impl Record {
@@ -125,8 +147,6 @@ const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
 /// The ends of this principal's own secrets, by handle ([`End`]).
 const ENDS: &str = "secret-ends";
-/// Secrets of other principals this version did not take in.
-const DECLINED: &str = "secret-declined";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
 const ROTATIONS: &str = "secret-rotations";
@@ -193,16 +213,6 @@ pub(crate) fn all_ends(state: &Path) -> Result<Vec<(SecretHandleId, End)>> {
 pub(crate) fn require_not_ended(state: &Path, handle: SecretHandleId) -> Result<()> {
     match load_end(state, handle)? {
         Some(_) => Err(over()),
-        None => Ok(()),
-    }
-}
-pub(crate) fn decline(state: &Path, handle: SecretHandleId) -> Result<()> {
-    save_in(state, DECLINED, handle, &true)
-}
-/// Say why there is no secret `handle` here, where somebody else sent one.
-pub(crate) fn require_not_declined(state: &Path, handle: SecretHandleId) -> Result<()> {
-    match load_from::<bool>(state, DECLINED, handle)? {
-        Some(_) => crate::secret_sharing::with_others(),
         None => Ok(()),
     }
 }
@@ -294,6 +304,47 @@ fn handles(state: &Path, directory: &str) -> Result<Vec<SecretHandleId>> {
         }
     }
     Ok(handles)
+}
+/// The secrets with an exchange nobody has finished, and its request.
+pub(crate) fn all_exchanging(state: &Path) -> Result<Vec<(SecretHandleId, rtk_types::RequestId)>> {
+    let mut all = Vec::new();
+    for directory in [RECORDS, ROTATIONS] {
+        for handle in handles(state, directory)? {
+            all.extend(
+                load_from::<Record>(state, directory, handle)?
+                    .and_then(|record| record.exchanging)
+                    .map(|exchanging| (handle, exchanging.request)),
+            );
+        }
+    }
+    Ok(all)
+}
+/// The record of `handle` whose exchange is `request`, active or a rotation.
+pub(crate) fn load_exchanging(
+    state: &Path,
+    handle: SecretHandleId,
+    request: rtk_types::RequestId,
+) -> Result<Option<Record>> {
+    for directory in [RECORDS, ROTATIONS] {
+        if let Some(record) = load_from::<Record>(state, directory, handle)?
+            && record
+                .exchanging
+                .as_ref()
+                .is_some_and(|exchanging| exchanging.request == request)
+        {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
+}
+/// Save a record that waits for its activation where it is: in place, or as the rotation it is.
+pub(crate) fn save_waiting(state: &Path, record: &Record) -> Result<()> {
+    match load_rotation(state, record.policy.handle)? {
+        Some(rotation) if rotation.proposal.id == record.proposal.id => {
+            save_rotation(state, record)
+        }
+        _ => save(state, record),
+    }
 }
 /// The first active record, then rotation, that `matches`.
 pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Option<Record>> {
@@ -506,11 +557,11 @@ pub(crate) struct Usable {
 impl Usable {
     /// The secret `handle` as `me` may use it: `not-found` where it neither created nor received
     /// it, `policy-denied` where it created it for others only.
-    pub(crate) fn load(
+    pub(crate) async fn load(
         state: &Path,
         handle: SecretHandleId,
         me: rtk_types::PrincipalId,
-        sequencer: rtk_crypto::VerifyingKey,
+        endpoint: &rtk_sdk::Endpoint,
     ) -> Result<Self> {
         require_not_ended(state, handle)?;
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
@@ -527,7 +578,6 @@ impl Usable {
                 issuer: received.issuer,
             });
         }
-        require_not_declined(state, handle)?;
         let record = load(state, handle)?;
         if !record.policy.recipients.iter().any(|r| r.principal == me) {
             return Err(Error::refused(
@@ -535,6 +585,13 @@ impl Usable {
                 "this secret was sealed to others only",
             ));
         }
+        let sequencer = endpoint.sequencer_key(record.space).await;
+        let sequencer = sequencer.map_err(|error| {
+            Error::refused(
+                HasOutcome::outcome(&error),
+                "the server of the secret's space",
+            )
+        })?;
         Ok(Self {
             space: record.space,
             gift: record.gift()?,
