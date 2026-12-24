@@ -341,6 +341,10 @@ enum Command {
         /// Read that seed from a file only this user can read, as a registered user service does.
         #[arg(long, conflicts_with = "token_stdin")]
         token_file: Option<PathBuf>,
+        /// Internal lifetime binding for the operator's daemon of a server.
+        #[cfg(target_os = "linux")]
+        #[arg(long, hide = true)]
+        parent_pid: Option<u32>,
     },
     /// Start the registered user service without a console, as a Windows logon does.
     #[cfg(windows)]
@@ -600,6 +604,10 @@ fn entry() -> Result<()> {
     init_logging();
     #[cfg(target_os = "linux")]
     if let Command::Broker {
+        parent_pid: Some(parent),
+        ..
+    }
+    | Command::Run {
         parent_pid: Some(parent),
         ..
     } = &cli.command
