@@ -193,6 +193,10 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let said = succeeds(&machine, "restore", &directory, &from);
     assert!(said.contains("server resume"), "{said}");
     // Two servers would act for one organization, and nothing here can tell that the other is gone.
+    // So whoever only tries a backup out does not push the server aside.
+    let run = ["server", "run", "--dir", text(&directory)];
+    let said = refuses(&machine, rtkd(), &run);
+    assert!(said.contains("server resume"), "{said}");
     let (resumed, said) = step(&machine, "resume", &directory, &[]);
     assert!(!resumed && said.contains("--original-is-gone"), "{said}");
     // The store answers with what it held when the backup was made, as if nothing had come since.

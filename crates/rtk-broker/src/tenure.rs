@@ -56,8 +56,8 @@ pub(crate) fn require_last(directory: &Path, journaled: Generation) -> BrokerRes
             "the journals of this server went on without it (generation {}, and this state took {}). \
              Either another server took its place, from a backup, or this state was itself put back \
              from an older copy. Two servers would act for one organization, so this one does not \
-             start. If no other one runs, treat this state as a copy: start the broker once with \
-             --restore, or make a backup of the server, restore that, and use `rtkd server resume`",
+             start. If no other one runs, treat this state as a copy: start the broker once as \
+             restored (`rtk-broker --restore`, `rtkd broker --restored`), or make a backup of the server, restore that, and use `rtkd server resume`",
             journaled.0, taken.0
         ))),
         _ => Ok(()),

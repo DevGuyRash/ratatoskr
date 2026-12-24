@@ -496,7 +496,7 @@ fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
     };
     if layout.journal_store()?.is_some() {
         println!(
-            "The copy is in {dir}. It may miss what happened after it was made, such as revocations. Messages sent since then are lost, and members who hold some of them are told so.\n\n{why}Next, if the original is gone for good: rtkd server resume --dir {dir} --original-is-gone. It looks in the journals in the object store for what is missing. Without that members can only read here. The original can't be used any more afterwards."
+            "The copy is in {dir}. It may miss what happened after it was made, such as revocations. Messages sent since then are lost, and members who hold some of them are told so.\n\n{why}Next, if the original is gone for good: rtkd server resume --dir {dir} --original-is-gone. It looks in the journals in the object store for what is missing. Until then nothing runs here, and afterwards the original can't be used any more."
         );
         return Ok(());
     }
@@ -576,6 +576,19 @@ async fn serve(dir: &Path) -> Result<()> {
     layout.require_own_broker()?;
     // Members read what a copy knows. A second operator would act for the organization with it.
     let whole = standing == Standing::Whole;
+    // Such a copy would find its journals complete and take the place of a server that still runs.
+    // That takes a person's word.
+    if !whole && layout.journal_store()?.is_some() {
+        eprintln!(
+            "{} is a copy of a server whose journals are in an object store. {}",
+            dir.display(),
+            server::GOES_ON
+        );
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is a copy: `rtkd server resume` makes it the server",
+        ));
+    }
     if whole && let Some(connection) = upkeep::follow_root(&layout)? {
         eprintln!(
             "The organization's root changed, and {} names the new one. Its fingerprint is now {}. Nobody may join with an earlier file any more: hand this one out, and tell the fingerprint over another channel.",
@@ -598,13 +611,8 @@ async fn serve(dir: &Path) -> Result<()> {
         .spawn()?;
     if !whole {
         eprintln!(
-            "Only the broker of {} runs, without the operator's daemon: this directory is a copy. {}Stop it with Ctrl-C.",
-            dir.display(),
-            if layout.journal_store()?.is_some() {
-                "If the original is gone for good, `rtkd server resume` makes it the server. "
-            } else {
-                "`rtkd server check` says more. "
-            }
+            "Only the broker of {} runs, without the operator's daemon: this directory is a copy. `rtkd server check` says more. Stop it with Ctrl-C.",
+            dir.display()
         );
         let ended = tokio::select! {
             signal = crate::shutdown_signal() => { signal?; None }

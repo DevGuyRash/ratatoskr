@@ -84,7 +84,7 @@ pub async fn resume(layout: &Layout) -> Result<Resumed> {
 
 fn incomplete(report: &RestoreReport) -> Error {
     let mut reason = String::from(
-        "the journals do not show that nothing is missing, so this stays a copy that members can read from.",
+        "the journals do not show that nothing is missing, so this stays a copy. Its broker alone lets members read: `rtkd broker --config broker/broker.toml` in this directory.",
     );
     for (journal, scope, failure) in report.failures.iter().take(8) {
         reason.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));

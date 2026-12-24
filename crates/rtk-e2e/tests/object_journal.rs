@@ -305,31 +305,39 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
 
-    // Without heads kept apart from the broker, nothing shows the journals complete (§19). With
-    // `journal.witnessing` it finds the ones it retained by itself.
-    std::fs::write(&config, &text).unwrap();
-    let unproven = Process::spawn(&config, None, true).await;
-    assert_eq!(unproven.mode, "FailClosed");
-    assert_eq!(
-        Https::new(unproven.addr, &env.ca)
-            .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
-            .await
-            .status,
-        404,
-        "an older head is not served as the current one"
-    );
-    let said = unproven.lines.clone();
-    unproven.stop().await;
-    assert!(
-        said.lock()
-            .unwrap()
-            .iter()
-            .any(|line| line.starts_with("key-transparency incomplete")),
-        "{said:?}"
-    );
+    // Without heads kept apart from the broker, nothing shows the journals complete (§19), whether
+    // nobody witnessed them or what the witnesses signed was lost with the disk.
+    let aside = independent.path().join("aside.rce");
+    for (what, configuration) in [("no witnesses", &text), ("no heads", &witnessed)] {
+        std::fs::remove_dir_all(&state).unwrap();
+        copy_directory(&backup, &state);
+        std::fs::write(&config, configuration).unwrap();
+        std::fs::rename(&heads, &aside).unwrap();
+        let unproven = Process::spawn(&config, None, true).await;
+        assert_eq!(unproven.mode, "FailClosed", "{what}");
+        assert_eq!(
+            Https::new(unproven.addr, &env.ca)
+                .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
+                .await
+                .status,
+            404,
+            "an older head is not served as the current one"
+        );
+        let said = unproven.lines.clone();
+        unproven.stop().await;
+        assert!(
+            said.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("key-transparency incomplete")),
+            "{what}: {said:?}"
+        );
+        std::fs::rename(&aside, &heads).unwrap();
+    }
 
     std::fs::remove_dir_all(&state).unwrap();
     copy_directory(&backup, &state);
+    // With `journal.witnessing` it finds the heads it retained by itself, too.
     let with_heads = witnessed.replace(
         "[journal]\n",
         &format!("[journal]\nwitnessed_heads = \"{}\"\n", heads.display()),
