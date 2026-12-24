@@ -4251,6 +4251,8 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     } else {
         (introduced?, Some(card?))
     };
+    #[cfg(feature = "test-support")]
+    let card = card.filter(|_| !matches!(ctx.tx.exists(CARDLESS, space.as_bytes()), Ok(true)));
     let admission = AdmissionData {
         redemption,
         approval,
@@ -4322,6 +4324,18 @@ pub(crate) fn link_grant(
         &staged.committer,
     )?
     .ok_or_else(|| Outcome::NotAdmitted.into())
+}
+
+#[cfg(feature = "test-support")]
+const CARDLESS: &str = "admits-without-card";
+#[cfg(feature = "test-support")]
+impl crate::Endpoint {
+    /// Test support: from now on admit to `space` without saying who the newcomer is, as happens
+    /// where this device cannot prove it.
+    pub async fn admit_without_card(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(CARDLESS, space.as_bytes(), &()))
+            .await
+    }
 }
 
 pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
