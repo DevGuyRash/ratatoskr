@@ -24,7 +24,8 @@ pub(super) async fn dispatch(
                         .map(|item| AirlockItemView {
                             space: item.space,
                             sender: item.inviter,
-                            org: item.org,
+                            org: item.who.credential.map(|(_, org)| org),
+                            who: item.who.to_string(),
                             introduction: item.introduction,
                             direct: item.direct,
                             name: item.name,
@@ -61,8 +62,15 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
             IntroductionStatus::Ended(outcome) => Some(outcome),
             _ => None,
         },
+        ended_by: sent.ended_by,
+        notice: sent.replaces.then(|| REPLACES.to_owned()),
     }
 }
+
+/// What an inviter is told before a member of whom nothing was heard is removed.
+const REPLACES: &str = "This member was added before and nothing was heard of it since. Unless \
+    something arrives while this device catches up, its device is removed now and invited anew. \
+    Until it answers it misses what is written in the space.";
 
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;
@@ -99,7 +107,8 @@ impl DispatchContext {
                     Some(local) => local.endpoint().airlock().await.map_err(domain)?,
                     None => Vec::new(),
                 };
-                if sent.status != IntroductionStatus::Pending
+                if sent.replaces
+                    || sent.status != IntroductionStatus::Pending
                     || held.iter().any(|item| item.space == space)
                 {
                     return Ok(sent);
@@ -152,10 +161,12 @@ impl DispatchContext {
             let Ok(client) = runtime.sequencer().await else {
                 return;
             };
-            let kt = runtime.kt_source().await;
+            let Ok(kt) = runtime.kt_reader().await else {
+                return;
+            };
             if let Err(error) = runtime
                 .endpoint()
-                .drive_introductions(&client, kt.as_ref())
+                .drive_introductions(&client, Some(&kt))
                 .await
             {
                 tracing::debug!(outcome = %error.outcome(), "an introduction waits for the next pass");

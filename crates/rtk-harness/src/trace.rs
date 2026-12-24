@@ -324,6 +324,7 @@ pub(crate) fn restore_result(decision: rtk_store::RestoreDecision) -> Decision {
                         match why {
                             rtk_store::RestoreFailure::Unavailable => "unavailable",
                             rtk_store::RestoreFailure::HashChainGap => "hash-chain-gap",
+                            rtk_store::RestoreFailure::Forged(_) => "forged",
                             rtk_store::RestoreFailure::BehindWitness => "behind-witness",
                             rtk_store::RestoreFailure::LocalOnly => "local-only",
                         }

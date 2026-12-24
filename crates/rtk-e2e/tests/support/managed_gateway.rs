@@ -97,7 +97,11 @@ async fn a_daemon_runs_only_the_gateway_release_it_verified() {
     let principal = enroll(&organization, &gateway);
     // The operator gives its daemon the configuration of the gateway it is to run.
     let state = organization.operator_state();
-    std::fs::copy(gateway.config(), state.join("gateway.json")).unwrap();
+    // It also names the authority whose examinations of assistants count.
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(gateway.config()).unwrap()).unwrap();
+    config["release_trust"] = serde_json::to_value(crate::release::trust()).unwrap();
+    std::fs::write(state.join("gateway.json"), config.to_string()).unwrap();
     let listen = format!("127.0.0.1:{}", gateway.port);
     let request = json!({
         "operator": "Acme Gateways", "infrastructure": "Acme hosting account",

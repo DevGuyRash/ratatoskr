@@ -92,8 +92,8 @@ fn update(version: u64, origin: &str) -> ReleaseUpdate {
     let (checkpoint, inclusion_proof) = logged(leaf.clone(), origin, now(), &[1, 2]);
     ReleaseUpdate {
         signatures: vec![
-            sign_release(&signer(80, KeyClass::ReleaseSigner), &artifact).unwrap(),
-            sign_release(&signer(81, KeyClass::ReleaseSigner), &artifact).unwrap(),
+            sign_release(&signer(80, KeyClass::ReleaseSigner), origin, 0, &artifact).unwrap(),
+            sign_release(&signer(81, KeyClass::ReleaseSigner), origin, 0, &artifact).unwrap(),
         ],
         artifact,
         log_leaf: leaf,
@@ -122,6 +122,10 @@ fn verify(update: &ReleaseUpdate, installed: u64) -> Result<(), KtError> {
 fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
     let mut offered = update(1, "release.test/log");
     verify(&offered, 0).unwrap();
+    // The same signed package logged in another line, by an operator who holds both logs.
+    offered.signatures = update(1, "gateway.test/log").signatures;
+    assert_eq!(verify(&offered, 0), Err(KtError::ReleaseSignatureInvalid));
+    offered = update(1, "release.test/log");
     offered.signatures.pop();
     assert_eq!(verify(&offered, 0), Err(KtError::ReleaseSignatureInvalid));
     offered = update(1, "release.test/log");
@@ -138,8 +142,22 @@ fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
         to_version: 3,
         digest: target.digest,
         signatures: vec![
-            sign_downgrade(&signer(80, KeyClass::ReleaseSigner), 5, &target).unwrap(),
-            sign_downgrade(&signer(81, KeyClass::ReleaseSigner), 5, &target).unwrap(),
+            sign_downgrade(
+                &signer(80, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
+            sign_downgrade(
+                &signer(81, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
         ],
     });
     assert_eq!(verify(&offered, 5), Err(KtError::ReleaseRollbackRefused));
@@ -149,8 +167,22 @@ fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
         to_version: 1,
         digest: target.digest,
         signatures: vec![
-            sign_downgrade(&signer(80, KeyClass::ReleaseSigner), 5, &target).unwrap(),
-            sign_downgrade(&signer(81, KeyClass::ReleaseSigner), 5, &target).unwrap(),
+            sign_downgrade(
+                &signer(80, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
+            sign_downgrade(
+                &signer(81, KeyClass::ReleaseSigner),
+                "release.test/log",
+                0,
+                5,
+                &target,
+            )
+            .unwrap(),
         ],
     });
     verify(&offered, 5).unwrap();
@@ -163,7 +195,15 @@ fn release_update_checks_threshold_exact_artifact_pinned_log_and_downgrade() {
     )
     .unwrap();
     assert!(verify(&forged, 5).is_err());
-    assert!(sign_release(&signer(80, KeyClass::Witness), &target).is_err());
+    assert!(
+        sign_release(
+            &signer(80, KeyClass::Witness),
+            "release.test/log",
+            0,
+            &target
+        )
+        .is_err()
+    );
     assert!(ReleaseSignerSet::new(release_set().keys, 0).is_err());
 }
 
@@ -246,6 +286,7 @@ fn listings_use_a_distinct_domain_and_lapse_even_at_a_fresh_head() {
     assert!(
         release_set()
             .verify_release(
+                "release.test/log",
                 &ReleaseArtifact {
                     version: 0,
                     digest: listing.digest().unwrap()

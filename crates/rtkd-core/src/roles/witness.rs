@@ -99,13 +99,28 @@ pub struct WitnessDeclaration {
 /// Sign `declaration` with a key of this witness, write the configuration `rtkd witness` runs
 /// with, and return the record that others pin. The operator puts the TLS key beside it as
 /// `witness/tls-key.der`.
+///
+/// `logs` are registered before anybody can reach the witness. Registration is open and the first
+/// key for an origin stays, so a log whose name is known could otherwise be taken by a stranger.
 pub fn configure_witness(
     state: &FsPath,
     declaration: WitnessDeclaration,
-    initial_log: WitnessLogRegistration,
+    logs: Vec<WitnessLogRegistration>,
     listen: SocketAddr,
     certificates: Vec<Vec<u8>>,
 ) -> Result<WitnessRecord> {
+    let initial_log = logs
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::malformed("a witness needs a log"))?;
+    // A pin is for good, so a key given for the wrong log would end that log. An authority or a
+    // release log names its key after itself; a broker's key has one name for all of its logs.
+    if logs
+        .iter()
+        .any(|log| log.key.name() != log.origin && log.key.name() != rtk_broker::KT_KEY_NAME)
+    {
+        return Err(Error::denied("this key belongs to another log"));
+    }
     let directory = state.join("witness");
     let (keys, signer) = signer(&directory, &declaration.name)?;
     let key = match keys.signing_key(DECLARATION_KEY).map_err(domain)? {
@@ -130,6 +145,29 @@ pub fn configure_witness(
     .sign_declaration(&key)
     .map_err(domain)?;
     record.verify_declaration().map_err(domain)?;
+    let registry = EndpointStore::open(directory.join("registrations.db")).map_err(domain)?;
+    for log in &logs {
+        let key = rtk_codec::to_vec(&log.key).map_err(domain)?;
+        let origin = log.origin.as_bytes();
+        let pinned: Vec<u8> = registry
+            .with_txn(|tx| {
+                tx.execute(
+                    "INSERT INTO endpoint_kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+                    [origin, key.as_slice()],
+                )
+                .map_err(sql)?;
+                tx.query_row(
+                    "SELECT value FROM endpoint_kv WHERE key=?1",
+                    [origin],
+                    |row| row.get(0),
+                )
+                .map_err(sql)
+            })
+            .map_err(domain)?;
+        if pinned != key {
+            return Err(Error::denied("this log is registered with another key"));
+        }
+    }
     let configuration = rtk_codec::to_vec(&WitnessConfiguration {
         record: record.clone(),
         initial_log,

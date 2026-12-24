@@ -257,6 +257,57 @@ async fn introductions_wait_until_a_controller_approved_the_reference() {
     assert!(matches!(admitted, JoinDecision::Offer(_)), "{admitted:?}");
 }
 
+/// §12.9: blocking somebody never depends on what waits in the airlock. An invitation that the
+/// database returns damaged stays there, and the block is in force.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_invitation_does_not_keep_anybody_from_blocking() {
+    let agent = Agent::undecided().await;
+    let stranger = Member::enroll(&agent.pki, 44, PrincipalKind::Agent).await;
+    common::introduce(&stranger, &agent.member).await;
+    let endpoint = &agent.member.endpoint;
+    endpoint.install_reference_consent().await.unwrap();
+    let peer = agent.member.principal;
+    let direct = SpaceKind::Direct { peer };
+    let held = decision(
+        &agent.pki,
+        &stranger,
+        &agent.member,
+        SpaceTemplate::Direct,
+        direct,
+    )
+    .await;
+    assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
+    let database = rusqlite::Connection::open(&agent.member.db).unwrap();
+    let damaged = database
+        .execute(
+            "UPDATE sdk_records SET value=X'ff' WHERE kind='airlock'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(damaged, 1);
+
+    let held = endpoint.consent_manifest(peer).await.unwrap().unwrap();
+    let mut next = held.statement;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let deny = ConsentRule::new(
+        ConsentSubject::Principal(stranger.principal),
+        ConsentAction::Contact,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    next.rules.push(deny.clone());
+    endpoint.narrow_consent(next).await.unwrap();
+    let held = endpoint.consent_manifest(peer).await.unwrap().unwrap();
+    assert!(held.statement.rules.contains(&deny));
+}
+
 /// §12.9: a person is asked about every contact and admission, and a service declines contact and
 /// asks about admission. The agents' reference manifest accepts both from the whole own org, so
 /// neither the round every daemon runs nor a controller's signature puts it in force for them.

@@ -430,7 +430,6 @@ fn imported(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
-        authority: None,
         activation: None,
         grants: Vec::new(),
     }

@@ -18,6 +18,9 @@ pub enum Error {
     /// for the person who can repair them. It names files of theirs and nothing else.
     #[error("target-unavailable: {0}")]
     Agents(String),
+    /// A refusal that says why in words of its own (see [`HasOutcome::explanation`]).
+    #[error("{outcome}: {reason}")]
+    Explained { outcome: Outcome, reason: String },
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("IPC: {0}")]
@@ -43,11 +46,18 @@ impl Error {
             _ => None,
         }
     }
+    /// Why, as an answer to the person who asked says it.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Agents(reason) | Self::Explained { reason, .. } => Some(reason),
+            _ => self.context(),
+        }
+    }
     /// Why, in words that name no input.
     pub fn context(&self) -> Option<&'static str> {
         match self {
             Self::Refused { context, .. } => Some(context),
-            Self::Ceremony(_) | Self::Agents(_) => None,
+            Self::Ceremony(_) | Self::Agents(_) | Self::Explained { .. } => None,
             Self::Io(_) => Some("this daemon's input or output"),
             Self::Ipc(rtk_ipc::IpcError::UnexpectedEof) => {
                 Some("another process of this daemon closed its connection")
@@ -59,7 +69,7 @@ impl Error {
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Refused { outcome, .. } => outcome.clone(),
+            Self::Refused { outcome, .. } | Self::Explained { outcome, .. } => outcome.clone(),
             Self::Ceremony(_) => Outcome::CeremonyRequired,
             Self::Agents(_) => Outcome::TargetUnavailable,
             Self::Io(_) => Outcome::Failed,
@@ -69,6 +79,12 @@ impl HasOutcome for Error {
     fn proposal(&self) -> Option<ProposalId> {
         match self {
             Self::Ceremony(proposal) => Some(*proposal),
+            _ => None,
+        }
+    }
+    fn explanation(&self) -> Option<String> {
+        match self {
+            Self::Explained { reason, .. } => Some(reason.clone()),
             _ => None,
         }
     }

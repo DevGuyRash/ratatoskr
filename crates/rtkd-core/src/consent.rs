@@ -45,7 +45,7 @@ pub async fn apply(
         endpoint.set_agent_policy(policy).await.map_err(domain)?;
     }
     // What changed since the last round may decide what waits.
-    endpoint.reconsider_airlock().await.map_err(domain)?;
+    endpoint.reconsider_airlock().await;
     let Some(manifest) = endpoint.consent_to_issue().await.map_err(domain)? else {
         return Ok(());
     };
@@ -236,10 +236,25 @@ pub(crate) async fn review(
     let Some(code) = code else {
         let events = endpoint.identity_events(runtime.principal()).await;
         let events = events.map_err(domain)?;
-        let text = render(&shown, &events, endpoint.now(), &expected);
+        // The agent whose consent it is holds the same credential on a system install (§17.5), and
+        // without a controller key there is nothing here to sign with.
+        let approve = if runtime.is_installed() || !holds_controller(runtime).await? {
+            let next = endpoint
+                .consent_approved_again(shown.manifest.clone())
+                .await;
+            let next = ControllerStatementBody::ConsentReplace(next.map_err(domain)?);
+            let next = serde_json::to_string(&next).map_err(|_| Error::malformed("statement"))?;
+            format!(
+                "It is approved on the device that holds the controller key, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{next}\nSave what it prints after your confirmation, bring it here, and run `rtk consent replace --args @FILE`."
+            )
+        } else {
+            format!(
+                "It is your own review of your own version, made on a machine your agents share.\nCode: {expected}"
+            )
+        };
+        let text = render(&shown, &events, endpoint.now(), &approve);
         return Ok(Some((rtk_sdk::proposal_id(&digest), text)));
     };
-    // The agent whose consent it is holds the same credential there (§17.5).
     if runtime.is_installed() {
         return Err(Error::refused(
             Outcome::SeparationRequired,
@@ -270,7 +285,7 @@ fn render(
     shown: &ConsentUnderReview,
     events: &rtk_identity::IdentityState,
     now: Timestamp,
-    code: &str,
+    approve: &str,
 ) -> String {
     use std::fmt::Write;
     let signed = shown.review.is_some();
@@ -406,7 +421,7 @@ fn render(
     }
     let _ = write!(
         text,
-        "Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more. It is your own review of your own version, made on a machine your agents share.\nCode: {code}"
+        "Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more. {approve}"
     );
     text
 }

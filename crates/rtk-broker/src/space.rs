@@ -71,7 +71,7 @@ pub(crate) enum Command {
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
-        reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
+        reply: oneshot::Sender<BrokerResult<crate::wire::SecretRevocationAck>>,
     },
     ForceClose {
         caller: Caller,
@@ -171,7 +171,7 @@ pub(crate) enum Command {
     Member {
         caller: Caller,
         after: Seq,
-        reply: oneshot::Sender<BrokerResult<(Recipient, Seq)>>,
+        reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
     GrantFence {
         caller: Caller,
@@ -514,8 +514,8 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. }
         | Command::Burn { reply, .. }
-        | Command::SecretRevocation { reply, .. }
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
+        Command::SecretRevocation { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
         Command::OpenJoinExchange { reply, .. } => drop(reply.send(Err(error))),
@@ -1286,13 +1286,7 @@ where
                 after,
                 reply,
             } => {
-                let _ = reply.send(self.reader(&caller, after).map(|recipient| {
-                    let last = Seq(self.state.next_seq.0.saturating_sub(1));
-                    (
-                        recipient,
-                        recipient.until.map_or(last, |until| until.min(last)),
-                    )
-                }));
+                let _ = reply.send(self.reader(&caller, after));
             }
             Command::GrantFence {
                 caller,
@@ -1532,7 +1526,9 @@ where
     /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
     /// from the space that its rotation landed. Nothing else is open to the previous key. A device
     /// that was removed since reads up to its removal and nothing later, also when it was added
-    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended.
+    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended. One
+    /// that was readmitted by the very commit that ended its old stay (§4.6 step 4), and asks from
+    /// right before that commit, follows the new stay: the commit is all that is left of the old.
     fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -1541,21 +1537,23 @@ where
             entry.principal == caller.principal
                 && (entry.key() == caller.key || entry.rotated_from == Some(caller.key))
         };
+        let member = self
+            .roster
+            .members
+            .get(&caller.device)
+            .filter(|entry| is_caller(entry));
         let left = self
             .roster
             .departed
             .get(&caller.device)
-            .filter(|left| after < left.until && is_caller(&left.entry));
+            .filter(|left| after < left.until && is_caller(&left.entry))
+            .filter(|left| {
+                after.0.saturating_add(1) != left.until.0
+                    || member.is_none_or(|entry| entry.joined_at != left.until)
+            });
         let (entry, until) = match left {
             Some(left) => (&left.entry, Some(left.until)),
-            None => (
-                self.roster
-                    .members
-                    .get(&caller.device)
-                    .filter(|entry| is_caller(entry))
-                    .ok_or_else(BrokerError::not_found)?,
-                None,
-            ),
+            None => (member.ok_or_else(BrokerError::not_found)?, None),
         };
         Ok(Recipient {
             device: caller.device,
@@ -3032,7 +3030,7 @@ where
                 .federation
                 .as_ref()
                 .is_some_and(|federation| federation.home_of(org).is_some())
-                || self.shared.kt.entry(value.principal).is_some()
+                || self.shared.kt.entry(value.principal)?.is_some()
             {
                 validations.push(
                     self.validate_identity_permission(org, certificate.clone(), permission.clone())
@@ -3180,6 +3178,19 @@ where
                 || !self.policy.lock_permits(statement.principal)
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            // Its principal removed the device, and the journal says so. Members that know refuse the
+            // Add and others accept it, which would split the space (§4.3, §7.7).
+            if shared
+                .journals
+                .authority_state(
+                    rtk_proto::Scope::Principal(statement.principal),
+                    crate::journal::removed_device_key(statement.device),
+                )
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
             }
             // The broker checks what it can of the certificate (its signature, where the
             // admitting key is known to it); endpoints validate admission (§4.3).
@@ -4136,14 +4147,13 @@ where
         Ok((decision == Some(target)).then_some(rtk_retention::copy::CopyState::Delivered))
     }
 
-    /// Who can burn a sequenced item on request (§8.4): the author their own message, and holders
-    /// of `burn` the others'. A report is evidence, so of others only the moderators it was made to
-    /// can let go of it (§9.4). A commit or a control is how members got to where they are: one that
-    /// is gone is missing for whoever has yet to read it, so its author needs `burn`, too.
+    /// The one rule for who can burn a message on request (§8.4): the author their own, from any of
+    /// their devices, and holders of `burn` the others'. A report is evidence, so of others only the
+    /// moderators it was made to can let go of it (§9.4). A control is part of how members got to
+    /// where they are, so its author needs `burn`, too.
     fn may_burn(
         &self,
         caller: &Caller,
-        record: &LogRecord,
         header: &rtk_proto::PublicHeader,
         now: Timestamp,
     ) -> BrokerResult<()> {
@@ -4151,7 +4161,7 @@ where
             .roster
             .devices_of(caller.principal)
             .any(|device| device == header.sender_device);
-        if own && matches!(record, LogRecord::Message(_)) && header.kind != Kind::Control {
+        if own && header.kind != Kind::Control {
             return Ok(());
         }
         if let Some(moderators) = header.reports_to() {
@@ -4164,7 +4174,7 @@ where
         authorize(
             &self.shared.registry,
             caller.principal,
-            &self.policy.rights_of(caller.principal),
+            &self.rights_of(caller.principal),
             rights::BURN,
             self.space,
             None,
@@ -4196,29 +4206,6 @@ where
             .find(|item| item.seq == target.seq)
             .map(|item| LogRecord::decode(&item.ciphertext).map(|record| (item.generation, record)))
             .transpose()?;
-        // An author holds `burn` for its own messages, from any of its devices (§6.10).
-        let own = found
-            .as_ref()
-            .and_then(|(_, record)| record.sender())
-            .is_some_and(|sender| {
-                sender == caller.device
-                    || self
-                        .roster
-                        .members
-                        .get(&sender)
-                        .is_some_and(|entry| entry.principal == caller.principal)
-            });
-        if !own {
-            authorize(
-                &shared.registry,
-                caller.principal,
-                &self.rights_of(caller.principal),
-                rights::BURN,
-                self.space,
-                None,
-                now,
-            )?;
-        }
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
@@ -4236,7 +4223,7 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
-                self.may_burn(&caller, &record, &header.statement, now)?;
+                self.may_burn(&caller, &header.statement, now)?;
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -4572,7 +4559,7 @@ where
             let org = permission.statement.org;
             let once = crate::limits::Subject::Permission(rtk_crypto::sha256(&encode(permission)?));
             // A home answers only for principals that are its own.
-            let elsewhere = self.shared.kt.entry(principal).is_some_and(|entry| {
+            let elsewhere = self.shared.kt.entry(principal)?.is_some_and(|entry| {
                 entry
                     .credentials
                     .iter()

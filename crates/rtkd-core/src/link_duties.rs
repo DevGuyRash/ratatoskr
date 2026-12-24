@@ -126,13 +126,13 @@ async fn take_deposits(
         }
     }
     for deposit in client.unannounced_deposits().await.map_err(domain)? {
-        let handle = deposit_handle(deposit.link, deposit.digest)?;
+        let handle = deposit_handle(endpoint, &deposit)?;
         if let Err(error) = secret::renew_deposit(handle, endpoint, context).await {
             tracing::debug!(outcome = %error.outcome(), "deposit proposal not renewed");
         }
     }
     for deposit in client.abandoned_deposits().await.map_err(domain)? {
-        if let Err(error) = discard(context, deposit).await {
+        if let Err(error) = discard(context, endpoint, deposit).await {
             tracing::debug!(outcome = %error.outcome(), "abandoned deposit deferred");
             continue;
         }
@@ -141,15 +141,15 @@ async fn take_deposits(
     Ok(())
 }
 
-/// The handle a deposit is imported under, so that importing it again is the same secret.
-fn deposit_handle(link: LinkId, digest: [u8; 32]) -> Result<SecretHandleId> {
-    let digest = rtk_proto::tagged_digest("ratatoskr.daemon.deposit-handle/1", &(link, digest))
-        .map_err(domain)?;
-    Ok(SecretHandleId::from_bytes(
-        digest[..16]
-            .try_into()
-            .map_err(|_| Error::malformed("deposit handle"))?,
-    ))
+/// What a deposit's secret is made from, so that importing it again is the same secret.
+fn deposit_nonce(link: LinkId, digest: [u8; 32]) -> Result<[u8; 32]> {
+    rtk_proto::tagged_digest("ratatoskr.daemon.deposit-handle/1", &(link, digest)).map_err(domain)
+}
+
+/// The handle a deposit is imported under. The secret is its receiver's.
+fn deposit_handle(endpoint: &EndpointRuntime, deposit: &DepositRef) -> Result<SecretHandleId> {
+    let nonce = deposit_nonce(deposit.link, deposit.digest)?;
+    rtk_proto::secret_handle_id(endpoint.principal(), &nonce).map_err(domain)
 }
 
 /// Have the custodian import one deposit, then accept it. What the custodian refuses is rejected;
@@ -166,13 +166,21 @@ async fn import(
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::malformed("box intake"))?,
         Err(error) => return Err(error.into()),
     };
-    let handle = deposit_handle(link, task.deposit.digest().map_err(domain)?)?;
+    let nonce = deposit_nonce(link, task.deposit.digest().map_err(domain)?)?;
+    let handle = rtk_proto::secret_handle_id(endpoint.principal(), &nonce).map_err(domain)?;
+    // Its owner ended this secret already: the deposit does not bring it back.
+    if crate::secret_state::load_end(&context.state_dir, handle)?.is_some() {
+        return client
+            .reject_deposit(task, Outcome::PolicyDenied)
+            .await
+            .map_err(domain);
+    }
     let name = intake.metadata.display_name.clone();
     let custodian = custodian(context)?;
     custodian.ingests_locally()?;
     secret::renew_deposit(handle, endpoint, context).await?;
     let (record, request) =
-        secret::plan_deposit(&intake.metadata, handle, endpoint, context).await?;
+        secret::plan_deposit(&intake.metadata, nonce, endpoint, context).await?;
     let proposal = record.proposal.id;
     // The creator may have activated it already, without the notice: it is held.
     if record.activation.is_none() {
@@ -202,8 +210,12 @@ async fn import(
 
 /// Remove what the custodian and this daemon hold of a deposit that is nobody's: its link ended
 /// before it was redeemed for it, so the receiver was never told of it.
-async fn discard(context: &Arc<DispatchContext>, deposit: DepositRef) -> Result<()> {
-    let handle = deposit_handle(deposit.link, deposit.digest)?;
+async fn discard(
+    context: &Arc<DispatchContext>,
+    endpoint: &EndpointRuntime,
+    deposit: DepositRef,
+) -> Result<()> {
+    let handle = deposit_handle(endpoint, &deposit)?;
     match crate::secret_state::load(&context.state_dir, handle) {
         Ok(record) if record.activation.is_none() => {}
         // Never planned, or activated by its creator all the same.

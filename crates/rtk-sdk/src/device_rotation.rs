@@ -105,8 +105,14 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
     let principal = identity.certificate.statement.principal;
     let (next, seed) = DeviceKeys::generate(&mut *ctx.rng)?;
     let current = ctx.inner.keys();
-    let rotation =
-        DeviceKeyRotation::sign(device, current.signing(), next.verifying_key(), ctx.now)?;
+    let mut facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let rotation = DeviceKeyRotation::sign(
+        device,
+        current.signing(),
+        next.verifying_key(),
+        facts.next_change_at(ctx.now),
+    )?;
     // The device admits its new key itself: its previous key signed the rotation (§4.5).
     let certificate = Signed::sign(
         DeviceCertificate {
@@ -117,8 +123,6 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
         next.signing(),
     )?;
     let sealed = next.seal(ctx.inner.keystore.as_ref(), &mut *ctx.rng, &seed)?;
-    let mut facts =
-        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     facts.rotations.push(crate::facts::KeyRotationRecord {
         after_certificates: facts.chain.len(),
         rotation: rotation.clone(),

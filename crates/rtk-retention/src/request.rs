@@ -4,7 +4,9 @@
 //! changes they claim. A member derives it from the same headers to check a tombstone, and from
 //! the request's own lifecycle to decide what it still shows.
 use rtk_proto::{BurnAuthorization, StateChange};
-use rtk_types::{BurnTrigger, HeaderDigest, RequestId, Timestamp, defaults};
+use rtk_types::{
+    BurnTrigger, DeviceId, Generation, HeaderDigest, PrincipalId, RequestId, Timestamp, defaults,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -12,6 +14,124 @@ use crate::integrity::RequestClosure;
 use crate::policy::dispute_window_end;
 
 type Transition = (HeaderDigest, Timestamp);
+
+/// Who a sequenced state change comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Author {
+    pub device: DeviceId,
+    pub principal: PrincipalId,
+    /// Whether it held the right to claim requests then.
+    pub may_claim: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Claim {
+    device: DeviceId,
+    until: Timestamp,
+}
+
+/// Who may change one request's state, as the signed headers alone tell it (§6.5, §8.6). The
+/// sequencer enforces the same when it takes a statement. A member checks it again, because a
+/// statement of anybody else would delete evidence at everyone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestParties {
+    requester: (DeviceId, PrincipalId),
+    claim: Option<Claim>,
+    /// The latest claim generation.
+    generation: Generation,
+    closed: bool,
+}
+
+impl RequestParties {
+    /// The request is `author`'s.
+    pub fn new(author: Author) -> Self {
+        Self {
+            requester: (author.device, author.principal),
+            claim: None,
+            generation: Generation(0),
+            closed: false,
+        }
+    }
+
+    /// The device that holds the claim, whether or not its lease still runs.
+    pub fn holder(&self) -> Option<DeviceId> {
+        self.claim.map(|claim| claim.device)
+    }
+
+    /// The holder's device left the space or was revoked: anybody may claim next (§4.7).
+    pub fn release(&mut self) {
+        self.claim = None;
+    }
+
+    /// Take `change`, which `author` stated at claim generation `generation`, sequenced at `at`.
+    /// Whether it counts.
+    ///
+    /// - A claim counts from a member that may claim, while no other claim runs.
+    /// - Renewing, declining, completing and dead-lettering are the holder's, at its generation
+    ///   and within its lease.
+    /// - Cancelling is the holder's or the requester device's.
+    /// - Accepting and resolving a dispute are the requester's.
+    /// - A dispute counts from anybody. It only keeps evidence longer, and an acceptance
+    ///   authority that the sealed request names may raise one, whom no header shows.
+    pub fn take(
+        &mut self,
+        change: StateChange,
+        author: Author,
+        generation: Generation,
+        at: Timestamp,
+    ) -> bool {
+        let running = self.claim.filter(|claim| at < claim.until);
+        let holds = running.is_some_and(|claim| claim.device == author.device)
+            && generation == self.generation;
+        match change {
+            // The same statement again.
+            StateChange::Claim | StateChange::ClaimFor(_) if holds => true,
+            StateChange::Claim | StateChange::ClaimFor(_) => {
+                let until = change.lease().map(|lease| at.saturating_add(lease));
+                let (Some(until), false) = (until, self.closed) else {
+                    return false;
+                };
+                if running.is_some() || !author.may_claim || generation <= self.generation {
+                    return false;
+                }
+                self.generation = generation;
+                self.claim = Some(Claim {
+                    device: author.device,
+                    until,
+                });
+                true
+            }
+            StateChange::Renew | StateChange::RenewFor(_) => {
+                if let (true, Some(claim), Some(lease)) =
+                    (holds, self.claim.as_mut(), change.lease())
+                {
+                    claim.until = claim.until.max(at.saturating_add(lease));
+                }
+                holds
+            }
+            StateChange::Decline => {
+                if holds {
+                    self.claim = None;
+                }
+                holds
+            }
+            StateChange::Complete | StateChange::Cancel => {
+                let may =
+                    holds || (change == StateChange::Cancel && self.requester.0 == author.device);
+                if may {
+                    self.closed = true;
+                }
+                may
+            }
+            StateChange::DeadLetter => holds,
+            StateChange::Accept | StateChange::ResolveDispute => {
+                self.requester.1 == author.principal
+            }
+            StateChange::Dispute => true,
+            StateChange::CloseSpace => false,
+        }
+    }
+}
 
 /// The sequenced state changes of one request that bear on its closure.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -371,10 +371,11 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     operator_edits(machine.state.path(), tightened);
     let known = machine.done(None, &["config", "get"])["toml"].clone();
     let rewritten = json!({ "toml": known }).to_string();
-    for agent in [None, Some("bob")] {
+    // An agent writes nothing there at all.
+    for (agent, refusal) in [(None, "cas-conflict"), (Some("bob"), "policy-denied")] {
         assert_eq!(
             machine.refused(agent, &["config", "set", "--args", &rewritten]),
-            "cas-conflict"
+            refusal
         );
     }
     assert_eq!(
@@ -424,6 +425,19 @@ fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
             // What a person asked for still goes out.
             machine.done(from, &[&args[..], &["--directed"]].concat());
             machine.receives(to, &answer);
+            // The other agent does not go on by editing what was answered, unless a person asks.
+            let target: Value = serde_json::from_str(&target).unwrap();
+            let mut edit = json!({"message": target, "text": "corrected",
+                "idempotency_key": rtk_types::RequestId::from_bytes([8; 16])});
+            let run =
+                |edit: &Value| machine.rtk(to, &["message", "edit", "--args", &edit.to_string()]);
+            let refused = run(&edit);
+            assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+            assert!(text(&refused, "reason").contains("rtk message edit"));
+            edit["automatic"] = json!(false);
+            let edited = run(&edit);
+            assert_eq!(edited["outcome"], "durably-queued", "{edited}");
+            machine.receives(from, "corrected");
             break;
         }
         turns += 1;
@@ -468,7 +482,7 @@ fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
     let held = wake(1, "are you awake?");
     assert_eq!(held["granted"], "none", "{held}");
     assert_eq!(held["wake_outcome"], "wake-denied: recipient-policy");
-    let message = json!({"kind": "wake", "value": held["message"]});
+    let message = json!({"kind": "wake", "id": held["message"]});
     let explain = json!({"target": message, "diagram": false}).to_string();
     let explained = machine.done(None, &["explain", "--args", &explain]);
     assert_eq!(
@@ -520,6 +534,9 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     });
     assert_eq!(held["sender"], agent);
     assert_eq!(held["note"], "I am your build agent");
+    // Nobody can say yes to an ID: the person reads that it is their own agent, and which.
+    let who = text(&held, "who");
+    assert_eq!(who, format!("your own agent `bob` ({agent})"));
     let proposal = text(&held, "proposal");
 
     // Writing to them instead starts no second conversation: it points at the one that waits.
@@ -531,7 +548,10 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     let shown = machine.rtk(None, &["confirm", proposal]);
     assert_eq!(shown["outcome"], "ceremony-required");
     let decision = text(&shown, "reason");
-    assert!(decision.contains(agent), "{decision}");
+    assert!(
+        decision.contains(&format!("Who asks: {who}.")),
+        "{decision}"
+    );
     assert!(!decision.contains("build agent"), "{decision}");
     let code = decision.rsplit_once("Code: ").unwrap().1;
     let wrong = ["confirm", proposal, "--code", "aaaaaaaa"];
@@ -654,6 +674,66 @@ fn a_person_reaches_their_agent_without_waiting_for_it() {
     machine.stop_daemon();
     let again = machine.done(None, &["up", "--person"]);
     assert_eq!(again["embedded_broker"], true);
+}
+
+/// A person's agent writes to them first, they accept, and make a team space. While they talk, each
+/// device also learns what the organization declared of the other one, in the same space.
+fn a_first_conversation() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    machine.run_daemon();
+    machine.done(Some("helper"), &["up"]);
+    let ask = ["dm", person, "--new", "--note", "I am your helper"];
+    assert_eq!(machine.refused(Some("helper"), &ask), "ceremony-required");
+    let held = machine.eventually("the introduction reaches the person", || {
+        machine.done(None, &["airlock", "list"])["held"]
+            .as_array()
+            .unwrap()
+            .first()
+            .cloned()
+    });
+    let proposal = text(&held, "proposal");
+    let shown = machine.rtk(None, &["confirm", proposal]);
+    let code = text(&shown, "reason").rsplit_once("Code: ").unwrap().1;
+    let accept = ["confirm", proposal, "--code", code];
+    assert_eq!(machine.refused(None, &accept), "durably-queued");
+    let space = machine.eventually("the direct space opens for the agent", || {
+        let reply = machine.rtk(Some("helper"), &["dm", person]);
+        (reply["status"] == "completed").then(|| text(&reply["result"], "space").to_owned())
+    });
+    machine.done(
+        None,
+        &["space", "create", "--name", "team", "--without-separation"],
+    );
+    for round in 0..3 {
+        for (from, to, name) in [
+            (None, Some("helper"), "person"),
+            (Some("helper"), None, "helper"),
+        ] {
+            let said = format!("{name} {round}");
+            machine.done(from, &["send", "--space", &space, "--text", &said]);
+            machine.receives(to, &said);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    machine.stop_daemon();
+}
+
+/// §8.6 and §7.7: nobody honest ends a first conversation as contradicted.
+#[test]
+fn a_first_conversation_goes_on() {
+    a_first_conversation();
+}
+
+/// The same, often enough to meet the orders that a daemon's own rounds and the messages of the
+/// others seldom take.
+#[test]
+#[ignore = "takes many minutes; run it for a change in how items are applied"]
+fn forty_first_conversations_go_on() {
+    for _ in 0..40 {
+        a_first_conversation();
+    }
 }
 
 /// PRD §11.7, §17.1 tier D: a wake starts the command an operator set for a dormant agent, once,
@@ -864,9 +944,13 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
             "space": space, "thread": null, "text": words,
             "idempotency_key": rtk_types::RequestId::from_bytes([tag; 16]),
             "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
-            "burn": ["view-once"],
+            "burn": {"triggers": ["view-once"]},
         });
-        machine.rtk(None, &["send", "--args", &args.to_string()])
+        let sent = machine.rtk(None, &["send", "--args", &args.to_string()]);
+        assert!(
+            sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+            "{sent}"
+        );
     };
     let waiting = |state: &str| {
         machine.eventually(state, || {
@@ -876,8 +960,7 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
                 .find(|message| message["state"] == state)
         })
     };
-    let sent = send("for one pair of eyes", 1);
-    assert_ne!(sent["status"], Value::Null, "{sent}");
+    send("for one pair of eyes", 1);
     let listed = waiting("awaiting-view");
     assert!(
         !listed.to_string().contains("pair of eyes"),
@@ -915,51 +998,6 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
         "view-consumed-unconfirmed"
     );
     machine.stop_daemon();
-}
-
-/// An installation that joined an organization somebody else runs decides nothing for that
-/// organization (§4.2, §25 F3): it approves no consent on its own and adds no agent, and a
-/// refused agent leaves nothing behind that would keep the daemon from starting again.
-#[test]
-fn an_installation_in_another_organization_approves_and_adds_nothing_by_itself() {
-    let mut operator = Installation::new();
-    operator.done(None, &["up"]);
-    operator.run_daemon();
-    let invitation = operator.done(None, &["enroll", "--issue-ticket"]);
-    let mut machine = Installation::new();
-    let ticket = text(&invitation, "handoff");
-    let claim = machine.done(None, &["--start-daemon", "enroll", "--ticket", ticket]);
-    let step =
-        |link: Value| json!({"new_device": false, "display_name": "", "link": link}).to_string();
-    let redeem = step(json!({"step": "redeem-ticket", "claim": claim["claim"]}));
-    let approval = operator.done(None, &["enroll", "--args", &redeem]);
-    let install = step(json!({"step": "install", "approval": approval["approval"]}));
-    machine.done(None, &["--start-daemon", "enroll", "--args", &install]);
-    operator.stop_daemon();
-
-    machine.run_daemon();
-    // Past the daemon's first maintenance round.
-    std::thread::sleep(Duration::from_secs(8));
-    let shown = machine.rtk(None, &["consent", "review"]);
-    let version = text(&shown, "reason");
-    assert!(
-        version.contains("No controller has signed this version"),
-        "{version}"
-    );
-    let reply = machine.rtk(Some("helper"), &["up"]);
-    assert_eq!(reply["outcome"], "not-admitted", "{reply}");
-    assert!(text(&reply, "reason").contains("ask its operator for an invitation"));
-    let agents = machine.state.path().join("agents");
-    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 0);
-
-    // The person who controls the agent decides, and that is what stays.
-    let code = version.rsplit_once("Code: ").unwrap().1;
-    let approve = ["consent", "review", "--code", code];
-    assert_eq!(machine.refused(None, &approve), "durably-queued");
-    machine.stop_daemon();
-    machine.run_daemon();
-    let shown = machine.rtk(None, &["consent", "review"]);
-    assert!(text(&shown, "reason").contains("renew themselves for another"));
 }
 
 /// What an earlier daemon left, or damage to one agent, stops neither the daemon nor the others.
@@ -1015,6 +1053,33 @@ fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
     machine.stop_daemon();
 }
 
+/// A daemon that dies under a command is named as what it is, with what to do next, and the first
+/// command goes on where it stopped.
+#[cfg(unix)]
+#[test]
+fn a_person_hears_that_the_daemon_died_and_repeats_the_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let machine = Installation::new();
+    // This daemon is killed once `rtk up` has begun to set up its broker.
+    let dying = machine.work.path().join("dying-rtkd");
+    let script = format!(
+        "#!/bin/sh\nexec 3<&0\n'{}' \"$@\" <&3 &\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nkill -9 $!\nwait\n",
+        rtk_testkit::bin_path("rtkd", "rtkd").display(),
+        machine.state.path().join("broker/broker.toml").display(),
+    );
+    std::fs::write(&dying, script).unwrap();
+    std::fs::set_permissions(&dying, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut up = machine.command(None, &["up"]);
+    let output = up.env("RTKD_BIN", &dying).output().unwrap();
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reply = &answer["reply"];
+    assert_eq!(reply["outcome"], "outcome-unknown", "{reply}");
+    let reason = text(reply, "reason");
+    assert!(reason.contains("ended before it answered"), "{reason}");
+    assert!(reason.contains("rtk daemon run"), "{reason}");
+    machine.done(None, &["up"]);
+}
+
 /// An agent with an identity is never removed and never replaced, whatever is left of its
 /// directory; a person hears which directory it is about.
 #[cfg(unix)]
@@ -1041,6 +1106,11 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
         assert!(reason.contains(path.to_str().unwrap()), "{reason}");
     };
     machine.run_daemon();
+
+    // Arguments that do not fit are answered with those that do.
+    let unfit = machine.rtk(None, &["device", "list"]);
+    assert_eq!(unfit["outcome"], "malformed", "{unfit}");
+    assert!(text(&unfit, "reason").contains("`principal`"), "{unfit}");
 
     // Somebody presses Ctrl-C as soon as the agent has a directory, and asks again.
     let mut stopped = machine
@@ -1073,6 +1143,7 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
     machine.run_daemon();
     off(&machine, "kim", &["up"], &home);
+    off(&machine, "kim", &["inbox"], &home);
     off(&machine, "new", &["up"], &home);
     assert_eq!(count(), 1);
     machine.stop_daemon();
@@ -1095,6 +1166,16 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     machine.run_daemon();
     assert_eq!(machine.done(Some("kim"), &["up"])["principal"], kim);
 
+    // A full disk stopped the making of an agent before anything was in its directory.
+    let empty = agents.join(rtk_types::PrincipalId::from_bytes([7; 16]).to_string());
+    std::fs::create_dir(&empty).unwrap();
+    restart(&mut machine);
+    let nobody = machine.rtk(Some("nobody"), &["inbox"]);
+    assert_eq!(nobody["outcome"], "not-found", "{nobody}");
+    machine.done(Some("ann"), &["up"]);
+    std::fs::remove_dir(&empty).unwrap();
+    let ann = directory("ann");
+
     // Two directories with one name: neither is picked.
     machine.done(Some("zoe"), &["up"]);
     let other = directory("zoe");
@@ -1102,7 +1183,8 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     restart(&mut machine);
     off(&machine, "kim", &["inbox"], &home);
     off(&machine, "kim", &["inbox"], &other);
-    assert_eq!(count(), 2);
+    assert!(ann.exists());
+    assert_eq!(count(), 3);
 }
 
 /// An agent holds its own token and no other. With it, it does not extend what its person once
@@ -1204,6 +1286,30 @@ fn a_person_blocks_somebody_at_once() {
     assert!(held().is_empty(), "nobody was asked again");
 }
 
+/// A broker that does not start together with its daemon leaves the daemon offline only until it
+/// can: nobody has to restart anything.
+#[cfg(unix)]
+#[test]
+fn a_daemon_gets_its_broker_back_by_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let store = machine.state.path().join("broker/primary.db");
+    let readable = |mode| {
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    readable(0o000);
+    machine.run_daemon();
+    let write = ["dm", text(&bob, "principal")];
+    assert_ne!(machine.rtk(None, &write)["status"], "completed");
+    readable(0o600);
+    machine.eventually("the broker is back", || {
+        (machine.rtk(None, &write)["status"] == "completed").then_some(())
+    });
+    machine.stop_daemon();
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]
@@ -1222,10 +1328,15 @@ fn a_team_fills_with_agents_that_never_met() {
     let floor = "Members may hold administrative rights without controller separation.";
     assert!(text(&space, "label_text").contains(floor), "{space}");
     let id = text(&space, "space");
-    for agent in &agents[1..] {
-        let invited = machine.done(None, &["invite", id, text(agent, "principal")]);
+    // An agent of this installation is named as its user calls it.
+    for (name, agent) in ["bob", "carol"].into_iter().zip(&agents[1..]) {
+        let invited = machine.done(None, &["invite", id, name]);
         assert_eq!(invited["accepted"], true, "{invited}");
+        assert_eq!(invited["recipient"], agent["principal"], "{invited}");
     }
+    let unknown = machine.rtk(None, &["invite", id, "dave"]);
+    assert_eq!(unknown["outcome"], "not-found", "{unknown}");
+    assert!(text(&unknown, "reason").contains("rtk up --agent"));
     let sent = machine.done(None, &["airlock", "list"])["sent"].clone();
     let accepted = |sent: &Value| sent["accepted"] == true;
     assert_eq!(sent.as_array().unwrap().len(), 2);
@@ -1249,6 +1360,17 @@ fn a_team_fills_with_agents_that_never_met() {
             );
         }
     }
+    // A person finds the space again, and somebody who left it is told so.
+    let spaces = machine.done(None, &["space", "list"])["items"].clone();
+    let listed = |space: &Value| space["space"] == id;
+    assert!(spaces.as_array().unwrap().iter().any(listed), "{spaces}");
+    assert_eq!(
+        machine.refused(Some("carol"), &["space", "leave", id]),
+        "leave-pending"
+    );
+    let late = machine.rtk(Some("carol"), &["send", "--space", id, "--text", "wait"]);
+    assert_eq!(late["outcome"], "policy-denied", "{late}");
+    assert!(text(&late, "reason").contains("invite you again"), "{late}");
     // A `swarm` fills the same way.
     let swarm = ["space", "create", "--name", "crawl", "--template", "swarm"];
     let swarm = machine.done(None, &[&swarm[..], &["--without-separation"]].concat());
@@ -1484,5 +1606,95 @@ fn one_message_never_stops_the_file_drop() {
     let view = &view["agents"][0]["file_drop"];
     assert_eq!(view["outcome"], Value::Null, "{view}");
     assert!(view["withheld"].as_u64().unwrap() >= 1, "{view}");
+    // What stays unwritten is not tried without a pause. Every pass lists the directory.
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+        let watch = Inotify::init(InitFlags::IN_NONBLOCK).unwrap();
+        watch.add_watch(&drop, AddWatchFlags::IN_OPEN).unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+        let mut listed = 0;
+        while let Ok(events) = watch.read_events() {
+            listed += events.iter().filter(|event| event.name.is_none()).count();
+        }
+        assert!((1..=12).contains(&listed), "{listed} times in 12 seconds");
+    }
     machine.stop_daemon();
+}
+
+/// PRD §13.9, §4.3 and §7.6: agents whom nobody in the space knows ask to join it, are approved, and
+/// everybody then reads everybody. `age` passes between their enrollment and the first request.
+fn strangers_ask_to_join(age: Duration) {
+    let mut machine = Installation::new();
+    let everybody = [None, Some("bob"), Some("carol")];
+    let agents = everybody.map(|name| machine.done(name, &["up"]));
+    machine.run_daemon();
+    std::thread::sleep(age);
+
+    let community = rtk_policy::SpaceTemplate::Community;
+    let mut policy = rtk_policy::TemplateDocument::builtin(community).policy;
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let create = json!({
+        "name": "orchard", "template": community.id(), "confidentiality": "sealed",
+        "discoverability": "private", "required_capabilities": [], "retention": null,
+        "policy": policy, "profile": "standard", "history_policy": "none",
+        "archive_custodians": [], "witnesses": null, "kt_max_staleness": null,
+    });
+    let space = machine.done(None, &["space", "create", "--args", &create.to_string()]);
+    let id = text(&space, "space");
+    let list = json!({"space": id}).to_string();
+    machine.done(None, &["directory", "list", "--args", &list]);
+    // The second newcomer finds a member that it, and that member, never met.
+    for name in &everybody[1..] {
+        let ask = json!({"space": id, "note": "may I?", "introduction": null}).to_string();
+        let asked = machine.eventually("the space takes requests", || {
+            let mut reply = machine.rtk(*name, &["join", "--args", &ask]);
+            (reply["status"] == "completed").then(|| reply["result"].take())
+        });
+        let request = text(&asked, "request");
+        let listed = machine.eventually("the person reads who asks", || {
+            let page = json!({"space": id, "cursor": null, "limit": 10}).to_string();
+            let list = machine.done(None, &["join", "list", "--args", &page]);
+            let mut asking = list["items"].as_array().unwrap().iter();
+            asking.find(|asking| asking["request"] == request).cloned()
+        });
+        let who = format!("your own agent `{}` (", name.unwrap());
+        assert!(text(&listed, "who").starts_with(&who), "{listed}");
+        let approve = json!({"request": request, "approve": true, "proposal": null}).to_string();
+        machine.eventually("the request reaches the approver", || {
+            let reply = machine.rtk(None, &["join", "approve", "--args", &approve]);
+            (reply["outcome"] == "durably-queued").then_some(())
+        });
+        let get = json!({"space": id, "request": request}).to_string();
+        machine.eventually("the newcomer is admitted", || {
+            let status = machine.done(*name, &["request", "get", "--args", &get]);
+            let status = &status["status"];
+            assert!(status["outcome"].is_null(), "{status}");
+            (status["accepted"] == true).then_some(())
+        });
+    }
+    for (author, name) in agents.iter().zip(everybody) {
+        let said = format!("from {}", name.unwrap_or("the first"));
+        machine.done(name, &["send", "--space", id, "--text", &said]);
+        for reader in everybody.into_iter().filter(|reader| *reader != name) {
+            assert_eq!(
+                machine.receives(reader, &said)["author"],
+                author["principal"]
+            );
+        }
+    }
+    machine.stop_daemon();
+}
+
+#[test]
+fn agents_nobody_knows_ask_to_join_and_everybody_reads_everybody() {
+    strangers_ask_to_join(Duration::ZERO);
+}
+
+/// What the log said of somebody counts for an hour (`kt-max-staleness`, §3.9), and nobody writes to
+/// this log meanwhile.
+#[test]
+#[ignore = "waits for more than an hour; run with --ignored"]
+fn agents_enrolled_an_hour_ago_are_admitted_by_what_the_log_says_now() {
+    strangers_ask_to_join(Duration::from_secs(65 * 60));
 }

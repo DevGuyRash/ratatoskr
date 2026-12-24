@@ -254,7 +254,9 @@ pub(crate) fn recovery_state(
         now,
     )?
     .into_iter()
-    .find(|record| record.announcement == *announcement)
+    .filter(|record| record.announcement == *announcement)
+    // A repetition of it, or one something was taken from, counts for nothing.
+    .min_by_key(|record| matches!(record.state, RecoveryState::Refused(_)))
     .map(|record| record.state))
 }
 
@@ -325,7 +327,7 @@ pub(crate) fn state_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Identity
 
 /// Whether `principal`'s high-risk rights (`invite`, `admit`, `declassify`, `secret:share`,
 /// spending) are withheld from its `device` at `now` (§4.6): a recovery or re-issuance window
-/// of the principal is open, or the recovery that admitted `device` was vetoed. Decided from the
+/// of the principal is open, or the recovery that brought `device` was vetoed. Decided from the
 /// journal entries held here (this endpoint's own journal for its own principal, the broadcast
 /// notices for any other) for every principal, whether or not it has a controller set.
 pub(crate) fn withheld_from(
@@ -335,13 +337,34 @@ pub(crate) fn withheld_from(
     principal: PrincipalId,
     device: rtk_types::DeviceId,
 ) -> Result<bool> {
-    Ok(held_recoveries(tx, trust, now, principal)?
+    let recoveries = held_recoveries(tx, trust, now, principal)?;
+    if recoveries
         .iter()
-        .any(|record| match record.state {
-            RecoveryState::WindowOpen { .. } => true,
-            RecoveryState::Vetoed => record.announcement.statement.device == Some(device),
-            RecoveryState::Applied { .. } | RecoveryState::Refused(_) => false,
-        }))
+        .any(|record| matches!(record.state, RecoveryState::WindowOpen { .. }))
+    {
+        return Ok(true);
+    }
+    let Some(vetoed) = vetoed(&recoveries) else {
+        return Ok(false);
+    };
+    // Whom that device admitted has no more than it has.
+    let through = crate::facts::load(tx, principal)?
+        .map(|facts| facts.device_set_with_trust(tx, now, trust))
+        .transpose()?
+        .and_then(|set| set.recovered_through(device));
+    Ok(vetoed.contains(&device) || through.is_some_and(|through| vetoed.contains(&through)))
+}
+
+/// The devices whose recovery met an objection; `None` where there is none.
+fn vetoed(
+    recoveries: &[rtk_identity::RecoveryRecord],
+) -> Option<std::collections::BTreeSet<rtk_types::DeviceId>> {
+    let vetoed: std::collections::BTreeSet<_> = recoveries
+        .iter()
+        .filter(|record| record.state == RecoveryState::Vetoed)
+        .filter_map(|record| record.announcement.statement.device)
+        .collect();
+    (!vetoed.is_empty()).then_some(vetoed)
 }
 
 /// The recovery and re-issuance events of `principal` in the journal entries held here (this
@@ -363,7 +386,7 @@ pub(crate) fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.clone().device_set_at(tx, now, trust)?;
+    let device_set = facts.device_set_with_trust(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -380,7 +403,8 @@ pub(crate) fn held_recoveries(
     )?)
 }
 
-/// Whether `principal`'s identity has ended (§4.6): its identity authority re-issued it (the
+/// Whether `principal`'s identity has ended (§4.6, §4.7): its identity authority expelled it, or
+/// re-issued it (the
 /// re-issuance journaled for the replaced principal names no device; the one that marks the new
 /// principal names its first device) and that re-issuance stood unvetoed through its objection
 /// window, so a new principal took its place without continuity. It is terminal: KT lists no
@@ -391,6 +415,9 @@ pub(crate) fn ended(
     now: Timestamp,
     principal: PrincipalId,
 ) -> Result<bool> {
+    if crate::departure::expelled(tx, trust, now, principal)? {
+        return Ok(true);
+    }
     Ok(held_recoveries(tx, trust, now, principal)?
         .iter()
         .any(|record| {
@@ -604,6 +631,7 @@ pub(crate) fn custody(
         principal,
         &device_set,
         root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
         ctx.now,
     )?;
     Ok((records, device_set.active_devices().collect()))
@@ -631,12 +659,26 @@ pub(crate) fn withholds_high_risk(
 }
 
 /// Refuse a high-risk action by this endpoint while its principal's recovery window is open,
-/// or after the recovery that admitted this device was vetoed.
+/// or after the recovery that admitted this device was vetoed. The refusal says which, and until
+/// when.
 pub(crate) fn require_high_risk(ctx: &Ctx<'_>) -> Result<()> {
-    if withholds_high_risk(ctx, ctx.principal()?, ctx.inner.device)? {
-        return Err(Outcome::PolicyDenied.into());
+    let principal = ctx.principal()?;
+    if !withholds_high_risk(ctx, principal, ctx.inner.device)? {
+        return Ok(());
     }
-    Ok(())
+    let until = held_recoveries(ctx.tx, &ctx.inner.trust, ctx.now, principal)?
+        .iter()
+        .filter_map(|record| match record.state {
+            RecoveryState::WindowOpen { until } => Some(until),
+            _ => None,
+        })
+        .max();
+    let why = match until {
+        Some(until) => crate::Withheld::Until(until),
+        None if crate::identity_recovery::unannounced(ctx)? => crate::Withheld::Unannounced,
+        None => crate::Withheld::Objected,
+    };
+    Err(SdkError::Withheld(why))
 }
 
 /// Refuse `right` while it is one of the high-risk rights §4.6 withholds from this device:
@@ -739,17 +781,121 @@ fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
     Ok(())
 }
 
-/// Learn what a newly recorded journal entry says about its principal's device set: the
-/// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
-fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
+/// Learn what a journal entry says about its principal's device set: the device a recovery
+/// admitted, an admission, a removal or a recovery-signer rotation. What is held is skipped.
+fn learn_device_set(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
     crate::identity_recovery::learn(ctx, event)?;
-    if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
-        IdentityEvent::from_authority(event)
-    {
-        apply_device_set(ctx, &change)?;
+    if let Ok(Some(IdentityEvent::Record(record))) = IdentityEvent::from_authority(event) {
+        apply_record(ctx, &record)?;
     }
+    Ok(())
+}
+
+/// Take on every change of `principal`'s device set that the journal entries held here carry. One
+/// that did not check when it arrived, because what it builds on had not, counts once it can.
+fn settle_device_set(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let own = principal == ctx.principal()?;
+    for notice in entries_of(ctx.tx, principal, own)? {
+        learn_device_set(ctx, &notice.event)?;
+    }
+    drop_void(ctx, principal)
+}
+
+/// Learn what a newly recorded journal entry says about its principal's devices and credential.
+fn learn(ctx: &Ctx<'_>, event: &AuthorityEvent) -> Result<()> {
+    learn_device_set(ctx, event)?;
     if let AuthorityEvent::IdentityRecord { principal, .. } = event {
+        drop_void(ctx, *principal)?;
         crate::credential_renewal::settle_due(ctx, *principal)?;
+    }
+    Ok(())
+}
+
+/// Apply what a journaled record changes in the device set of its principal.
+fn apply_record(ctx: &Ctx<'_>, record: &IdentityRecord) -> Result<()> {
+    match record {
+        IdentityRecord::DeviceSet(change) => apply_device_set(ctx, change),
+        IdentityRecord::Settlement(settlement) => {
+            let Some(facts) = crate::facts::load(ctx.tx, settlement.principal())? else {
+                return Ok(());
+            };
+            if facts
+                .removals
+                .iter()
+                .any(|held| held.removal == settlement.removal)
+            {
+                return Ok(());
+            }
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            // Each half alone would be an ordinary change: only both signatures together count.
+            if set
+                .recovery_key()
+                .is_none_or(|code| settlement.check(&set, &code).is_err())
+            {
+                tracing::info!(target: "rtk_sdk", principal = %settlement.principal(), "a journaled settlement did not check");
+                return Ok(());
+            }
+            settlement
+                .changes()
+                .iter()
+                .try_for_each(|change| apply_device_set(ctx, change))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Take back what counts for nothing in `principal`'s device set, because a device that a recovery
+/// brought changed it after somebody objected to that recovery (§4.6). The objection may be read
+/// after the change, so what the change kept out before is applied again, in the order of the
+/// journal: every reader comes to the same set.
+fn drop_void(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let held = entries(ctx.tx, principal, principal == ctx.principal()?)?;
+    let has = |wanted: fn(&IdentityRecord) -> bool| {
+        held.iter()
+            .any(|entry| matches!(&entry.event, IdentityEvent::Record(record) if wanted(record)))
+    };
+    if !has(|record| matches!(record, IdentityRecord::Recovery { .. }))
+        || !has(|record| {
+            matches!(
+                record,
+                IdentityRecord::DeviceVeto(_) | IdentityRecord::RecoveryVeto(_)
+            )
+        })
+    {
+        return Ok(());
+    }
+    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    let Some(now) = held.iter().map(|entry| entry.sequenced_at).max() else {
+        return Ok(());
+    };
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    let root =
+        crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
+    let void = rtk_identity::void_changes(
+        &held,
+        principal,
+        &set,
+        root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        now,
+    )?;
+    let mut dropped = false;
+    for entry in held.iter().filter(|entry| void.contains(&entry.position)) {
+        if let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = &entry.event {
+            dropped |= facts.forget(change);
+        }
+    }
+    if !dropped {
+        return Ok(());
+    }
+    facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
+    for entry in held.iter().filter(|entry| !void.contains(&entry.position)) {
+        if let IdentityEvent::Record(record) = &entry.event {
+            apply_record(ctx, record)?;
+        }
     }
     Ok(())
 }
@@ -889,6 +1035,7 @@ pub(crate) fn receive(
     if sender == ctx.principal()? {
         if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
             take_on(ctx, sender, &notice.event)?;
+            settle_device_set(ctx, sender)?;
             settle(ctx)?;
         }
         // This device carries it on into its other spaces at once, without waiting to read
@@ -897,6 +1044,7 @@ pub(crate) fn receive(
     }
     if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
         take_on(ctx, sender, &notice.event)?;
+        settle_device_set(ctx, sender)?;
     }
     Ok(())
 }
@@ -925,6 +1073,7 @@ fn record_read(
             take_on(ctx, principal, &notice.event)?;
         }
     }
+    settle_device_set(ctx, principal)?;
     keep_in_force(ctx, principal, false)?;
     ctx.tx
         .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
@@ -985,6 +1134,8 @@ fn replay(
                 ctx.now,
             )?,
             revocations: Vec::new(),
+            contests: Vec::new(),
+            void_codes: Vec::new(),
         });
     };
     let bindings = crate::identity_bindings::live(ctx, principal)?;
@@ -1278,27 +1429,30 @@ impl Endpoint {
     /// Veto, as this device of the principal, the pending statement or open recovery event shown
     /// under `proposal` (§4.6, §12.9). A device veto needs no controller key.
     pub async fn veto_as_device(&self, client: &BrokerClient, proposal: ProposalId) -> Result<()> {
-        let (record, target) = self
-            .run(move |ctx| {
-                let state = settle(ctx)?;
-                let target = target_of(&state, proposal)?;
-                let veto = Signed::sign(
-                    DeviceControllerVeto {
-                        principal: ctx.principal()?,
-                        change: target,
-                    },
-                    ctx.inner.keys().signing(),
-                )?;
-                Ok((IdentityRecord::DeviceVeto(veto), target))
-            })
-            .await?;
+        let veto = self.objection(proposal).await?;
+        let target = veto.statement.change;
         self.submit_identity(
             client,
-            IdentityEvent::Record(record),
+            IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)),
             Submission::Veto(target),
         )
         .await?;
         Ok(())
+    }
+
+    /// This device's signed veto of the pending change or open recovery shown under `proposal`.
+    pub async fn objection(&self, proposal: ProposalId) -> Result<Signed<DeviceControllerVeto>> {
+        self.run(move |ctx| {
+            let target = target_of(&settle(ctx)?, proposal)?;
+            Ok(Signed::sign(
+                DeviceControllerVeto {
+                    principal: ctx.principal()?,
+                    change: target,
+                },
+                ctx.inner.keys().signing(),
+            )?)
+        })
+        .await
     }
 
     /// Journal an identity record signed elsewhere: a recovery-signer veto signed by the native
@@ -1395,16 +1549,24 @@ impl Endpoint {
     /// principal that reads no broker: which controller set is in force follows from it. The
     /// authority's declarations are left out, because each is about a device that has it already.
     pub async fn identity_notices(&self) -> Result<Vec<IdentityNotice>> {
-        self.run(|ctx| {
-            Ok(entries_of(ctx.tx, ctx.principal()?, true)?
-                .into_iter()
-                .filter(|notice| {
-                    !matches!(
-                        IdentityEvent::from_authority(&notice.event),
-                        Ok(Some(IdentityEvent::Record(IdentityRecord::Posture { .. })))
-                    )
-                })
-                .collect())
+        let principal = self.run(|ctx| ctx.principal()).await?;
+        self.identity_notices_of(principal).await
+    }
+
+    /// The same for a device of `principal`, which this endpoint is an identity authority of.
+    pub async fn identity_notices_of(&self, principal: PrincipalId) -> Result<Vec<IdentityNotice>> {
+        self.run(move |ctx| {
+            Ok(
+                entries_of(ctx.tx, principal, principal == ctx.principal()?)?
+                    .into_iter()
+                    .filter(|notice| {
+                        !matches!(
+                            IdentityEvent::from_authority(&notice.event),
+                            Ok(Some(IdentityEvent::Record(IdentityRecord::Posture { .. })))
+                        )
+                    })
+                    .collect(),
+            )
         })
         .await
     }
@@ -1417,6 +1579,8 @@ impl Endpoint {
             for notice in &notices {
                 accept_own(ctx, notice)?;
             }
+            settle_device_set(ctx, ctx.principal()?)?;
+            crate::identity_recovery::announced_elsewhere(ctx, &notices)?;
             settle(ctx).map(drop)
         })
         .await
@@ -1485,6 +1649,7 @@ impl Endpoint {
             }
         }
         self.run_changed(move |ctx| {
+            settle_device_set(ctx, principal)?;
             crate::credential_renewal::settle_due(ctx, principal)?;
             let state = settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
@@ -1820,7 +1985,8 @@ impl Endpoint {
         self.run(move |ctx| state_of(ctx, principal)).await
     }
 
-    /// Whether `principal`'s identity has ended here: a re-issuance of it stood unvetoed through
+    /// Whether `principal`'s identity has ended here: its org expelled it (§4.7), or a re-issuance
+    /// of it stood unvetoed through
     /// its objection window, and a new principal took its place without continuity (§4.6).
     pub async fn identity_ended(&self, principal: PrincipalId) -> Result<bool> {
         self.run(move |ctx| ended(ctx.tx, &ctx.inner.trust, ctx.now, principal))

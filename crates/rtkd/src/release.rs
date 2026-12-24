@@ -17,15 +17,22 @@ pub enum Step {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Sign a package you rebuilt, as a release version.
+    /// Sign a package you rebuilt, as a release version of one line.
     Sign {
         #[arg(long)]
         state_dir: PathBuf,
+        /// The channel file of that line. The signature holds for no other.
         #[arg(long)]
-        artifact: PathBuf,
-        /// The number `cargo xtask package` lists for it.
+        channel: PathBuf,
+        /// The signers in force, once they are no longer the ones the channel names.
         #[arg(long)]
-        version: u64,
+        signers: Option<PathBuf>,
+        /// The `packages.json` beside the packages you built.
+        #[arg(long)]
+        packages: PathBuf,
+        /// The name it lists.
+        #[arg(long)]
+        name: String,
         /// Also allow installations of this later version to go back to it.
         #[arg(long, value_name = "VERSION")]
         downgrade_from: Option<u64>,
@@ -57,13 +64,17 @@ pub enum Step {
         /// The `rtkd` you rebuilt.
         #[arg(long)]
         program: PathBuf,
+        /// The proof the record will name: the first signer's.
         #[arg(long)]
         proof: PathBuf,
+        /// The proof you ran yourself on the same program. The first signer leaves it out.
+        #[arg(long, requires = "issued_at")]
+        own_proof: Option<PathBuf>,
         /// The `rtk-cell-init` the proof ran, for veiled uses.
         #[arg(long)]
         cell_init: Option<PathBuf>,
         /// The `issued_at` the first signer's output has. The first signer leaves it out.
-        #[arg(long)]
+        #[arg(long, requires = "own_proof")]
         issued_at: Option<u64>,
     },
     /// Join what `sign-conformance` printed into the record `rtk install --conformance` takes.
@@ -73,13 +84,24 @@ pub enum Step {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Make the release log's key on first use, and print its public key.
+    /// Print the release log's public key for one line. The first use makes the key of all lines,
+    /// writes its only copy and shows once, on standard error, the passphrase that opens it.
     LogKey {
         #[arg(long)]
         state_dir: PathBuf,
         /// The log's name, different for every package line.
         #[arg(long)]
         origin: String,
+        /// Where to write the copy of a new key: a medium that leaves this machine.
+        #[arg(long)]
+        copy: Option<PathBuf>,
+    },
+    /// Put the log key from its copy on this machine, with the passphrase on standard input.
+    RestoreLogKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        copy: PathBuf,
     },
     /// Write the channel file an installation pins.
     Channel {
@@ -115,14 +137,19 @@ pub enum Step {
         /// The version of the package this file goes into: it will accept nothing older.
         #[arg(long)]
         package_version: Option<u64>,
-        /// The program already installed as that version, for a channel that updates it in place.
-        #[arg(long, requires = "package_version")]
-        installed_program: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
         /// Also write the trust alone, as `rtk install --system --release-trust` pins it.
         #[arg(long)]
         trust_output: Option<PathBuf>,
+    },
+    /// Print a channel file, or a trust alone, in words, to compare with the copy you keep.
+    Show {
+        #[arg(long, required_unless_present = "trust", conflicts_with = "trust")]
+        channel: Option<PathBuf>,
+        /// What `--trust-output` wrote.
+        #[arg(long)]
+        trust: Option<PathBuf>,
     },
     /// Log a release the signers signed, or witness the current one again, and write what
     /// installations fetch.
@@ -155,17 +182,25 @@ pub fn run(step: Step) -> Result<()> {
         Step::SignerKey { state_dir } => print(&desk::signer_key(&state_dir)?),
         Step::Sign {
             state_dir,
-            artifact,
-            version,
+            channel,
+            signers,
+            packages,
+            name,
             downgrade_from,
-        } => print(&desk::sign(&state_dir, &artifact, version, downgrade_from)?),
+        } => print(&desk::sign(
+            &state_dir,
+            &channel,
+            signers.as_deref().map(read).transpose()?,
+            &packages,
+            &name,
+            downgrade_from,
+        )?),
         Step::Signers {
             signers,
             threshold,
             replaces,
         } => {
-            let mut set = rtk_kt::ReleaseSignerSet::new(read_all(&signers)?, threshold)
-                .map_err(|_| malformed("release signer set"))?;
+            let mut set = desk::signers(read_all(&signers)?, threshold)?;
             if let Some(replaced) = replaces {
                 let replaced: rtk_kt::ReleaseSignerSet = read(&replaced)?;
                 set.generation = replaced
@@ -188,6 +223,7 @@ pub fn run(step: Step) -> Result<()> {
             state_dir,
             program,
             proof,
+            own_proof,
             cell_init,
             issued_at,
         } => {
@@ -197,13 +233,39 @@ pub fn run(step: Step) -> Result<()> {
             );
             let statement =
                 desk::proven_conformance(&program, &proof, cell_init.as_deref(), issued_at)?;
+            if let Some(own) = own_proof {
+                let own =
+                    desk::proven_conformance(&program, &own, cell_init.as_deref(), issued_at)?;
+                if own.constructions != statement.constructions {
+                    return Err(malformed("your own proof of the same construction"));
+                }
+            }
             print(&desk::sign_conformance(&state_dir, statement)?)
         }
         Step::Conformance { signatures, output } => {
             std::fs::write(output, desk::conformance(read_all(&signatures)?)?)?;
             Ok(())
         }
-        Step::LogKey { state_dir, origin } => print(&desk::log_key(&state_dir, &origin)?),
+        Step::LogKey {
+            state_dir,
+            origin,
+            copy,
+        } => {
+            let (key, passphrase) = desk::log_key(&state_dir, &origin, copy.as_deref())?;
+            if let Some(passphrase) = passphrase {
+                eprintln!(
+                    "Passphrase of the copy, shown only now. Keep it apart from the copy:\n{}",
+                    passphrase.expose_secret()
+                );
+            }
+            print(&key)
+        }
+        Step::RestoreLogKey { state_dir, copy } => {
+            let mut line = zeroize::Zeroizing::new(String::new());
+            std::io::stdin().read_line(&mut line)?;
+            let passphrase = rtk_crypto::Passphrase::new(line.trim().to_owned());
+            desk::restore_log_key(&state_dir, &copy, &passphrase)
+        }
         Step::Channel {
             signers,
             origin,
@@ -216,7 +278,6 @@ pub fn run(step: Step) -> Result<()> {
             ca,
             addresses,
             package_version,
-            installed_program,
             output,
             trust_output,
         } => {
@@ -234,17 +295,10 @@ pub fn run(step: Step) -> Result<()> {
             };
             // The package cannot hold its own digest. The version before it, with a digest no
             // package has, refuses everything older and still accepts the package itself.
-            let installer_artifact = match (package_version, installed_program) {
-                (Some(version), Some(program)) => Some(rtk_kt::ReleaseArtifact {
-                    version,
-                    digest: rtk_crypto::sha256(&std::fs::read(program)?),
-                }),
-                (Some(version), None) => Some(rtk_kt::ReleaseArtifact {
-                    version: version.saturating_sub(1),
-                    digest: [0; 32],
-                }),
-                (None, _) => None,
-            };
+            let installer_artifact = package_version.map(|version| rtk_kt::ReleaseArtifact {
+                version: version.saturating_sub(1),
+                digest: [0; 32],
+            });
             if let Some(path) = trust_output {
                 let trust = rtk_codec::to_vec(&trust).map_err(|_| malformed("release trust"))?;
                 std::fs::write(path, trust)?;
@@ -257,6 +311,15 @@ pub fn run(step: Step) -> Result<()> {
                 addresses,
             })?;
             std::fs::write(output, channel)?;
+            Ok(())
+        }
+        Step::Show { channel, trust } => {
+            let text = match (channel, trust) {
+                (Some(channel), _) => desk::show_channel(&channel)?,
+                (None, Some(trust)) => desk::show_trust(&trust)?,
+                (None, None) => return Err(malformed("--channel or --trust")),
+            };
+            print!("{text}");
             Ok(())
         }
         Step::Publish {

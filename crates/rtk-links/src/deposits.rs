@@ -12,7 +12,7 @@
 //! Every frame is a device-signed RCE statement carried by the session's `domain_request`
 //! under the capability of the link's level. None carries a fragment, a passphrase, the
 //! receiver's private key or a secret value.
-use crate::{Error, Result, machine::Declaration, machine::LinkRecord};
+use crate::{Error, Result, machine::Declaration};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Signed, Statement};
 use rtk_types::{LinkId, Outcome, RequestId, SpaceId, Timestamp};
@@ -169,26 +169,6 @@ pub struct SecretDepositSubmission {
     pub deposit: crate::dropbox::Deposit,
     pub authorization: Signed<crate::dropbox::DepositorAuthorization>,
     pub introduction: serde_bytes::ByteBuf,
-}
-
-/// Check the private factor before an idempotent deposit receipt is revealed. Knowing a
-/// public receiver key, link ID or request ID alone never authorizes quota or access.
-pub fn require_credential(
-    row: &LinkRecord,
-    factor: &crate::dropbox::DepositCredential,
-) -> Result<()> {
-    if row.declaration.verb != crate::LinkVerb::Post
-        || !matches!(
-            row.declaration.level,
-            rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2
-        )
-        || row
-            .credential_hash
-            .is_none_or(|hash| !factor.matches(&hash))
-    {
-        return Err(Error::hidden());
-    }
-    Ok(())
 }
 
 /// The opaque receiver identity of a non-secret drop box. Its public age recipient is

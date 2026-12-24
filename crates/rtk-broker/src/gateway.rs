@@ -1,13 +1,13 @@
 //! Authenticated L3 handlers installed by the normal broker launcher. LinkStore owns
 //! serving, consumption, fencing and replay decisions; the broker supplies live authority.
 use crate::context::Shared;
-use crate::links::deposits::{Posted, Posters};
+use crate::links::deposits::{MAX_CIPHERTEXT, Posters};
 use crate::{BrokerError, BrokerResult, FrameService, ServiceRequest};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_links::{
-    gateway::{PostRequest, ReadRequest},
+    gateway::{PostAnswer, PostRequest, ReadRequest},
     machine::ActionFacts,
-    queue::Standing,
+    queue::{PostResult, Standing},
     serving::BrokerSigner,
 };
 use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
@@ -19,6 +19,8 @@ use std::sync::{Arc, OnceLock, Weak};
 pub const CAPABILITY: &str = "link.l3";
 pub const READ: &str = "gateway.read";
 pub const POST: &str = "gateway.post";
+/// Asks how a post stands. Its body is the post's own claim.
+pub const STANDING: &str = "gateway.post-standing";
 pub const CREATE: &str = "link.create";
 pub const INSPECT: &str = "gateway.inspect";
 
@@ -54,6 +56,7 @@ where
     for op in [
         READ,
         POST,
+        STANDING,
         CREATE,
         INSPECT,
         "gateway.register",
@@ -113,6 +116,10 @@ where
                     r.statement.claim.statement.space,
                     r.statement.claim.statement.link,
                 )
+            }
+            STANDING => {
+                let r: Signed<PostRequest> = crate::wire::decode(&request.frame.body)?;
+                (r.statement.space, r.statement.link)
             }
             INSPECT => {
                 let r: Signed<LinkLookup> = crate::wire::decode(&request.frame.body)?;
@@ -230,8 +237,14 @@ where
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let facts = facts(&shared, row.declaration()).await?;
+                if package.deposit.ciphertext.len() > MAX_CIPHERTEXT {
+                    return Err(BrokerError::not_found());
+                }
                 let claim = package.claim.statement.clone();
-                let (id, _) = store
+                // The frames of a session are answered in their order. Waiting here for the
+                // receiver would hold up everything else between this gateway and its broker, so
+                // the gateway asks how its post stands.
+                let posted = store
                     .post_through_gateway(
                         package.claim,
                         request.caller.certificate.statement.clone(),
@@ -241,19 +254,32 @@ where
                     )
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                // It is in the queue: only its receiver or its link's end makes it a refusal.
-                let unknown = |_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None });
-                let posted = Posted::new(&self.posters, space, link, id, false).map_err(unknown)?;
-                let Some(Standing::Redeemed { redemption, .. }) =
-                    posted.screened(&shared).await.map_err(unknown)?
-                else {
-                    return Err(BrokerError::not_found());
+                self.posters.note(space);
+                let unknown = || BrokerError::refused(Outcome::OutcomeUnknown { reason: None });
+                let standing = match posted {
+                    PostResult::Refused => return Err(BrokerError::not_found()),
+                    PostResult::InDoubt => return Err(unknown()),
+                    PostResult::Stands(_, standing) => standing,
                 };
-                let permit = store
-                    .post_permit(claim, redemption, &signer)
+                // It is there, whatever keeps this broker from saying how it stands.
+                let answer = answer(&store, claim, Some(standing), &signer)
+                    .await
+                    .map_err(|_| unknown())?;
+                rtk_codec::to_vec(&answer)?
+            }
+            STANDING => {
+                let signed: Signed<PostRequest> = crate::wire::decode(&request.frame.body)?;
+                let key = request.caller.key;
+                let claim = shared
+                    .journals
+                    .compute()
+                    .submit(move || signed.verify(&key).cloned())?
+                    .await??;
+                let standing = store
+                    .gateway_standing(&claim, request.caller.principal)
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                rtk_codec::to_vec(&permit)?
+                rtk_codec::to_vec(&answer(&store, claim, standing, &signer).await?)?
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
@@ -264,6 +290,28 @@ where
             body,
         })
     }
+}
+/// What the gateway is told of the post that `claim` names.
+async fn answer<P, J>(
+    store: &rtk_links::serving::LinkStore<'_, P, J>,
+    claim: PostRequest,
+    standing: Option<Standing>,
+    signer: &BrokerSigner<'_>,
+) -> BrokerResult<PostAnswer>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    Ok(match standing {
+        None => PostAnswer::Gone,
+        Some(Standing::Waiting) => PostAnswer::Waiting,
+        Some(Standing::Redeemed { redemption, .. }) => PostAnswer::Redeemed(
+            store
+                .post_permit(claim, redemption, signer)
+                .await
+                .map_err(|e| BrokerError::from_outcome(&e))?,
+        ),
+    })
 }
 pub(crate) async fn roster<P, J>(
     shared: &Shared<P, J>,

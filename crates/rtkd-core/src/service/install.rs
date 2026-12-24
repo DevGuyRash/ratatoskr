@@ -318,7 +318,7 @@ impl SystemInstaller {
         match &self.release {
             Some(path) => {
                 let bytes = source(path, MAX_FILE)?;
-                crate::release::accept(
+                crate::release::accept_file(
                     channel,
                     &decoded(&bytes)?,
                     &binary,
@@ -851,6 +851,9 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         renamed => renamed?,
     }
+    // On the disk before anything says that the previous version is back: `/opt` may be a file
+    // system of its own.
+    rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
     point("install.files_back")?;
     restore_state(root, &kept)?;
     credentials(root, &kept, operator_account(root, &old.operator)?)?;

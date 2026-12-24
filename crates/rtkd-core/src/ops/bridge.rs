@@ -229,18 +229,12 @@ pub(crate) mod enabled {
     }
     /// The consent candidate a visible attachment is to the authors of its space.
     pub(crate) fn candidate(view: &BridgeView) -> rtk_sdk::BridgeCandidate {
-        rtk_sdk::BridgeCandidate {
-            registration: view.registration,
-            platform: serde_json::to_value(view.platform)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_default(),
-            operator: if view.operator.is_empty() {
-                "host-operated".into()
-            } else {
-                view.operator.clone()
-            },
-        }
+        let platform = super::super::notify::enabled::platform(view.platform);
+        rtk_sdk::BridgeCandidate::new(
+            view.registration,
+            platform.name().to_owned(),
+            &view.operator,
+        )
     }
     /// Every live attachment this endpoint can see, optionally in one space.
     pub(crate) async fn visible(

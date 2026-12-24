@@ -54,14 +54,15 @@ fn is_named(name: &str) -> bool {
         crate::join_link::CREATED_CONTROL,
         crate::join_link::ENDED_CONTROL,
         crate::reporting::CONTROL,
+        crate::permission::ENDED_CONTROL,
         crate::bridge_approval::ATTACHMENT,
         crate::bridge_approval::DETACHED,
     ]
     .contains(&name)
         || is_call_control(name)
 }
-/// Whether the control `name` may change what a member may do in the space, and with it whether a
-/// commit counts.
+/// Whether the control `name` may change what a member may do in the space or whom it may let in, and
+/// with it whether a commit counts.
 pub(crate) fn changes_authority(name: &str) -> bool {
     [
         crate::authority::CONTROL,
@@ -69,6 +70,7 @@ pub(crate) fn changes_authority(name: &str) -> bool {
         crate::governance::GRANT_CONTROL,
         crate::governance::GRANT_REVOKE_CONTROL,
         crate::space_management::CONTROL,
+        crate::permission::ENDED_CONTROL,
     ]
     .contains(&name)
 }
@@ -203,6 +205,9 @@ pub(crate) fn apply(
         crate::newcomer::REQUEST_CONTROL => {
             return crate::newcomer::receive_request(ctx, space, author.device);
         }
+        crate::permission::ENDED_CONTROL => {
+            return crate::permission::apply_ended(ctx, space, &author, bytes);
+        }
         crate::space_management::LEAVE_CONTROL => {
             return crate::space_management::apply_leave(ctx, space, &roster, &author, bytes);
         }
@@ -221,13 +226,12 @@ pub(crate) fn apply(
     };
     let seq = annotation.statement.seq;
     if changes_rights {
-        // A right can have run out by itself since the last change, and come back with this one.
+        // A right can have run out by itself since the last change, and come back with this one. What
+        // rested on it does not.
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
+        crate::permission::follow(ctx, space)?;
     }
     let before = crate::newcomer::state_size(ctx, space)?;
-    if changes_rights {
-        crate::contradiction::administrators(ctx, space, false)?;
-    }
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
             let message = annotation.statement.message_ref();
@@ -278,7 +282,6 @@ pub(crate) fn apply(
     if changes_rights {
         // A change that waited for its commit on an earlier generation waits in vain now.
         crate::space_management::drop_abandoned(ctx, space, &roster)?;
-        crate::contradiction::administrators(ctx, space, false)?;
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
         // A bridge stays attached only while its attacher may attach one.
         let at = annotation.statement.delivered_at;
@@ -293,5 +296,6 @@ pub(crate) fn apply(
             return Err(Outcome::Overloaded.into());
         }
     }
-    Ok(())
+    // Whom this device said yes to under what the space was may not come in under what it is.
+    crate::permission::follow(ctx, space)
 }

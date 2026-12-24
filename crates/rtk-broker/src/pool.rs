@@ -3,7 +3,7 @@
 //! platform or link store exhausts only its own pool and never competes with sequencing.
 //!
 //! A pool runs at most `workers` jobs at once with at most `queue` more waiting, and one sink
-//! (a webhook endpoint, a bridged platform, a link) holds at most `per_sink` of those places.
+//! (a webhook endpoint, a bridged platform, an address's requests for one link) holds at most `per_sink` of those places.
 //! A job past any bound is refused `overloaded` with a retry-after; nothing waits without a
 //! bound.
 

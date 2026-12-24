@@ -53,7 +53,8 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
     let client = runtime.sequencer().await?;
     let endpoint = runtime.endpoint();
     let store = enabled::store(context)?;
-    let announcing = visit(context, &runtime, &client, &store, stop).await?;
+    let kt = runtime.kt_reader().await?;
+    let announcing = visit(context, &runtime, &client, &kt, &store, stop).await?;
     if !announcing.is_empty() {
         // Usually one is sequenced at once. Nobody else waits for it: a person can detach meanwhile.
         let deadline = tokio::time::Instant::now() + TICK;
@@ -65,7 +66,7 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
                 )
                 .await;
         }
-        visit(context, &runtime, &client, &store, stop).await?;
+        visit(context, &runtime, &client, &kt, &store, stop).await?;
     }
     // Every author, attached or not, publishes what their own manifest opts into.
     for space in endpoint.spaces().await.map_err(domain)? {
@@ -118,6 +119,7 @@ async fn visit(
     context: &Arc<DispatchContext>,
     runtime: &crate::endpoint::EndpointRuntime,
     client: &rtk_sdk::BrokerClient,
+    kt: &rtk_sdk::KtSource,
     store: &rtk_bridges::store::BridgeStore,
     stop: &CancellationToken,
 ) -> Result<Vec<rtk_sdk::OutboxId>> {
@@ -133,7 +135,7 @@ async fn visit(
             break;
         }
         let before = record.clone();
-        if let Err(error) = keep(runtime.endpoint(), client, store, record).await {
+        if let Err(error) = keep(runtime.endpoint(), client, kt, store, record).await {
             tracing::warn!(outcome = %error.0, "bridge attachment pass failed");
         }
         // What was done before a fault is kept too.
@@ -155,6 +157,7 @@ async fn visit(
 async fn keep(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: &rtk_sdk::KtSource,
     store: &rtk_bridges::store::BridgeStore,
     record: &mut enabled::Record,
 ) -> rtk_bridges::Result<()> {
@@ -182,7 +185,7 @@ async fn keep(
     let registration = Registration::open(store.clone(), id).await?;
     if !record.admitted {
         // One call admits every bridge that has answered in the space.
-        attach::admit_offers(endpoint, client, store, space).await?;
+        attach::admit_offers(endpoint, client, Some(kt), store, space).await?;
         record.admitted = registration.admitted().await?;
         if !record.admitted {
             return Ok(());

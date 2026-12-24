@@ -3,15 +3,17 @@
 //! key-transparency trust.
 #![allow(dead_code)]
 use crate::second_device::SecondDevice;
-use crate::support::{Daemon, completed};
+use crate::support::{Daemon, WAIT, completed};
 use rtk_api::{
     dto::{UpRequest, UpResult},
     ops,
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 pub async fn reply(daemon: &Daemon, args: &[&str]) -> Value {
+    // Shown when the test fails: which step it had come to.
+    eprintln!("rtk {}", args[..args.len().min(2)].join(" "));
     let (_, value) = daemon.cli(args, None).await;
     value["reply"].clone()
 }
@@ -97,4 +99,118 @@ pub async fn phone_of(daemon: &Daemon, state: &Path) -> SecondDevice {
     let admitted = done(daemon, &admit.each_ref().map(String::as_str)).await;
     phone.finish(rtkd, &admitted);
     phone
+}
+
+/// Poll until `check` yields something, or say what the last answer was.
+pub async fn eventually<T>(what: &str, mut check: impl AsyncFnMut() -> Result<T, Value>) -> T {
+    let deadline = tokio::time::Instant::now() + WAIT * 2;
+    loop {
+        match check().await {
+            Ok(value) => return value,
+            Err(last) if tokio::time::Instant::now() > deadline => panic!("{what}: {last}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+}
+
+/// `rtk ARGUMENTS --args INPUT`, until it completes.
+pub async fn completes(daemon: &Daemon, args: &[&str], input: &Value) -> Value {
+    let input = input.to_string();
+    let args = [args, &["--args", &input]].concat();
+    eventually(&format!("{args:?}"), async || {
+        let mut reply = reply(daemon, &args).await;
+        match reply["status"] == "completed" {
+            true => Ok(reply["result"].take()),
+            false => Err(reply),
+        }
+    })
+    .await
+}
+
+/// One step of linking a daemon to a person's identity.
+fn link(step: Value) -> String {
+    json!({"new_device": false, "display_name": "", "link": step}).to_string()
+}
+
+/// Ask `daemon` for something its person decides, who confirms it on `phone`. Returns what the phone
+/// showed them.
+pub async fn decided(
+    daemon: &Daemon,
+    phone: &SecondDevice,
+    endpoint: &str,
+    args: &[&str],
+) -> Value {
+    let asked = reply(daemon, args).await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+    let proposal = done(daemon, &["proposal", "get", "--args", &proposal]).await;
+    let (shown, confirmation) =
+        phone.confirm(daemon.executable(), "confirm", &proposal.to_string());
+    // The org's declaration of the phone may still be on its way.
+    eventually("the decision is confirmed", async || {
+        let reply = reply(daemon, &["confirm", "--args", &confirmation]).await;
+        if reply["outcome"] == "durably-queued" {
+            return Ok(());
+        }
+        attach(daemon, endpoint).await;
+        Err(reply)
+    })
+    .await;
+    shown
+}
+
+/// A second daemon for the person behind `first`, who compares the codes both show and confirms
+/// the link on `phone`.
+pub async fn another_daemon(
+    issuer: &Daemon,
+    first: &Daemon,
+    phone: &SecondDevice,
+    endpoint: &str,
+) -> Daemon {
+    let (mut second, _) = blank(issuer).await;
+    let invitation = done(
+        first,
+        &["enroll", "--args", &link(json!({"step": "invite"}))],
+    )
+    .await;
+    let invitation = &invitation["invitation"];
+    let offer = link(json!({"step": "offer", "invitation": invitation}));
+    let offer = done(&second, &["enroll", "--args", &offer]).await;
+    let approve = link(json!({
+        "step": "approve", "invitation": invitation, "offer": offer["offer"],
+    }));
+    let approve = ["enroll", "--args", &approve];
+    let shown = decided(first, phone, endpoint, &approve).await;
+    assert!(
+        text(&shown["rendered"]).contains(text(&offer["code"])),
+        "the person compares the code the new daemon shows: {shown}"
+    );
+    let approval = done(first, &approve).await;
+    take_on(&mut second, &approval["approval"], endpoint).await;
+    second
+}
+
+/// `member` asks to join `space` and `owner` lets them in.
+pub async fn joins(member: &Daemon, owner: &Daemon, space: &Value) {
+    let ask = json!({"space": space, "note": "it is me", "introduction": null});
+    let request = completes(member, &["join"], &ask).await["request"].take();
+    let approval = json!({"request": request, "approve": true, "proposal": null}).to_string();
+    eventually("the owner has the request", async || {
+        let reply = reply(owner, &["join", "approve", "--args", &approval]).await;
+        match reply["outcome"] == "durably-queued" {
+            true => Ok(()),
+            false => Err(reply),
+        }
+    })
+    .await;
+    let asked = json!({"space": space, "request": request}).to_string();
+    eventually("the member is admitted", async || {
+        let view = done(member, &["request", "get", "--args", &asked]).await;
+        assert_eq!(view["status"]["outcome"], Value::Null, "{view}");
+        match view["status"]["accepted"] == true {
+            true => Ok(()),
+            false => Err(view),
+        }
+    })
+    .await;
 }

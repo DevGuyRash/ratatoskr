@@ -93,6 +93,7 @@ mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
 mod ping_hook;
+pub mod place;
 pub mod policy;
 mod pool;
 mod posts;
@@ -117,7 +118,7 @@ pub use context::Caller;
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
-pub use keys::BrokerKeys;
+pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::KtLog;
 pub use launch::{
     KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,

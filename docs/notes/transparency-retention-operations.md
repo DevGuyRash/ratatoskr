@@ -22,7 +22,7 @@ Startup loads the external retained-head file automatically when witnessing is c
 
 ## Release acceptance
 
-`rtkd release-update --state-dir <installer-state> --channel <configuration.rce> --install <artifact-path>` fetches a `rtkd_core::release::ReleasePackage` from the independently pinned HTTPS channel in `ReleaseConfiguration`. Before replacing the destination, it verifies the exact delivered artifact bytes, release threshold, inclusion, independent witness quorum and consistency with the previously accepted release head. The installer state pins its original trust configuration, records signer rotations and persists acceptance before the atomic file replacement. An installation failure can retry the same accepted artifact; an unsigned downgrade cannot reset the accepted version. Before the first update of an existing installation, the signed installer supplies the public `installer_artifact` descriptor; its digest must match the destination and its version becomes an immutable initial floor. An existing destination without either accepted update state or that installer pin is refused. The broker is not the update channel. Downloads have a five-minute absolute deadline and a 64 MiB response cap, allowing a full package at 256 KiB/s with connection overhead.
+`rtkd release-update --state-dir <installer-state> --channel <configuration.rce> --install <artifact-path>` fetches a `rtkd_core::release::ReleasePackage` from the independently pinned HTTPS channel in `ReleaseConfiguration`. Before replacing the destination, it verifies the exact delivered artifact bytes, release threshold, inclusion, independent witness quorum and consistency with the previously accepted release head. The installer state pins its original trust configuration, records signer rotations and persists acceptance before the atomic file replacement. An installation failure can retry the same accepted artifact while its log is freshly witnessed; an unsigned downgrade cannot reset the accepted version. Before the first update of an existing installation, the signed installer supplies the public `installer_artifact` descriptor; its digest must match the destination and its version becomes an immutable initial floor. An existing destination without either accepted update state or that installer pin is refused. The broker is not the update channel. Downloads have a 35-minute absolute deadline and a 512 MiB response cap, allowing a full package at 256 KiB/s with connection overhead.
 
 The current release and operator-monitor drivers pin their original witness configuration. Following a replacement witness list requires a new signed installer pin; these drivers do not yet assemble the logged old-list quorum rotation supported by `rtk_kt::accept_witness_list_rotation` (spec 05 §25 A2). Do not erase an updater database to change trust: that erases its accepted rollback floor. A re-pinned installer must preserve that state or provision a new installer state whose `installer_artifact` pins the currently installed artifact at a version at least the previous accepted floor. An operator-monitor trust change likewise needs an installer migration of its pinned observation; replacing `monitoring.rce` alone does not authorize it. No broker or channel response can re-pin trust.
 
@@ -64,6 +64,31 @@ A closed space takes nothing new. The broker refuses messages, admissions, polic
 ## Sharing history with a newcomer
 
 A re-shared message (§7.3) carries the author's signed header, the sequencer's annotation and the exact body the header commits to, so the newcomer checks the author's words against the author's own commitment. It is addressed to the newcomers only and burns with the original. When the original burns, every member drops its copy; the broker's ciphertext of the copy stays until the copy's own deadline.
+
+## Who opens, changes and closes a request, and what burns by it
+
+A message belongs to a request when its signed header names it: the request itself, or a message whose header carries the request's ID or names it as its parent. `on-operational-close` and `on-dispute-close` wait for that request. The sequencer and a member that does not hold the request read signed headers and nothing else. A member that holds the request also reads the sealed statements, and its own lifecycle of the request decides what it still shows.
+
+| Change | Who may make it | At the sequencer | At a member, from the header | At a member that holds the request |
+|---|---|---|---|---|
+| Submit | A member that may send requests | Records the requester's device | Records the requester | The request is open |
+| Claim | A member with `claim`, while no other claim runs and the request is open | Fences it by generation | The same rule. A holder that left or was revoked no longer counts | The latest generation holds it |
+| Renew, decline | The holder, at its generation, within its lease | Fenced | The same rule | Lease longer, or claim gone |
+| Complete (a result) | The holder, at its generation, within its lease | Operational close | The same rule | Operational close, if it accepts the result |
+| Cancel | The holder, as above, or the requester's device | Operational close | The same rule | The requester cancels; a claimed request closes once its holder stopped |
+| Dead-letter | The holder, as above | Operational close. The holder may redrive it | The same rule | Operational close until it is redriven |
+| Redrive | The holder | Not stated in the header | Unknown | Open again. What burned stays burned |
+| Accept | The requester, or the acceptance authority the sealed request names | Counts from the requester only | The same rule | Counts from both |
+| Dispute | The requester or that authority | Counts from anybody, because the broker cannot see whom the sealed request names | The same rule, for the same reason | Counts from those two only |
+| Resolve a dispute | The requester or that authority | Counts from the requester only | The same rule | Counts from both |
+| Lapse | Time: no acceptance, or the end of the dispute window | Follows from the times above | The same rule | The same |
+| Force-close | A holder of `space:admin` | Not a close for burns | Unknown without the request | Operational close |
+
+The operational close burns `on-operational-close`: the inputs. A result never carries that trigger, because it is what the close brings. The end of the dispute burns `on-dispute-close`: the evidence. `RequestParties` in `rtk-retention` holds the rule for headers, so a member never deletes on a statement of somebody who may not make it, also when the sequencer let it through.
+
+A dispute by anybody else therefore keeps something only where the request cannot be read: the ciphertext at the broker, and the copy of a member that does not hold the request. It never deletes anything. It lasts until the requester resolves it, and at most until the space's retention ceiling. There always is one, because a space without a finite ceiling takes no trigger that waits for a request (§8.1). A member that holds the request deletes when its own lifecycle says so.
+
+A member deletes when a closure happens, not when somebody reads. For a closure by time alone the daemon looks once a minute.
 
 ## Size padding
 

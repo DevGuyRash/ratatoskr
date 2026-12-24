@@ -144,7 +144,10 @@ pub(crate) fn check(
             &rtk_retention::derivatives::SourceClass {
                 source: *reference,
                 sequenced_at: held.annotation.statement.delivered_at,
-                burn: source_header.burn_class.clone(),
+                burn: crate::request_close::applicable(
+                    &header.kind,
+                    source_header.burn_class.clone(),
+                ),
                 retention: source_header.retention_class,
             },
             &envelope,

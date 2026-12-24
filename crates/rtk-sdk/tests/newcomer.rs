@@ -3583,6 +3583,10 @@ async fn aside(t: &Team, member: &Member) -> Seq {
 fn withhold(mls: &mut Vec<u8>) {
     mls.clear();
 }
+#[allow(
+    clippy::ptr_arg,
+    reason = "`deliver_altered` takes it beside `withhold`"
+)]
 fn damage(mls: &mut Vec<u8>) {
     *mls.last_mut().unwrap() ^= 1;
 }

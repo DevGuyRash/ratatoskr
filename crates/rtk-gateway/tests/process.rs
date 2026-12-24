@@ -440,6 +440,7 @@ async fn scenario(mut env: Env) {
                     .unwrap(),
                 }],
                 policy: vec![1, 2, 3],
+                authority: None,
             }),
         ))
         .await
@@ -768,7 +769,8 @@ async fn scenario(mut env: Env) {
         config.links.push(rtk_gateway::launch::LinkFile {
             creation: creation_path,
             credential: credential_path,
-            delegate: config.delegates.last().unwrap().clone(),
+            assistant: None,
+            services: vec!["scripted R1 fetch client".into()],
         });
     }
     json(&path("config.json"), &config);

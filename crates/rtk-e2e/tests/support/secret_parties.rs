@@ -44,12 +44,15 @@ where
 pub async fn separate_custodian(directory: &std::path::Path) -> (Custodian, RemoteCustodian) {
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
-    let keys = rtk_crypto::FileKeyStore::create(
-        &directory.join("keys.rce"),
+    let (file, unlock) = (
+        directory.join("keys.rce"),
         rtk_crypto::Unlock::MachineKey(&key),
-        Default::default(),
-        &machine,
-    )
+    );
+    let keys = if file.exists() {
+        rtk_crypto::FileKeyStore::open(&file, unlock, &machine)
+    } else {
+        rtk_crypto::FileKeyStore::create(&file, unlock, Default::default(), &machine)
+    }
     .unwrap();
     let clock = Arc::new(rtk_env::SystemClock);
     let custodian = Custodian::open(CustodianConfig {
@@ -128,6 +131,24 @@ pub async fn separate_custodian(directory: &std::path::Path) -> (Custodian, Remo
     (custodian, remote)
 }
 
+/// A backup of the custodian in `directory` as it is now: its database and its keys, for
+/// [`separate_custodian`] to start from.
+pub fn backup(directory: &std::path::Path) -> tempfile::TempDir {
+    let copy = rtk_testkit::private_tempdir().unwrap();
+    let database = rusqlite::Connection::open(directory.join("custodian.db")).unwrap();
+    let to = copy.path().join("custodian.db");
+    database
+        .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_str().unwrap().starts_with("keys.rce") || name == "machine.key" {
+            std::fs::copy(directory.join(&name), copy.path().join(&name)).unwrap();
+        }
+    }
+    copy
+}
+
 /// A member with its daemon, whose reception of secrets runs as `rtkd run` runs it.
 pub struct Party {
     pub member: sdk::Member,
@@ -181,7 +202,8 @@ impl Party {
         self.daemon.context.lifecycle.shutdown.cancel();
         self.reception.await.unwrap();
         self.daemon.close().await;
-        self.client.stop().await.unwrap();
+        // A test that cut the device off stopped it already.
+        let _ = self.client.stop().await;
         (self.member, self.state)
     }
     /// The uses the handle shows in this party's own custody, or nothing where it holds none.
@@ -457,7 +479,18 @@ pub async fn give(
     plan: SecretIngestPlan,
     value: &[u8],
 ) -> SecretHandleId {
-    let answer = stream(&plan, value).await;
+    staged(&plan, value).await;
+    let (handle, confirmed) = confirm(person, phone, plan.proposal.unwrap()).await;
+    assert!(
+        matches!(confirmed, Reply::Completed { .. }),
+        "{confirmed:?}"
+    );
+    handle
+}
+
+/// Stream the value to the person's custodian, where it waits for its activation.
+pub async fn staged(plan: &SecretIngestPlan, value: &[u8]) {
+    let answer = stream(plan, value).await;
     assert!(
         matches!(
             answer,
@@ -465,11 +498,17 @@ pub async fn give(
         ),
         "{answer:?}"
     );
+}
+
+/// Confirm the activation `proposal` on the person's other device.
+pub async fn confirm(
+    person: &Party,
+    phone: &sdk::Member,
+    proposal: rtk_types::ProposalId,
+) -> (SecretHandleId, Reply<Committed>) {
     let Reply::Completed { result } = person
         .daemon
-        .call::<ops::ProposalGet>(&ProposalRequest {
-            proposal: plan.proposal.unwrap(),
-        })
+        .call::<ops::ProposalGet>(&ProposalRequest { proposal })
         .await
         .reply
     else {
@@ -543,11 +582,7 @@ pub async fn give(
         })
         .await
         .reply;
-    assert!(
-        matches!(confirmed, Reply::Completed { .. }),
-        "{confirmed:?}"
-    );
-    policy.handle
+    (policy.handle, confirmed)
 }
 
 /// The one `secret` message `party` sees in `space`.
@@ -581,4 +616,26 @@ pub async fn message_of(party: &Party, space: SpaceId, handle: SecretHandleId) -
 pub async fn burn(party: &Party, message: MessageRef) {
     let request = party.endpoint().request_burn(message).await.unwrap();
     party.client.burn(request).await.unwrap();
+}
+
+/// `rtk burn` by `party`'s daemon.
+pub async fn burn_by_daemon(party: &Party, message: MessageRef) {
+    let reply = party
+        .daemon
+        .call::<ops::Burn>(&BurnRequest {
+            message,
+            preserve_for_report: Some(false),
+        })
+        .await
+        .reply;
+    assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+}
+
+/// `rtk secret revoke` by `party`'s daemon.
+pub async fn revoke(party: &Party, handle: SecretHandleId) -> Reply<Committed> {
+    party
+        .daemon
+        .call::<ops::SecretRevoke>(&SecretRequest { handle })
+        .await
+        .reply
 }

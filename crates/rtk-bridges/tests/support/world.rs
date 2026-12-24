@@ -158,6 +158,13 @@ pub struct Base {
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+/// Serves the members fresh feeds until it is dropped.
+pub struct Fresh(tokio::task::JoinHandle<()>);
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 impl Base {
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
@@ -323,16 +330,27 @@ impl Base {
     /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
     /// every endpoint depends on are delivered afresh, as a live deployment's would be.
     pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
-        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
         clock.advance(by);
-        let position = FEEDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
-            member
-                .endpoint
-                .apply_feeds(self.world.pki.feeds(position))
-                .await
-                .unwrap();
-        }
+        deployment::serve_feeds(&self.endpoints(), clock)
+            .await
+            .unwrap();
+    }
+    fn endpoints(&self) -> [rtk_sdk::Endpoint; 4] {
+        [&self.alice, &self.bob, &self.carol, &self.member].map(|member| member.endpoint.clone())
+    }
+    /// Keep every member's authority fresh for as long as the returned guard lives. A journey on a
+    /// busy machine takes longer than the five minutes a feed is good for (PRD §3.9).
+    #[allow(dead_code)]
+    pub fn stay_fresh(&self) -> Fresh {
+        let endpoints = self.endpoints();
+        let clock = self.world.pki.clock.clone();
+        Fresh(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_mins(1)).await;
+                // An endpoint that is closing takes none.
+                let _ = deployment::serve_feeds(&endpoints, &*clock).await;
+            }
+        }))
     }
     /// A change of the space's policy, published and held by every member.
     pub async fn change_policy(&self, change: rtk_sdk::space_management::PolicyChange) {
@@ -880,9 +898,15 @@ impl Scenario {
             [id]
         );
         assert_eq!(
-            attach::admit_offers(&self.alice.endpoint, &self.a, &self.attacher_store, space)
-                .await
-                .unwrap(),
+            attach::admit_offers(
+                &self.alice.endpoint,
+                &self.a,
+                None,
+                &self.attacher_store,
+                space
+            )
+            .await
+            .unwrap(),
             [id]
         );
         assert!(self.bridge.serve_handoffs(space).await.unwrap().joined);
