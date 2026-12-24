@@ -425,6 +425,104 @@ fn only_the_identity_authority_vetoes_a_one_key_sets_change() {
     assert_eq!(vetoed.controller_set.as_ref(), Some(&set));
 }
 
+/// §4.5, §18.6: what the org said under a root it left since still counts when the journal is read
+/// again: its veto stops the change, and the set it manages stays managed.
+#[test]
+fn a_root_changed_since_takes_back_no_veto() {
+    let mut p = Principal::new();
+    let mut rng = SeededRng::from_u64(4101);
+    let [first, second] = [(); 2].map(|()| SigningKey::generate(&mut rng, KeyClass::OrgRoot));
+    let signer = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let signers = OrgSigners::new(vec![signer.verifying_key()], 1).unwrap();
+    let certified = |root: &SigningKey| {
+        IdentityAuthorityKeyCertificate::sign(
+            p.org,
+            p.authority.verifying_key(),
+            at(1),
+            at(10_000 * HOUR),
+            root,
+        )
+        .unwrap()
+    };
+    let (certificate, again) = (certified(&first), certified(&second));
+    p.certificate = certificate;
+    p.root = OrgRoot::new(p.org, first.verifying_key())
+        .pinned(0, Some(signers.clone()))
+        .unwrap();
+
+    let set = p.set(1);
+    let change = p.change(4, &[&p.controllers[0]], 10);
+    let veto = IdentityEvent::Record(IdentityRecord::AuthorityVeto {
+        veto: Signed::sign(
+            IdentityAuthorityVeto {
+                principal: p.id,
+                change: change.digest().unwrap(),
+            },
+            &p.authority,
+        )
+        .unwrap(),
+        authority: p.certificate.clone(),
+    });
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, veto),
+    ];
+    let custody = SignedOrgCustody {
+        custody: Signed::sign(
+            OrgControllerCustody {
+                principal: p.id,
+                keys: Vec::new(),
+                at: at(11 * HOUR),
+            },
+            &p.authority,
+        )
+        .unwrap(),
+        authority: p.certificate.clone(),
+    };
+    let stopped = |p: &Principal| {
+        state(&p.replay(&set, &entries, &[], 100 * HOUR), &change) == StatementState::Vetoed
+    };
+    assert!(stopped(&p));
+
+    let mut rotation = SignedOrgRootRotation::sign(
+        OrgRootRotation {
+            org: p.org,
+            old_root: first.verifying_key(),
+            new_root: second.verifying_key(),
+            generation: 1,
+            issued_at: at(20 * HOUR),
+            agreed_by: signers.clone(),
+            signers,
+            authorities: vec![again],
+        },
+        &first,
+        &second,
+    )
+    .unwrap();
+    rotation.add_signer(&signer).unwrap();
+    p.root.apply_rotation(&rotation, at(20 * HOUR)).unwrap();
+    assert!(stopped(&p));
+    custody.verify(p.id, &p.root).unwrap();
+
+    // The new root is stolen later. Only what was journaled from the theft on is in doubt.
+    let stolen = |since: u64| {
+        let mut root = p.root.clone();
+        let declared = RootCompromiseStatement {
+            org: p.org,
+            root: second.verifying_key(),
+            compromised_since: at(since),
+        };
+        root.apply_compromise(&Signed::sign(declared, &second).unwrap())
+            .unwrap();
+        root
+    };
+    let (later, before) = (stolen(30 * HOUR), stolen(11 * HOUR));
+    p.root = later;
+    assert!(stopped(&p));
+    p.root = before;
+    assert!(!stopped(&p));
+}
+
 #[test]
 fn a_device_or_the_recovery_signer_vetoes_within_the_window_only() {
     let p = Principal::new();
