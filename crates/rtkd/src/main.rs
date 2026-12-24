@@ -123,6 +123,21 @@ enum RecoveryStep {
     Use {
         #[arg(long)]
         state_dir: Option<PathBuf>,
+        #[command(flatten)]
+        sealed: SealedCode,
+    },
+    /// Keep the code under a FIDO2 security key as well: asks the key for its PIN and its touch, then
+    /// for the code, and writes a file that only this key opens. Needs libfido2's programs.
+    Seal {
+        /// Whose code it is.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// The file to write.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// The key, as `fido2-token -L` names it, where more than one is plugged in.
+        #[arg(long, value_name = "DEVICE")]
+        key_device: Option<String>,
     },
     /// On your own device: show who recovered with your code, and object once you confirmed that. It
     /// works within 72 hours, also after your daemon was removed.
@@ -136,10 +151,16 @@ enum RecoveryStep {
     },
     /// Replace the code while you still have it and your devices: the text of `rtk enroll
     /// --change-code` comes on the input, with the code typed after it. Shows the new one.
-    Change,
+    Change {
+        #[command(flatten)]
+        sealed: SealedCode,
+    },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
-    Settle,
+    Settle {
+        #[command(flatten)]
+        sealed: SealedCode,
+    },
     /// Type the code to say what backups are sealed to, so that it opens them: `rtk backup create
     /// --recovery-key` takes what this prints, once for each code.
     BackupKey {
@@ -164,6 +185,26 @@ enum RecoveryStep {
         #[arg(long)]
         state_dir: PathBuf,
     },
+}
+/// Take the code from a file instead of having it typed.
+#[cfg(any(unix, windows))]
+#[derive(clap::Args)]
+struct SealedCode {
+    /// A file that `rtkd recovery seal` wrote. Your security key opens it.
+    #[arg(long, value_name = "FILE")]
+    sealed: Option<PathBuf>,
+    /// The key, as `fido2-token -L` names it, where more than one is plugged in.
+    #[arg(long, value_name = "DEVICE", requires = "sealed")]
+    key_device: Option<String>,
+}
+#[cfg(any(unix, windows))]
+impl SealedCode {
+    fn kept(self) -> Option<rtkd_core::recovery_key::Sealed> {
+        Some(rtkd_core::recovery_key::Sealed {
+            file: self.sealed?,
+            device: self.key_device,
+        })
+    }
 }
 /// Every step reads the text an earlier step printed on its input and shows what it signs.
 #[cfg(any(unix, windows))]
@@ -861,15 +902,33 @@ fn entry() -> Result<()> {
         Command::Recovery { step } => runtime()?.block_on(async {
             match step {
                 RecoveryStep::Save { state_dir } => rtkd_core::recovery::save(&state_dir).await,
-                RecoveryStep::Use { state_dir: None } => rtkd_core::recovery::spend().await,
-                RecoveryStep::Use {
-                    state_dir: Some(state_dir),
-                } => rtkd_core::recovery::replace(&state_dir).await,
+                RecoveryStep::Use { state_dir, sealed } => {
+                    let sealed = sealed.kept();
+                    match state_dir {
+                        None => rtkd_core::recovery::spend(sealed.as_ref()).await,
+                        Some(state) => rtkd_core::recovery::replace(&state, sealed.as_ref()).await,
+                    }
+                }
+                RecoveryStep::Seal {
+                    principal,
+                    out,
+                    key_device,
+                } => {
+                    let kept = rtkd_core::recovery_key::Sealed {
+                        file: out,
+                        device: key_device,
+                    };
+                    rtkd_core::recovery_key::seal(principal, &kept).await
+                }
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
-                RecoveryStep::Change => rtkd_core::recovery::change().await,
-                RecoveryStep::Settle => rtkd_core::recovery::settle().await,
+                RecoveryStep::Change { sealed } => {
+                    rtkd_core::recovery::change(sealed.kept().as_ref()).await
+                }
+                RecoveryStep::Settle { sealed } => {
+                    rtkd_core::recovery::settle(sealed.kept().as_ref()).await
+                }
                 RecoveryStep::BackupKey { principal } => {
                     rtkd_core::recovery::backup_key(principal).await
                 }

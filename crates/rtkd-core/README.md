@@ -109,6 +109,17 @@ Do this when somebody may have seen the code, while you still have it and your d
 
 It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it. A member of an organization with an authority service of its own cannot change the code yet, because that service would go on asking for the old one.
 
+## Keeping your recovery code under a security key
+
+A FIDO2 security key can keep the code beside the paper (PRD §4.6, §4.11). It needs a PIN, support for `hmac-secret`, and libfido2's programs (`fido2-token`, `fido2-cred` and `fido2-assert`) on a device of your own that hosts no agent:
+
+- `rtkd recovery seal --principal <principal> --out FILE` asks the key three times, then for the code, and writes `FILE`. Only this key with its PIN opens it. Keep a copy of the file where a loss of your devices does not reach it. Two keys need two files.
+- `rtkd recovery use`, `change` and `settle` take `--sealed FILE` instead of a typed code. Everything else goes as it does with the paper: a new code is shown, you write it down, and others have the same 72 hours to object.
+
+The file holds the code you typed, so after every new code seal that one. If the key is lost or stolen, change the code: what the file holds counts no more. If the key was your only copy and you lose it together with your devices, your identity cannot be recovered; the command says so before it writes the file.
+
+An OpenPGP card keeps the code in the way you use it already: encrypt the text with `gpg --encrypt` to the card's key on such a device, and type into `rtkd recovery` what `gpg --decrypt` shows. A key in an HSM or a cloud KMS cannot recover you (`docs/FOLLOWUPS.md`).
+
 ## Replacing the device that decides for you
 
 Only your [second device](#second-device) confirms what a person has to decide. If it is lost, the recovery code puts another in its place (PRD §4.6, §12.9):
