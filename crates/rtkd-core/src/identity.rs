@@ -1848,10 +1848,6 @@ pub(crate) async fn enroll_link(
             if own_principal {
                 let client = runtime.sequencer().await?;
                 endpoint.sync_identity(&client).await.map_err(domain)?;
-                endpoint
-                    .announce_for(&client, admission.clone())
-                    .await
-                    .map_err(domain)?;
             }
             let approval = if own_principal && org_authority(runtime).await.is_err() {
                 match admit_elsewhere(runtime, &admission).await? {
@@ -1861,7 +1857,7 @@ pub(crate) async fn enroll_link(
                             operation,
                             EnrollmentResult {
                                 admission: Some(artifact(&admission, "recovery admission")?),
-                                note: Some("The recovery is announced, and the new recovery code counts from now on: destroy the old one. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission, and what that prints goes to the new device.".into()),
+                                note: Some("The recovery is not announced yet, so keep both recovery codes. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission. That announces it: the new code counts from then on, and the 72 hours for an objection begin. What it prints goes to the new device.".into()),
                                 ..result(runtime)
                             },
                         );

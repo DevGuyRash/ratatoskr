@@ -603,6 +603,17 @@ impl IdentityRecord {
         }
     }
 
+    /// Whether this is, or could be taken for, the announcement of a recovery with the recovery code
+    /// (§4.6), which the principal's identity authority alone journals. Its kind says so, or anything it
+    /// brings: a surviving device that announces a replacement sends none of that.
+    pub fn is_recovery_by_code(&self) -> bool {
+        matches!(self, Self::Recovery { announcement, certificate, controllers, code, .. }
+            if announcement.statement.kind == RecoveryEventKind::RecoveredWithRecoveryKey
+                || certificate.is_some()
+                || controllers.is_some()
+                || code.is_some())
+    }
+
     /// The digest a veto names; `None` for any other record.
     pub fn target(&self) -> Option<[u8; 32]> {
         match self {
