@@ -142,6 +142,9 @@ pub(crate) struct AttemptBinding {
     pub request: [u8; 32],
     pub stamp: SpendStamp,
     pub stage: AttemptStage,
+    /// Where the issuer of an `exchange` closes this key ([`crate::settle`]), if it does.
+    #[serde(default)]
+    pub settlement_url: Option<String>,
 }
 
 /// Where a bound effect stands on the custodian's side, in `rtk_delivery::AttemptState`'s

@@ -54,6 +54,13 @@ pub fn version_id(handle: SecretHandleId, generation: rtk_types::Generation) -> 
     VersionId(id)
 }
 
+/// A redeemed credential, its lifetime in seconds and its scope, as the issuer states them.
+type Issued = (
+    Zeroizing<Vec<u8>>,
+    Option<u64>,
+    Option<crate::state::IssuerScope>,
+);
+
 /// The staging binding a pending import's value is sealed under, to this custodian only.
 pub(crate) fn staging(policy: &rtk_secrets::policy::UsePolicy) -> rtk_secrets::policy::UsePolicy {
     let mut staged = policy.clone();
@@ -180,6 +187,15 @@ impl Custodian {
         if request.origin != IngestOrigin::Exchange {
             return Err(Error::policy("exchange path"));
         }
+        if spec.settlement_url.as_ref().is_some_and(|url| {
+            // Two redemptions under one key are one to its issuer.
+            spec.twin.is_some() || !crate::settle::closes_at_issuer(url, &spec.token_url)
+        }) {
+            return Err(Error::malformed("exchange settlement"));
+        }
+        // Whoever closes the key at the issuer does it only once this call is over.
+        let _in_flight = crate::settle::InFlight::hold(&self.inner, spec.ext_key.0)
+            .ok_or_else(|| Error::unknown("the exchange may be under way"))?;
         let handle = PolicyBundle::decode(&request.policy)?.policy.handle;
         let digest = rtk_crypto::sha256(&request.policy);
         // E3 at-most-once: bind the creation to the endpoint's journaled effect key first. A
@@ -217,13 +233,14 @@ impl Custodian {
                     crate::state::AttemptBinding {
                         release: None,
                         handle,
-                        use_name: "exchange".to_owned(),
+                        use_name: crate::settle::EXCHANGE.to_owned(),
                         caller: creator.principal,
                         class: rtk_proto::ExternalClass::E3,
                         attempt: spec.attempt_id,
                         request: digest,
                         stamp: rtk_secrets::budget::SpendStamp::Uncounted,
                         stage: crate::state::AttemptStage::Calling,
+                        settlement_url: spec.settlement_url.clone(),
                     },
                 );
                 Ok(None)
@@ -241,7 +258,7 @@ impl Custodian {
                 spec.code_verifier.as_ref().map(SecretText::expose),
             )
             .await;
-        let (value, expires_in, issuer_scope) = match issued {
+        let issued = match issued {
             Ok(v) => v,
             Err(e) => {
                 let stage = crate::state::AttemptStage::after(
@@ -259,11 +276,28 @@ impl Custodian {
                 return Err(e);
             }
         };
+        // From here on the issuer has issued: what fails leaves a credential that nobody holds.
+        self.keep_exchanged(creator, request, &spec, issued)
+            .await
+            .map_err(|error| {
+                tracing::warn!(outcome = %error.outcome, "an issued credential was not kept");
+                Error::unknown("a credential was issued and is not held here")
+            })
+    }
+
+    /// Seal what an exchange issued, and keep the answer under its external key.
+    async fn keep_exchanged(
+        &self,
+        creator: &CreatorContext,
+        request: IngestRequest,
+        spec: &ExchangeSpec,
+        (value, expires_in, issuer_scope): Issued,
+    ) -> Result<IngestAnswer> {
         let twin = match &spec.twin {
             Some(twin) => Some((
                 twin.request.clone(),
                 self.redeem_code(
-                    &spec,
+                    spec,
                     twin.code.expose(),
                     twin.code_verifier.as_ref().map(SecretText::expose),
                 )
@@ -369,11 +403,7 @@ impl Custodian {
         spec: &ExchangeSpec,
         code: &str,
         verifier: Option<&str>,
-    ) -> Result<(
-        Zeroizing<Vec<u8>>,
-        Option<u64>,
-        Option<crate::state::IssuerScope>,
-    )> {
+    ) -> Result<Issued> {
         let network = self
             .network(None)
             .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "no network configured"))?;
@@ -400,6 +430,13 @@ impl Custodian {
             http::header::ACCEPT,
             http::HeaderValue::from_static("application/json"),
         );
+        if spec.settlement_url.is_some() {
+            request.headers.insert(
+                "idempotency-key",
+                http::HeaderValue::from_str(&crate::settle::external(&spec.ext_key))
+                    .map_err(|_| Error::malformed("external key"))?,
+            );
+        }
         let progress = rtk_net::SendProgress::default();
         let response = match network
             .send(request, rtk_net::Limits::default(), progress.clone())
@@ -412,9 +449,18 @@ impl Custodian {
             Err(_) => return Err(Error::unknown("the issuer may have issued a credential")),
         };
         if !response.status.is_success() {
-            return Err(Error::policy("issuer refused the exchange"));
+            // Any other answer, such as a 500, does not say that nothing was issued (§17.3).
+            return Err(
+                if rtk_delivery::definite_refusal(response.status.as_u16()) {
+                    Error::policy("issuer refused the exchange")
+                } else {
+                    Error::unknown("the issuer's answer does not say whether it issued")
+                },
+            );
         }
-        let token = crate::issuer::decode(&response.body)?;
+        // It issued something, and nobody holds it.
+        let token = crate::issuer::decode(&response.body)
+            .map_err(|_| Error::unknown("the issuer's credential cannot be read"))?;
         let scope = match (&token.subject, &token.scope) {
             (Some(subject), Some(scope))
                 if !subject.is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>
@@ -1050,7 +1096,7 @@ pub fn activation_grant_digest(
     )
 }
 
-fn form_encode(value: &str) -> String {
+pub(crate) fn form_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

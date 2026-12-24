@@ -108,22 +108,6 @@ fn bound(request: &UseRequest) -> Option<Bound> {
     }
 }
 
-/// A same-process retry cannot overtake the owner between admission and the Calling write.
-/// The owned use task releases this guard on completion; the persisted stage governs later retries.
-struct InFlight {
-    inner: Arc<crate::custodian::Inner>,
-    key: [u8; 32],
-}
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.inner
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.key);
-    }
-}
-
 fn refused(outcome: Outcome, ledger: Option<Signed<UseLedgerEntry>>) -> UseAnswer {
     UseAnswer {
         result: UseResult::Refused(outcome),
@@ -275,18 +259,10 @@ impl Custodian {
             return Err(Error::denied("a caller-supplied register winner"));
         }
         let _in_flight = if let Some(bound) = bound(&request) {
-            let mut active = self
-                .inner
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if active.len() >= crate::serve::MAX_CONNECTIONS || !active.insert(bound.key) {
-                return Err(Outcome::Overloaded.into());
-            }
-            Some(InFlight {
-                inner: self.inner.clone(),
-                key: bound.key,
-            })
+            Some(
+                crate::settle::InFlight::hold(&self.inner, bound.key)
+                    .ok_or_else(|| Error::from(Outcome::Overloaded))?,
+            )
         } else {
             None
         };
@@ -1070,6 +1046,7 @@ impl Custodian {
                                 request: digest,
                                 stamp: admitted.count(),
                                 stage: AttemptStage::Journaled,
+                                settlement_url: None,
                             },
                         );
                     }
