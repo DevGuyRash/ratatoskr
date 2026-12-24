@@ -18,7 +18,18 @@ pub async fn post(
     let compose = Compose::new(space, thread, Payload::Secret(payload));
     let sent = from.0.endpoint.send(compose).await.unwrap();
     from.1.wait_accepted(sent, WAIT).await.unwrap();
+    vouched(from).await;
     from.0.endpoint.sent_ref(sent).await.unwrap()
+}
+
+/// `from` gives the word on its secrets that is due, and what is on its way is sequenced. Says how
+/// many words that took.
+pub async fn vouched(from: (&Member, &BrokerClient)) -> usize {
+    let words = from.0.endpoint.vouch_for_secrets().await.unwrap();
+    for word in &words {
+        from.1.wait_accepted(*word, WAIT).await.unwrap();
+    }
+    words.len()
 }
 
 /// Generation `generation` of the secret `from` makes from `nonce`, for `to`: what its message
@@ -30,7 +41,10 @@ pub async fn sealed(
     generation: u64,
     to: &[&Member],
 ) -> (SecretPayload, SecretGift) {
-    let expires = from.endpoint.now().saturating_add(DurationMs::from_days(1));
+    let expires = from
+        .endpoint
+        .now()
+        .saturating_add(DurationMs::from_days(30));
     let authority = from
         .endpoint
         .sign_secret_authority(

@@ -969,12 +969,13 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
 }
 
-/// Whether `payload` only stops content from leaving the space: the end of a bridge's attachment, or an
-/// author's withdrawal of a consent. Nothing holds it up.
+/// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
+/// a bridge's attachment, an author's withdrawal of a consent, or a creator's word on which of its
+/// secrets stand, which names handles and no content. Nothing holds it up.
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::bridge_approval::DETACHED =>
+            if name == crate::bridge_approval::DETACHED || name == crate::secret_word::CONTROL =>
         {
             Ok(true)
         }
