@@ -622,7 +622,9 @@ impl Person {
     /// What comes of it when `device` confirms that `daemon` belongs to them, which only the person
     /// decides.
     fn decided_by(&self, device: &SecondDevice, daemon: &Machine) -> Value {
-        let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+        let step = |link: Value| {
+            json!({"new_device": false, "display_name": "", "link": link}).to_string()
+        };
         let invite = step(json!({"step": "invite"}));
         let invitation = self.home.done(None, &["enroll", "--args", &invite])["invitation"].take();
         let offer = step(json!({"step": "offer", "invitation": invitation}));
