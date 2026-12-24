@@ -285,7 +285,8 @@ where
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::PolicyDenied
+        // The invitation this decision was about is gone.
+        Outcome::NotFound
     );
     a.close().await;
     b.close().await;

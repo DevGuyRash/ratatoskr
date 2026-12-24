@@ -111,7 +111,7 @@ fn signed_requirements_cover_each_pair_without_granting_implementation_status() 
     );
     assert_eq!(
         manifest.pairs.iter().filter(|p| p.covered).count(),
-        if postgres { 810 } else { 770 }
+        if postgres { 851 } else { 810 }
     );
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());
