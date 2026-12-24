@@ -1,0 +1,4 @@
+# Changes of an encoding since the release in `release-baseline` that no record it wrote can meet,
+# each with the reason (`cargo xtask layouts`). Empty it when the baseline moves.
+"rtk-custodian::KeyBackup.recovery_key" = "in memory only: `CustodyBackup` carries its parts"
+"rtk-proto::CustodyBackup.backup_key" = "a custody backup from before it is refused as incomplete, and a new one is made in its place"

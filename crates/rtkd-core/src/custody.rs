@@ -548,6 +548,7 @@ enum Command {
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         evidence: Vec<rtk_custodian::KeyEvidence>,
     },
     Generate {
