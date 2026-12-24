@@ -238,7 +238,12 @@ pub(super) fn partners(layout: &Layout) -> Result<Vec<(PathBuf, Connection)>> {
     };
     let mut partners = Vec::new();
     for entry in entries {
-        let directory = entry?.path();
+        let entry = entry?;
+        // This server's own certificate lies beside what it pins of its partners.
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let directory = entry.path();
         let file = directory.join(super::CONNECTION);
         if file.try_exists()? {
             partners.push((directory, crate::connection::read(&file)?));
