@@ -1175,7 +1175,6 @@ impl CustodianPeer {
     }
 }
 /// The §17.5 row a custodian on another machine constructs, as `rtk_labels::platform` names it.
-#[cfg(feature = "remote-custodian")]
 pub const REMOTE: &str = "remote-use-api";
 
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once
