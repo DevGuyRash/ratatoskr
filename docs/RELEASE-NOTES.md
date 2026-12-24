@@ -75,7 +75,7 @@ No run through the shipped programs had passed for these when this was written. 
 
 ### What is missing
 
-- **Sharing a secret with somebody else.** A secret stays on its creator's own devices.
+- **Sharing a secret with somebody else.** A secret stays on its creator's own devices. Once sharing is switched on, whoever receives a secret needs the system install on Linux, which keeps it from the agents of their account. Two people with ordinary installs cannot share yet.
 - **A space with members on the servers of two organizations.**
 - **Telephones in calls,** and calls on Windows.
 - **Matrix and Telegram.** Notices to stand-ins of both worked in tests, but the program does not offer them yet.
