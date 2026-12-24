@@ -567,7 +567,7 @@ fn content(
 ) -> Result<Content> {
     // A call that starts and a recording of one are told to everyone in the space (§6.14).
     #[cfg(feature = "calls")]
-    let announced = crate::calls::announcement(&payload).map(str::to_owned);
+    let announced = crate::calls::announcement(&payload).map(std::borrow::Cow::into_owned);
     #[cfg(not(feature = "calls"))]
     let announced = None;
     let arguments = |op: &str, bytes: &[u8]| arguments::decode(registry, op, bytes).into();

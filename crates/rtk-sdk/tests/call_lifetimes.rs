@@ -529,7 +529,7 @@ async fn a_started_call_is_announced_and_wakes_whom_it_asks_for() {
         panic!("a call announcement");
     };
     assert_eq!(
-        rtk_sdk::calls::announcement(payload),
+        rtk_sdk::calls::announcement(payload).as_deref(),
         Some("started a call")
     );
     end(message).await;
@@ -563,7 +563,7 @@ async fn a_recording_is_announced_to_every_member() {
     .await;
     let body = t.b.endpoint.body(recording).await.unwrap();
     assert_eq!(
-        rtk_sdk::calls::announcement(&body.payload),
+        rtk_sdk::calls::announcement(&body.payload).as_deref(),
         Some("started recording the call")
     );
     t.close().await;

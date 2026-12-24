@@ -524,6 +524,13 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
         calls.items.len() == 1
     })
     .await;
+    // Before he joins, his inbox tells him who will see him connect.
+    let told = format!("started a call that {} forwards", forwarder::OPERATOR);
+    until("Bob is told who forwards it", || async {
+        let (_, inbox) = pair.bob.cli(&["inbox"], None).await;
+        inbox.to_string().contains(&told)
+    })
+    .await;
     completed(pair.alice.call::<ops::CallJoin>(&call).await);
     completed(pair.bob.call::<ops::CallJoin>(&call).await);
     heard(&pair.alice, alice_device, &pair.bob, &call).await;

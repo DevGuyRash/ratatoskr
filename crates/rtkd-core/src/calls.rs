@@ -32,7 +32,9 @@ use rtk_sdk::{
     OutboxId, OutboxStatus,
     calls::{CallCommand, CallSession, CallStanding},
 };
-use rtk_types::{DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, DurationMs, HasOutcome, MessageRef, OperatingParty, Outcome, SpaceId, Timestamp,
+};
 use serde_json::Value;
 use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, time::Duration};
 use tokio::{
@@ -415,11 +417,11 @@ impl Worker {
             .map_err(domain)
     }
     /// A forwarder for one call: somebody else's, if the operator named one, or a process of this
-    /// daemon. With it, the address its socket is to have, which somebody else chooses alone.
-    async fn forwarder(&self) -> Result<(Component, IpAddr)> {
+    /// daemon. With it, the address its socket is to have, and who else runs it.
+    async fn forwarder(&self) -> Result<(Component, IpAddr, Option<OperatingParty>)> {
         let Some(path) = &self.config.forwarder_access else {
             let bind_ip = self.bind_ip()?;
-            return Ok((self.component("rtk-forwarder").await?, bind_ip));
+            return Ok((self.component("rtk-forwarder").await?, bind_ip, None));
         };
         let file = path.clone();
         let access = tokio::task::spawn_blocking(move || Access::from_file(&file))
@@ -442,7 +444,7 @@ impl Worker {
             };
             Error::refused(error.outcome(), why)
         })?;
-        Ok((forwarder, std::net::Ipv4Addr::UNSPECIFIED.into()))
+        Ok((forwarder, access.address(), Some(access.operator().clone())))
     }
     /// The operator-measured usable downlink: B4 sets the participant cap from a measurement,
     /// so there is no fabricated default.
@@ -822,14 +824,15 @@ impl Worker {
         if let Some(state) = running {
             return Err(self.occupied(&state).await);
         }
-        let (mut forwarder, bind_ip) = self.forwarder().await?;
+        let (mut forwarder, bind_ip, forwarded_by) = self.forwarder().await?;
         let bound = forwarder
             .control(Control::BindForwarder {
                 bind: (bind_ip, 0).into(),
             })
             .await;
         let queued = match bound {
-            Ok(Response::Ready { local, .. }) => self
+            // Every participant sends to this address: only the agreed one, whoever forwards.
+            Ok(Response::Ready { local, .. }) if local.ip() == bind_ip => self
                 .endpoint()
                 .call_start(
                     input.space,
@@ -837,6 +840,7 @@ impl Worker {
                     CallCommand::Start {
                         id: nonce(),
                         forwarder: local,
+                        forwarded_by,
                         bandwidth,
                         mode: mode(input.hidden_speaking),
                     },
@@ -1199,6 +1203,7 @@ impl Worker {
             announcement: state.announcement,
             thread: state.thread,
             starter: state.call.owner(),
+            forwarded_by: state.forwarded_by.as_ref().map(ToString::to_string),
             participants: state.call.participants().keys().copied().collect(),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),

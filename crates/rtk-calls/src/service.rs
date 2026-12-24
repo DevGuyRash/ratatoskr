@@ -3,8 +3,9 @@
 //!
 //! The operator runs `rtk-forwarder init`, `grant` for each person who may use it, and `serve`.
 //! A grant is one line of text that the person puts into a private file and names in
-//! `calls.forwarder_access`. It holds the address, the certificate to expect there and a secret;
-//! the operator keeps only the secret's digest.
+//! `calls.forwarder_access`. It holds the address, the certificate to expect there, a secret and
+//! the operator's name; the operator keeps only the secret's digest. A call's announcement carries
+//! the name, so that everybody reads who will see them connect before they join (PRD P12).
 //!
 //! The starter's daemon stays the only controller of its call: over one TLS 1.3 connection for
 //! each call it sends the commands it would send to a forwarder of its own ([`crate::ipc`]). The
@@ -20,6 +21,7 @@ use crate::{
 };
 use rtk_crypto::{OsRng, private_fs, rand_core::RngCore, sha256};
 use rtk_env::SystemClock;
+use rtk_types::OperatingParty;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -42,7 +44,7 @@ const CERTIFICATE: &str = "forwarder.der";
 const KEY: &str = "forwarder.key";
 /// One file for each grant, under the name its operator gave it: the digest of its secret.
 const GRANTS: &str = "grants";
-/// The first word of a grant, which is `rtk-forwarder1 ADDRESS:PORT CERTIFICATE SECRET`.
+/// The first word of a grant: `rtk-forwarder1 ADDRESS:PORT CERTIFICATE SECRET OPERATOR`.
 const GRANT: &str = "rtk-forwarder1";
 const SECRET_BYTES: usize = 32;
 const MAX_FILE_BYTES: u64 = 16 * 1024;
@@ -58,6 +60,8 @@ pub(crate) const SILENCE: Duration = Duration::from_secs(30);
 /// Where a forwarder is reached, as its operator set it up.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Who runs it, as every member of a call that it forwards reads.
+    pub operator: OperatingParty,
     /// The address that daemons and participants reach.
     pub address: IpAddr,
     /// The address its sockets bind: another one behind address translation.
@@ -166,6 +170,7 @@ pub fn grant(directory: &Path, name: &str) -> Result<Zeroizing<String>, Error> {
         address: (settings.address, settings.port).into(),
         certificate: read(&directory.join(CERTIFICATE))?.to_vec(),
         secret,
+        operator: settings.operator,
     };
     create(&grant_path(directory, name)?, &sha256(&*access.secret))?;
     Ok(access.text())
@@ -192,15 +197,17 @@ pub struct Access {
     address: SocketAddr,
     certificate: Vec<u8>,
     secret: Zeroizing<[u8; SECRET_BYTES]>,
+    operator: OperatingParty,
 }
 impl Access {
     fn text(&self) -> Zeroizing<String> {
         let encode = |bytes: &[u8]| Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(bytes));
         Zeroizing::new(format!(
-            "{GRANT} {} {} {}",
+            "{GRANT} {} {} {} {}",
             self.address,
             *encode(&self.certificate),
-            *encode(&*self.secret)
+            *encode(&*self.secret),
+            *encode(self.operator.as_str().as_bytes())
         ))
     }
     pub fn parse(text: &str) -> Result<Self, Error> {
@@ -218,6 +225,10 @@ impl Access {
         let address = next()?.parse().map_err(|_| Error::Malformed)?;
         let certificate = decode(next()?)?.to_vec();
         let bytes = decode(next()?)?;
+        let operator = std::str::from_utf8(&decode(next()?)?)
+            .ok()
+            .and_then(|name| name.parse().ok())
+            .ok_or(Error::Malformed)?;
         if words.next().is_some() || bytes.len() != SECRET_BYTES {
             return Err(Error::Malformed);
         }
@@ -227,7 +238,16 @@ impl Access {
             address,
             certificate,
             secret,
+            operator,
         })
+    }
+    /// The one address at which this forwarder takes the media of its calls.
+    pub fn address(&self) -> IpAddr {
+        self.address.ip()
+    }
+    /// Who runs the forwarder, by their own word.
+    pub fn operator(&self) -> &OperatingParty {
+        &self.operator
     }
     /// Read a grant from the file its holder keeps it in, which nobody else may read.
     pub fn from_file(path: &Path) -> Result<Self, Error> {
@@ -343,10 +363,12 @@ async fn admit(
 const HELP: &str = "\
 Forwards the encrypted media of calls. It holds no key to them.
 
-  rtk-forwarder init DIR --address IP --port PORT [--bind IP] [--media-ports FIRST-LAST]
+  rtk-forwarder init DIR --operator NAME --address IP --port PORT [--bind IP]
+                     [--media-ports FIRST-LAST]
       Set up a forwarder that daemons reach at IP on TCP port PORT, and participants on the UDP
       ports from FIRST to LAST, one for each call (without --media-ports the system picks them).
       --bind is the address of this machine, if a router translates IP to it.
+      Everybody in a call reads NAME before they join: say who you are.
   rtk-forwarder grant DIR NAME
       Print the access of one more person. They put the line into a file that only they can read
       and name it in their daemon's configuration, as calls.forwarder_access.
@@ -390,7 +412,7 @@ fn settings(options: &[&str]) -> Result<Settings, Error> {
             Some(_) => Err(Error::Malformed),
         }
     }
-    let (mut address, mut bind, mut port) = (None, None, None);
+    let (mut operator, mut address, mut bind, mut port) = (None, None, None, None);
     let mut media_ports = None;
     let (pairs, rest) = options.as_chunks::<2>();
     if !rest.is_empty() {
@@ -398,6 +420,7 @@ fn settings(options: &[&str]) -> Result<Settings, Error> {
     }
     for [option, value] in pairs {
         match *option {
+            "--operator" => once(&mut operator, value)?,
             "--address" => once(&mut address, value)?,
             "--bind" => once(&mut bind, value)?,
             "--port" => once(&mut port, value)?,
@@ -411,6 +434,7 @@ fn settings(options: &[&str]) -> Result<Settings, Error> {
     }
     let address = address.ok_or(Error::Malformed)?;
     Ok(Settings {
+        operator: operator.ok_or(Error::Malformed)?,
         address,
         bind: bind.unwrap_or(address),
         port: port.ok_or(Error::Malformed)?,
