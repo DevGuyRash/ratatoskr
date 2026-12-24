@@ -28,7 +28,9 @@ use world::{OPERATOR, OffsetClock, SERIAL, Scenario, milestones};
 
 fn operation_registry_covers_every_platform() {
     for platform in Platform::ORDER {
-        assert_eq!(operation_descriptors(platform).unwrap().len(), 3);
+        // A notice, a post and a deletion; a telephone call can also be ended.
+        let operations = if platform == Platform::Voice { 4 } else { 3 };
+        assert_eq!(operation_descriptors(platform).unwrap().len(), operations);
     }
 }
 
