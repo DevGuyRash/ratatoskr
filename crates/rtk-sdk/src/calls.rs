@@ -136,8 +136,8 @@ fn decode(bytes: &[u8]) -> Result<CallCommand> {
 }
 
 /// What a person reads of a call control that everyone in the space is told of (§6.14): that a
-/// call started, that a member records it, and that a telephone joined it. The message itself is the reference `call.join`
-/// takes. Every other call control only moves the call's state.
+/// call started, that a member records it, and that a telephone joined it. The message itself is the
+/// reference `call.join` takes. Every other call control only moves the call's state.
 pub fn announcement(payload: &Payload) -> Option<&'static str> {
     let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
         return None;
@@ -148,7 +148,9 @@ pub fn announcement(payload: &Payload) -> Option<&'static str> {
     match decode(body).ok()? {
         CallCommand::Start { .. } => Some("started a call"),
         CallCommand::Record(_) => Some("started recording the call"),
-        CallCommand::Phone { .. } => Some("brought a telephone into the call"),
+        CallCommand::Phone { .. } => Some(
+            "brought a telephone into the call: its provider and the carriers hear everything said",
+        ),
         _ => None,
     }
 }
