@@ -72,8 +72,6 @@ pub(crate) mod reconciler;
 #[cfg(any(unix, windows))]
 pub mod recovery;
 #[cfg(any(unix, windows))]
-pub mod recovery_key;
-#[cfg(any(unix, windows))]
 pub mod release;
 pub mod release_desk;
 #[cfg(any(unix, windows))]

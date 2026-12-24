@@ -21,9 +21,6 @@
 //! - [`open_backup`]: the code unwraps the key of one backup. That key goes to the machine that
 //!   restores it, so neither the code nor what opens every other backup ever gets there.
 //!
-//! Each step that takes the code takes it from a file that the person's security key opens as well
-//! ([`crate::recovery_key`]).
-//!
 //! No code, and nothing it is derived from, goes into an argument or leaves the machine it was made
 //! on, except to the person's eyes.
 
@@ -31,7 +28,6 @@ use crate::{
     Error, Result,
     endpoint::{EndpointRuntime, RemoteBrokerProvision},
     ops::domain,
-    recovery_key::Sealed,
     second_device,
     secret_confirmation::DeviceInput,
 };
@@ -43,7 +39,7 @@ use rtk_identity::{
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
-use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
+use rtk_types::{ClientClass, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -55,7 +51,7 @@ const MAX_BACKUP: u64 = 24 * 1024 * 1024;
 /// The admission a replacing device printed, beside its keys.
 const ADMISSION: &str = "recovery-admission.rce";
 /// How long a person has to find and type a code.
-pub(crate) const PERSON: Duration = Duration::from_secs(15 * 60);
+const PERSON: Duration = Duration::from_secs(15 * 60);
 
 /// What a person reads where the code of their identity is not kept on this device.
 const CODE_EXISTS: &str = "This identity already has a recovery code: the one that was written down last. It is not kept on this device, so it cannot be shown here.";
@@ -127,7 +123,7 @@ pub fn typed(text: &str) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
 }
 
 /// Print one line for the person or the next step.
-pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
+fn print(value: &serde_json::Value) -> Result<()> {
     use std::io::Write;
     let mut output = std::io::stdout().lock();
     writeln!(output, "{value}")?;
@@ -252,13 +248,12 @@ fn fingerprint(key: &VerifyingKey) -> String {
 }
 
 /// Recover onto the device whose request comes first on the input, with the code typed after it.
-pub async fn spend(sealed: Option<&Sealed>) -> Result<()> {
-    let held = Held::of(sealed)?;
+pub async fn spend() -> Result<()> {
     let mut input = DeviceInput::stdin();
     let request: RecoveryRequest = carried(&mut input, "handover", "recovery request").await?;
     let Authorized {
         proof, backup_key, ..
-    } = authorize(&mut input, &request, None, held).await?;
+    } = authorize(&mut input, &request, None).await?;
     print(&serde_json::json!({ "handover": text(&proof)?, "recovery_key": text(&backup_key)? }))
 }
 
@@ -280,7 +275,8 @@ pub async fn backup_key(principal: PrincipalId) -> Result<()> {
     print(&serde_json::json!({
         "rendered": format!("Backups of principal {principal} will be sealed to your recovery code. Type the recovery code."),
     }))?;
-    let binding = signer(&typed_code(&mut input).await?)?
+    let binding = asked(&mut input)
+        .await?
         .bind_backup_key(principal)
         .map_err(domain)?;
     print(&serde_json::json!({
@@ -339,7 +335,7 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
     print(&serde_json::json!({
         "rendered": format!("{holds} Type the recovery code that was in force when it was made."),
     }))?;
-    let recovery = signer(&typed_code(&mut input).await?)?.backup_key();
+    let recovery = asked(&mut input).await?.backup_key();
     let key = match &carried {
         Carried::Endpoint(envelope) => envelope.unwrap_key(&recovery).map_err(domain),
         Carried::Custody(custody) => rtk_custodian::backup::unwrap_key(custody, &recovery)
@@ -362,55 +358,11 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
     }))
 }
 
-/// The code the person types now.
-pub(crate) async fn typed_code(input: &mut DeviceInput) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
+/// The signer of the code the person types now.
+async fn asked(input: &mut DeviceInput) -> Result<RecoveryCode> {
     let line = input.text_within(256, "recovery code", PERSON).await?;
-    typed(std::str::from_utf8(&line).map_err(|_| Error::malformed("recovery code"))?)
-}
-
-/// Where the code in force comes from: the person types it, or their security key opened it
-/// ([`crate::recovery_key`]).
-enum Held {
-    Typed,
-    Opened(PrincipalId, RecoveryCode),
-}
-
-impl Held {
-    /// Before anything else reads the terminal, on which the security key's PIN is typed.
-    fn of(sealed: Option<&Sealed>) -> Result<Self> {
-        Ok(match sealed {
-            None => Self::Typed,
-            Some(sealed) => {
-                let (principal, code) = crate::recovery_key::open(sealed)?;
-                Self::Opened(principal, code)
-            }
-        })
-    }
-
-    /// Show what the code of `principal` is used for, and get it.
-    async fn asked(
-        self,
-        input: &mut DeviceInput,
-        principal: PrincipalId,
-        rendered: String,
-    ) -> Result<RecoveryCode> {
-        let how = match &self {
-            Self::Typed => "Type the recovery code.",
-            Self::Opened(..) => "Your security key opened the recovery code.",
-        };
-        print(&serde_json::json!({ "rendered": format!("{rendered} {how}") }))?;
-        match self {
-            Self::Typed => {
-                let code = typed_code(input).await?;
-                signer(&code)
-            }
-            Self::Opened(of, code) if of == principal => Ok(code),
-            Self::Opened(..) => Err(Error::refused(
-                Outcome::PolicyDenied,
-                "the file holds the code of another principal",
-            )),
-        }
-    }
+    let code = typed(std::str::from_utf8(&line).map_err(|_| Error::malformed("recovery code"))?)?;
+    signer(&code)
 }
 
 /// The change of `principal`'s code from `old` to `next`, signed with the old one.
@@ -445,17 +397,17 @@ pub(crate) async fn require_changeable(runtime: &EndpointRuntime) -> Result<()> 
 
 /// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
 /// request comes first on the input, with the code typed after it.
-pub async fn change(sealed: Option<&Sealed>) -> Result<()> {
-    let held = Held::of(sealed)?;
+pub async fn change() -> Result<()> {
     let mut input = DeviceInput::stdin();
     let request: CodeChangeRequest =
         carried(&mut input, "handover", "request for a new recovery code").await?;
-    dated(request.not_before)?;
-    let rendered = format!(
-        "Replace the recovery code of principal {}, which device {} asks for. The code you have now is used up by it.",
-        request.principal, request.device,
-    );
-    let old = held.asked(&mut input, request.principal, rendered).await?;
+    print(&serde_json::json!({
+        "rendered": format!(
+            "Replace the recovery code of principal {}, which device {} asks for. The code you have now is used up by it. Type the recovery code.",
+            request.principal, request.device,
+        ),
+    }))?;
+    let old = asked(&mut input).await?;
     if old.verifying_key() != request.signer {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -463,23 +415,13 @@ pub async fn change(sealed: Option<&Sealed>) -> Result<()> {
         ));
     }
     let next = fresh();
+    let backup_key = signer(&next)?
+        .bind_backup_key(request.principal)
+        .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
-    let at = dated(request.not_before)?;
+    let at = rtk_env::Clock::now(&rtk_env::SystemClock).max(request.not_before);
     let rotation = handed_over(&old, request.principal, &next, at)?;
-    print(&serde_json::json!({ "handover": text(&rotation)? }))
-}
-
-/// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
-/// of the code has to be dated later, so one far ahead would leave the person without another.
-fn dated(not_before: Timestamp) -> Result<Timestamp> {
-    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    if not_before > now.saturating_add(DurationMs::from_hours(1)) {
-        return Err(Error::refused(
-            Outcome::PolicyInputStale,
-            "the daemon asks for a date far ahead of this device's clock: compare the two clocks and start again",
-        ));
-    }
-    Ok(now.max(not_before))
+    print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
 }
 
 fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
@@ -507,22 +449,22 @@ async fn written_down(
 
 /// Agree with the code to the removal of a device (§4.6, §4.11). The daemon's request comes first on
 /// the input, with the code typed after it.
-pub async fn settle(sealed: Option<&Sealed>) -> Result<()> {
-    let held = Held::of(sealed)?;
+pub async fn settle() -> Result<()> {
     let mut input = DeviceInput::stdin();
     let request: SettlementRequest = carried(&mut input, "handover", "removal request").await?;
-    dated(request.not_before)?;
-    let rendered = format!(
-        "Remove device {} of principal {}, together with its device {}. It cannot object to that, also if it is the one that decides for you, and every objection to a recovery that was made so far is settled.",
-        request.removed, request.principal, request.device,
-    );
-    let old = held.asked(&mut input, request.principal, rendered).await?;
+    print(&serde_json::json!({
+        "rendered": format!(
+            "Remove device {} of principal {}, together with its device {}. It cannot object to that, also if it is the one that decides for you, and every objection to a recovery that was made so far is settled. Type the recovery code.",
+            request.removed, request.principal, request.device,
+        ),
+    }))?;
+    let old = asked(&mut input).await?;
     let next = fresh();
     let backup_key = signer(&next)?
         .bind_backup_key(request.principal)
         .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
-    let at = dated(request.not_before)?;
+    let at = rtk_env::Clock::now(&rtk_env::SystemClock).max(request.not_before);
     let consent = DeviceSetRecoveryRemoval {
         principal: request.principal,
         device: request.removed,
@@ -545,27 +487,28 @@ struct Authorized {
     backup_key: Signed<BackupKeyBinding>,
 }
 
-/// Have the person give the code and write down the next one, and sign with the old one what
+/// Have the person type the code and write down the next one, and sign with the old one what
 /// recovers the principal onto the device of `request`. `controllers` are the keys made there that
 /// take the place of the principal's controllers.
 async fn authorize(
     input: &mut DeviceInput,
     request: &RecoveryRequest,
     controllers: Option<ControllerSet>,
-    held: Held,
 ) -> Result<Authorized> {
     let decides = if controllers.is_some() {
         " In 72 hours, unless a device you had before objects, this device decides for you and the keys of the lost one decide nothing."
     } else {
         ""
     };
-    let rendered = format!(
-        "Recover principal {} onto the new device {} (key {}).{decides}",
-        request.principal,
-        request.device,
-        fingerprint(&request.device_key),
-    );
-    let old = held.asked(input, request.principal, rendered).await?;
+    print(&serde_json::json!({
+        "rendered": format!(
+            "Recover principal {} onto the new device {} (key {}).{decides} Type the recovery code.",
+            request.principal,
+            request.device,
+            fingerprint(&request.device_key),
+        ),
+    }))?;
+    let old = asked(input).await?;
     let next = fresh();
     let at = rtk_env::Clock::now(&rtk_env::SystemClock);
     let certificate = DeviceCertificate {
@@ -688,9 +631,8 @@ pub(crate) async fn admitted(
 /// On the device that takes the place of the person's lost one: make its keys, take the code that
 /// names them, and print the admission to carry to the daemon. Once printed it is printed again,
 /// because the code signs no second one after it was used.
-pub async fn replace(state: &Path, sealed: Option<&Sealed>) -> Result<()> {
+pub async fn replace(state: &Path) -> Result<()> {
     offered()?;
-    let held = Held::of(sealed)?;
     let mut input = DeviceInput::stdin();
     let shown: Replacement = carried(&mut input, "handover", "replacement request").await?;
     let runtime = second_device::begin(state, &shown.broker, &shown.log).await?;
@@ -719,7 +661,7 @@ pub async fn replace(state: &Path, sealed: Option<&Sealed>) -> Result<()> {
         proof,
         controllers,
         backup_key,
-    } = authorize(&mut input, &request, Some(set), held).await?;
+    } = authorize(&mut input, &request, Some(set)).await?;
     let named = controllers.ok_or_else(|| Error::malformed("recovered controllers"))?;
     let host = second_device::host_mark(shown.principal);
     let standing = endpoint

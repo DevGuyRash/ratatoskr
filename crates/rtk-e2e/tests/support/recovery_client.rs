@@ -28,10 +28,6 @@ impl Client {
     /// confirmed, and then what goes back to the daemon.
     pub fn spend(&mut self, code: &str) -> (Value, Value) {
         self.say(code);
-        self.writes_down()
-    }
-    /// The same where the person did not have to type a code.
-    pub fn writes_down(&mut self) -> (Value, Value) {
         let sheet = self.next();
         let confirm = self.next();
         self.say(&format!("CONFIRM {}", confirm["code"].as_str().unwrap()));
