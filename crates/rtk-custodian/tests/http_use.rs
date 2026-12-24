@@ -3871,25 +3871,32 @@ async fn an_effect_of_a_custodian_fenced_during_the_call_is_unknown() {
 /// `outcome-unknown`, never a refusal that says that nothing happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
+    // Failpoints are process-global; keep the held release from other tests.
+    const CHILD: &str = "RTK_BUSY_CELL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let env = Env::new();
     let ca = rtk_testkit::TestCa::new();
     let state = Arc::new(Mutex::new(Acme::default()));
-    let (entered, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    let fake = Fake::start(&ca, {
-        let (entered, release, service) = (entered.clone(), release.clone(), acme(state.clone()));
-        move |seen| {
-            let reply = service(seen);
-            if seen.path.starts_with("/v1/keys/verify-prefix/") {
-                entered.notify_one();
-                return Reply::Wait(release.clone(), Box::new(reply));
-            }
-            reply
-        }
-    })
-    .await;
+    let fake = Fake::start(&ca, acme(state.clone())).await;
     let mut config = env.config();
     config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
     config
@@ -3925,14 +3932,23 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
         None,
         env.now(),
     );
+    // The release stays open for far longer than an answer waits to enter the cell.
+    rtk_env::failpoints::set(
+        "custodian.release.after_reserve",
+        rtk_env::failpoints::Action::Sleep(20_000),
+    );
     let running = tokio::spawn({
         let custodian = custodian.clone();
         async move { custodian.use_secret(charged).await }
     });
     // Bounded waits are hang guards only.
-    tokio::time::timeout(Duration::from_secs(120), entered.notified())
-        .await
-        .expect("the charged use reaches the destination");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while custodian.explain(p.handle).await.unwrap().spent_bits == 0.0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the charged use opens its release");
     let answer = custodian
         .use_secret(cell.call(
             &creator,
@@ -3953,7 +3969,6 @@ async fn an_effect_whose_answer_a_busy_cell_cannot_take_is_unknown() {
         "{:?}",
         answer.result
     );
-    release.notify_one();
     done(&running.await.unwrap());
 }
 
