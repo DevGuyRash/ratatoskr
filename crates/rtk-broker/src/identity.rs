@@ -51,8 +51,10 @@ use crate::wire::{
 /// few kilobytes; a controller set with external key material stays well within this.
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 
-/// From this size on, a page of what a device without a session reads takes no further entry.
-const APPEAL_PAGE_BYTES: usize = 512 * 1024;
+/// From this size on, a page of the journal takes no further entry. Its readers take no more than
+/// [`rtk_proto::MAX_FRAME_LEN`], and a peer broker half of it: one that is larger would stop every one
+/// of them there for good.
+const PAGE_BYTES: usize = 512 * 1024;
 /// Entries returned by one journal read.
 const LOG_PAGE: usize = 128;
 /// How far this broker's clock may have been set back for the journal's times to go on from the
@@ -840,7 +842,7 @@ where
                 if position <= read.statement.after {
                     continue;
                 }
-                if bytes >= APPEAL_PAGE_BYTES {
+                if bytes >= PAGE_BYTES {
                     break;
                 }
                 bytes += encode(&event)?.len();
@@ -1445,6 +1447,7 @@ where
         .await?;
     let mut through = after.min(head.position);
     let mut entries = Vec::new();
+    let mut bytes = 0;
     if after < head.position {
         let page = shared
             .journals
@@ -1452,7 +1455,7 @@ where
             .read_from(scope, after.saturating_add(1), LOG_PAGE)
             .await?;
         for entry in page {
-            if entry.position() > head.position {
+            if entry.position() > head.position || bytes >= PAGE_BYTES {
                 break;
             }
             through = entry.position();
@@ -1470,6 +1473,7 @@ where
             let Some(sequenced_at) = data.sequenced_at else {
                 return Err(BrokerError::refused(Outcome::JournalUnavailable));
             };
+            bytes += encode(&event)?.len();
             entries.push(IdentityLogEntry {
                 receipt: receipt(shared, principal, entry.position(), &event, sequenced_at)?,
                 event,

@@ -13,7 +13,7 @@ use rtk_broker::wire::{
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_env::Clock;
 use rtk_proto::{
-    AuthorityEvent, ControllerSetChange, ControllerStatement, ControllerStatementBody,
+    AuthorityEvent, ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial,
     PrincipalKind, SendAccepted, Signed, SignedControllerStatement,
 };
 use rtk_types::{ClientClass, DurationMs, Generation, Outcome, PrincipalId};
@@ -27,6 +27,7 @@ on_both! {
     an_add_made_by_a_clock_that_is_ahead_is_refused_before_it_is_sequenced => clock_ahead;
     a_device_its_principal_removed_is_added_to_no_space => removed_device;
     a_clock_set_back_leaves_the_identity_journal_in_order => clock_set_back;
+    a_run_of_large_entries_leaves_the_identity_journal_readable => large_entries;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -921,4 +922,53 @@ async fn removed_device(env: Env) {
     open_or_refusal::<SendAccepted>(&owner.call(&add).await).unwrap();
     owner.close().await;
     broker.stop().await;
+}
+
+/// §4.6: one device writes entries as large as the broker takes them. A page ends by its size too, so
+/// it always fits what a client and a peer broker take, and the pages together hold every entry.
+async fn large_entries(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &alice).await;
+    let mut written = Vec::new();
+    for base_version in 0..12 {
+        let event = statement(
+            alice.principal,
+            ControllerStatementBody::ControllerChange {
+                base_version,
+                change: ControllerSetChange::AddKey(KeyMaterial::Ssh("a".repeat(120 * 1024))),
+                proposed_at: now(),
+            },
+        );
+        let submit = IdentitySubmit {
+            event,
+            authority: None,
+        };
+        let journaled: IdentityReceipt = open_or_refusal(&session.call(&submit).await).unwrap();
+        written.push(journaled.receipt.statement.position);
+    }
+    let mut read = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = IdentityLogRead {
+            principal: alice.principal,
+            after,
+            authority: None,
+            space: None,
+            org: None,
+        };
+        let page: IdentityLog = open_or_refusal(&session.call(&page).await).unwrap();
+        // 128 entries, the most a page holds, would be 15 MiB at this size.
+        assert!(rtk_codec::to_vec(&page).unwrap().len() < 1024 * 1024);
+        if page.through == after {
+            break;
+        }
+        read.extend(
+            page.entries
+                .iter()
+                .map(|entry| entry.receipt.statement.position),
+        );
+        after = page.through;
+    }
+    assert_eq!(read, written);
 }
