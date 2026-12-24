@@ -205,6 +205,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Devices, recovery and backups
 
+- **A daemon linked with `rtk enroll --args` before the first `rtk up` leaves its person without a recovery code** (`EnrollLink::Approve` in `rtkd-core/src/identity.rs`). Only a device that is alone makes the first code. `rtk up` does, and so does `rtk enroll --add-device`; this way does not. *By hand:* run `rtk up` once before linking anything.
 - **No new code from the controllers in force** (PRD §4.6, §4.11). Only the recovery code itself hands over to the next. So whoever lost the paper gets no new one, and after the deciding device settles a contest the person has no code. Whoever checks a device chain without the principal's journal would have to know which controllers were in force then, and the chain does not carry that.
 - **What somebody gains with a stolen device or code** (PRD §4.6). These stay as they are, so keep the code away from your devices, choose a deciding device, and remove a stolen device at once.
   - Your recovery code and one of your active devices together can settle every objection.
