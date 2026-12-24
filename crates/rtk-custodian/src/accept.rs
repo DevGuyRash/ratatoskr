@@ -41,6 +41,35 @@ pub(crate) fn apply_policy_cap(
     Ok(())
 }
 
+/// Apply the signed ceiling of a policy whose value joined a lineage held here under another one.
+/// The lower of the two holds for every handle of the value (Q_L never rises). This custodian's
+/// `slice` shrinks with it where nothing is reserved; otherwise charged releases stay paused.
+fn join_policy_cap(
+    ledger: &mut LeakageLedger,
+    policy: &UsePolicy,
+    slice: rtk_secrets::SliceId,
+) -> Result<()> {
+    let Some(cap) = policy.q_l.filter(|cap| *cap < ledger.cap()) else {
+        return Ok(());
+    };
+    lower_with_slice(ledger, slice, cap)
+}
+
+fn lower_with_slice(
+    ledger: &mut LeakageLedger,
+    slice: rtk_secrets::SliceId,
+    cap: u32,
+) -> Result<()> {
+    ledger.lower_cap(cap)?;
+    let slices = ledger
+        .slice_cap(slice)
+        .map(|bits| (slice, bits.min(cap)))
+        .into_iter()
+        .collect();
+    let _ = ledger.reconcile_slices(&slices);
+    Ok(())
+}
+
 impl Custodian {
     /// Accept a `secret` message sealed to this custodian, or a rotation of one it holds.
     pub async fn accept(&self, payload: SecretPayload, facts: AcceptFacts) -> Result<SecretHandle> {
@@ -472,7 +501,7 @@ impl Custodian {
                         txn.verifier = Some(verifier);
                         lineage = registered?;
                     }
-                    let new_lineage = lineage == policy.lineage && !minted_before;
+                    let new_lineage = !minted_before;
                     let slice = leak_slice(lineage, keys.ledger_owner());
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
@@ -492,15 +521,16 @@ impl Custodian {
                     // The generation already held here had its signed ceiling applied when it was
                     // first accepted: delivering it again changes nothing.
                     if !held_generation {
-                        apply_policy_cap(ledger, &policy, new_lineage)?;
+                        if lineage == policy.lineage {
+                            apply_policy_cap(ledger, &policy, new_lineage)?;
+                        } else {
+                            join_policy_cap(ledger, &policy, slice)?;
+                        }
                     }
                     if (restored || lost) && ledger.cap() > 0 {
                         // A restore never re-mints leakage budget: the old custodian may
                         // already have spent this lineage's bits.
-                        ledger.lower_cap(0)?;
-                        if ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
-                            ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
-                        }
+                        lower_with_slice(ledger, slice, 0)?;
                     }
                     if ledger.slice_cap(slice).is_none() {
                         let bits = match granted {

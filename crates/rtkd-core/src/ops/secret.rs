@@ -496,18 +496,27 @@ async fn prepare_put(
             ));
         }
     };
-    if !others.is_empty() {
+    let releases = if others.is_empty() {
+        Ok(())
+    } else {
         match metadata.origin {
             // It waits at this custodian until its creator confirms whom it goes to.
             IngestOrigin::Import | IngestOrigin::ImportFromDevice => {
-                recipients::checkable(&endpoint, peer(&context)?).await?;
+                recipients::checkable(&endpoint, peer(&context)?).await
             }
             IngestOrigin::Generate | IngestOrigin::Exchange => {
-                peer(&context)?.releases_to_named_keys()?;
+                peer(&context)?.releases_to_named_keys()
             }
         }
-    }
-    let others = recipients::custodians(&endpoint, metadata.space, &others).await?;
+    };
+    let found = recipients::custodians(&endpoint, metadata.space, &others).await;
+    let others = match (releases, found) {
+        (Ok(()), found) => found?,
+        // Another agent of this installation has the same custodian, which needs nobody's word on
+        // whose key its own is.
+        (Err(_), Ok(found)) if recipients::own_custodian(peer(&context)?, &found).await? => found,
+        (Err(refused), _) => return Err(refused),
+    };
     // The slot this put fills: a new handle, or the next generation of an active secret the
     // caller created in this space (§7.11 "rotate"). A rotation by import keeps its lineage
     // (R-CONT); a generated value is independent and starts its own (R-IND′).
