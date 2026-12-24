@@ -7,6 +7,8 @@
 //!   client authentication is refused), and each side then signs a hello over both broker IDs
 //!   and the connection's TLS exporter with its broker key. The broker with the lower ID dials,
 //!   through `rtk-net`, over a WebSocket on that mutually authenticated TLS connection.
+//!   A peer carries nothing unless a witnessed head of each of its orgs' logs is less than an hour
+//!   old. The broker reads them from those logs itself ([`crate::LogSource`]).
 //! - **Spaces across brokers.** A space is sequenced by the broker its creator is homed at. A
 //!   home broker locates a space it does not sequence among its peers, and forwards each request
 //!   its device makes for it to the sequencer, with the device's certificate and principal
@@ -495,6 +497,8 @@ pub(crate) struct Federation {
     id: BrokerId,
     clock: Arc<dyn rtk_env::Clock>,
     peer_heads: Mutex<BTreeMap<(BrokerId, OrgId), rtk_kt::FreshHead>>,
+    /// Where the log of each peer's org is read while this broker runs.
+    logs: Vec<(BrokerId, OrgId, crate::LogSource, rtk_net::Network)>,
     peers: BTreeMap<BrokerId, Peer>,
     server: Arc<rustls::ServerConfig>,
     network: rtk_net::Network,
@@ -598,6 +602,7 @@ impl Federation {
         let mut names = BTreeMap::new();
         let mut peers = BTreeMap::new();
         let mut peer_heads = BTreeMap::new();
+        let mut logs = Vec::new();
         for peer in settings.peers {
             if peer.id() == id {
                 return Err(config("a broker cannot peer with itself"));
@@ -607,7 +612,13 @@ impl Federation {
                     .kt
                     .get(org)
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
-                peer_heads.insert((peer.id(), *org), kt.verify(None, &[], clock.now())?);
+                if let Some(head) = kt.starting(clock.now())? {
+                    peer_heads.insert((peer.id(), *org), head);
+                }
+                if let Some(source) = &kt.source {
+                    let network = source.network(clock.clone())?;
+                    logs.push((peer.id(), *org, source.clone(), network));
+                }
             }
             roots.extend(peer.roots.iter().cloned());
             let destination = rtk_net::Destination::parse(&peer.url())
@@ -644,6 +655,7 @@ impl Federation {
             id,
             clock,
             peer_heads: Mutex::new(peer_heads),
+            logs,
             peers,
             server,
             network: rtk_net::Network::new(policy, Arc::new(PeerDns(names)), client),
@@ -740,8 +752,10 @@ impl Federation {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(peer, org))
-            .map(|head| head.checkpoint().clone())
-            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+            .map_or_else(
+                || pinned.checkpoint.clone(),
+                |head| head.checkpoint().clone(),
+            );
         Ok((pinned, old))
     }
 
@@ -755,9 +769,10 @@ impl Federation {
         head.require_current(self.clock.now())
             .map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))?;
         let mut heads = self.peer_heads.lock().unwrap_or_else(|e| e.into_inner());
+        // None yet: the one this broker was configured with is what it was read against.
         if heads
             .get(&(peer, org))
-            .is_none_or(|head| head.checkpoint() != old)
+            .is_some_and(|head| head.checkpoint() != old)
         {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
@@ -1303,6 +1318,15 @@ where
         return;
     };
     shared.tracker.spawn(accept(shared.clone(), listener));
+    for (peer, org, source, network) in &federation.logs {
+        shared.tracker.spawn(crate::peer_trust::watch(
+            shared.clone(),
+            *peer,
+            *org,
+            source.clone(),
+            network.clone(),
+        ));
+    }
     for peer in federation.peers.keys() {
         if federation.id < *peer {
             shared.tracker.spawn(dial(shared.clone(), *peer));
