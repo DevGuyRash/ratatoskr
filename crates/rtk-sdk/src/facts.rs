@@ -1783,19 +1783,26 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
     fresh_authority_marks(tx, now).map(drop)
 }
 
-/// Whether the broker's revocations and burns held here have used up half of the time they count
-/// for: whoever stays ready to act reads them again then.
+/// Whether the broker's feeds have to be read again for this device to stay ready to act: its
+/// revocations or burns have used up half of the time they count for, or there is no head of the
+/// transparency log that counts. Whoever watches the log takes that away whenever it cannot be
+/// checked, and the broker's own word on it is in the same feeds.
 pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
     let marks = marks(tx)?;
-    let young = |head: Option<(FeedHead, Timestamp)>, bound: rtk_types::DurationMs| {
-        head.is_some_and(|(_, at)| {
-            at <= now && now.saturating_since(at).as_millis() <= bound.as_millis() / 2
-        })
+    let within = |at: Option<Timestamp>, bound: u64| {
+        at.is_some_and(|at| at <= now && now.saturating_since(at).as_millis() <= bound)
     };
-    Ok(!young(
-        marks.revocation,
-        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
-    ) || !young(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS))
+    let half = |bound: rtk_types::DurationMs| bound.as_millis() / 2;
+    Ok(!within(
+        marks.revocation.map(|(_, at)| at),
+        half(rtk_types::defaults::REVOCATION_FEED_FRESHNESS),
+    ) || !within(
+        marks.burn.map(|(_, at)| at),
+        half(rtk_types::defaults::BURN_SYNC_MAX_STALENESS),
+    ) || !within(
+        marks.kt_at,
+        rtk_types::defaults::KT_MAX_STALENESS.as_millis(),
+    ))
 }
 
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
