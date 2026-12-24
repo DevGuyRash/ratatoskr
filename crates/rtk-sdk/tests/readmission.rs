@@ -705,6 +705,15 @@ async fn a_readmitter_lost_after_its_commit_leaves_the_device_a_member_that_may_
     assert!(info.devices.contains(&bob.device));
 
     clock.advance(ago);
+    // Time goes on from here, as it does for everybody. A message of Alice's that got no answer goes
+    // again after a few seconds (§10.1), and what she does next in the space waits behind it.
+    let time = tokio::spawn(async move {
+        let step = DurationMs::from_millis(50);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(step.as_millis())).await;
+            clock.advance(step);
+        }
+    });
     refresh_kt(&world, &[&alice, &bob, &carol]).await;
     eventually(&alice.endpoint, || async {
         a.refresh_authority().await.is_ok()
@@ -719,6 +728,7 @@ async fn a_readmitter_lost_after_its_commit_leaves_the_device_a_member_that_may_
     })
     .await;
     assert_eq!(state(&carol, group).await, SpaceState::Active);
+    time.abort();
     for client in [a, b, c] {
         close_broker_client(client).await;
     }

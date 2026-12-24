@@ -527,7 +527,10 @@ pub async fn start_bridged(
         .create_space(template, kind)
         .await
         .map_err(mapped)?;
-    let invitation = endpoint.invite(space, counterpart).await.map_err(mapped)?;
+    let invitation = endpoint
+        .invite_before_publishing(space, counterpart)
+        .await
+        .map_err(mapped)?;
     Ok((space, invitation))
 }
 /// Approval buttons are navigation only; a platform account cannot answer a decision.

@@ -36,6 +36,20 @@ use crate::store::{Tx, kind, seq_key};
 const CONSENT: &[u8] = b"consent-manifest";
 pub(crate) const AGENT_POLICY: &[u8] = b"agent-consent-policy";
 
+/// The operation of the error-watcher template (PRD §11.8): it reports one [`ObservedError`].
+pub const WATCH_OPERATION: &str = "ratatoskr.error-watcher.watch";
+
+/// The arguments of [`WATCH_OPERATION`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedError {
+    pub target: String,
+    pub steps: Vec<String>,
+    pub observed: String,
+    pub expected: String,
+    pub severity: rtk_proto::Severity,
+}
+
 /// Queue a fenced result inside the caller's transaction (PRD §6.5, §10.4).
 pub(crate) fn queue_result(
     ctx: &mut Ctx<'_>,

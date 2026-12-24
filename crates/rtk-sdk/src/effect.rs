@@ -1579,10 +1579,22 @@ impl EffectRunner {
             .run(move |ctx| {
                 let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                 let mut records = Vec::new();
-                for (_, record) in ctx
+                let mut stored = ctx
                     .tx
-                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
-                {
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?;
+                // This device's own attempts stand under their space from the moment the journal
+                // took them, and under their effect once the journal was read again.
+                let own = ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, space.as_bytes())?;
+                for (key, record) in own {
+                    if record.statement.request_id == request
+                        && stored.iter().all(|(_, known)| *known != record)
+                    {
+                        stored.push((key, record));
+                    }
+                }
+                for (_, record) in stored {
                     record
                         .verify(
                             &crate::receive::verdict(crate::evidence::historical_signer(

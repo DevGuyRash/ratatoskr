@@ -583,21 +583,33 @@ fn kernel_confinement() {
     let pid = child.id();
     child.terminate().unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
-    a_program_gets_all_of_its_input(&launcher);
+    a_program_gets_all_of_its_input(&launcher, "/usr/bin/cat".into());
+    a_program_starts_from_a_mount_without_devices(&launcher);
     sandbox_lifetime_follows_the_process(&launcher);
     println!(
         "active confined report: {}",
         serde_json::to_string(&report).unwrap()
     );
 }
+/// People keep programs on file systems mounted `nodev`, as `/tmp` and `/home` often are.
+#[cfg(target_os = "linux")]
+fn a_program_starts_from_a_mount_without_devices(launcher: &SandboxLauncher) {
+    use nix::sys::statvfs::{FsFlags, statvfs};
+    let directory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let mount = statvfs(directory.path()).unwrap().flags();
+    assert!(mount.contains(FsFlags::ST_NODEV), "{mount:?}");
+    let program = directory.path().join("cat");
+    std::fs::copy("/usr/bin/cat", &program).unwrap();
+    a_program_gets_all_of_its_input(launcher, program);
+}
 /// What follows the bootstrap belongs to the program, even where both arrive at once.
 #[cfg(target_os = "linux")]
-fn a_program_gets_all_of_its_input(launcher: &SandboxLauncher) {
+fn a_program_gets_all_of_its_input(launcher: &SandboxLauncher, program: std::path::PathBuf) {
     let (mut gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
     gate.set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let mut child = launcher
-        .launch_proxy(SandboxRequest::new("/usr/bin/cat"), inside)
+        .launch_proxy(SandboxRequest::new(program), inside)
         .unwrap();
     // The descriptor of its loopback listener travels with one byte, which is all there is here.
     gate.read_exact(&mut [0]).unwrap();

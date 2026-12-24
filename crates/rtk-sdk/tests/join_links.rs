@@ -253,7 +253,7 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
     while status(&carol.endpoint, &redemption).await != JoinStatus::Admitted {
         steps += 1;
         assert!(steps < 40, "the join does not end");
-        carol_client.stop().await.ok();
+        common::stopped(&carol_client).await;
         carol.reopen(&world.pki).await;
         carol_client = connect(&world, &carol);
         carol_client.connected(WAIT).await.unwrap();
@@ -1189,7 +1189,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
     let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
     let url = credential.share_url().unwrap().to_string();
 
-    bob_client.stop().await.unwrap();
+    common::stopped(&bob_client).await;
     let mut seq = None;
     for names in [&["read", "send"][..], &made] {
         let rules = rtk_sdk::AuthorityRules {

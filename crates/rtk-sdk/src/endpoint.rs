@@ -1044,8 +1044,10 @@ impl Inner {
         crate::ledger_retention::maintain(self, self.clock.now(), &mut **rng)
     }
     pub(crate) fn transact<T>(&self, apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>) -> Result<T> {
-        let now = self.clock.now();
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read only once it is this transaction's turn: what the one before it stored would
+        // otherwise be dated after `now`, and fresh authority would count as stale.
+        let now = self.clock.now();
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let result = self.db.txn(|tx| {

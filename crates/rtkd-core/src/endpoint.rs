@@ -419,13 +419,15 @@ impl EndpointRuntime {
         let local_trust = TrustAnchors {
             kt: match &monitoring {
                 Some(config) => config.kt.clone(),
-                None => rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?,
+                None => rtk_sdk::local_broker::kt_trust(&broker)
+                    .map_err(|error| assembly(error, BROKER_KEYS))?,
             },
             org_roots: vec![match &replaced {
                 Some(replaced) => replaced.anchor.org_root().map_err(domain)?,
                 None => OrgRoot::new(org, root.verifying_key()),
             }],
-            broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
+            broker: rtk_sdk::local_broker::key(&broker)
+                .map_err(|error| assembly(error, BROKER_KEYS))?,
             release_signers: vec![release.verifying_key()],
         };
         let remote = load_remote_provision(state_dir)?;
@@ -517,9 +519,11 @@ impl EndpointRuntime {
                 now,
                 &mut OsRng,
             )
-            .map_err(domain)?;
-            let proof = endpoint.enrollment_proof(&ticket, &token).map_err(domain)?;
-            let claim = ticket.redeem(&token, &proof, now).map_err(domain)?;
+            .map_err(first_identity)?;
+            let proof = endpoint
+                .enrollment_proof(&ticket, &token)
+                .map_err(first_identity)?;
+            let claim = ticket.redeem(&token, &proof, now).map_err(first_identity)?;
             let certificate = ticket
                 .certificate_template(
                     &claim,
@@ -529,8 +533,11 @@ impl EndpointRuntime {
                     now,
                     Some(endpoint.device()),
                 )
-                .map_err(domain)?;
-            let certificate = endpoint.certify_device(certificate).await.map_err(domain)?;
+                .map_err(first_identity)?;
+            let certificate = endpoint
+                .certify_device(certificate)
+                .await
+                .map_err(first_identity)?;
             let controllers = crate::second_device::CONTROLLER_KEYS
                 .iter()
                 .map(|name| {
@@ -545,7 +552,8 @@ impl EndpointRuntime {
                     org,
                     handle: None,
                     controller_set: Some(
-                        rtk_proto::ControllerSet::new(1, controllers, 1, 2).map_err(domain)?,
+                        rtk_proto::ControllerSet::new(1, controllers, 1, 2)
+                            .map_err(first_identity)?,
                     ),
                     issued_at: Timestamp::from_millis(
                         now.as_millis()
@@ -555,7 +563,7 @@ impl EndpointRuntime {
                 },
                 &authority,
             )
-            .map_err(domain)?;
+            .map_err(first_identity)?;
             endpoint
                 .install_identity(Identity {
                     certificate: certificate.clone(),
@@ -564,7 +572,7 @@ impl EndpointRuntime {
                     authority: authority_certificate,
                 })
                 .await
-                .map_err(domain)?;
+                .map_err(first_identity)?;
         }
         let bootstrap_root = remote
             .as_ref()
@@ -745,11 +753,26 @@ impl EndpointRuntime {
         Ok(None)
     }
 
-    /// The remote broker that the present session goes to.
-    pub(crate) async fn attached_remote(&self) -> Option<String> {
-        let broker = self.broker.lock().await;
-        let route = broker.as_ref()?.remote.as_ref()?;
-        Some(route.endpoint.clone())
+    /// The remote broker of this installation for a further agent of it, whether `config` names it
+    /// or not: the one the present session goes to, or, before there is a session after a start,
+    /// the one this installation is provisioned for.
+    pub(crate) async fn installed_remote(
+        &self,
+        config: &crate::config::DaemonConfig,
+    ) -> Result<Option<String>> {
+        let session = self.broker.lock().await;
+        let attached = session.is_some();
+        let route = session.as_ref().and_then(|session| session.remote.as_ref());
+        if let Some(route) = route {
+            return Ok(Some(route.endpoint.clone()));
+        }
+        drop(session);
+        match self.remote_broker(config)? {
+            None if !attached => {
+                Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint))
+            }
+            configured => Ok(configured),
+        }
     }
 
     /// Attach an installed service to the remote broker its administrator provisioned, at every
@@ -2139,6 +2162,21 @@ fn load_display_name(state_dir: &Path) -> Result<Option<String>> {
     Ok(Some(display_name))
 }
 
+/// Why `step` of opening an installation failed, for the person whose daemon does not start. Only
+/// for errors that repeat no input: the stores say what the file or the database refused.
+fn opening<E: rtk_types::HasOutcome + std::fmt::Display>(
+    step: &'static str,
+) -> impl Fn(E) -> Error {
+    move |error| Error::Explained {
+        outcome: error.outcome(),
+        reason: format!("{step}: {error}"),
+    }
+}
+
+fn first_identity(error: impl rtk_types::HasOutcome) -> Error {
+    assembly(error, "this installation's first identity")
+}
+
 fn domain(error: impl rtk_types::HasOutcome) -> Error {
     Error::refused(error.outcome(), "endpoint assembly")
 }
@@ -2189,11 +2227,16 @@ fn builtin_operations() -> Result<OperationRegistry> {
     Ok(operations)
 }
 
+const KEY_STORE: &str = "this installation's key store";
+const BROKER_KEYS: &str = "the keys of this installation's own broker";
+const RECORDS: &str = "this installation's records";
+
 fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
     let key_dir = state_dir.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
-    let machine = MachineId::detect().map_err(domain)?;
-    let machine_key = MachineKey::load_or_create(&key_dir.join("machine.key")).map_err(domain)?;
+    let machine = MachineId::detect().map_err(opening("this machine's identity"))?;
+    let machine_key = MachineKey::load_or_create(&key_dir.join("machine.key"))
+        .map_err(opening("this machine's key"))?;
     let key_file = key_dir.join("keys.rce");
     let unlock = Unlock::MachineKey(&machine_key);
     let keystore = if key_file.exists() {
@@ -2201,7 +2244,7 @@ fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
     } else {
         FileKeyStore::create(&key_file, unlock, Default::default(), &machine)
     };
-    Ok(Arc::new(keystore.map_err(domain)?))
+    Ok(Arc::new(keystore.map_err(opening(KEY_STORE))?))
 }
 
 async fn open_endpoint(
@@ -2218,7 +2261,7 @@ async fn open_endpoint(
     )
     .map_err(domain)?;
     Endpoint::open_or_create(
-        EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
+        EndpointStore::open(state_dir.join("endpoint.db")).map_err(opening(RECORDS))?,
         EndpointConfig {
             keystore: keystore.clone(),
             clock,
@@ -2231,16 +2274,22 @@ async fn open_endpoint(
         },
     )
     .await
-    .map_err(domain)
+    .map_err(|error| match error {
+        rtk_sdk::SdkError::Store(error) => opening(RECORDS)(error),
+        rtk_sdk::SdkError::KeyStore(error) => opening(KEY_STORE)(error),
+        error => assembly(error, RECORDS),
+    })
 }
 
 fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
-    if let Some(key) = store.signing_key(name).map_err(domain)? {
+    if let Some(key) = store.signing_key(name).map_err(opening(KEY_STORE))? {
         return Ok(key);
     }
     let mut rng = OsRng;
     let key = SigningKey::generate(&mut rng, class);
-    store.put_signing_key(name, &key).map_err(domain)?;
+    store
+        .put_signing_key(name, &key)
+        .map_err(opening(KEY_STORE))?;
     Ok(key)
 }
 

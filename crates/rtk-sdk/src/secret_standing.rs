@@ -304,12 +304,14 @@ pub(crate) fn end(
     gift: &SecretGift,
     given: &[GivenSecret],
 ) -> Result<Option<SecretEnd>> {
+    // Burning a later generation burns the ones before it as well: what a holder that missed the
+    // rotation still has goes with them.
     let mut gone = false;
-    for same in given
+    for since in given
         .iter()
-        .filter(|other| other.gift.generation == gift.generation)
+        .filter(|other| other.gift.generation >= gift.generation)
     {
-        gone |= burned(ctx, same.message)?;
+        gone |= burned(ctx, since.message)?;
     }
     let revocation = revocation_key(gift.space, gift.handle, gift.creator);
     let through: Option<Option<Generation>> = ctx.tx.get(REVOKED, &revocation)?;

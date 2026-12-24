@@ -344,8 +344,14 @@ async fn publish_own(
         .announce_admitted(client, access, principal)
         .await
         .map_err(domain);
-    if let Err(error) = declare(endpoint, client, authority, principal, true).await {
+    let declared = declare(endpoint, client, authority, principal, true).await;
+    if let Err(error) = &declared {
         tracing::warn!(target: "rtk_service", %error, "this principal's devices have no current declaration");
+    }
+    // The log takes only an entry that reflects the whole journal, and what these wrote there is
+    // read back by nobody before the next round.
+    if !matches!((&announced, &declared), (Ok(false), Ok(false))) {
+        endpoint.sync_identity(client).await.map_err(domain)?;
     }
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
@@ -612,9 +618,24 @@ pub async fn run_maintenance(
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
         // The agents journal first: the owner, as their org's authority, publishes what they said.
         for agent in agents.endpoints().await {
-            let _ = maintenance_round(&agent, &runtime, &consent).await;
+            unfinished(
+                &runtime,
+                maintenance_round(&agent, &runtime, &consent).await,
+            );
         }
-        let _ = maintenance_round(&runtime, &runtime, &consent).await;
+        unfinished(
+            &runtime,
+            maintenance_round(&runtime, &runtime, &consent).await,
+        );
+    }
+}
+
+/// Say in an installed service's log why a round stopped: SC-2 waits for one that finishes (§17.5).
+fn unfinished(runtime: &EndpointRuntime, round: Result<()>) {
+    if runtime.is_installed()
+        && let Err(error) = round
+    {
+        tracing::warn!(target: "rtk_service", %error, "identity maintenance; trying again next round");
     }
 }
 

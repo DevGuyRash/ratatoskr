@@ -1391,6 +1391,63 @@ fn a_command_waits_for_the_daemon_that_is_starting() {
     machine.stop_daemon();
 }
 
+/// Whoever stops `rtk daemon run` while it waits for another daemon ends it. The daemon it had
+/// started first came second and ended, which is when the command once stopped listening.
+#[cfg(unix)]
+#[test]
+fn a_daemon_command_that_waits_for_another_daemon_can_be_stopped() {
+    use std::io::BufRead;
+    let mut machine = Installation::new();
+    // A child writes the program: a file open here could not be run (`ETXTBSY`).
+    let second = machine.work.path().join("rtkd");
+    let written = Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n: > \"$0.ran\"\\nuntil [ -e \"$0.end\" ]; do sleep 0.1; done\\nexit 1\\n' \
+             > \"$0\" && chmod 700 \"$0\"",
+        ])
+        .arg(&second)
+        .status();
+    assert!(written.unwrap().success());
+    let mut waiting = machine
+        .command(None, &["daemon", "run"])
+        .env("RTKD_BIN", &second)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = std::io::BufReader::new(waiting.stderr.take().unwrap()).lines();
+    machine.daemon = Some(waiting);
+    machine.eventually("the daemon that came second", || {
+        machine.work.path().join("rtkd.ran").exists().then_some(())
+    });
+    // The first daemon: it holds the installation and does not answer yet.
+    let keys = machine.state.path().join("endpoint");
+    std::fs::create_dir_all(&keys).unwrap();
+    let first = std::fs::File::create(keys.join("keys.rce.lock")).unwrap();
+    first.lock().unwrap();
+    // Only now does the second end, or the command would find nobody to wait for.
+    std::fs::write(machine.work.path().join("rtkd.end"), "").unwrap();
+    let waits = said.any(|line| {
+        line.unwrap()
+            .contains("Another daemon has this installation")
+    });
+    assert!(waits, "it waits for the first daemon");
+
+    let mut waiting = machine.daemon.take().unwrap();
+    let pid = nix::unistd::Pid::from_raw(waiting.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while waiting.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            waiting.kill().unwrap();
+            waiting.wait().unwrap();
+            panic!("it goes on waiting after it was told to stop");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]

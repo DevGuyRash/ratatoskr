@@ -20,7 +20,7 @@ use deployment::Deployment;
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Frame, FrameTransport, PrincipalKind, TransportError};
 use rtk_sdk::{BrokerClient, Connector, OutboxStatus, SpaceKind, WssConnector};
-use rtk_types::{DurationMs, HasOutcome, MessageRef, Outcome, SpaceId};
+use rtk_types::{DurationMs, HasOutcome, MessageRef, Outcome, Seq, SpaceId};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -274,6 +274,59 @@ async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
     close_broker_client(a).await;
     b.close().await;
     c.close().await;
+}
+
+/// Each device reads the journal of its own principal beside those of its spaces. Two members that
+/// are equally far in all of them take each other's file as current (§5.1). One whose broker showed
+/// it another journal of the space at the same place is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_exchange_a_file_and_only_a_forked_journal_is_refused() {
+    let world = Deployment::start().await;
+    let alice = member(&world, 7381).await;
+    let bob = member(&world, 7382).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let space = world.team((&alice, &a), &[(&bob, &b)]).await;
+    a.refresh_authority().await.unwrap();
+    b.refresh_authority().await.unwrap();
+    close_broker_client(b).await;
+    let missed = sent(&alice, &a, space).await;
+
+    let file = alice
+        .endpoint
+        .export_bundle(space, Seq(0), rtk_proto::MAX_BUNDLE_LEN, 100_000)
+        .await
+        .unwrap()
+        .remove(0);
+    let read = rtk_proto::UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&alice.endpoint.device_key())
+        .unwrap();
+    let manifest = read.manifest().clone();
+    assert!(manifest.stamp.burn_feed_head.position > 0);
+    let key = rtk_crypto::KeyStore::signing_key(alice.keystore.as_ref(), rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    for burns in [true, false] {
+        let mut stamp = manifest.stamp;
+        let head = if burns {
+            &mut stamp.burn_feed_head
+        } else {
+            &mut stamp.revocation_feed_head
+        };
+        head.hash[0] ^= 1;
+        let items = read.items().to_vec();
+        let forked = rtk_proto::Bundle::seal(&key, alice.device, space, stamp, 1, 1, items);
+        let forked = forked.unwrap().encode().unwrap();
+        let refused = bob.endpoint.import_bundle(forked).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+        assert!(bob.endpoint.body(missed).await.is_err());
+    }
+
+    let imported = bob.endpoint.import_bundle(file).await.unwrap();
+    assert_eq!(imported.freshness, None);
+    bob.endpoint.body(missed).await.unwrap();
+    close_broker_client(a).await;
 }
 
 /// An agent runs many commands at once, and each reads the feeds. Whichever answer is applied first,

@@ -679,7 +679,11 @@ struct Stopped {
 
 impl Stopped {
     async fn new(seed: u64) -> Self {
-        let clock = ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        // OpenMLS judges a KeyPackage by the machine's own clock, so this one does not go ahead of
+        // it when the time away has passed.
+        let away = DurationMs::from_secs(61);
+        let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+        let clock = ManualClock::new(now.checked_sub(away).unwrap());
         let pki = Pki::new(Arc::new(clock.clone()));
         let broker = pki.sqlite_broker();
         let alice = Member::enroll(&pki, seed, PrincipalKind::Agent).await;
@@ -729,7 +733,7 @@ impl Stopped {
         };
         let a = stopped.sending_into_silence().await;
         a.close().await;
-        stopped.clock.advance(DurationMs::from_secs(61));
+        stopped.clock.advance(away);
         stopped
     }
 

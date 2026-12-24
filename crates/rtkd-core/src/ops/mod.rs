@@ -192,7 +192,40 @@ pub fn domain(error: impl HasOutcome) -> Error {
             outcome: error.outcome(),
             reason,
         },
-        (None, None) => Error::refused(error.outcome(), "daemon operation"),
+        (None, None) => {
+            let outcome = error.outcome();
+            let reason = plainly(&outcome);
+            Error::refused(outcome, reason)
+        }
+    }
+}
+
+/// What a person can do about `outcome` where whoever refused said nothing more. It holds for every
+/// operation, so one that knows better says so itself.
+fn plainly(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::PolicyDenied => {
+            "your rights, or the rules that apply here, do not allow this. In a space its administrators decide both, and `rtk authority get` shows what you may do there"
+        }
+        Outcome::SeparationRequired => {
+            "this takes a device of yours that your agents cannot reach: decide it there with `rtkd device confirm`. To link one, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours"
+        }
+        Outcome::NotFound => {
+            "nothing was found under what you named. Check the ID, and whether you act as the agent it belongs to (`--agent NAME`)"
+        }
+        Outcome::TargetUnavailable => {
+            "what this needs cannot be reached now. `rtk daemon status` shows whether the server is connected. Repeat this once it is"
+        }
+        Outcome::PolicyInputStale => {
+            "this device has not heard the latest from its server, and decides nothing on what may be out of date. It catches up by itself while it is connected, which `rtk daemon status` shows. Repeat this in a minute"
+        }
+        Outcome::CasConflict => {
+            "this was changed since you read it: read it again, and repeat this with what it says now"
+        }
+        Outcome::TimedOut | Outcome::OutcomeUnknown { .. } => {
+            "no answer came in time, and this may have been carried out all the same: look before you repeat it"
+        }
+        _ => "nothing more is known than this outcome",
     }
 }
 

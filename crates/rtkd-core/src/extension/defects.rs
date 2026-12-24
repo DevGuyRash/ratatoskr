@@ -5,13 +5,12 @@
 //! runs in, under the endpoint's own authority. The module chooses what recurs; it cannot choose
 //! another space, another audience or a stronger wake than an escalation to that role.
 use crate::{Error, Result};
-use rtk_proto::{DefectReport, Severity};
-use rtk_sdk::Endpoint;
+use rtk_proto::DefectReport;
+use rtk_sdk::{Endpoint, ObservedError};
 use rtk_types::{
     E3Stance, EffectClass, ExtensionKind, HasOutcome, OpClass, RequestId, SpaceId, ThreadId,
 };
 use rtk_wasm::{Capability, InvocationResult, Manifest, OperationDescriptor, Side, StateSchema};
-use serde::{Deserialize, Serialize};
 
 /// The output destination this endpoint turns into defect reports.
 pub(crate) const DESTINATION: &str = "defect-report";
@@ -21,23 +20,11 @@ pub const ERROR_WATCHER: &str = "ratatoskr.error-watcher";
 /// still is.
 pub const ERROR_WATCHER_MODULE: &[u8] = include_bytes!("../../extensions/error-watcher.wasm");
 
-/// The arguments of the watch operation: one observed error.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Observed {
-    target: String,
-    steps: Vec<String>,
-    observed: String,
-    expected: String,
-    severity: Severity,
-}
-
 /// The error watcher's manifest: it reads one error, keeps its counts and writes to
 /// [`DESTINATION`], and can reach nothing else.
 pub fn error_watcher() -> Result<Manifest> {
-    let name = |suffix: &str| {
-        format!("{ERROR_WATCHER}.{suffix}")
-            .parse()
+    let name = |name: &str| {
+        name.parse()
             .map_err(|_| Error::malformed("error-watcher name"))
     };
     Ok(Manifest {
@@ -46,7 +33,7 @@ pub fn error_watcher() -> Result<Manifest> {
         capabilities: [Capability::Plaintext, Capability::Output, Capability::State].into(),
         kinds: Default::default(),
         operations: vec![OperationDescriptor {
-            name: name("watch")?,
+            name: name(rtk_sdk::WATCH_OPERATION)?,
             export: "run".into(),
             arguments_schema: serde_json::json!({
                 "type": "object",
@@ -72,7 +59,7 @@ pub fn error_watcher() -> Result<Manifest> {
             completion: Default::default(),
         }],
         state: Some(StateSchema {
-            name: name("counts-v1")?,
+            name: name(&format!("{ERROR_WATCHER}.counts-v1"))?,
             max_bytes: 4096,
         }),
         reentrant: false,
@@ -130,7 +117,7 @@ fn decode(namespace: &str, bytes: &[u8]) -> Result<(DefectReport, u64)> {
     let word = |part: &[u8]| part.try_into().map(u64::from_le_bytes);
     let fingerprint = word(&head[..8]).map_err(|_| malformed())?;
     let occurrences = word(&head[8..]).map_err(|_| malformed())?;
-    let seen: Observed = rtk_codec::from_slice(body).map_err(|_| malformed())?;
+    let seen: ObservedError = rtk_codec::from_slice(body).map_err(|_| malformed())?;
     let observed = if occurrences > 1 {
         format!("{} (seen {occurrences} times)", seen.observed)
     } else {

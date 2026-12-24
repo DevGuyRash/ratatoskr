@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use xtask::ci::{
     self, Batch, Features, Outcome, Part, PartRecord, Program, Record, Share, batches, judge,
+    part_batches,
 };
 
 fn program(package: &str, kind: &str, name: &str, features: Features) -> Program {
@@ -41,6 +42,21 @@ fn the_shares_run_every_test_program_of_the_workspace_exactly_once() {
             assert_eq!(ran, expected, "{features:?} in {of} shares");
         }
     }
+    // On one machine and on many, the parts leave no program out and run none twice.
+    for parts in [ci::whole(), ci::shared()] {
+        let mut ran: Vec<Program> = parts
+            .iter()
+            .flat_map(|part| part_batches(*part, &all, &BTreeMap::new()))
+            .flat_map(|batch| batch.programs)
+            .collect();
+        ran.sort();
+        assert_eq!(ran, all, "{parts:?}");
+    }
+    let installed: Vec<String> = part_batches(Part::Installed, &all, &BTreeMap::new())
+        .iter()
+        .flat_map(|batch| batch.programs.iter().map(Program::id))
+        .collect();
+    assert_eq!(installed, ["rtk-e2e.test.system_install"]);
     let machines: Vec<Part> = ci::shared();
     for (kind, whole) in [
         ("tests", Part::Tests(Share::ALL)),

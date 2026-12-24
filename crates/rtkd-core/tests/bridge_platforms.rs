@@ -550,14 +550,48 @@ impl Running {
         BridgeConfig::load(&path).unwrap()
     }
 
-    /// Bob says `text` in the space, allowing it onto this platform. The bridge's declaration can
-    /// reach his endpoint after he composed; the send then waits for him to confirm the growth
-    /// (PRD §4.3), which he does through his own daemon.
+    /// Bob says `text` in the space, allowing it onto this platform. The bridge's declaration is a
+    /// growth that he confirms through his own daemon before he says more (PRD §4.3). It can reach
+    /// his endpoint before he sends, which is then refused, or after, and the send waits.
     async fn bob_says(&self, text: &str) -> MessageRef {
         self.bob_sends(text, &[]).await
     }
     /// The same, with files: each a name, a media type and bytes.
     async fn bob_sends(&self, text: &str, files: &[(&str, &str, &[u8])]) -> MessageRef {
+        let bob = &self.base.bob.endpoint;
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        let sent = loop {
+            match bob.send(self.bob_composes(text, files).await).await {
+                Ok(sent) => break sent,
+                Err(rtk_sdk::SdkError::CeremonyRequired(growth)) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "what Bob confirmed goes on holding his message"
+                    );
+                    self.bob_confirms(growth).await;
+                }
+                Err(error) => panic!("Bob's message was refused: {error:?}"),
+            }
+        };
+        while self
+            .base
+            .b
+            .wait_accepted(sent, Duration::from_secs(10))
+            .await
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Bob's message was never accepted"
+            );
+            if let Ok(proposal) = bob.propose_egress_acknowledgment(self.base.space).await {
+                self.bob_confirms(proposal).await;
+            }
+        }
+        bob.sent_ref(sent).await.unwrap()
+    }
+
+    async fn bob_composes(&self, text: &str, files: &[(&str, &str, &[u8])]) -> rtk_sdk::Compose {
         let bob = &self.base.bob.endpoint;
         let mut compose = rtk_sdk::Compose::new(
             self.base.space,
@@ -586,24 +620,7 @@ impl Running {
                 .unwrap();
             compose.attachments.push(prepared);
         }
-        let sent = bob.send(compose).await.unwrap();
-        let deadline = tokio::time::Instant::now() + PATIENCE;
-        while self
-            .base
-            .b
-            .wait_accepted(sent, Duration::from_secs(10))
-            .await
-            .is_err()
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Bob's message was never accepted"
-            );
-            if let Ok(proposal) = bob.propose_egress_acknowledgment(self.base.space).await {
-                self.bob_confirms(proposal).await;
-            }
-        }
-        bob.sent_ref(sent).await.unwrap()
+        compose
     }
 
     async fn bob_confirms(&self, proposal: ProposalId) {
@@ -927,11 +944,11 @@ impl Running {
         );
         self.bob_says("after the detach").await;
         tokio::time::sleep(ROUND).await;
-        assert_eq!(
-            self.fake.posts().len(),
-            before,
-            "nothing is posted after detach"
-        );
+        let since: Vec<_> = self.fake.posts()[before..]
+            .iter()
+            .map(|post| post.text.clone())
+            .collect();
+        assert!(since.is_empty(), "posted after the detach: {since:?}");
     }
     async fn close(self) {
         self.alice_worker.shutdown().await;
@@ -2962,7 +2979,7 @@ mod person {
             let admit = admit.each_ref().map(String::as_str);
             let (admitted, _) = self.done(daemon, &admit).await;
             self.second.finish(&self.rtkd, &admitted);
-            for reader in [member, &base.alice, &base.member] {
+            for reader in [member, &base.alice] {
                 declared(base, member, daemon, reader, true).await;
             }
         }
@@ -3006,6 +3023,11 @@ mod person {
             let propose = ["approval", "propose", "--args", &message];
             self.needs_a_device(bob, &propose).await;
             self.links_a_second_device(base, &base.bob, bob).await;
+            // Who joined since he last wrote there comes first: what he sends waits for it (§4.3).
+            let changes = base.bob.endpoint.membership_changes(base.space).await;
+            if let Some(growth) = changes.unwrap().proposal {
+                self.confirms(bob, growth.id).await;
+            }
 
             let (_, line) = self.done(bob, &propose).await;
             let (shown, signed) = self.decides(&line);
@@ -3030,8 +3052,10 @@ mod person {
             serde_json::from_value(view).unwrap()
         }
 
-        /// The bridge joined the space: the person confirms that growth before they send there.
+        /// The bridge joined the space: it reads there which device the person decides on, and the
+        /// person confirms that growth before they send there.
         pub async fn acknowledges_growth(&self, base: &Base, bob: &Daemon) {
+            declared(base, &base.bob, bob, &base.member, true).await;
             let endpoint = &base.bob.endpoint;
             let proposal = world::until(endpoint, || async {
                 endpoint
@@ -3096,7 +3120,6 @@ mod person {
     /// somebody's is, and whether what a stranger typed is run. Without such a device each is
     /// refused with what they need.
     #[test]
-    #[ignore = "has not passed yet: Bob's daemon goes on refusing the change of the person's devices as not-admitted; the cause is being looked for (docs/FOLLOWUPS.md)"]
     fn a_person_decides_what_a_bridge_asks_on_their_second_device() {
         world::on_large_stack(decides_on_a_second_device);
     }

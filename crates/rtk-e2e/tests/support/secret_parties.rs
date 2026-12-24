@@ -679,16 +679,17 @@ pub async fn sent_secret(party: &Party, space: SpaceId) -> MessageRef {
     message
 }
 
-/// The message `party` sent the secret `handle` in.
+/// The message that gave the newest generation of the secret `handle`, as `party` reads the space.
 pub async fn message_of(party: &Party, space: SpaceId, handle: SecretHandleId) -> MessageRef {
+    let mut newest = None;
     for entry in party.endpoint().history(space).await.unwrap() {
         if let Ok(payload) = party.endpoint().sealed_secret(entry.message).await
             && payload.handle.id() == handle
         {
-            return entry.message;
+            newest = Some(entry.message);
         }
     }
-    panic!("no message with this secret");
+    newest.expect("a message with this secret")
 }
 
 pub async fn burn(party: &Party, message: MessageRef) {

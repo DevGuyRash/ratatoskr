@@ -96,8 +96,14 @@ fn stored(
     };
     let facts = crate::facts::load(tx, value.statement.principal)?
         .ok_or_else(|| crate::store::corrupt("member posture signer"))?;
-    let by = crate::declaration::behind(tx, trust, facts.credential.statement.org, &value)?;
+    let org = facts.credential.statement.org;
+    let by = crate::declaration::behind(tx, trust, org, &value)?;
     if by == SignedBy::Unknown {
+        // The administrator took this org off the list of partners, and its root went with it
+        // (§18.1). What it said of its people counts no more, and what is kept of it is no damage.
+        if !crate::trust::pins(tx, trust, org)? {
+            return Ok(None);
+        }
         return Err(crate::store::corrupt("member posture"));
     }
     if value.statement.device != device {

@@ -59,6 +59,29 @@ impl Adapters {
             change(view);
         }
     }
+
+    /// Show the operator how the agent's latest run ended.
+    fn ended(
+        &self,
+        principal: PrincipalId,
+        run: ActivationId,
+        wakes: usize,
+        ended_at: rtk_types::Timestamp,
+        (outcome, detail): (Option<Outcome>, String),
+    ) {
+        self.update(principal, |view| {
+            if let Some(activation) = &mut view.activation {
+                activation.last = Some(dto::ActivationRunView {
+                    run,
+                    wakes: u32::try_from(wakes).unwrap_or(u32::MAX),
+                    ended_at,
+                    outcome,
+                    detail,
+                });
+            }
+        });
+    }
+
     /// A run was refused something that its controller decides. What the agent prints is kept
     /// nowhere, so the controller learns it here.
     pub(crate) fn needs_controller(&self, principal: PrincipalId, reason: &str) {
@@ -147,9 +170,10 @@ impl AgentWorker {
         for (runtime, state_dir, config) in local {
             // Whatever is configured now, a run an earlier daemon left has to be settled.
             let Some(config) = config else {
-                let stop = worker.stop.clone();
+                let (context, stop) = (context.clone(), worker.stop.clone());
                 worker.tasks.spawn(async move {
-                    settle_earlier(&runtime, &state_dir, &stop).await;
+                    let adapters = &context.lifecycle.adapters;
+                    settle_earlier(adapters, &runtime, &state_dir, &stop).await;
                 });
                 continue;
             };
@@ -203,7 +227,13 @@ impl AgentWorker {
         }
         let (context, slots, stop) = (context.clone(), slots.clone(), self.stop.clone());
         self.tasks.spawn(async move {
-            settle_earlier(&agent.runtime, &agent.state_dir, &stop).await;
+            settle_earlier(
+                &context.lifecycle.adapters,
+                &agent.runtime,
+                &agent.state_dir,
+                &stop,
+            )
+            .await;
             if activates {
                 activate(context, agent, slots, stop).await;
             }
@@ -291,9 +321,14 @@ fn directory(state_dir: &Path, run: ActivationId) -> PathBuf {
     state_dir.join("activations").join(run.to_bare_string())
 }
 
-/// Settle the run an earlier daemon left open. Until its keeper has ended the agent nothing
-/// else starts, so one wake never has two agents at once.
-async fn settle_earlier(runtime: &EndpointRuntime, state_dir: &Path, stop: &CancellationToken) {
+/// Settle the run an earlier daemon left open, and show the operator how it ended. Until its keeper
+/// has ended the agent nothing else starts, so one wake never has two agents at once.
+async fn settle_earlier(
+    adapters: &Adapters,
+    runtime: &EndpointRuntime,
+    state_dir: &Path,
+    stop: &CancellationToken,
+) {
     let endpoint = runtime.endpoint();
     loop {
         let settled = async {
@@ -301,14 +336,20 @@ async fn settle_earlier(runtime: &EndpointRuntime, state_dir: &Path, stop: &Canc
                 return Ok(true);
             };
             let directory = directory(state_dir, run.id);
-            let end = match recover(&directory).map_err(domain)? {
+            let (end, shown) = match recover(&directory).map_err(domain)? {
                 Recovered::Ending => return Ok(false),
-                Recovered::NotStarted if run.started && !directory.exists() => {
-                    // The launch was authorized and its record is gone: the agent may have run.
-                    ActivationEnd::Failed(Outcome::Failed)
+                Recovered::NotStarted if run.started && !directory.exists() => (
+                    // The launch was authorized and left no record: the agent may have run.
+                    ActivationEnd::Failed(Outcome::Failed),
+                    Some((
+                        Some(Outcome::OutcomeUnknown { reason: None }),
+                        "it left no record, so the agent may have run".to_owned(),
+                    )),
+                ),
+                Recovered::NotStarted => (ActivationEnd::NotStarted, None),
+                Recovered::Ended(end) => {
+                    (activation_end(&end), Some((end.failure(), end.describe())))
                 }
-                Recovered::NotStarted => ActivationEnd::NotStarted,
-                Recovered::Ended(end) => activation_end(&end),
             };
             tracing::info!(run = %run.id, ?end, "settled an earlier agent run");
             endpoint
@@ -316,6 +357,11 @@ async fn settle_earlier(runtime: &EndpointRuntime, state_dir: &Path, stop: &Canc
                 .await
                 .map_err(domain)?;
             discard(&directory);
+            if let Some((outcome, detail)) = shown {
+                let how = (outcome, format!("{detail}; the daemon learned of it later"));
+                let (principal, now) = (runtime.principal(), endpoint.now());
+                adapters.ended(principal, run.id, run.messages.len(), now, how);
+            }
             Ok::<_, Error>(true)
         }
         .await;
@@ -418,7 +464,13 @@ async fn activate(
             }
             Err(error) => {
                 tracing::warn!(outcome = %error.outcome(), context = error.context(), "agent activation failed");
-                settle_earlier(&agent.runtime, &agent.state_dir, &stop).await;
+                settle_earlier(
+                    &context.lifecycle.adapters,
+                    &agent.runtime,
+                    &agent.state_dir,
+                    &stop,
+                )
+                .await;
                 faults += 1;
                 rest(&stop, faults).await;
             }
@@ -510,16 +562,9 @@ async fn run_once(
                 view.enforcement = class.enforcement;
                 view.custodian = class.custodian;
             }
-            if let Some(activation) = &mut view.activation {
-                activation.last = Some(dto::ActivationRunView {
-                    run,
-                    wakes: u32::try_from(wakes.len()).unwrap_or(u32::MAX),
-                    ended_at,
-                    outcome: ended.failure(),
-                    detail: ended.describe(),
-                });
-            }
         });
+        let how = (ended.failure(), ended.describe());
+        adapters.ended(principal, run, wakes.len(), ended_at, how);
     }
     Ok(if end.fault { Ran::Fault } else { Ran::Settled })
 }

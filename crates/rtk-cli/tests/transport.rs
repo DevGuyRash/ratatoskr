@@ -299,6 +299,28 @@ async fn generated_send_key_can_be_reused_after_an_unknown_outcome() {
     server.await.unwrap();
 }
 
+/// A daemon that is not running takes no request: its person is told so, and how to start it.
+#[tokio::test]
+async fn a_stopped_daemon_behind_a_named_socket_says_how_to_start_it() {
+    let dir = rtk_testkit::private_tempdir().unwrap();
+    let output = tokio::time::timeout(
+        WAIT,
+        rtk(&dir.path().join("api.sock"))
+            .args(["--json", "inbox"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["reply"]["outcome"], "target-unavailable", "{value}");
+    assert_eq!(output.status.code(), Some(4));
+    let reason = value["reply"]["reason"].as_str().unwrap();
+    for part in ["nothing was carried out", "`rtk daemon run`"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+}
+
 #[tokio::test]
 async fn api_token_stdin_reads_one_bounded_line_without_waiting_for_eof() {
     let dir = rtk_testkit::private_tempdir().unwrap();

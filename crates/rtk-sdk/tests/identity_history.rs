@@ -226,7 +226,7 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
     clock.advance(DurationMs::from_mins(1));
     let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
     let dir = tempfile::tempdir().unwrap();
-    let store = rtk_store::EndpointStore::open(&dir.path().join("endpoint.db")).unwrap();
+    let store = rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
     let endpoint = rtk_sdk::Endpoint::create(store, pki.config(keystore.clone(), 9_533))
         .await
         .unwrap();

@@ -4255,16 +4255,14 @@ async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
         )
         .await
         .unwrap();
-    // Only the revocations are ahead: bob holds a later head of the log than the fixture's first.
+    // Bob has heard since of a log that went on without the file's author.
     let mut feeds = f.feeds.clone();
-    (feeds.kt_head, feeds.kt_at, feeds.burn_head) = (None, None, None);
-    feeds.revocation_head = Some((
-        rtk_proto::FeedHead {
-            position: 1_000,
-            hash: [9; 32],
-        },
-        bob.now(),
-    ));
+    (feeds.revocation_head, feeds.burn_head) = (None, None);
+    feeds.kt_at = Some(bob.now());
+    feeds.kt_head = Some(rtk_proto::KtTreeHead {
+        tree_size: 1_000,
+        root_hash: [9; 32],
+    });
     bob.apply_feeds(Signed::sign(feeds, &f.broker_signer).unwrap())
         .await
         .unwrap();
@@ -5980,4 +5978,59 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
     .expect("the reason is in the space once the decision was confirmed");
     a.close().await;
     f.close().await;
+}
+
+/// A custodian whose class changed changes what the authority declares of its device, and the
+/// declaration goes to the journal that the log's entry has to reflect (§7.11, §12.9). A round that
+/// left it out would be refused, and SC-2 would wait for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_round_declares_a_device_and_publishes_its_custodian() {
+    let daemon = Clocked::start().await;
+    let (endpoint, client) = (daemon.runtime.endpoint(), &daemon.client);
+    let principal = daemon.runtime.principal();
+    let carried = async || {
+        let kt: KtCurrent = client
+            .request(&KtRead { principal }, REQUEST)
+            .await
+            .unwrap();
+        endpoint
+            .custodian_published(kt.entry.unwrap())
+            .await
+            .unwrap()
+    };
+    for (round, class) in [
+        rtk_types::CustodianClass::Sc3,
+        rtk_types::CustodianClass::Sc2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        endpoint
+            .state_standing(
+                client,
+                rtkd_core::second_device::host_mark(principal),
+                rtkd_core::platform::device_classes(endpoint.device()),
+                vec![daemon.working.clone()],
+            )
+            .await
+            .unwrap();
+        endpoint
+            .certify_custodian(
+                rtk_crypto::X25519Public::from_bytes([9; 32]),
+                endpoint.device_key(),
+                Vec::new(),
+                class,
+                [round as u8; 32],
+            )
+            .await
+            .unwrap();
+        endpoint.state_custodian(client).await.unwrap();
+        assert!(!carried().await);
+        rtkd_core::identity::maintain_with(endpoint, client, Some(&daemon.authority))
+            .await
+            .unwrap();
+        assert!(carried().await, "{class:?}");
+    }
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
 }
