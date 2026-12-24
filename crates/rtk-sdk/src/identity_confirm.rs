@@ -19,9 +19,6 @@ use crate::identity_ops::IdentityDecision;
 use crate::store::kind;
 use crate::{BrokerClient, ControllerWrite, Endpoint, Result, SdkError, TypedDecision};
 
-/// How long a removal waits for the sequencer's acknowledgement.
-const REVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// The devices whose removal was decided, each with who decided it.
 pub(crate) const REMOVAL_DECIDED: &str = "device-removal-decided";
 /// The members somebody confirmed the expulsion of.
@@ -263,47 +260,23 @@ impl Endpoint {
         let principal = self.run(|ctx| ctx.principal()).await?;
         // Every lost device is revoked and the replacement announced before any is taken out of a
         // space, so that no space holds that up: `remove_departed` takes out who is left.
-        let mut leaving = Vec::new();
+        let (mut leaving, mut refused) = (Vec::new(), None);
         for device in &lost {
-            let removal = self.sign_device_removal(*device).await?;
-            let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)?;
-            let mut id = [0; 16];
-            id.copy_from_slice(&digest[..16]);
-            let id = rtk_proto::RevocationId::from_bytes(id);
-            let target = RevocationTarget::Device {
-                principal,
-                device: *device,
-            };
-            // Not the removal's own time: an attempt after an outage would be refused as a replay, and
-            // the removal may be dated later than now.
-            let requested_at = self.now();
-            let ack: rtk_broker::wire::AuthorityAck = client
-                .request(
-                    &rtk_broker::wire::RevokeSubmit {
-                        id,
-                        target: target.clone(),
-                        compromised_since: None,
-                        requested_at,
-                    },
-                    REVOKE_TIMEOUT,
-                )
-                .await?;
-            let spaces = self
-                .apply_device_removal(
-                    removal,
-                    rtk_identity::RevocationRecord {
-                        id,
-                        target,
-                        sequenced_at: requested_at,
-                        compromised_since: None,
-                        journal_position: Some(Seq(ack.position)),
-                    },
-                )
-                .await?;
-            leaving.extend(spaces.into_iter().map(|space| (space, *device)));
+            match self.revoke_lost_device(client, principal, *device).await {
+                Ok(spaces) => leaving.extend(spaces.into_iter().map(|space| (space, *device))),
+                // It keeps none of the others in.
+                Err(error) => {
+                    tracing::warn!(target: "rtk_sdk", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not revoked");
+                    refused.get_or_insert(error);
+                }
+            }
         }
         // The other members take a device out on its signed removal, which they read there.
-        self.submit_device_set_changes(client).await?;
+        let journaled = self.submit_device_set_changes(client).await;
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        journaled?;
         let announcement = self
             .run(move |ctx| {
                 let replacement = replacement(ctx, &lost)?;
@@ -356,6 +329,35 @@ impl Endpoint {
             })
             .map(|window_ends| IdentityOutcome::Recovered { window_ends })
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
+    }
+
+    /// Revoke `device`, and say which spaces of this device it is in still. One that another device
+    /// of this principal removed is out already.
+    async fn revoke_lost_device(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Result<Vec<rtk_types::SpaceId>> {
+        let removal = match self.sign_device_removal(device).await {
+            Err(SdkError::Outcome(Outcome::NotFound)) => return Ok(Vec::new()),
+            signed => signed?,
+        };
+        let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let mut record = rtk_identity::RevocationRecord {
+            id: rtk_proto::RevocationId::from_bytes(id),
+            target: RevocationTarget::Device { principal, device },
+            // Not the removal's own time: an attempt after an outage would be refused as a replay, and
+            // the removal may be dated later than now.
+            sequenced_at: self.now(),
+            compromised_since: None,
+            journal_position: None,
+        };
+        let ack = self.publish_device_revocation(client, &record).await?;
+        record.journal_position = Some(Seq(ack.position));
+        self.apply_device_removal(removal, record).await
     }
 }
 

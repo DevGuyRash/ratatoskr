@@ -245,3 +245,28 @@ async fn every_lost_device_is_revoked_although_a_space_refuses_the_removal_of_th
     lost.maintain_until_out().await;
     lost.close().await;
 }
+
+/// Another device of Alice's removed the first lost one before. That is no reason to leave the
+/// second in, and the recovery succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_device_that_is_out_already_does_not_stop_the_recovery() {
+    let lost = Lost::new().await;
+    let (f, alice) = (&lost.f, lost.alice());
+    let gone = DeviceRequest {
+        device: lost.second,
+    };
+    api::completed(lost.first_api.call::<ops::DeviceRevoke>(&gone).await);
+    let confirm = lost.recovery().await;
+    until(async || {
+        rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+        !lost.left().await.contains(&gone.device)
+    })
+    .await;
+    let confirmed = lost.a.client.call::<ops::Confirm>(&confirm, WAIT);
+    reported(confirmed.await.unwrap(), Outcome::DurablyQueued);
+    assert!(lost.left().await.is_empty());
+    let state = alice.identity_state().await.unwrap();
+    let event = state.recoveries.last().unwrap().event.as_ref().unwrap();
+    assert_eq!(event.device, Some(lost.replacement));
+    lost.close().await;
+}
