@@ -5,7 +5,8 @@
 //! the transcript of its hello and the broker's signed challenge (which carries both capability
 //! offers and the selection), binding the TLS exporter on native direct TLS. From then on every
 //! frame this device sends travels in a [`FrameBatch`] signed with the session key, carried as
-//! one [`SessionBatch`] frame. The session resumes every space from its cursor (burn feed first
+//! one [`SessionBatch`] frame. A device that keeps the authority feeds and holds old ones reads
+//! them first. The session then resumes every space from its cursor (burn feed first
 //! is the broker's catch-up order), flushes the outbox with the entries' stable idempotency
 //! keys, and feeds every delivery through the validation pipeline.
 //!
@@ -271,6 +272,8 @@ pub struct BrokerClient {
 
 const COMMAND_CAPACITY: usize = 64;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a session waits for the authority feeds before it goes on without them.
+const FEEDS_DEADLINE: Duration = Duration::from_secs(5);
 const SEND_WINDOW: usize = 32;
 const SESSION_LIFETIME: DurationMs = DurationMs::from_hours(1);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
@@ -331,33 +334,18 @@ impl BrokerClient {
     where
         T: rtk_proto::Statement + serde::Serialize + Send + 'static,
     {
-        if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
-            return Err(Outcome::Malformed.into());
-        }
-        let used = cap.clone();
-        let body = self
+        let frame = self
             .endpoint
-            .run(move |ctx| {
-                crate::withdrawal::require_usable(ctx.tx, [&used])?;
-                let signed = Signed::sign(request, ctx.inner.keys().signing())?;
-                let bytes = rtk_codec::to_vec(&signed)?;
-                if bytes.len() > 1024 * 1024 {
-                    return Err(Outcome::Malformed.into());
-                }
-                Ok(bytes)
-            })
+            .run(move |ctx| domain_frame(ctx, cap, op, request))
             .await?;
+        self.domain(frame).await
+    }
+
+    /// Send a frame made by [`domain_frame`] and wait for its answer.
+    pub(crate) async fn domain(&self, frame: Frame) -> Result<Frame> {
         let (reply, response) = oneshot::channel();
         self.commands
-            .try_send(Command::Domain {
-                frame: Frame {
-                    cap,
-                    op,
-                    corr: 0,
-                    body,
-                },
-                reply,
-            })
+            .try_send(Command::Domain { frame, reply })
             .map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => SdkError::Outcome(Outcome::Overloaded),
                 mpsc::error::TrySendError::Closed(_) => {
@@ -1095,6 +1083,93 @@ async fn recv_within<T: FrameTransport>(transport: &mut T, deadline: Duration) -
     Ok(frame)
 }
 
+/// A device-signed request to a domain of the broker. The session numbers it.
+pub(crate) fn domain_frame<T>(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    cap: rtk_types::CapabilityId,
+    op: String,
+    request: T,
+) -> Result<Frame>
+where
+    T: rtk_proto::Statement + serde::Serialize,
+{
+    if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
+        return Err(Outcome::Malformed.into());
+    }
+    crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    let signed = Signed::sign(request, ctx.inner.keys().signing())?;
+    let body = rtk_codec::to_vec(&signed)?;
+    if body.len() > 1024 * 1024 {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(Frame {
+        cap,
+        op,
+        corr: 0,
+        body,
+    })
+}
+
+/// Read the authority feeds before this session asks for the messages that waited (§5.1), where
+/// [`read_before_messages`](crate::secret_gate::read_before_messages) says so. A broker that
+/// refuses them or does not answer in time holds up nothing: the session goes on with the feeds
+/// this device has. Returns the other frames that came meanwhile.
+async fn read_feeds<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+) -> Result<Vec<Frame>> {
+    use crate::secret_gate::{FEED_ROUNDS, FeedRound, ask_feeds, take_feeds};
+    let mut others = Vec::new();
+    if !endpoint
+        .run(crate::secret_gate::read_before_messages)
+        .await?
+    {
+        return Ok(others);
+    }
+    let deadline = tokio::time::Instant::now() + FEEDS_DEADLINE;
+    for _ in 0..FEED_ROUNDS {
+        let (query, mut frame) = match ask_feeds(endpoint).await {
+            Ok(asked) => asked,
+            Err(error) if receive::item_error(&error) => return Ok(others),
+            Err(error) => return Err(error),
+        };
+        let corr = session.corr();
+        frame.corr = corr;
+        session.send(vec![frame]).await?;
+        let answer = loop {
+            let Ok(frame) = tokio::time::timeout_at(deadline, session.transport.recv()).await
+            else {
+                tracing::info!(target: "rtk_sdk", "the authority feeds did not come in time");
+                return Ok(others);
+            };
+            let frame = frame?;
+            if frame.corr == corr {
+                break frame;
+            }
+            let over = frame.is::<SessionClose>() || others.len() >= COMMAND_CAPACITY;
+            others.push(frame);
+            if over {
+                return Ok(others);
+            }
+        };
+        if answer.is::<Refused>() {
+            let outcome = answer.open::<Refused>()?.outcome;
+            tracing::info!(target: "rtk_sdk", %outcome, "the authority feeds were refused");
+            return Ok(others);
+        }
+        match take_feeds(endpoint, query, &answer).await {
+            Ok((FeedRound::Complete, _)) => return Ok(others),
+            Ok(_) => {}
+            Err(error) if receive::item_error(&error) => {
+                tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "the authority feeds were not taken");
+                return Ok(others);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(others)
+}
+
 /// The proof-of-possession handshake (§4.9), with the endpoint's installed identity and key,
 /// or with the ones a journaled device-key rotation takes into use (`rotated`, §4.5).
 async fn handshake<T: FrameTransport>(
@@ -1307,6 +1382,13 @@ async fn run_session<T: FrameTransport>(
             Ok(())
         })
         .await?;
+    let early = if *sending {
+        steps
+            .take(SessionStep::Start, read_feeds(endpoint, &mut session))
+            .await?
+    } else {
+        Vec::new()
+    };
     // A space whose record is still short is reported once this session has read it.
     status.send_replace(ClientStatus::Connected {
         session: session.session,
@@ -1323,6 +1405,13 @@ async fn run_session<T: FrameTransport>(
     let mut due = true;
     let mut last_pass = tokio::time::Instant::now();
     let mut maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
+    for frame in early {
+        if let Some(end) =
+            handle_frame(endpoint, &mut inflight, status, attempts, sends, frame).await?
+        {
+            return Ok(end);
+        }
+    }
     loop {
         if std::mem::take(&mut due) {
             last_pass = tokio::time::Instant::now();

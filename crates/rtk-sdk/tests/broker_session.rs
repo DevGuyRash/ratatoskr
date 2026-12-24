@@ -20,7 +20,7 @@ use deployment::Deployment;
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Frame, FrameTransport, PrincipalKind, TransportError};
 use rtk_sdk::{BrokerClient, Connector, OutboxStatus, SpaceKind, WssConnector};
-use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
+use rtk_types::{DurationMs, HasOutcome, MessageRef, Outcome, SpaceId};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -203,6 +203,69 @@ async fn nothing_leaves_before_the_last_page_was_read() {
     );
     b.close().await;
     close_broker_client(a).await;
+}
+
+/// Bob's machine slept for a while. What Alice asked for meanwhile counts when it wakes: his device
+/// reads the authority feeds again before it reads the request (§5.1). Carol's device never reads
+/// them. It takes the request as it did before, and reads on in the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_sent_while_a_device_slept_counts_when_it_wakes() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let world = Deployment::start_on(std::sync::Arc::new(clock.clone())).await;
+    let alice = member(&world, 7361).await;
+    let bob = member(&world, 7362).await;
+    let carol = member(&world, 7363).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let space = world.team((&alice, &a), &[(&bob, &b), (&carol, &c)]).await;
+    b.refresh_authority().await.unwrap();
+    close_broker_client(b).await;
+    close_broker_client(c).await;
+
+    clock.advance(DurationMs::from_mins(6));
+    a.refresh_authority().await.unwrap();
+    let right = rtk_policy::Right::new("send").unwrap();
+    let hour = DurationMs::from_hours(1);
+    let key = alice.endpoint.device_key();
+    let capability = alice
+        .endpoint
+        .grant_capability(space, key, [right].into(), hour);
+    let request = rtk_sdk::RequestSpec {
+        space,
+        thread: alice.endpoint.space_info(space).await.unwrap().main_thread,
+        op: "send".into(),
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: alice.endpoint.now().saturating_add(hour),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, _) = alice.endpoint.request(request).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let asked = alice.endpoint.sent_ref(id).await.unwrap();
+    let after = sent(&alice, &a, space).await;
+    clock.advance(DurationMs::from_mins(4));
+
+    let b = BrokerClient::start(bob.endpoint.clone(), world.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), world.connector());
+    for member in [&bob, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.body(after).await.is_ok()
+        })
+        .await;
+    }
+    let history = bob.endpoint.history(space).await.unwrap();
+    let row = history.iter().find(|row| row.message == asked).unwrap();
+    assert_eq!(row.status, rtk_sdk::HistoryStatus::Validated);
+    close_broker_client(a).await;
+    b.close().await;
+    c.close().await;
 }
 
 /// The log of keys could not be checked for once, and that takes its head away at once. Whoever keeps
