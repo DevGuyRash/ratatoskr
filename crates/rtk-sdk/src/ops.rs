@@ -704,6 +704,13 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            // Also from a stale bundle: the later decision holds, whichever arrives first.
+            crate::blocks::CONTROL if !own => {
+                let heard = crate::blocks::receive(ctx, record, sender, bytes);
+                if let Err(outcome) = receive::verdict(heard)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
+                }
+            }
             // A withdrawal's authority is its release signature and it only ever refuses more,
             // so one read from history applies as a live one does (§23.4).
             crate::withdrawal::CONTROL => {

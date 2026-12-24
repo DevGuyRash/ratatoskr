@@ -615,7 +615,9 @@ impl Endpoint {
             publish_narrowing(ctx, Some(&old), &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
             crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
+            ctx.tx
+                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            crate::blocks::tell(ctx, None)
         })
         .await?;
         self.reconsider_airlock().await;

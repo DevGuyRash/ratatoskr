@@ -1301,13 +1301,13 @@ impl crate::ops::DispatchContext {
                 }
             }
             Step::Block { principal } => {
-                crate::consent::block(&runtime, principal).await?;
+                let holds = crate::consent::block(&runtime, principal).await?;
                 let operation = rtk_api::OperationId::ConsentNarrow;
                 let whom = request
                     .agent
                     .map_or_else(|| "you".to_owned(), |name| format!("the agent {name}"));
                 let reason = format!(
-                    "{principal} is blocked from now on, for {whom} ({}) and on this device only. Every other agent of this installation and every other device needs its own block. Messages in a space you share still arrive.",
+                    "{principal} is blocked from now on, for {whom} ({}), {holds}. Every other agent of this installation needs its own block. Messages in a space you share still arrive.",
                     runtime.principal()
                 );
                 reported(operation, Outcome::DurablyQueued, None, Some(&reason))

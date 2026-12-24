@@ -188,7 +188,7 @@ A person can use a further computer that reads and writes as them. This is **not
 7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
 8. **The new computer is in none of the person's spaces yet.** Run `rtk up` on it first. Then, on the first one, run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. It can take a minute to appear there, and the invitation waits for it. On the first computer `rtk airlock list` says `accepted` once the new one is in. Messages from before do not come along.
 
-The space in which the person writes to themselves is the one that `rtk up` prints under `solo` on the first computer. Invite the new computer into it like into any other. The new one made such a space of its own at its first `rtk up`. Once it is in the first one's, `rtk up` prints the shared one on both. What was written into its own before stays there, on the new computer alone.
+The space in which the person writes to themselves is the one that `rtk up` prints under `solo` on the first computer. Invite the new computer into it like into any other. The new one made such a space of its own at its first `rtk up`. Once it is in the first one's, `rtk up` prints the shared one on both. Whom the person blocks on one of them is then blocked on the other too. What was written into its own before stays there, on the new computer alone.
 
 It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
 
