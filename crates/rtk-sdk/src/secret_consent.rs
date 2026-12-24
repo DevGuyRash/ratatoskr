@@ -393,15 +393,24 @@ impl Endpoint {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
                 let (records, active) = crate::identity_journal::custody(ctx, principal)?;
-                there
-                    .find(|found| {
-                        active.contains(&found.device)
-                            && records
-                                .custodians
-                                .get(&found.device)
-                                .is_some_and(|stated| states(stated, found))
-                    })
-                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+                for found in there {
+                    let Some(stated) = records
+                        .custodians
+                        .get(&found.device)
+                        .filter(|stated| active.contains(&found.device) && states(stated, &found))
+                    else {
+                        continue;
+                    };
+                    // With the key the device has now: one that was stolen and replaced since could
+                    // still sign what a broker then puts before the replacement.
+                    let trust = &ctx.inner.trust;
+                    let key =
+                        crate::facts::device_key(ctx.tx, ctx.now, trust, principal, found.device)?;
+                    if stated.certificate.verify(&key).is_ok() {
+                        return Ok(found);
+                    }
+                }
+                Err(Outcome::PolicyInputStale.into())
             })
             .await?;
         let device = found.device;

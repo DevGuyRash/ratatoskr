@@ -289,6 +289,8 @@ impl OperationSpec {
                 | SpaceClose
                 | SpaceInviteWithdraw
                 | ReportDeclare
+                | SecretRevoke
+                | DeviceRevoke
         ) {
             result.push(F::DurablyQueued);
         }

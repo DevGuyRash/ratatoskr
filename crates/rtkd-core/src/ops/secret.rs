@@ -2182,10 +2182,10 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
     };
     // Only what this device read itself shows that nobody of its principal is there: the server could
     // say so and hide the end.
-    let outside = !matches!(
-        endpoint.endpoint().space_info(space).await,
-        Ok(info) if info.state != rtk_sdk::SpaceState::Removed
-    );
+    let outside = match endpoint.endpoint().space_info(space).await {
+        Ok(info) => info.state == rtk_sdk::SpaceState::Removed,
+        Err(error) => error.outcome() == Outcome::NotFound,
+    };
     let (outcome, elsewhere) = match ending.published {
         Ok(crate::secret_state::Published::At(position)) if ending.stopped.is_ok() => {
             if let Some(unconfirmed) = unconfirmed {

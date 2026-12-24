@@ -2594,6 +2594,32 @@ async fn authority_call<E: ApiExecutor>(
 
 #[cfg(test)]
 mod private_body_tests {
+    /// An operation that did what was asked can say what is left to do about it: the answer to a
+    /// device's removal carries both, and its client reads both.
+    #[test]
+    fn a_removal_answers_with_its_commit_and_what_it_leaves_open() {
+        let committed = rtk_api::dto::Committed {
+            generation: rtk_types::Generation(3),
+            seq: rtk_types::Seq(7),
+        };
+        let answer =
+            super::done_but(super::OperationId::DeviceRevoke, committed, "change it").unwrap();
+        let answer: rtk_api::dto::Response<rtk_api::dto::Committed> =
+            serde_json::from_slice(&serde_json::to_vec(&answer).unwrap()).unwrap();
+        let rtk_api::dto::Reply::Reported {
+            outcome,
+            result: Some(result),
+            reason: Some(reason),
+            ..
+        } = answer.reply
+        else {
+            panic!("a report with its result")
+        };
+        assert_eq!(outcome, rtk_types::Outcome::DurablyQueued);
+        assert_eq!(result.seq, rtk_types::Seq(7));
+        assert_eq!(reason, "change it");
+    }
+
     use super::*;
     use futures::stream;
 
