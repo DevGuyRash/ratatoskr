@@ -3411,13 +3411,29 @@ async fn hand_off(
     serde_json::from_slice(&answer).unwrap()
 }
 
+#[cfg(target_os = "linux")]
+fn code_of(written: &str) -> rtk_identity::RecoveryCode {
+    let code = rtkd_core::recovery::typed(written).unwrap();
+    rtk_identity::RecoveryCode::from_bytes(code.as_ref()).unwrap()
+}
+
+/// What `secret backup` is asked for, with what the recovery code `written` says it seals to.
+#[cfg(target_os = "linux")]
+fn custody_backup(principal: rtk_types::PrincipalId, written: &str, declaration: &str) -> String {
+    let named = code_of(written).bind_backup_key(principal).unwrap();
+    serde_json::json!({
+        "recovery_key": rtk_api::dto::Rce::new(&named).unwrap(),
+        "declaration": declaration,
+    })
+    .to_string()
+}
+
 /// The key of the custody backup in `reply`, as the holder of the recovery code `written` unwraps it.
 #[cfg(target_os = "linux")]
 fn custody_key(reply: &serde_json::Value, written: &str) -> zeroize::Zeroizing<[u8; 32]> {
     let backup: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
         serde_json::from_value(reply["reply"]["result"]["backup"].clone()).unwrap();
-    let code = rtkd_core::recovery::typed(written).unwrap();
-    let code = rtk_identity::RecoveryCode::from_bytes(code.as_ref()).unwrap();
+    let code = code_of(written);
     rtk_custodian::backup::unwrap_key(&backup.decode().unwrap(), &code.backup_key()).unwrap()
 }
 
@@ -3448,8 +3464,11 @@ async fn restore_takes_no_secret_before_it_replaces_the_store(backend: common::B
         panic!("an import is handed off to the custodian: {issued:?}");
     };
     // The opted-in backup of the empty custodian, and the handoff of its restore.
-    let arguments =
-        serde_json::json!({"declaration": rtk_custodian::keys::BACKUP_DECLARATION}).to_string();
+    let arguments = custody_backup(
+        fixture.up.principal,
+        fixture.phone.code(),
+        rtk_custodian::keys::BACKUP_DECLARATION,
+    );
     let (status, backup) = fixture
         .daemon
         .cli(&["secret", "backup", "--args", &arguments], None)
@@ -3575,7 +3594,8 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     let mut both = vec![kept, sliced];
     both.sort();
     assert_eq!(held, both);
-    let backup = |declaration: &str| serde_json::json!({ "declaration": declaration }).to_string();
+    let (principal, code) = (fixture.up.principal, fixture.phone.code().to_owned());
+    let backup = |declaration: &str| custody_backup(principal, &code, declaration);
     // Nobody can have it sealed to a recovery code of their own.
     let thief = rtk_identity::RecoveryCode::generate(&mut rand_core::OsRng);
     let forged = serde_json::json!({
@@ -3713,7 +3733,7 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
     // Another key opens nothing. The person's recovery code gives the right one.
     let wrong = restore(&[7; 32]).await;
     assert_eq!(wrong["reply"]["outcome"], "decrypt-failed", "{wrong}");
-    let key = custody_key(&response, fixture.phone.code());
+    let key = custody_key(&response, &code);
     let restored = restore(&key).await;
     assert_eq!(restored["reply"]["status"], "completed", "{restored}");
     assert!(restored["reply"]["result"]["restored_custodian"].is_string());

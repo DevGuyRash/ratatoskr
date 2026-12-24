@@ -45,22 +45,46 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     // Whoever asks names the passphrase. On a system install that may be an agent of the operator's
     // account, so only the person's recovery code opens a backup of it (§7.9, §17.5).
     #[cfg(target_os = "linux")]
-    if input.passphrase.is_some()
-        && matches!(
-            context.custodian,
-            Some(crate::custody::CustodianPeer::Service(_))
-        )
-    {
+    let installed = matches!(
+        context.custodian,
+        Some(crate::custody::CustodianPeer::Service(_))
+    );
+    #[cfg(not(target_os = "linux"))]
+    let installed = false;
+    if installed && input.passphrase.is_some() {
         return Err(Error::absent(
             "a system install seals a backup to your recovery code alone, because your agents could name a passphrase of their own",
         ));
     }
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
-    let recovery = match recipient(&endpoint, input.recovery_key).await? {
-        Ok(key) => Some(key),
-        Err(_) if input.passphrase.is_some() => None,
-        Err(why) => return Err(why),
+    let (recovery, opens) = match recipient(&endpoint, input.recovery_key).await? {
+        Ok(key) => (
+            Some(key),
+            format!(
+                "The recovery code that `rtkd recovery backup-key` names {} opens this backup.",
+                crate::recovery::backup_key_name(&key)
+            ),
+        ),
+        Err(why) => {
+            let why = why.context().unwrap_or_default();
+            if input.passphrase.is_none() {
+                let more = match installed {
+                    true => "",
+                    false => ". Or have a passphrase open the backup: --passphrase-file FILE",
+                };
+                return Err(Error::Explained {
+                    outcome: Outcome::CapabilityAbsent,
+                    reason: format!("{why}{more}"),
+                });
+            }
+            (
+                None,
+                format!(
+                    "Only the passphrase opens this backup, and your recovery code does not: {why}."
+                ),
+            )
+        }
     };
     let space = match input.space {
         Some(space) => space,
@@ -77,7 +101,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
         recovery,
         expires: input.expires,
     };
-    let mut notices = vec![EXPIRY_NOTICE.to_owned()];
+    let mut notices = vec![EXPIRY_NOTICE.to_owned(), opens];
     let passphrase = match input.passphrase {
         Some(upload) => Some(passphrase(context, upload).await?),
         None => None,
@@ -130,6 +154,12 @@ pub(super) async fn recipient(
 ) -> Result<Result<rtk_crypto::X25519Public>> {
     use rtk_sdk::BackupRecipient;
     let sdk = endpoint.endpoint();
+    // Another device of the person may have replaced the code since this one last read the journal.
+    if let Ok(client) = endpoint.sequencer().await
+        && let Err(error) = sdk.sync_identity(&client).await
+    {
+        tracing::debug!(outcome = %error.outcome(), "the identity journal was not read");
+    }
     if let Some(binding) = binding {
         let binding = binding
             .decode()
@@ -137,18 +167,17 @@ pub(super) async fn recipient(
         sdk.bind_backup_key(binding).await.map_err(|error| {
             Error::refused(
                 error.outcome(),
-                "that is not the word of the recovery code in force: type the code you wrote down last into `rtkd recovery backup-key`",
+                "that is not the word of a recovery code that counts now: type the one you wrote down last into `rtkd recovery backup-key`. While somebody objects to a recovery, no code counts",
             )
         })?;
     }
     Ok(match sdk.backup_recipient().await.map_err(domain)? {
         BackupRecipient::Code(key) => Ok(key),
-        BackupRecipient::Unwritten => Err(Error::refused(
-            Outcome::PolicyDenied,
-            "nobody wrote down this identity's recovery code yet, so it would be lost with this device: link a device of your own, which shows it (`rtk enroll --add-device`), or give --passphrase-file FILE",
+        BackupRecipient::Unwritten => Err(Error::absent(
+            "nobody wrote down this identity's recovery code yet, so it would be lost with this device: link a device of your own, which shows it (`rtk enroll --add-device`)",
         )),
         BackupRecipient::Unknown => Err(Error::absent(
-            "this device does not know what your recovery code seals to: run `rtkd recovery backup-key` on a device of your own and give what it prints as --recovery-key, or give --passphrase-file FILE. A recovery key that is no code, such as a card, opens no backup",
+            "this device does not know what your recovery code seals to: run `rtkd recovery backup-key` on a device of your own and give the `recovery_key` it prints (--recovery-key). A recovery key that is no code, such as a card, opens no backup",
         )),
     })
 }

@@ -225,7 +225,7 @@ rtk device revoke device:…
 
 **For 72 hours after that they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them: once the lost computer is shut out as below, `rtk dm` on their side starts a new conversation instead of the old one, and the person is asked whether to take it.
 
-`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups).
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. The old one also opens the backups made while it counted. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups).
 
 An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
 

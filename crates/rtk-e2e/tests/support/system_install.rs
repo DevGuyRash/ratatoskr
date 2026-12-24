@@ -1264,10 +1264,16 @@ async fn custody(world: &World, report: &mut Report) {
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{written}").unwrap();
     let said = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
-    fs::write("/root/backup-key", said.lines().last().unwrap()).unwrap();
+    let named = said.lines().last().unwrap();
+    fs::write("/root/backup-key", named).unwrap();
+    let named: Value = serde_json::from_str(named).unwrap();
     installed(&["--backup-key".into(), "endpoint=/root/backup-key".into()]);
     earns_sc2("endpoint");
-    let declaration = json!({"declaration": rtk_custodian::keys::BACKUP_DECLARATION}).to_string();
+    let request = json!({
+        "recovery_key": named["recovery_key"],
+        "declaration": rtk_custodian::keys::BACKUP_DECLARATION,
+    })
+    .to_string();
     let made = result(rtk(
         OPERATOR,
         &[
@@ -1276,7 +1282,7 @@ async fn custody(world: &World, report: &mut Report) {
             "secret",
             "backup",
             "--args",
-            &declaration,
+            &request,
         ],
         b"",
     ));
@@ -1289,9 +1295,8 @@ async fn custody(world: &World, report: &mut Report) {
     );
     let backup: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
         serde_json::from_value(made["backup"].clone()).unwrap();
-    let code = rtkd_core::recovery::typed(&written).unwrap();
-    let code = rtk_identity::RecoveryCode::from_bytes(code.as_ref()).unwrap();
-    rtk_custodian::backup::unwrap_key(&backup.decode().unwrap(), &code.backup_key()).unwrap();
+    let backup = backup.decode().unwrap();
+    rtk_custodian::backup::unwrap_key(&backup, &persons_code().backup_key()).unwrap();
     use_once();
     report.step("an installed custodian backs up its secrets for the person's recovery code once root named it, and for nobody else");
 }
@@ -1731,6 +1736,13 @@ fn team(service: &str) -> Value {
     )
 }
 
+/// The recovery code the operator wrote down when they linked the endpoint's second device.
+fn persons_code() -> rtk_identity::RecoveryCode {
+    let written = fs::read_to_string("/root/endpoint.code").unwrap();
+    let code = rtkd_core::recovery::typed(&written).unwrap();
+    rtk_identity::RecoveryCode::from_bytes(code.as_ref()).unwrap()
+}
+
 /// What a hostile agent, which runs as the operator's user, can ask of the services with the
 /// operator's own token: none of it exports a value or key, replaces a custodian's identity or
 /// state, redirects a use, widens a policy or lowers a protection.
@@ -1744,17 +1756,22 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
     // has not named to the custodian.
     let principal: rtk_types::PrincipalId =
         serde_json::from_value(result(ask(&["up"]))["principal"].clone()).unwrap();
-    let own = rtk_identity::RecoveryCode::generate(&mut rand_core::OsRng)
-        .bind_backup_key(principal)
-        .unwrap();
-    let own = data_encoding::BASE64.encode(&rtk_codec::to_vec(&own).unwrap());
+    let says = |code: rtk_identity::RecoveryCode| {
+        let named = code.bind_backup_key(principal).unwrap();
+        data_encoding::BASE64.encode(&rtk_codec::to_vec(&named).unwrap())
+    };
+    let own = says(rtk_identity::RecoveryCode::generate(&mut rand_core::OsRng));
+    let persons = says(persons_code());
     let declaration = rtk_custodian::keys::BACKUP_DECLARATION;
     for (request, outcome) in [
         (
             json!({"recovery_key": own, "declaration": declaration}),
             "signature-invalid",
         ),
-        (json!({ "declaration": declaration }), "capability-absent"),
+        (
+            json!({"recovery_key": persons, "declaration": declaration}),
+            "capability-absent",
+        ),
     ] {
         let backup = ask(&["secret", "backup", "--args", &request.to_string()]);
         refused(&backup, outcome);

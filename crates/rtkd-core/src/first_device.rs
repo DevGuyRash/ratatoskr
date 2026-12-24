@@ -184,7 +184,7 @@ async fn show_code(
         <[u8; 16]>::try_from(secret.as_slice()).map_err(|_| Error::malformed("recovery code"))?,
     );
     println!(
-        "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
+        "You are enrolled as {principal}.\n\n  Recovery code   {}\n\nWrite down the code and the principal and keep them apart from this computer. The code is shown only now. Whoever has it can take over your identity, so type it only into `rtkd recovery` on a device of your own. It also opens the backups you make. Without it and without a device, only the organization can give you a new identity.\n\nNext: rtk --state-dir {} daemon run",
         crate::recovery::written(&secret).as_str(),
         state.display(),
         principal = identity.certificate.statement.principal,

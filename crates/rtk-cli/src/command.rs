@@ -1054,7 +1054,7 @@ pub struct SecretPutArgs {
 /// `rtk secret restore`: the sealed backup, and its own key, which goes straight to the custodian.
 #[derive(Args, Debug)]
 pub struct SecretRestoreArgs {
-    /// A file holding the backup `secret backup` returned (its base64 `backup`).
+    /// A file holding what `rtk --json secret backup` printed, or only its base64 `backup`.
     #[arg(long = "backup")]
     pub backup: PathBuf,
     /// The file with the backup's key that `rtkd recovery open-backup` wrote.
@@ -1522,8 +1522,8 @@ pub enum BackupCommand {
         /// Opt in to plaintext history: the newest 1024 messages of every space, or of --space.
         #[arg(long)]
         with_history: bool,
-        /// A file holding a passphrase that opens the backup too. It is needed where you have no
-        /// recovery code.
+        /// A file holding a passphrase that opens the backup, besides your recovery code or, where
+        /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
         /// How long the backup stays readable.
@@ -3236,7 +3236,13 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
 /// streamed to the custodian's handoff, never sent to the daemon.
 fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, SurfaceError> {
     let backup = std::fs::read_to_string(&args.backup).map_err(|_| SurfaceError::Malformed)?;
-    let request = serde_json::json!({"backup": backup.trim()});
+    // The whole answer of `rtk secret backup --json` holds it too.
+    let reply = serde_json::from_str::<Value>(&backup).ok();
+    let sealed = reply
+        .as_ref()
+        .and_then(|reply| reply.pointer("/reply/result/backup")?.as_str())
+        .unwrap_or(backup.trim());
+    let request = serde_json::json!({ "backup": sealed });
     let seed = read_secret_value_with_capacity(Some(args.key_file.as_path()), Some(32))?;
     if seed.len() != 32 {
         return Err(SurfaceError::Malformed);

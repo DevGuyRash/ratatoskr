@@ -18,7 +18,8 @@ use rtk_proto::{
     Admitter, ControlPayload, DeviceCertificate, Payload, PrincipalKind, Signed, Statement,
 };
 use rtk_sdk::{
-    BrokerClient, ChainEntry, Compose, DeviceSetNotice, IdentityNotice, PrincipalFacts, SpaceKind,
+    BackupRecipient, BrokerClient, ChainEntry, Compose, DeviceSetNotice, IdentityNotice,
+    PrincipalFacts, SpaceKind,
 };
 use rtk_types::{
     ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp,
@@ -235,6 +236,94 @@ async fn an_objection_heard_of_after_a_change_of_key_still_counts() {
     let held = facts().await;
     assert_eq!(devices(&held), [alice.device, phone.device, thief.id]);
     assert!(held.rotations.is_empty());
+}
+
+/// §7.9, §4.6: a backup is sealed to the recovery code in force. A thief's recovery brings a code of
+/// the thief's. From the objection on it seals nothing, also after the person removed the thief's
+/// device and it is still the last code in the chain.
+#[tokio::test]
+async fn a_code_that_was_objected_to_gets_no_backup() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let mut alice = Member::enroll(&pki, 9_521, PrincipalKind::Agent).await;
+    let principal = alice.principal;
+    let code = with_code(&mut alice).await;
+    let recipient = async || alice.endpoint.backup_recipient().await.unwrap();
+    let take = async |notice| {
+        alice
+            .endpoint
+            .take_identity_notices(vec![notice])
+            .await
+            .unwrap();
+        clock.advance(DurationMs::from_mins(1));
+    };
+    assert_eq!(recipient().await, BackupRecipient::Unwritten);
+    alice.endpoint.recovery_code_saved().await.unwrap();
+    let own = code.backup_key().public_key();
+    assert_eq!(recipient().await, BackupRecipient::Code(own));
+
+    // This device holds the controllers, so it decides whose recovery counts.
+    let standing = alice
+        .endpoint
+        .standing_for(
+            principal,
+            rtk_identity::HostMark::default(),
+            common::controller_keys(principal).into(),
+        )
+        .await
+        .unwrap();
+    let standing = IdentityRecord::DeviceStanding(standing);
+    take(journaled(&pki, 1, pki.now(), standing)).await;
+
+    let thief = Device::new(31);
+    let certificate = thief.recovered(principal, &code, pki.now());
+    let recovered_at = pki.now();
+    let recovery = thief.announcement(&certificate, &code);
+    take(journaled(&pki, 2, recovered_at, recovery)).await;
+    let stolen = RecoveryCode::generate(&mut SeededRng::from_u64(7));
+    let named = stolen.bind_backup_key(principal).unwrap();
+    // What the used code said has ended, and nobody has objected to the new one yet.
+    assert_eq!(recipient().await, BackupRecipient::Unknown);
+    let old = code.bind_backup_key(principal).unwrap();
+    assert!(alice.endpoint.bind_backup_key(old).await.is_err());
+    alice.endpoint.bind_backup_key(named.clone()).await.unwrap();
+
+    let event = recovery_event(
+        principal,
+        RecoveryEventKind::RecoveredWithRecoveryKey,
+        Some(thief.id),
+        None,
+        certificate.statement.issued_at,
+        recovered_at,
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+    )
+    .unwrap();
+    let signer = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let veto = DeviceControllerVeto {
+        principal,
+        change: event.digest().unwrap(),
+    };
+    let veto = IdentityRecord::DeviceVeto(Signed::sign(veto, &signer).unwrap());
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal,
+        device: thief.id,
+        removed_at: pki.now().saturating_add(DurationMs::from_mins(1)),
+    };
+    let removal = IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &signer).unwrap(),
+        signer: signer.verifying_key(),
+    });
+    for (position, record, contested) in [(3, veto, true), (4, removal, false)] {
+        take(journaled(&pki, position, pki.now(), record)).await;
+        let state = alice.endpoint.identity_events(principal).await.unwrap();
+        assert_eq!(state.contested_recovery().is_some(), contested);
+        assert_eq!(state.void_codes.is_empty(), contested);
+        assert_eq!(recipient().await, BackupRecipient::Unknown);
+        let refused = alice.endpoint.bind_backup_key(named.clone()).await;
+        assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
+    }
 }
 
 /// §4.6: a device that the recovery code admitted is announced in a space like a linked one, before

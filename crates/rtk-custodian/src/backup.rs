@@ -2,8 +2,8 @@
 //!
 //! Custodian keys are backed up only when the user opts in with the exact declaration, and then
 //! only sealed to the user's recovery key: each backup has a key of its own, which that key wraps,
-//! so what a restoring machine is given opens that one backup. With them go the secrets this custodian holds, each
-//! as its `secret` message payload (the envelope sealed to this custodian's key and the
+//! so what a restoring machine is given opens that one backup. With them go the secrets this
+//! custodian holds, each as its `secret` message payload (the envelope sealed to this custodian's key and the
 //! creator-signed policy), also sealed to the recovery key: a backup is only ciphertext. A
 //! secret with a partitioned budget slice is never backed up, so a restore cannot re-spend uses:
 //! the restored custodian retires it, and those left out as revoked, burned or expired, and never

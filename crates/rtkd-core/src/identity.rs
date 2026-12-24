@@ -914,8 +914,7 @@ pub(crate) async fn redeem_remotely(
 }
 
 /// What a person is told once a recovery is in the journal: only then is the code they typed used up.
-const ANNOUNCED: &str =
-    "The recovery is announced, and the new recovery code counts from now on: destroy the old one.";
+const ANNOUNCED: &str = "The recovery is announced, and the new recovery code counts from now on. The old one still opens the backups you made with it: restore what you need, make a new backup, and then destroy the old code and those backups together.";
 
 /// Have the org's own authority admit a recovered device, where the broker reaches it. `None` where
 /// it does not: the person carries the admission to whoever enrolled them.
@@ -1631,7 +1630,7 @@ pub(crate) async fn enroll_link(
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some("The device is removed, and what was objected to is settled. The new recovery code counts from now on: destroy the old one. If you were recovering, start that again with the new code; the 72 hours begin anew.".into()),
+                    note: Some("The device is removed, and what was objected to is settled. The new recovery code counts from now on. The old one still opens the backups you made with it: make a new backup, and then destroy the old code and those backups together. If you were recovering, start that again with the new code; the 72 hours begin anew.".into()),
                     ..result(runtime)
                 },
             )

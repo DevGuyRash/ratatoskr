@@ -174,7 +174,7 @@ fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
     serde_json::json!({
         "principal": principal,
         "code": written(code).as_str(),
-        "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery` on a device of your own. It also opens the backups made while it counts: keep it, even once another code replaced it, until you have a newer backup.",
+        "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery` on a device of your own. It also opens the backups made while it counts. When another code replaces it, make a new backup, and then destroy this code and the old backups together.",
     })
 }
 
@@ -275,14 +275,20 @@ pub async fn backup_key(principal: PrincipalId) -> Result<()> {
     print(&serde_json::json!({
         "rendered": format!("Backups of principal {principal} will be sealed to your recovery code. Type the recovery code."),
     }))?;
-    let binding = asked(&mut input)
-        .await?
-        .bind_backup_key(principal)
-        .map_err(domain)?;
-    print(&serde_json::json!({
+    print(&said_of_backups(principal, &asked(&mut input).await?)?)
+}
+
+/// The same for a code that `device finish` just showed.
+pub(crate) fn named_backup_key(principal: PrincipalId, code: &[u8]) -> Result<serde_json::Value> {
+    said_of_backups(principal, &RecoveryCode::from_bytes(code).map_err(domain)?)
+}
+
+fn said_of_backups(principal: PrincipalId, code: &RecoveryCode) -> Result<serde_json::Value> {
+    let binding = code.bind_backup_key(principal).map_err(domain)?;
+    Ok(serde_json::json!({
         "recovery_key": text(&binding)?,
         "name": backup_key_name(&binding.statement.key),
-        "note": "Give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever installed a service as root gives it this text in a file and compares the name.",
+        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever installed a service as root gives it this text in a file and compares the name.",
     }))
 }
 
