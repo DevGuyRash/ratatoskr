@@ -10,7 +10,7 @@ use rtk_kt::{KtEntry, LookupIdentifier, TransparencySigningKey};
 use rtk_proto::Signed;
 use rtk_sdk::{MemberPosture, PrincipalFacts};
 use rtk_types::{DurationMs, Generation, Timestamp};
-use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
+use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
 use std::path::Path;
 #[path = "../../../rtkd-core/tests/support/static_kt.rs"]
 mod static_kt;
@@ -198,9 +198,16 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
     (daemons.remove(0), broker, remote)
 }
 
+/// [`provisioned`], where the daemon is a person's and not an agent's.
+pub async fn provisioned_person(env: &Env) -> (Daemon, Process, String) {
+    let person = EnrollAs::Person;
+    let (mut daemons, broker, remote) = deployment(env, &[""], true, None, &person).await;
+    (daemons.remove(0), broker, remote)
+}
+
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, true, None).await
+    deployment(env, configs, true, None, &EnrollAs::Agent).await
 }
 
 /// As [`team`], where the broker's operator names one of them, by index, as its moderator (§13.1).
@@ -209,12 +216,12 @@ pub async fn moderated_team(
     configs: &[&str],
     moderator: usize,
 ) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, true, Some(moderator)).await
+    deployment(env, configs, true, Some(moderator), &EnrollAs::Agent).await
 }
 
 /// As [`team`], but no daemon was told who the others are.
 pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, false, None).await
+    deployment(env, configs, false, None, &EnrollAs::Agent).await
 }
 
 /// The key of the device `daemon` runs on, with which its human answers a ceremony elsewhere. The
@@ -235,6 +242,7 @@ async fn deployment(
     configs: &[&str],
     introduced: bool,
     moderator: Option<usize>,
+    who: &EnrollAs,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -255,7 +263,7 @@ async fn deployment(
             )
             .unwrap();
         }
-        let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+        let runtime = EndpointRuntime::open_as(state.path(), who).await.unwrap();
         now = runtime.endpoint().now();
         identities.push(runtime.endpoint().identity().await.unwrap());
         if anchor.is_none() {
