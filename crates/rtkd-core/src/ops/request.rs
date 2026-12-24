@@ -536,26 +536,11 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::MessageDerived, Request::MessageDerived(input)) => {
-            let mut compose = rtk_sdk::Compose::new(
-                input.space,
-                input.thread,
-                rtk_proto::Payload::Text(rtk_proto::TextPayload {
-                    text: input.text,
-                    supersedes: None,
-                }),
-            );
-            compose.derived_from.extend(input.sources);
-            // Whoever published a refusal says so here too. An `allow` of theirs is about their own
-            // words, and these are made from others'.
-            let decided = endpoint
+            let id = endpoint
                 .endpoint()
-                .default_derivative_policy(input.space)
+                .send_derived(input.space, input.thread, input.text, input.sources)
                 .await
                 .map_err(domain)?;
-            if decided.quote == rtk_proto::DerivativeValue::Deny {
-                compose.derivative_policy = decided;
-            }
-            let id = endpoint.endpoint().send(compose).await.map_err(domain)?;
             let seq = endpoint
                 .sequencer()
                 .await?
