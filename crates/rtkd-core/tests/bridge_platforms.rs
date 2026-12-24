@@ -719,7 +719,8 @@ impl Running {
     /// What is burned while the platform holds the bridge off is never posted there, and what is
     /// said next is.
     async fn burned_unsent(&self) {
-        const HELD_OFF: usize = 8;
+        // As many refusals as make the bridge leave the platform alone for a minute.
+        const HELD_OFF: usize = 3;
         for _ in 0..HELD_OFF {
             self.fake.fail_next(Fault::RateLimited);
         }
