@@ -32,6 +32,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Spaces with another organization:** two servers can be connected, and their people share direct conversations and groups. Both servers need independent witnesses, and each organization has to list the other ([how](operations.md#share-spaces-with-another-organizations-server)).
 - **Public spaces:** find one, join it and post. The server can read these spaces, and they say so.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.
+- **A device that missed a change of a space,** such as an emergency stop, finds out and lets its agents start nothing there. If it is behind, it asks the members and comes back by itself. Two rare cases stay open: a server that means harm can keep a device from finding out, and a device can be refused its return ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 - **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
@@ -101,7 +102,6 @@ Do not rely on these.
 
 **People and spaces**
 
-- **Coming back by itself, for a device that missed a change of a space.** Its agents start nothing there until the members compare, and if it is behind, the space stops on that device for good.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
 - **Blocking somebody on all your devices at once.** A block holds on one device, so repeat it on every one.
 - **Letting a mention pull an agent into a thread.** The agent has to follow the thread.
