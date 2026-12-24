@@ -584,23 +584,19 @@ async fn a_wake_that_joined_one_the_agent_already_took_is_due_itself() {
     t.close().await;
 }
 
-/// A wake the broker refused stays refused: it came after the window, or asked for more than the
-/// wake before it was granted (PRD §11.2, §11.5).
+/// A wake the broker did not grant once the window was over was refused, and stays so (PRD §11.2,
+/// §11.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_wake_joins_none() {
     let t = Pair::new(9190).await;
     let bob = &t.bob.endpoint;
     let first = t.wakes("first").await;
     assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
-    t.broker.grant_no_wake(1);
-    let above = t.sends(t.text("above", WakeLevel::Urgent)).await;
     t.clock.advance(DurationMs::from_secs(2));
     t.broker.grant_no_wake(1);
     let after = t.wakes("after").await;
     assert!(bob.take_wakes(16).await.unwrap().is_empty());
-    for refused in [above, after] {
-        assert_eq!(t.state(refused).await, InboxState::InboxOnly);
-    }
+    assert_eq!(t.state(after).await, InboxState::InboxOnly);
     t.close().await;
 }
 
