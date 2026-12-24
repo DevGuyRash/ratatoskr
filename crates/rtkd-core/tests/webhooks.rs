@@ -735,6 +735,34 @@ fn verdicts(origin: &str) -> UseClause {
         EffectClass::E1,
     )
 }
+/// The whole event `id` as a daemon writes it of a message.
+#[cfg(feature = "test-support")]
+fn written(id: &str) -> Vec<u8> {
+    use rtk_webhooks::event::{Content, Egress, EventId, FrozenEvent};
+    FrozenEvent::egress(
+        Egress {
+            id: EventId::new(id).unwrap(),
+            source: "ratatoskr:principal/one",
+            created: rtk_types::Timestamp::from_millis(1_700_000_000_000),
+            message: MessageRef {
+                space: SpaceId::from_bytes([1; 16]),
+                seq: rtk_types::Seq(1),
+                header_digest: rtk_types::HeaderDigest::from_bytes([1; 32]),
+            },
+            ledger: rtk_proto::LedgerId([1; 16]),
+            provenance: "member",
+            kind: &rtk_types::Kind::Text,
+            content: Content::Text("the build is green"),
+            attachment_handles: &[],
+            burn: &rtk_types::BurnClass::none(),
+            burn_by: None,
+        },
+        None,
+    )
+    .unwrap()
+    .bytes()
+    .to_vec()
+}
 /// Cancelling runs of one repository, which the forge accepts with 202 and nothing else.
 #[cfg(feature = "test-support")]
 fn cancellations(origin: &str) -> UseClause {
@@ -1155,15 +1183,17 @@ async fn local_use() {
         )
         .await
     };
-    let answer = deliver(2, body).await;
+    // What a daemon writes of a message, which alone this adapter signs.
+    let event = written("event-3");
+    let answer = deliver(2, &event).await;
     let Reply::Completed { result: first } = answer else {
         panic!("the first delivery: {answer:?}")
     };
     assert!(first.attempt.is_some());
     let delivered = r.sink.wait_for(1, PATIENCE).await.remove(0);
-    assert_eq!(delivered.body.as_ref(), body);
+    assert_eq!(delivered.body, event);
     assert_eq!(header(&delivered, "webhook-id"), "event-3");
-    let answer = deliver(2, body).await;
+    let answer = deliver(2, &event).await;
     let Reply::Completed { result: again } = answer else {
         panic!("the same call again: {answer:?}")
     };
@@ -1209,7 +1239,7 @@ async fn local_use() {
         2,
         "bound:webhook-v1:deliver_event",
         serde_json::json!({"path": "/hook", "msg_id": "event-3", "repeat": false}),
-        body,
+        &event,
     )
     .await;
     let Reply::Completed { result: late } = late else {
@@ -1251,12 +1281,13 @@ async fn local_use() {
 
     // The sink takes the event, and this endpoint fails before it records that: nobody may read
     // that nothing happened, now or by asking again.
+    let lost_event = written("event-4");
     let failing = async || {
         call(
             5,
             "bound:webhook-v1:deliver_event",
             serde_json::json!({"path": "/hook", "msg_id": "event-4", "repeat": false}),
-            body,
+            &lost_event,
         )
         .await
     };
@@ -1295,7 +1326,7 @@ async fn local_use() {
             5,
             "bound:webhook-v1:deliver_event",
             serde_json::json!({"path": "/hook", "msg_id": "event-4", "repeat": false}),
-            body,
+            &lost_event,
         )
         .await;
         assert!(
@@ -1368,7 +1399,7 @@ async fn local_use() {
         .unwrap();
     }
     assert_eq!(
-        outcome(deliver(2, body).await),
+        outcome(deliver(2, &event).await),
         unknown,
         "a use that happened"
     );
