@@ -684,6 +684,37 @@ async fn an_invitation_made_while_a_removal_is_under_way_counts() {
     team.close().await;
 }
 
+/// Bob leaves, and Alice invites him again at once. Until he is out she is told that he is leaving;
+/// an invitation that is accepted brings him in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_that_is_taken_while_somebody_leaves_brings_them_back() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7501, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let (alice, bob) = (&team.members[ALICE].endpoint, &team.members[BOB]);
+    let leave = bob.endpoint.request_space_leave(team.space).await.unwrap();
+    let asked = team.clients[BOB].wait_accepted(leave, sdk::WAIT).await;
+    let asked = asked.unwrap();
+    sdk::eventually(alice, || async {
+        alice.space_info(team.space).await.unwrap().cursor >= asked
+    })
+    .await;
+    for _ in 0..200 {
+        match alice.invite_member(team.space, bob.principal, None).await {
+            Ok(()) => break,
+            Err(error) => assert_eq!(error.outcome(), Outcome::LeavePending),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    team.until("Bob's return", async || team.is_in(BOB).await)
+        .await;
+    team.close().await;
+}
+
 /// Alice and Bob both invited Carol. Alice, who administers the space, withdraws hers, and with it
 /// ends Bob's: Carol is in by neither, and Bob reads who ended it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

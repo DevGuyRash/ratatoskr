@@ -2862,7 +2862,7 @@ fn removal_under_way(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     person: PrincipalId,
-) -> Result<Option<OutboxId>> {
+) -> Result<Option<(OutboxId, DeviceId)>> {
     let Some(commit) = record.pending_commit else {
         return Ok(None);
     };
@@ -2877,7 +2877,32 @@ fn removal_under_way(
     let theirs = roster(ctx, record.space)?
         .iter()
         .any(|member| member.device == device && member.principal == person);
-    Ok(theirs.then_some(commit))
+    Ok(theirs.then_some((commit, device)))
+}
+/// `person` asked to leave with a device that is still in, other than `except`, whose removal is
+/// under way here. Any member may carry that out, by a commit that says no more than an
+/// administrator's removal does, and an invitation from before ends with it. So nobody is told
+/// that they are invited until they are out.
+fn require_no_leave(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    person: PrincipalId,
+    except: Option<DeviceId>,
+) -> Result<()> {
+    for member in roster(ctx, record.space)? {
+        if member.principal == person
+            && Some(member.device) != except
+            && crate::space_management::self_remove_requested(
+                ctx.tx,
+                record.space,
+                person,
+                member.device,
+            )?
+        {
+            return Err(Outcome::LeavePending.into());
+        }
+    }
+    Ok(())
 }
 /// By which way an invitation lets its invitee in.
 enum Way {
@@ -2932,7 +2957,11 @@ fn invite_by(
                     ordered
                 }
                 // This is the later decision, and a removal that is under way is what comes first.
-                None => removal_under_way(ctx, &record, invitee)?,
+                None => {
+                    let under_way = removal_under_way(ctx, &record, invitee)?;
+                    require_no_leave(ctx, &record, invitee, under_way.map(|(_, device)| device))?;
+                    under_way.map(|(commit, _)| commit)
+                }
             };
         }
         Way::Request(asked) => join_intent = Some(asked.intent),
