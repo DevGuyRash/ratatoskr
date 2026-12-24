@@ -77,11 +77,17 @@ pub enum SdkError {
     /// `policy-input-stale`, and why.
     #[error("policy-input-stale: {}", CLOCKS_APART)]
     ClocksApart,
+    /// What a machine asks for counts but for its dates, which this device's clock reaches within a
+    /// minute: `policy-input-stale`, and why. Asked again then, it is granted.
+    #[error("policy-input-stale: {}", DATED_AHEAD)]
+    DatedAhead,
 }
 
 /// What a person is told for [`SdkError::ClocksApart`].
 pub const CLOCKS_APART: &str =
     "the clocks of this machine and of the server are more than a minute apart; set both right";
+/// What a person is told for [`SdkError::DatedAhead`].
+pub const DATED_AHEAD: &str = "the clock of the machine that asks is a little ahead of this one's; ask again in a minute at most";
 
 /// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -161,7 +167,7 @@ impl HasOutcome for SdkError {
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
             SdkError::SpaceIsPublic => Outcome::PolicyDenied,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
-            SdkError::ClocksApart => Outcome::PolicyInputStale,
+            SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
         }
     }
 
@@ -176,6 +182,7 @@ impl HasOutcome for SdkError {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
+            SdkError::DatedAhead => Some(DATED_AHEAD.to_owned()),
             _ => None,
         }
     }

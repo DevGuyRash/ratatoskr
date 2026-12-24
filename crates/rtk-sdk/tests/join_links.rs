@@ -1317,3 +1317,73 @@ async fn a_yes_is_taken_back_until_the_guest_is_in() {
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
+
+/// The clocks of two machines never agree exactly. A ticket carried by hand enrolls the device
+/// whichever of them is a little ahead: one waits until the date the other gave has come (§4.2).
+/// Further apart than a minute it is refused, and both say why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_enrolls_a_machine_whose_clock_is_a_little_off() {
+    let world = world().await;
+    let alice = &world.alice.endpoint;
+    for (seed, off) in [(461, -1_500), (462, 1_500), (463, -120_000), (464, 120_000)] {
+        let device = new_device_at(
+            &world,
+            seed,
+            std::sync::Arc::new(common::OffClock::new(off)),
+        )
+        .await;
+        let recipient =
+            rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(seed));
+        let grant = alice
+            .issue_enrollment_ticket(
+                recipient.public_key(),
+                PrincipalKind::Agent,
+                rtk_types::KeyCustody::PrincipalHeld,
+                None,
+            )
+            .await
+            .unwrap();
+        let handoff = rtk_sdk::TicketHandoff::open(grant, &recipient).unwrap();
+        let controllers = common::controllers(handoff.ticket.principal.unwrap());
+        let presented = device
+            .present_enrollment_ticket(handoff.ticket, controllers, None, None, None)
+            .await
+            .unwrap();
+        let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+            panic!("an agent needs no ceremony of its own")
+        };
+        let claim = handoff.bearer.claim(*presentation).unwrap();
+        let redeemed = async || {
+            let authority = world.pki.authority.clone();
+            alice
+                .redeem_enrollment_ticket(claim.clone(), authority)
+                .await
+        };
+        let apart = |error: rtk_sdk::SdkError| matches!(error, rtk_sdk::SdkError::ClocksApart);
+        let approval = match redeemed().await {
+            Ok(approval) => {
+                assert!(off < 0, "dated ahead by {off} ms");
+                approval
+            }
+            Err(error) if off == 120_000 => {
+                assert!(apart(error));
+                continue;
+            }
+            Err(error) => {
+                assert!(
+                    off > 0 && matches!(error, rtk_sdk::SdkError::DatedAhead),
+                    "{error}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+                redeemed().await.expect("nothing was taken from the ticket")
+            }
+        };
+        let installed = device.install_link(approval.clone()).await;
+        if off == -120_000 {
+            assert!(apart(installed.unwrap_err()));
+            continue;
+        }
+        assert_eq!(installed.unwrap().credential, approval.credential);
+    }
+    shutdown(world).await;
+}

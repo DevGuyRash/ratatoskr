@@ -1401,6 +1401,28 @@ pub async fn confirm_airlock(
     .unwrap()
 }
 
+/// A clock that runs as the system's does, by so many milliseconds off: what another machine takes the
+/// time to be. Clones run alike.
+#[derive(Clone, Default)]
+pub struct OffClock(Arc<std::sync::atomic::AtomicI64>);
+impl OffClock {
+    pub fn new(ms: i64) -> Self {
+        let clock = Self::default();
+        clock.set(ms);
+        clock
+    }
+    pub fn set(&self, ms: i64) {
+        self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl Clock for OffClock {
+    fn now(&self) -> Timestamp {
+        let right = rtk_env::SystemClock.now().as_millis();
+        let off = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Timestamp::from_millis(right.checked_add_signed(off).unwrap())
+    }
+}
+
 /// A system-clock deployment.
 pub fn system_pki() -> Pki {
     Pki::new(Arc::new(SystemClock))

@@ -729,6 +729,24 @@ impl Endpoint {
         self.inner.clock.now()
     }
 
+    /// Wait until this device's clock has reached `date`, from which on something counts that another
+    /// machine signed for this one. The two clocks may differ by a minute; one that is further
+    /// behind is refused, and says so.
+    pub(crate) async fn reach(&self, date: Timestamp) -> Result<()> {
+        loop {
+            let now = self.now();
+            if date <= now {
+                return Ok(());
+            }
+            if date.is_ahead_of(now) {
+                return Err(SdkError::ClocksApart);
+            }
+            // In short steps, so that a clock that is set right meanwhile is noticed.
+            let left = date.saturating_since(now).as_millis().min(500);
+            tokio::time::sleep(std::time::Duration::from_millis(left)).await;
+        }
+    }
+
     /// Share the endpoint's injected clock with public service drivers, without retaining
     /// the endpoint's compute-pool owner inside one of that pool's jobs.
     pub fn clock(&self) -> Arc<dyn Clock> {
