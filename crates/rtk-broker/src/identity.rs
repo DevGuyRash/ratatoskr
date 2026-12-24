@@ -368,6 +368,8 @@ pub(crate) struct Recoveries {
     keys: std::collections::BTreeMap<rtk_types::DeviceId, Vec<rtk_crypto::VerifyingKey>>,
     /// The rotations of those keys, each with its place in the journal.
     rotations: Vec<(u64, rtk_identity::DeviceKeyRotation)>,
+    /// The devices the journal let in, each as it came.
+    admitted: Vec<rtk_proto::DeviceCertificate>,
     contested: std::collections::BTreeSet<rtk_types::DeviceId>,
     /// The devices whose removal a device and the recovery code decided together.
     pub(crate) settled: std::collections::BTreeSet<rtk_types::DeviceId>,
@@ -382,6 +384,8 @@ pub(crate) struct Recoveries {
 struct Announced {
     device: rtk_types::DeviceId,
     position: u64,
+    /// The code it was made with, and the next one.
+    code: [rtk_crypto::VerifyingKey; 2],
     event: rtk_identity::RecoveryEvent,
     /// The principal's devices immediately before.
     present: Vec<rtk_proto::DeviceCertificate>,
@@ -398,6 +402,23 @@ impl Recoveries {
             }
         }
         None
+    }
+
+    /// The recovered devices whose codes lead to `code`, one after the other. Until the log names
+    /// them, this alone tells them from a device that somebody made up a code for.
+    fn leading_to(
+        &self,
+        mut code: rtk_crypto::VerifyingKey,
+    ) -> std::collections::BTreeSet<rtk_types::DeviceId> {
+        let mut devices = std::collections::BTreeSet::new();
+        for announced in self.announced.iter().rev() {
+            let [spent, next] = announced.code;
+            if next == code {
+                devices.insert(announced.device);
+                code = spent;
+            }
+        }
+        devices
     }
 
     /// Whether somebody objected to the recovery that brought `device`.
@@ -482,6 +503,7 @@ impl Recoveries {
                         .entry(held.device)
                         .or_insert(held.admitted_by);
                     self.know(held.device, held.device_key);
+                    self.admitted.push(held.clone());
                 }
             }
             DeviceSetChange::KeyRotated { rotation, .. }
@@ -607,9 +629,11 @@ where
                         for held in &present {
                             found.know(held.device, held.device_key);
                         }
+                        found.admitted.push(certificate.statement.clone());
                         found.announced.push(Announced {
                             device,
                             position: entry.position(),
+                            code: [spent.signer, spent.rotation.statement.new_key],
                             event: recovery,
                             present,
                         });
@@ -799,8 +823,10 @@ where
     Ok(vec![IdentityLogEntry { receipt, event }])
 }
 
-/// The devices of `principal` that the log names and nobody revoked, where `event` announces that a
-/// recovery signer admitted another: they are the ones that may object (§4.6).
+/// The devices of `principal` that the log or its journal names and nobody removed, where `event`
+/// announces that a recovery signer admitted another: they are the ones that may object (§4.6). The
+/// log follows the journal, so a device let in just before is in the journal alone, among them one
+/// that another recovery brought.
 async fn present<P, J>(
     shared: &Arc<Shared<P, J>>,
     principal: rtk_types::PrincipalId,
@@ -815,23 +841,46 @@ where
     };
     let Ok(rtk_identity::IdentityRecord::Recovery {
         certificate: Some(certificate),
+        code: Some(spent),
         ..
     }) = rtk_identity::IdentityRecord::decode(record)
     else {
         return Ok(None);
     };
-    let mut present = Vec::new();
-    for device in shared
+    let listed = shared
         .kt
         .entry(principal)?
         .map(|entry| entry.devices)
-        .unwrap_or_default()
-    {
-        if device.device != certificate.statement.device
-            && !shared.is_revoked(principal, device.device).await?
+        .unwrap_or_default();
+    let known = recoveries(shared, principal).await?;
+    let before = known.leading_to(spent.signer);
+    let of_known_origin = |device: &rtk_proto::DeviceCertificate| {
+        known.through(device.device).is_none_or(|through| {
+            before.contains(&through) || listed.iter().any(|held| held.device == through)
+        })
+    };
+    let mut candidates = listed.clone();
+    candidates.extend(
+        known
+            .admitted
+            .iter()
+            .filter(|device| of_known_origin(device))
+            .cloned(),
+    );
+    let mut present: Vec<rtk_proto::DeviceCertificate> = Vec::new();
+    for mut device in candidates {
+        if device.device == certificate.statement.device
+            || known.settled.contains(&device.device)
+            || present.iter().any(|held| held.device == device.device)
+            || shared.is_revoked(principal, device.device).await?
         {
-            present.push(device);
+            continue;
         }
+        let keys = known.keys_since(device.device, device.device_key, 0);
+        if let Some(latest) = keys.last() {
+            device.device_key = *latest;
+        }
+        present.push(device);
     }
     Ok(Some(present))
 }
