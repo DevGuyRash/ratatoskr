@@ -591,11 +591,12 @@ async fn create(
     };
     let space = match created {
         Err(error) if error.outcome() == Outcome::SeparationRequired => {
+            let reason = format!("{SEPARATE_OR_ACCEPT}.{}", reachable_keys(endpoint).await);
             return crate::api::reported(
                 operation,
                 Outcome::SeparationRequired,
                 None,
-                Some(SEPARATE_OR_ACCEPT),
+                Some(&reason),
             );
         }
         created => created.map_err(domain)?,
@@ -687,7 +688,16 @@ pub(super) async fn guided(
     if error.outcome() != Outcome::SeparationRequired {
         return Err(error);
     }
-    let mut reason = "PRD §12.9: this principal's controller keys must be where its agents cannot reach them. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.".to_owned();
+    let reason = format!(
+        "PRD §12.9: this principal's controller keys must be where its agents cannot reach them. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.{}",
+        reachable_keys(endpoint).await
+    );
+    crate::api::reported(operation, Outcome::SeparationRequired, None, Some(&reason))
+}
+
+/// Which of this principal's controller keys its agents can reach, and where each is.
+async fn reachable_keys(endpoint: &EndpointRuntime) -> String {
+    let mut reason = String::new();
     if let Ok(custody) = endpoint
         .endpoint()
         .controller_custody(endpoint.principal(), endpoint.device())
@@ -702,7 +712,7 @@ pub(super) async fn guided(
             reason.push('.');
         }
     }
-    crate::api::reported(operation, Outcome::SeparationRequired, None, Some(&reason))
+    reason
 }
 
 fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
