@@ -961,9 +961,10 @@ async fn appealed(env: Env) {
         (reply.status == 200)
             .then(|| rtk_codec::from_slice::<Vec<IdentityLogEntry>>(&reply.body).unwrap())
     };
-    let read = |device: &Identity| {
+    let read = |device: &Identity, after| {
         let read = RecoveryRead {
             principal,
+            after,
             at: now(),
         };
         RecoveryAppeal::Read(Signed::sign(read, &device.key).unwrap())
@@ -971,13 +972,17 @@ async fn appealed(env: Env) {
     let stranger = env.org.identity();
     for nobody in [&stranger, &earlier, &thief] {
         assert!(
-            appeal(read(nobody))
+            appeal(read(nobody, 0))
                 .await
                 .is_none_or(|entries| entries.is_empty())
         );
     }
     // With the recovery comes every other change of the device set.
-    let entries = appeal(read(&founder)).await.unwrap();
+    let entries = appeal(read(&founder, 0)).await.unwrap();
+    let rest = read(&founder, receipt.statement.position);
+    assert_eq!(appeal(rest).await.unwrap(), entries[1..]);
+    let end = read(&founder, entries[4].receipt.statement.position);
+    assert!(appeal(end).await.unwrap().is_empty());
     assert_eq!(entries.len(), 5);
     assert_eq!(entries[0].receipt, receipt);
     let rtk_proto::AuthorityEvent::IdentityRecord { record, .. } = &entries[4].event else {
