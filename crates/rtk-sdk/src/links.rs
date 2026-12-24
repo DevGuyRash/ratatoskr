@@ -42,8 +42,8 @@ pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
 pub(crate) use shortener::register_operations;
 pub use shortener::{
-    MAX_TAG_BYTES, MAX_TAGS, SHORTEN, ShortReleased, ShortUrl, ShortenArgs, ShortenSpec, UNSHORTEN,
-    UnshortenArgs, short_share_url,
+    MAX_TAG_BYTES, MAX_TAGS, OpenShortening, SHORTEN, ShortReleased, ShortUrl, ShortenArgs,
+    ShortenSpec, UNSHORTEN, UnshortenArgs, short_share_url,
 };
 
 const RECORD: &str = "link-record";

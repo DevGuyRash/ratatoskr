@@ -309,7 +309,7 @@ pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimit
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
     EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, HttpSystem, LookupAnswer,
+    ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError, Withheld};

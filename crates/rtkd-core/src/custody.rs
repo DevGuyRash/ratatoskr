@@ -50,6 +50,9 @@ pub struct ExchangeTarget {
     pub client_id: String,
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
+    /// Where the issuer closes an exchange whose end nobody knows, if it offers that.
+    #[serde(default)]
+    pub settlement_url: Option<String>,
 }
 
 /// Authorization codes uploaded for `exchange` creations (§7.11 "exchange", §10.6), held in the
@@ -556,6 +559,13 @@ enum Command {
         attempt: rtk_types::AttemptId,
         ext_key: rtk_proto::ExtKey,
     },
+    /// Have the issuer close the key of an exchange whose end nobody knows (§10.6).
+    CloseExchange {
+        principal: PrincipalId,
+        ext_key: rtk_proto::ExtKey,
+        settlement_url: String,
+        client_id: String,
+    },
     #[cfg(target_os = "linux")]
     IsolatedCell {
         principal: PrincipalId,
@@ -629,6 +639,8 @@ enum Answer {
     Refused(Outcome),
     /// A secret drop box's age recipient.
     Recipient(String),
+    /// What an issuer said about a closed key.
+    ExchangeEnd(rtk_custodian::protocol::ExchangeEnd),
 }
 pub(crate) fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "custodian service")
@@ -798,6 +810,45 @@ impl CustodianPeer {
             Answer::Ingest(answer) => Ok(*answer),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian exchange")),
             _ => Err(Error::malformed("custodian exchange reply")),
+        }
+    }
+    /// How the call `principal` made under `ext_key` ended, by the custodian's own record. It
+    /// calls nobody (§10.2).
+    pub async fn attempted(
+        &self,
+        principal: PrincipalId,
+        ext_key: rtk_proto::ExtKey,
+    ) -> Result<rtk_custodian::protocol::AttemptReport> {
+        match self
+            .gate(GateCall::Attempted { principal, ext_key })
+            .await?
+        {
+            GateAnswer::Attempted(report) => Ok(report),
+            GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "custodian attempt")),
+            _ => Err(Error::malformed("custodian attempt reply")),
+        }
+    }
+    /// Have the issuer of an exchange close its key, where nobody knows how it ended (§10.6).
+    pub async fn close_exchange(
+        &self,
+        principal: PrincipalId,
+        ext_key: rtk_proto::ExtKey,
+        settlement_url: String,
+        client_id: String,
+    ) -> Result<rtk_custodian::protocol::ExchangeEnd> {
+        match decode(
+            &self
+                .command(encode(&Command::CloseExchange {
+                    principal,
+                    ext_key,
+                    settlement_url,
+                    client_id,
+                })?)
+                .await?,
+        )? {
+            Answer::ExchangeEnd(end) => Ok(end),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian settlement")),
+            _ => Err(Error::malformed("custodian settlement reply")),
         }
     }
     /// The age recipient of one secret drop box, whose identity only the custodian holds.
@@ -1039,6 +1090,7 @@ impl CustodianPeer {
                     | GateCall::Ledger { .. }
                     | GateCall::AdapterClasses { .. }
                     | GateCall::Conformance
+                    | GateCall::Attempted { .. }
                     | GateCall::ReserveStatus { .. }
                     | GateCall::Revoke { .. }
                     | GateCall::Burn { .. }
@@ -1514,11 +1566,25 @@ impl Calls {
                                 twin: None,
                                 attempt_id: attempt,
                                 ext_key,
+                                settlement_url: target.settlement_url,
                             },
                         )
                         .await,
                 ))
             }
+            Ok(Command::CloseExchange {
+                principal,
+                ext_key,
+                settlement_url,
+                client_id,
+            }) => match self
+                .custodian
+                .close_exchange(principal, ext_key, &settlement_url, &client_id)
+                .await
+            {
+                Ok(end) => Answer::ExchangeEnd(end),
+                Err(error) => Answer::Refused(error.outcome),
+            },
             #[cfg(target_os = "linux")]
             Ok(Command::Backup { .. }) if self.installed => {
                 Answer::Refused(Outcome::CapabilityAbsent)

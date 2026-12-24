@@ -36,7 +36,7 @@ use std::{
 };
 
 const WAIT: Duration = Duration::from_secs(30);
-const OPERATION: &str = "secret.use";
+pub(crate) const OPERATION: &str = "secret.use";
 
 /// `args`: the same shape a confined tool sends its session, without the use it names.
 #[derive(Deserialize)]

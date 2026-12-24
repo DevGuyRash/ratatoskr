@@ -54,6 +54,9 @@ use crate::request::RequestRecord;
 use crate::space;
 use crate::store::kind;
 
+mod settlement;
+pub use settlement::Shown;
+
 /// What the deployment declares about an external system (§10.2): only a system that keeps
 /// idempotency keys durably, offers lookup by key and retains keys longer than every retry
 /// and redrive horizon is E2; anything else runs as E3.
@@ -760,23 +763,23 @@ impl EffectRunner {
     }
 
     async fn lock(&self, space: SpaceId, request: RequestId) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self
-                .endpoint
-                .inner
-                .effect_locks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            locks.retain(|_, lock| lock.strong_count() != 0);
-            if let Some(lock) = locks.get(&(space, request)).and_then(Weak::upgrade) {
-                lock
-            } else {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert((space, request), Arc::downgrade(&lock));
-                lock
-            }
-        };
-        lock.lock_owned().await
+        self.effect_lock(space, request).lock_owned().await
+    }
+
+    fn effect_lock(&self, space: SpaceId, request: RequestId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .endpoint
+            .inner
+            .effect_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(&(space, request)).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert((space, request), Arc::downgrade(&lock));
+        lock
     }
 
     /// Claim a held request for execution at fencing generation `generation` (§14.2): the claim
@@ -2365,6 +2368,30 @@ struct Run<'a, S> {
 
 type RunStep = std::ops::ControlFlow<EffectOutcome, Box<AttemptLog>>;
 
+/// The permit of the log's current attempt.
+fn permit_of(log: &AttemptLog, ext_key: ExtKey) -> Result<EffectPermit> {
+    let record = log
+        .record
+        .as_ref()
+        .ok_or(SdkError::Invalid("permit without an attempt"))?;
+    Ok(EffectPermit {
+        class: match record.statement.effect_class {
+            EffectClass::E2 => rtk_proto::ExternalClass::E2,
+            EffectClass::E3 => rtk_proto::ExternalClass::E3,
+            // The runner journals an attempt only for an E2 or E3 effect.
+            _ => return Err(crate::store::corrupt("attempt record")),
+        },
+        space: log.space,
+        request: log.request,
+        effect: log.effect,
+        attempt: record.statement.attempt_id,
+        ext_key,
+        claim_generation: record.statement.claim_generation,
+        executor: record.statement.executor,
+        disclosure: record.statement.disclosure_ref,
+    })
+}
+
 impl<S: ExternalSystem> Run<'_, S> {
     fn artifact_response(&self) -> bool {
         self.system.disclosure().is_some_and(|d| {
@@ -2659,29 +2686,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         Ok(())
     }
 
-    fn permit(&self, log: &AttemptLog, ext_key: ExtKey) -> Result<EffectPermit> {
-        let record = log
-            .record
-            .as_ref()
-            .ok_or(SdkError::Invalid("permit without an attempt"))?;
-        Ok(EffectPermit {
-            class: match record.statement.effect_class {
-                EffectClass::E2 => rtk_proto::ExternalClass::E2,
-                EffectClass::E3 => rtk_proto::ExternalClass::E3,
-                // The runner journals an attempt only for an E2 or E3 effect.
-                _ => return Err(crate::store::corrupt("attempt record")),
-            },
-            space: log.space,
-            request: log.request,
-            effect: log.effect,
-            attempt: record.statement.attempt_id,
-            ext_key,
-            claim_generation: record.statement.claim_generation,
-            executor: record.statement.executor,
-            disclosure: record.statement.disclosure_ref,
-        })
-    }
-
     /// PB3: take the one-call permit, then call.
     async fn call(&mut self, mut log: AttemptLog, mut machine: EffectMachine) -> Result<RunStep> {
         let (space, request, approvals) = (log.space, log.request, log.approvals.clone());
@@ -2719,7 +2723,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 Ok(stored)
             })
             .await?;
-        let permit = self.permit(&log, permit.ext_key)?;
+        let permit = permit_of(&log, permit.ext_key)?;
         let args = self.runner.args(log.space, log.request).await?;
         let result = self
             .system
@@ -2956,7 +2960,7 @@ impl<S: ExternalSystem> Run<'_, S> {
     ) -> Result<RunStep> {
         let now = self.endpoint().now();
         let permit = match log.record.as_ref() {
-            Some(_) => self.permit(&log, ext_key)?,
+            Some(_) => permit_of(&log, ext_key)?,
             None => EffectPermit {
                 class: rtk_proto::ExternalClass::E2,
                 space: log.space,
@@ -3022,7 +3026,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                         .await?,
                 )
                 .await?;
-            let permit = self.permit(&log, machine.external_key(&self.effect_key))?;
+            let permit = permit_of(&log, machine.external_key(&self.effect_key))?;
             match self.system.lookup(&permit).await {
                 LookupAnswer::Found(response) => response,
                 LookupAnswer::Burned => return Err(Outcome::TargetBurned.into()),

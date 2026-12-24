@@ -1,4 +1,5 @@
 use super::*;
+use crate::secret_state::Activation;
 use rtk_crypto::OsRng;
 use rtk_custodian::protocol::{CreatorContext, ValueSource};
 use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest};
@@ -18,6 +19,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 mod creation;
 mod recipients;
 mod relay;
+pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
 pub use creation::{CreationDecision, activation_decision};
 
@@ -626,9 +628,8 @@ async fn prepare_put(
                 policy: policy.clone(),
             };
             crate::secret_ends::require_givable(&context, &endpoint, &record).await?;
-            let answer = creation::create(&record, decision, &context).await?;
-            let (record, message) =
-                install(&context, &endpoint, record, answer, None, Vec::new()).await?;
+            let answer = creation::create(&record, decision, &context, None).await?;
+            let (record, message) = install(&context, &endpoint, record, answer, None).await?;
             let handle = record
                 .payload
                 .as_ref()
@@ -943,6 +944,7 @@ async fn plan_record(
         replaced: false,
         outbox: None,
         held: false,
+        exchanging: None,
     };
     Ok((record, request))
 }
@@ -1962,6 +1964,16 @@ async fn ceremony_inner(
         ));
     }
     crate::secret_ends::require_givable(&context, &endpoint, &record).await?;
+    let me = endpoint.principal();
+    let activation = Activation {
+        confirmation: confirmation.clone(),
+        signed: grants.clone(),
+        own: grants_by_use
+            .into_iter()
+            .filter(|((_, recipient), _)| *recipient == me)
+            .map(|(_, (grant, _))| grant)
+            .collect(),
+    };
     let answer = match creation::activation_decision(&record.proposal.decision)?.1 {
         // An import becomes usable only through the custodian's own check of this ceremony.
         None => {
@@ -1969,29 +1981,15 @@ async fn ceremony_inner(
                 .activate(
                     record.creator.clone(),
                     record.policy.handle,
-                    confirmation.clone(),
+                    confirmation,
                     key,
-                    grants.clone(),
+                    grants,
                 )
                 .await?
         }
-        Some(decision) => creation::create(&record, decision, &context).await?,
+        Some(decision) => creation::create(&record, decision, &context, Some(&activation)).await?,
     };
-    let me = endpoint.principal();
-    let own = grants_by_use
-        .into_iter()
-        .filter(|((_, recipient), _)| *recipient == me)
-        .map(|(_, (grant, _))| grant)
-        .collect();
-    let (record, message) = install(
-        &context,
-        &endpoint,
-        record,
-        answer,
-        Some((confirmation, grants)),
-        own,
-    )
-    .await?;
+    let (record, message) = install(&context, &endpoint, record, answer, Some(activation)).await?;
     crate::api::completed(
         operation,
         rtk_api::dto::Committed {
@@ -2010,11 +2008,7 @@ async fn install(
     endpoint: &Arc<crate::endpoint::EndpointRuntime>,
     mut record: crate::secret_state::Record,
     answer: rtk_custodian::protocol::IngestAnswer,
-    activation: Option<(
-        rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
-        Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
-    )>,
-    grants: Vec<rtk_custodian::protocol::GrantFacts>,
+    activation: Option<Activation>,
 ) -> Result<(crate::secret_state::Record, rtk_types::MessageRef)> {
     let mut payload = match answer {
         rtk_custodian::protocol::IngestAnswer::Sealed {
@@ -2040,7 +2034,15 @@ async fn install(
         }
         _ => return Err(Error::malformed("secret activation reply")),
     };
-    if let Some((confirmation, signed)) = activation {
+    record.exchanging = None;
+    record.grants = Vec::new();
+    if let Some(Activation {
+        confirmation,
+        signed,
+        own,
+    }) = activation
+    {
+        record.grants = own;
         // Every recipient's custodian checks the same confirmation, over the same grants.
         let mut bundle = rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(domain)?;
         bundle.activation = Some(confirmation.clone());
@@ -2051,7 +2053,6 @@ async fn install(
     // Every member reads from it whose secret and which generation this is.
     payload.authority = record.authority.clone();
     record.payload = Some(payload);
-    record.grants = grants;
     // An activated rotation becomes the active record (§7.11 "rotate").
     crate::secret_state::save(&context.state_dir, &record)?;
     crate::secret_state::remove_rotation(&context.state_dir, record.policy.handle)?;

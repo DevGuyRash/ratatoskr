@@ -65,6 +65,8 @@ pub mod platform;
 pub mod process;
 #[cfg(any(unix, windows))]
 pub mod recovery;
+
+pub(crate) mod reconciler;
 #[cfg(any(unix, windows))]
 pub mod release;
 pub mod release_desk;
