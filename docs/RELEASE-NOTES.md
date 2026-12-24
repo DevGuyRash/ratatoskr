@@ -96,9 +96,8 @@ Do not rely on these.
 - **A custodian on another machine,** which would keep secrets from your agents without a system install. It is written and switched off, because its test from beginning to end has not passed.
 - **Passing on a secret that somebody else gave you.**
 - **Secrets for every agent of an installation.** Only its first agent can use them.
-- **`secret.use` for programs, language models and shared budgets.** Use `rtk run` for programs.
 - **The same token on two of your computers.** Putting it on the second one again is refused.
-- **Secrets that agents must not read, in spaces made from the `swarm` template.** They are refused to everybody.
+- **Secrets that agents must not read, in spaces made from the `swarm` template.** They are refused to everybody, unless whoever creates the space leaves that rule out.
 - **Reading with a secret under the check of a second, twin credential,** and **several independent verifiers for one secret.** Both need partners outside this project.
 
 **People and spaces**

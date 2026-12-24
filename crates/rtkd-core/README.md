@@ -312,7 +312,20 @@ The same holds on a machine that is still yours: every program of the daemon's a
 
 ## Secrets through the local API
 
-`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
+`secret.use` performs one use of a secret for the caller: `{space, request, handle, use_name, args, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal.
+
+What goes into `args`, and what comes back in `output`, depends on the use:
+
+| Use | `args` | `output` |
+|---|---|---|
+| Bound (`bound:<adapter>:<operation>`) | `{parameters, content_base64?}`, the adapter's typed parameters and the document of an operation that takes one | The fields the adapter lets through |
+| Call to a language model (`openai`, `anthropic`) | The same, and `budget`: the ledger that pays, as `rtk run --budget` takes it. The highest possible price is reserved before the call and settled on the usage the provider reports. Without a ledger the answer is `budget-denied` | The text and the tokens |
+| Contained (`contained-0`) | `{request: {method, path, headers}, content_base64?}`. The secret's ID without `secret:` stands where the credential goes, for example `Authorization: Bearer <id>` | `{status, headers, body_base64}`, with the value removed. The service can still give it away in another form, so the use is marked `reveal_equivalent` |
+| Veiled | Nothing. The program and its arguments are in the secret's policy, and it runs in the custodian's cell | `{symbol}`, one number, always after the same time |
+
+A use whose count is shared between devices takes its place in the space's order first, as with `rtk run`. A delegate names no budget.
+
+**In a space that takes secrets for X2 members only,** as the `swarm` template does, everything here and `rtk run` answer `unsupported-for-recipient`, and `rtk secret put` refuses the secret before it is stored. A device declares X1, because its agents reach more than this daemon's gate. Whoever creates the space can leave the minimum out of its policy (`min_s2_enforcement`). A contained use then still answers `policy-denied` until the member's authority names it in `contained_secret_uses`.
 
 ## Local API and supervised roles
 
