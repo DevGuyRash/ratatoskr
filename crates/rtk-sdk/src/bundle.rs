@@ -311,7 +311,7 @@ fn apply_item(
         BundleItem::Outbound(_) => return Ok(Some(Outcome::SignatureInvalid)),
         BundleItem::SignedOutbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
     };
-    let annotation = deliver.annotation.verify(&ctx.inner.trust.broker)?.clone();
+    let annotation = crate::sequencer::verify_item(ctx, &deliver.annotation)?.clone();
     let message = annotation.message_ref();
     let Some(record) = space::find(ctx.tx, annotation.space)? else {
         return Ok(Some(Outcome::NotAdmitted));
@@ -625,7 +625,10 @@ impl crate::BrokerClient {
         let accepted: rtk_proto::SendAccepted = self
             .request(&relayed, std::time::Duration::from_secs(10))
             .await?;
-        let broker = &self.endpoint.inner.trust.broker;
+        let broker = &self
+            .endpoint
+            .run(move |ctx| crate::sequencer::key(ctx, space))
+            .await?;
         let reference = accepted.annotation.verify(broker)?.message_ref();
         let receipt = accepted.receipt.verify(broker)?;
         if reference.space != space

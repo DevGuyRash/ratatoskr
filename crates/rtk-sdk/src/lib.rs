@@ -203,6 +203,7 @@ mod native_broker;
 mod newcomer;
 mod partner;
 pub mod provision;
+mod sequencer;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
 mod state_control;
 #[cfg(feature = "test-support")]

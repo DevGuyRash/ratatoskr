@@ -3223,6 +3223,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }),
         _ => None,
     };
+    let sequencer = crate::sequencer::key(ctx, target.space)?;
     let rendering = rtk_retention::derivatives::render_quote(
         rtk_retention::derivatives::QuoteContext {
             reply: &reply_class,
@@ -3233,7 +3234,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             managed: &managed,
             max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
             devices: &roster,
-            broker_key: &ctx.inner.trust.broker,
+            broker_key: &sequencer,
         },
         ctx.now,
     );

@@ -456,7 +456,7 @@ impl Endpoint {
                     org: identity.credential.statement.org,
                     device: cert.device,
                     space,
-                    sequencer: rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+                    sequencer: crate::sequencer::id(ctx, space)?,
                     expires: consent.statement.expiry,
                     consent: Some(consent.clone()),
                 },

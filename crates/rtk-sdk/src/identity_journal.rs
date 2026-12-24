@@ -1873,7 +1873,7 @@ impl Endpoint {
                             org: identity.credential.statement.org,
                             device: ctx.inner.device,
                             space: record.space,
-                            sequencer: rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+                            sequencer: crate::sequencer::id(ctx, record.space)?,
                             expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
                             consent: None,
                         },
@@ -1890,7 +1890,7 @@ impl Endpoint {
                 client.request(&upgrade, SUBMIT_TIMEOUT).await;
             self.run(move |ctx| {
                 if let Ok(accepted) = &result
-                    && accepted.receipt.verify(&ctx.inner.trust.broker).is_ok()
+                    && accepted.receipt.verify(&crate::sequencer::key(ctx, space)?).is_ok()
                     && accepted.receipt.statement.validation.statement.permission == upgrade.permission
                 {
                     ctx.tx.put("identity-membership-upgraded", space.as_bytes(), &accepted.receipt)?;

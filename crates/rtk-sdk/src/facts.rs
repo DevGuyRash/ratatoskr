@@ -1877,7 +1877,8 @@ pub(crate) fn verify_tombstone_with(
     tombstone: &Signed<Tombstone>,
     annotation: Option<&rtk_proto::SignedAnnotation>,
 ) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
-    let statement = tombstone.verify(&ctx.inner.trust.broker)?;
+    let sequencer = crate::sequencer::key(ctx, tombstone.statement.signed_header.statement.space)?;
+    let statement = tombstone.verify(&sequencer)?;
     let space = statement.signed_header.statement.space;
     let Some(record) = crate::space::find(ctx.tx, space)? else {
         return Ok(None);
@@ -2100,7 +2101,7 @@ pub(crate) fn verify_tombstone_with(
         )
         .collect();
     let context = rtk_retention::integrity::BurnVerification {
-        broker_key: &ctx.inner.trust.broker,
+        broker_key: &crate::sequencer::key(ctx, record.space)?,
         devices: &roster,
         annotation: &annotation,
         envelope: &envelope,
@@ -2356,7 +2357,8 @@ fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Opti
     if held.is_none() {
         // A burn of a message never held here is recorded once its broker signature verifies,
         // so a reply quoting it renders `target-burned`.
-        tombstone.verify(&ctx.inner.trust.broker)?;
+        let space = statement.signed_header.statement.space;
+        tombstone.verify(&crate::sequencer::key(ctx, space)?)?;
         if crate::space::find(ctx.tx, statement.signed_header.statement.space)?.is_none() {
             return Ok(None);
         }
@@ -2440,7 +2442,7 @@ pub(crate) fn apply_burn_feed(
             record_burn_notice_only(ctx, &notice)?;
         }
     }
-    feed.finish_sync(head, &ctx.inner.trust.broker, ctx.now)?;
+    feed.finish_sync(head, &crate::sequencer::key(ctx, space)?, ctx.now)?;
     ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)
 }
 

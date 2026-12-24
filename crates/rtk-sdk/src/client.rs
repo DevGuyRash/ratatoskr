@@ -628,7 +628,7 @@ impl BrokerClient {
                         )? {
                             notice
                                 .annotation
-                                .verify(&ctx.inner.trust.broker)
+                                .verify(&crate::sequencer::key(ctx, target.space)?)
                                 .map_err(|_| crate::store::corrupt("burn notice"))?;
                             if notice
                                 .notice

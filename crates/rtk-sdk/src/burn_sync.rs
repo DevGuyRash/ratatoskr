@@ -194,7 +194,7 @@ fn settle_one(
     reached: bool,
 ) -> Result<std::result::Result<(), Outcome>> {
     entry
-        .verify(&ctx.inner.trust.broker)
+        .verify(&crate::sequencer::key(ctx, space)?)
         .map_err(|_| crate::store::corrupt("unverified burn"))?;
     let Some((tombstone, annotation)) = &entry.statement.proof else {
         ctx.tx.delete(UNVERIFIED, key)?;
@@ -372,14 +372,15 @@ impl BrokerClient {
             let complete = self
                 .endpoint
                 .run_changed(move |ctx| {
-                    let page = page.verify(&ctx.inner.trust.broker)?;
+                    let sequencer = crate::sequencer::key(ctx, space)?;
+                    let page = page.verify(&sequencer)?;
                     if page.query.space != query.space
                         || page.query.after != query.after
                         || page.query.nonce != query.nonce
                     {
                         return Err(Outcome::SignatureInvalid.into());
                     }
-                    let head = page.head.verify(&ctx.inner.trust.broker)?;
+                    let head = page.head.verify(&sequencer)?;
                     let mut feed: rtk_retention::feed::BurnFeed = ctx
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
@@ -388,7 +389,7 @@ impl BrokerClient {
                         return Err(Outcome::CasConflict.into());
                     }
                     for entry in &page.entries {
-                        let record = entry.verify(&ctx.inner.trust.broker)?;
+                        let record = entry.verify(&sequencer)?;
                         if record.head.position > head.journal.position {
                             return Err(Outcome::Malformed.into());
                         }
@@ -426,12 +427,7 @@ impl BrokerClient {
                             // Old stores need no new authorization to replay it (§8.6).
                             _ => None,
                         };
-                        if match feed.apply_record(
-                            entry,
-                            &ctx.inner.trust.broker,
-                            verified.as_ref(),
-                            true,
-                        ) {
+                        if match feed.apply_record(entry, &sequencer, verified.as_ref(), true) {
                             Ok(effects) => effects,
                             Err(rtk_retention::Error::Contradicted(_)) => {
                                 ctx.tx.put(
@@ -475,7 +471,7 @@ impl BrokerClient {
                         {
                             return Err(Outcome::PolicyInputStale.into());
                         }
-                        match feed.finish_sync(&page.head, &ctx.inner.trust.broker, ctx.now) {
+                        match feed.finish_sync(&page.head, &sequencer, ctx.now) {
                             Ok(()) => {}
                             Err(rtk_retention::Error::Contradicted(reason)) => {
                                 ctx.tx.put("burn-head-conflict", space.as_bytes(), page)?;
