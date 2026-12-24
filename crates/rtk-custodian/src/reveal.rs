@@ -242,6 +242,7 @@ impl Custodian {
                         reveal_equivalent: true,
                         echo_detected: false,
                         attempt: None,
+                        on_behalf_of: None,
                     },
                 )
             })

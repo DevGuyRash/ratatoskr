@@ -1017,8 +1017,9 @@ pub struct DelegateCreateRequest {
     /// Rights the caller holds itself, such as `read`, `send` or `claim`.
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
-    /// Handles the delegate may have used for it. Refused in this build: a secret's journal and
-    /// ledger cannot name a delegate yet.
+    /// Handles of secrets of this space that the delegate may have used for it, with
+    /// `secret.use` or `run`. The caller holds `secret:use` itself; the delegate never gets a
+    /// value, and the space reads in the journal and the use ledger that it asked. Not for `GD`.
     #[serde(default)]
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,

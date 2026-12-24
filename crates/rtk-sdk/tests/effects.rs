@@ -2773,6 +2773,7 @@ impl rtk_sdk::ExternalSystem for CustodianUseContract {
             nonce: [10; 32],
             cell_key: cell.verifying_key(),
             attestation: b"opaque cell attestation".to_vec(),
+            on_behalf_of: None,
         };
         let passport = rtk_proto::Signed::sign(request, &cell).unwrap();
         let decoded: rtk_proto::Signed<rtk_proto::UseRequest> =

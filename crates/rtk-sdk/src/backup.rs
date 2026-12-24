@@ -3,14 +3,14 @@
 //! hints pending fresh authority synchronization, never live authority or executable requests.
 use crate::store::seq_key;
 use crate::{
-    CallResult, Disclosure, EffectPermit, Endpoint, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, LookupAnswer, Result, SdkError,
+    CallResult, DelegateAttribution, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
+    ExternalResponse, ExternalSystem, LookupAnswer, Result, SdkError,
 };
 use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, Passphrase, PassphraseWrapped, X25519Public, X25519Secret,
 };
 use rtk_proto::{
-    DisclosedObject, DisclosurePath, Payload, RecipientClass, SealedBody, SignedAnnotation,
+    DisclosedObject, DisclosurePath, Payload, RecipientClass, SealedBody, Signed, SignedAnnotation,
     SignedHeader,
 };
 use rtk_types::{DurationMs, Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
@@ -102,8 +102,19 @@ struct BackedUpMessage {
     annotation: SignedAnnotation,
     /// When the ceiling it had in its space ends it (§8.3).
     until: Option<Timestamp>,
+    /// Its author's statement that a delegate wrote it (§12.5).
+    attribution: Option<Signed<DelegateAttribution>>,
     body: Zeroizing<Vec<u8>>,
 }
+
+/// What a backup says of a message beside its body. A message that a delegate wrote carries its
+/// author's statement of that as a fourth element; any other keeps the three it always had.
+type Described = (
+    SignedHeader,
+    SignedAnnotation,
+    Option<Timestamp>,
+    Signed<DelegateAttribution>,
+);
 
 /// What a backup may carry of one space's history: its plan travels in the request that journals
 /// the backup.
@@ -130,6 +141,8 @@ pub struct BackupRestored {
 pub struct RestoredMessage {
     pub message: MessageRef,
     pub sender: PrincipalId,
+    /// The sender's delegate that wrote it, where this endpoint knows of one (§12.5).
+    pub on_behalf_of: Option<PrincipalId>,
     pub thread: ThreadId,
     pub kind: Kind,
     pub at: Timestamp,
@@ -190,8 +203,16 @@ fn decode(
         if public.is_empty() {
             continue;
         }
-        let (header, annotation, until): (SignedHeader, SignedAnnotation, Option<Timestamp>) =
-            rtk_codec::from_slice(public)?;
+        let (header, annotation, until, attribution) =
+            match rtk_codec::from_slice::<Described>(public) {
+                Ok((header, annotation, until, signed)) => {
+                    (header, annotation, until, Some(signed))
+                }
+                Err(_) => {
+                    let (header, annotation, until) = rtk_codec::from_slice(public)?;
+                    (header, annotation, until, None)
+                }
+            };
         let body = Zeroizing::new(rtk_codec::read_bytes(&mut rest)?.to_vec());
         let decoded = SealedBody::from_plaintext(&body)?;
         if matches!(decoded.payload, Payload::Secret(_))
@@ -205,6 +226,7 @@ fn decode(
             header,
             annotation,
             until,
+            attribution,
             body,
         });
     }
@@ -493,6 +515,7 @@ impl Endpoint {
                     message: annotation.statement.message_ref(),
                     sender: crate::facts::principal_of(ctx.tx, statement.sender_device)?
                         .ok_or_else(|| crate::store::missing("restored author"))?,
+                    on_behalf_of: crate::delegate::writer(ctx, statement)?,
                     thread: statement.thread,
                     kind: statement.kind.clone(),
                     at: annotation.statement.delivered_at,
@@ -673,6 +696,16 @@ fn restore_history(
             tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up message refused");
             continue;
         }
+        if let Some(attribution) = &held.attribution
+            && let Err(outcome) = crate::receive::verdict(crate::delegate::keep_attribution(
+                ctx,
+                statement,
+                attribution,
+            ))?
+        {
+            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up attribution refused");
+            continue;
+        }
         let key = seq_key(source.space, source.seq);
         ctx.tx.put_with_secret(
             HISTORY,
@@ -791,7 +824,12 @@ fn build(
                     &held.header.statement,
                 )?
                 .ceiling_at(sent)?;
-                let public = rtk_codec::to_vec(&(&held.header, &held.annotation, until))?;
+                let public = match crate::delegate::attribution_of(ctx, &held.header.statement)? {
+                    Some(signed) => {
+                        rtk_codec::to_vec(&(&held.header, &held.annotation, until, signed))?
+                    }
+                    None => rtk_codec::to_vec(&(&held.header, &held.annotation, until))?,
+                };
                 Some((public, body))
             }
             _ => None,

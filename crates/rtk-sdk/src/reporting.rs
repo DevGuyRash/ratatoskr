@@ -202,6 +202,8 @@ pub struct ReportedMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedMessage {
     pub sender_device: DeviceId,
+    /// The sender's delegate that wrote it, where this endpoint knows of one (§12.5).
+    pub on_behalf_of: Option<PrincipalId>,
     pub entry: HistoryEntry,
     /// What it says; nothing when the sender's plaintext does not decode as a message body, which
     /// is itself what a report of a malformed message shows.
@@ -485,6 +487,7 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
     rtk_codec::write_bytes(&mut plaintext, report.plaintext());
     Ok(VerifiedMessage {
         sender_device: device,
+        on_behalf_of: crate::delegate::writer(ctx, &header.statement)?,
         entry: HistoryEntry {
             message: statement.message_ref(),
             sender,

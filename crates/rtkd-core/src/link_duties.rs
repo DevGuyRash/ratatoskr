@@ -329,6 +329,7 @@ impl ShlinkUse for Custody<'_> {
                 None,
                 effect,
                 request,
+                None,
             )
             .await?;
         let GateAnswer::Use(answer) = custodian.gate(GateCall::Use(Box::new(call))).await? else {

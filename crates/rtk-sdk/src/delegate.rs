@@ -146,8 +146,32 @@ impl DelegatedEndpoint {
     pub async fn request(
         &self,
         id: RequestId,
-        mut spec: crate::RequestSpec,
+        spec: crate::RequestSpec,
     ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint.request(spec).await
+    }
+
+    /// The same, where a repeated call is known by `intent`: it returns what the first one queued,
+    /// and another call under the same ID is `cas-conflict`.
+    pub async fn request_idempotent(
+        &self,
+        id: RequestId,
+        spec: crate::RequestSpec,
+        intent: [u8; 32],
+    ) -> Result<(OutboxId, RequestId)> {
+        let (endpoint, spec) = self.asking(id, spec)?;
+        endpoint
+            .request_with_id_idempotent(spec, Some(id), id, intent)
+            .await
+    }
+
+    /// This endpoint and `spec` as the delegate asks it, under the delegate's own capability.
+    fn asking(
+        &self,
+        id: RequestId,
+        mut spec: crate::RequestSpec,
+    ) -> Result<(Endpoint, crate::RequestSpec)> {
         let mut context = (**self
             .endpoint
             .delegate
@@ -158,7 +182,7 @@ impl DelegatedEndpoint {
         spec.capability = context.capability();
         let mut endpoint = self.endpoint.clone();
         endpoint.delegate = Some(Arc::new(context));
-        endpoint.request(spec).await
+        Ok((endpoint, spec))
     }
 
     pub async fn request_info(
@@ -644,6 +668,58 @@ pub(crate) fn recorded_attribution(
             .map_err(|_| crate::store::corrupt("delegate attribution"))?;
     }
     Ok(signed)
+}
+/// What this endpoint holds about who wrote the message with `header`: its author's own statement
+/// that a delegate did, if it made one. None means that no such statement is held here.
+pub(crate) fn attribution_of(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Option<Signed<DelegateAttribution>>> {
+    recorded_attribution(
+        ctx,
+        header.space,
+        header.sender_device,
+        header.idempotency_key,
+    )
+}
+/// The delegate that wrote the message with `header` for its author, where this endpoint knows.
+pub(crate) fn writer(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+) -> Result<Option<PrincipalId>> {
+    Ok(attribution_of(ctx, header)?.map(|signed| signed.statement.principal))
+}
+/// Take over the attribution that came with a copy of an old message (an archive's page, a
+/// backup). The author's signature says who wrote it, and nothing of whoever kept the copy does.
+pub(crate) fn keep_attribution(
+    ctx: &Ctx<'_>,
+    header: &rtk_proto::PublicHeader,
+    signed: &Signed<DelegateAttribution>,
+) -> Result<()> {
+    let a = &signed.statement;
+    if a.space != header.space
+        || a.device != header.sender_device
+        || a.message != header.idempotency_key
+        || header
+            .capability_ref
+            .as_ref()
+            .is_none_or(|token| rtk_crypto::sha256(&token.0) != a.capability_digest)
+        || crate::facts::principal_of(ctx.tx, a.device)? != Some(a.gateway)
+        // A delegate is no member, and must not pass for one.
+        || crate::facts::load(ctx.tx, a.principal)?.is_some()
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    signed.verify(&crate::evidence::historical_signer(ctx, a.device, signed)?)?;
+    match attribution_of(ctx, header)? {
+        Some(held) if held == *signed => Ok(()),
+        Some(_) => Err(Outcome::PolicyDenied.into()),
+        None => ctx.tx.put(
+            ATTRIBUTION,
+            &attribution_key(a.space, a.device, a.message)?,
+            signed,
+        ),
+    }
 }
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,

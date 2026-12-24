@@ -79,28 +79,8 @@ pub(super) async fn dispatch(
                 _ => Err(Error::malformed("custodian inventory reply")),
             }
         }
-        Request::Run(input) => crate::secret_run::run(input, context).await,
-        Request::SecretUse(input) => {
-            #[cfg(feature = "notify")]
-            {
-                match Box::pin(crate::secret_use::use_secret(input, context)).await {
-                    Ok(value) => Ok(value),
-                    Err(error) => {
-                        crate::api::reported(operation, error.outcome(), None, error.reason())
-                    }
-                }
-            }
-            #[cfg(not(feature = "notify"))]
-            {
-                let _ = input;
-                crate::api::reported(
-                    operation,
-                    Outcome::CapabilityAbsent,
-                    None,
-                    Some("bound uses through the local API are not built into this daemon"),
-                )
-            }
-        }
+        Request::Run(input) => crate::secret_run::run(input, context, None).await,
+        Request::SecretUse(input) => use_secret(input, context, None).await,
         Request::SecretRevoke(input) => match revoke(input.handle, context).await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
@@ -159,6 +139,36 @@ pub(super) async fn dispatch(
 /// envelopes and the creator-signed policy unchanged into a space with the final recipient.
 /// Neither the endpoint nor any custodian opens anything: the final custodian verifies the
 /// creator's policy signature and its own key on acceptance.
+/// One bound use, for the caller itself or for its local delegate `behalf` (§12.5).
+pub(super) async fn use_secret(
+    input: rtk_api::dto::SecretUseRequest,
+    context: Arc<DispatchContext>,
+    behalf: Option<Arc<crate::delegates::Live>>,
+) -> Result<Value> {
+    #[cfg(feature = "notify")]
+    {
+        match Box::pin(crate::secret_use::use_secret(input, context, behalf)).await {
+            Ok(value) => Ok(value),
+            Err(error) => crate::api::reported(
+                OperationId::SecretUse,
+                error.outcome(),
+                None,
+                error.reason(),
+            ),
+        }
+    }
+    #[cfg(not(feature = "notify"))]
+    {
+        let _ = (input, context, behalf);
+        crate::api::reported(
+            OperationId::SecretUse,
+            Outcome::CapabilityAbsent,
+            None,
+            Some("bound uses through the local API are not built into this daemon"),
+        )
+    }
+}
+
 async fn forward(
     input: rtk_api::dto::SecretForwardRequest,
     context: Arc<DispatchContext>,

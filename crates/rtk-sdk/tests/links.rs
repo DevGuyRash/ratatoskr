@@ -296,6 +296,52 @@ impl World {
     }
 }
 
+/// §12.5, §13.4: a reader of a snapshot sees that a delegate wrote a message for its author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_names_the_delegate_that_wrote_a_message_for_its_author() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    // Alice lets her messages into snapshots from here on.
+    let (space, _) = space_with_message(&world, "her own words").await;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let delegate = common::local_delegate(endpoint, space, thread, world.pki.now()).await;
+    let id = rtk_types::RequestId::from_bytes([91; 16]);
+    let (outbox, _) = endpoint
+        .as_local_delegate(delegate, id)
+        .await
+        .unwrap()
+        .request(
+            id,
+            rtk_sdk::RequestSpec {
+                space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability: rtk_proto::CapabilityRef(Vec::new()),
+                deadline: world.pki.now().saturating_add(DurationMs::from_mins(30)),
+                parent: None,
+                audience: rtk_proto::Audience::ThreadSubscribers,
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
+    let message = endpoint.sent_ref(outbox).await.unwrap();
+    let repeatable = rtk_links::RetrievalMode::Repeatable;
+    let made = made_over(&world, space, message, LinkLevel::L1, repeatable, None).await;
+    let boxed = world.fetch(&made.url, false).await.unwrap();
+    let content = world.open(&made, &boxed, None).await.unwrap();
+    let snapshot = Snapshot::decode(&content).unwrap();
+    let [shown] = &snapshot.messages[..] else {
+        panic!("one message: {snapshot:?}")
+    };
+    assert_eq!(shown.author, world.alice.principal);
+    assert_eq!(shown.on_behalf_of, Some(delegate));
+    shutdown(world).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     let world = world().await;

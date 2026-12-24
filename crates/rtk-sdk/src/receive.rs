@@ -605,14 +605,13 @@ pub(crate) fn dispatch_consent(
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a
     // notice or a link it creates, is its own act: authority, approvals and its executor's checks
     // decide it, and a rule it published that denies the operation still does. What its gateway
-    // sends for a delegate is the delegate's request, whoever signs the message.
-    let delegated = crate::delegate::recorded_attribution(
-        ctx,
-        record.space,
-        header.sender_device,
-        header.idempotency_key,
-    )?
-    .is_some();
+    // sends for a delegate is the delegate's request, whoever signs the message. A use of a secret
+    // it handed to a delegate on its own machine is its own act: its gate carries that out.
+    let delegated = match crate::delegate::writer(ctx, header)? {
+        None => false,
+        Some(_) if header.sender_device != ctx.inner.device => true,
+        Some(delegate) => !crate::local_delegate::may_use_secrets(ctx, delegate, op)?,
+    };
     if sender == ctx.principal()? && !delegated {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.

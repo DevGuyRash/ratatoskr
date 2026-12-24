@@ -23,6 +23,7 @@
 //! A burn, a lapsed ceiling or a policy that shortens one deletes the wrapped key at once. The
 //! next rotation re-wraps the surviving keys and destroys the old epoch key, so earlier copies of
 //! this device's wrapped keys open nothing. Copies other devices hold rotate with those devices.
+use crate::DelegateAttribution;
 use crate::archive::{self, ArchiveId, ArchivePlan, ArchivedCiphertext, ENTRY, EPOCH, ERASED};
 use crate::endpoint::Ctx;
 use crate::receive::{self, MessageRecord, MessageStatus, verdict};
@@ -32,7 +33,7 @@ use crate::{Compose, Endpoint, PrincipalFacts, Result, SdkError};
 use rtk_crypto::{AeadKey, HpkeEnvelope, X25519Public};
 use rtk_mls::HistoryPolicy;
 use rtk_proto::{
-    Audience, ControlPayload, DisclosurePath, Payload, RecipientClass, SealedBody,
+    Audience, ControlPayload, DisclosurePath, Payload, RecipientClass, SealedBody, Signed,
     SignedAnnotation, SignedHeader,
 };
 use rtk_types::{
@@ -194,12 +195,39 @@ struct Item {
     /// The message, or nothing where the archive has none.
     message: Option<PageMessage>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct PageMessage {
     header: SignedHeader,
     annotation: SignedAnnotation,
     #[serde(with = "serde_bytes")]
     body: Vec<u8>,
+    /// Its author's statement that a delegate wrote it (§12.5). Omitted where there is none, which
+    /// keeps the encoding pages had before they could carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<Signed<DelegateAttribution>>,
+}
+impl<'de> Deserialize<'de> for PageMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            header: SignedHeader,
+            annotation: SignedAnnotation,
+            #[serde(with = "serde_bytes")]
+            body: Vec<u8>,
+            #[serde(default)]
+            attribution: rtk_proto::compat::Newer<Option<Signed<DelegateAttribution>>>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            header: fields.header,
+            annotation: fields.annotation,
+            body: fields.body,
+            attribution: fields.attribution.0,
+        })
+    }
 }
 
 /// An archived message as this endpoint may show it.
@@ -207,6 +235,8 @@ struct PageMessage {
 pub struct ArchivedMessage {
     pub message: MessageRef,
     pub sender: PrincipalId,
+    /// The sender's delegate that wrote it, where this endpoint knows of one (§12.5).
+    pub on_behalf_of: Option<PrincipalId>,
     pub thread: ThreadId,
     pub kind: Kind,
     pub at: Timestamp,
@@ -672,10 +702,12 @@ fn build_page(
                 facts.kt.clear();
                 slot.insert(facts);
             }
+            let attribution = crate::delegate::attribution_of(ctx, &entry.header.statement)?;
             message = Some(PageMessage {
                 header: entry.header,
                 annotation: entry.annotation,
                 body,
+                attribution,
             });
         }
         last = seq;
@@ -1021,6 +1053,9 @@ fn import(
         return Ok(());
     }
     archive::verify_copy(ctx, &message.header, &message.annotation, &message.body)?;
+    if let Some(attribution) = &message.attribution {
+        crate::delegate::keep_attribution(ctx, header, attribution)?;
+    }
     archive::keep(
         ctx,
         archive,
@@ -1176,6 +1211,7 @@ impl Endpoint {
                     message,
                     sender: crate::facts::principal_of(ctx.tx, header.sender_device)?
                         .ok_or_else(|| crate::store::missing("archived author"))?,
+                    on_behalf_of: crate::delegate::writer(ctx, header)?,
                     thread: header.thread,
                     kind: header.kind.clone(),
                     at: entry.annotation.statement.delivered_at,

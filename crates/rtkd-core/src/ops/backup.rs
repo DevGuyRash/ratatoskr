@@ -264,6 +264,7 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
                 sdk.archived_view(rtk_sdk::HistoricalMessage {
                     message: held.message,
                     author: held.sender,
+                    on_behalf_of: held.on_behalf_of,
                     thread: held.thread,
                     kind: held.kind,
                     at: held.at,
