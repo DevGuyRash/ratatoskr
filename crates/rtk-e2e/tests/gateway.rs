@@ -46,12 +46,24 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
+/// Ask to join `space`; returns the request. A space takes requests as soon as those who decide them
+/// have shared its admission key, which their daemon does by itself after the space was made.
+async fn request_to_join(gateway: &GatewayService, space: SpaceId, note: &str) -> Value {
+    let mut request = Value::Null;
+    until("the space takes requests", || {
+        match gateway.ask("join", &[&space.to_string(), note]) {
+            Ok(asked) => request = asked["reply"]["result"]["request"].clone(),
+            Err((outcome, reason)) => assert_eq!(outcome, "not-found", "{reason}"),
+        }
+        !request.is_null()
+    })
+    .await;
+    request
+}
+
 /// Ask to join `space` and have the organization's operator approve what `join list` shows.
 async fn join(organization: &Organization, gateway: &GatewayService, space: SpaceId) -> Value {
-    let asked = gateway
-        .ask("join", &[&space.to_string(), "Serves our build agents"])
-        .unwrap();
-    let request = asked["reply"]["result"]["request"].clone();
+    let request = request_to_join(gateway, space, "Serves our build agents").await;
     let mut shown = Value::Null;
     until("the approver sees the request", || {
         let page = organization.operation(
@@ -127,8 +139,7 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     // One delegate, for one thread.
     let work = organization.thread(space, "work");
     let private = organization.thread(space, "not for the agent");
-    let task = organization.send(space, work, "Please summarise the release");
-    let hidden = organization.send(space, private, "Never shown to the agent");
+    let unopened = organization.send(space, work, "Said before anybody opened anything");
     let agent = PrincipalId::from_bytes(rand_id());
     let authorization = gateway.delegate(
         agent,
@@ -154,6 +165,27 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     );
     assert_eq!(posing.unwrap_err().0, "policy-denied");
     let curl = Curl::new(&gateway, &ca);
+    // What a member writes leaves the space through a gateway only if they said so (§13.5). A
+    // message from before that stays closed.
+    let unopened = json!({"message": unopened});
+    let closed = curl.operation("message.read", &authorization, &unopened);
+    assert_eq!(closed["outcome"], "not-found", "{closed}");
+    // The agent is not told why. Its operator is.
+    let author = organization.principal();
+    let status = gateway.call("gateway.status", &json!({}));
+    assert_eq!(status["closed"][0]["space"], json!(space), "{status}");
+    assert_eq!(status["closed"][0]["authors"], json!([author]), "{status}");
+    let open = |space| {
+        let answer = organization.operation(
+            "consent.publish-derivatives",
+            &json!({"space": space, "value": "allow"}),
+        );
+        let told = answer["explanation"].as_str().unwrap_or_default();
+        assert!(told.contains("cross-post"), "{answer}");
+    };
+    open(space);
+    let task = organization.send(space, work, "Please summarise the release");
+    let hidden = organization.send(space, private, "Never shown to the agent either");
     exercise(
         &organization,
         &curl,
@@ -162,6 +194,11 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         (&task, &hidden),
     )
     .await;
+    let status = gateway.call("gateway.status", &json!({}));
+    assert_eq!(status["closed"], Value::Null, "{status}");
+    // The gateway holds the earlier message by now, and still keeps it closed.
+    let closed = curl.operation("message.read", &authorization, &unopened);
+    assert_eq!(closed["outcome"], "not-found", "{closed}");
 
     // A crash and a restart lose neither the membership nor the delegate, and need no help.
     gateway.kill();
@@ -211,6 +248,7 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let elsewhere = organization.space("another space of the same agent");
     join(&organization, &gateway, elsewhere).await;
     let errands = organization.thread(elsewhere, "errands");
+    open(elsewhere);
     let errand = organization.send(elsewhere, errands, "Still served");
     let there = gateway.delegate(
         second,
@@ -219,7 +257,7 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         &["read"],
         DurationMs::from_mins(30),
     );
-    organization.operation(
+    organization.change(
         "space.remove",
         &json!({"space": space, "principal": principal}),
     );
@@ -326,7 +364,7 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let mut left = Vec::new();
     until("both suggestions are in the space", || {
         left = organization
-            .messages(space)
+            .found(space, "suggestion")
             .into_iter()
             .filter(|message| message["kind"] == "external")
             .collect();
@@ -392,7 +430,11 @@ async fn exercise(
         .filter_map(|message| message["text"].as_str())
         .collect();
     assert!(texts.contains(&"Please summarise the release"), "{inbox}");
-    assert!(!texts.contains(&"Never shown to the agent"));
+    assert_eq!(
+        texts.len(),
+        1,
+        "one thread, and only what its author opened: {inbox}"
+    );
 
     // Reply, once however often it is sent; no other thread takes it.
     let reply = json!({"space": space, "thread": null, "text": "On it", "reply_to": task,
@@ -407,12 +449,7 @@ async fn exercise(
         "not-found"
     );
     until("members read the reply", || {
-        organization
-            .texts(space, work)
-            .iter()
-            .filter(|text| *text == "On it")
-            .count()
-            == 1
+        organization.said(space, work, "On it") == 1
     })
     .await;
 
@@ -438,7 +475,7 @@ async fn exercise(
         "result",
         authorization,
         &json!({"space": space, "generation": 1,
-                "result": {"request": request, "status": "succeeded",
+                "result": {"request": request, "status": "completed",
                            "output": {"summary": "All good"}}}),
     );
     assert_eq!(result["status"], "completed", "{result}");
@@ -461,8 +498,7 @@ async fn exercise(
 
 /// Ask to join `space` and wait for the end of it; returns whether the gateway was admitted.
 async fn ask_to_join(gateway: &GatewayService, space: SpaceId) -> bool {
-    let asked = gateway.ask("join", &[&space.to_string(), ""]).unwrap();
-    let request = asked["reply"]["result"]["request"].clone();
+    let request = request_to_join(gateway, space, "").await;
     let mut progress = Value::Null;
     until("the join ends", || {
         progress =
@@ -488,8 +524,8 @@ async fn a_host_operated_gateway_is_kept_out_of_a_host_confidential_space() {
     let principal = enroll(&organization, &gateway);
     gateway.start().await;
     let undecided = organization.space("decides later");
-    let asked = gateway.ask("join", &[&undecided.to_string(), ""]).unwrap();
-    let asked = json!({"space": undecided, "request": asked["reply"]["result"]["request"]});
+    let asked = request_to_join(&gateway, undecided, "").await;
+    let asked = json!({"space": undecided, "request": asked});
     // Such a space takes a request by hand only after a comparison of codes, so a rule admits.
     let space = organization.host_confidential_space("host must not read");
     organization.admit_members_by_rule(space);

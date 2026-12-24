@@ -919,6 +919,21 @@ pub struct GatewayView {
     pub infrastructure: String,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub delegates: Vec<PrincipalId>,
+    /// Whose messages the delegates cannot read, for each space where that is so (§12.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<GatewayClosedAuthors>,
+}
+
+/// Members whose messages no delegate can read, because they have not allowed them to leave the
+/// space. The delegate is told only `not-found`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayClosedAuthors {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub authors: Vec<PrincipalId>,
+    /// What that means and who can change it.
+    pub explanation: String,
 }
 
 /// The gateway release this installation holds. It was verified before it was written, and it is
