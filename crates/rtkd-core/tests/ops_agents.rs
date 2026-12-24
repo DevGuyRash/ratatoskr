@@ -342,8 +342,8 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         w.daemon.as_mut().unwrap().expect_crash(boundary).await;
         w.restart().await;
         until(async || w.last_run().await.is_some()).await;
-        // An agent that began is shown too, whether its keeper stopped it or it finished first: a
-        // dying daemon whose memory is dumped takes seconds to let go of it.
+        // A run that may have begun is shown too, whether its keeper stopped it or it finished first:
+        // a dying daemon whose memory is dumped takes seconds to let go of it.
         let shown = w.last_run().await.unwrap();
         let earlier = shown.detail.ends_with("; the daemon learned of it later");
         until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
@@ -355,7 +355,6 @@ async fn a_crash_at_any_point_of_a_launch_neither_loses_nor_doubles_the_run() {
         assert!(lines.is_empty() || lines == ["begin"], "{boundary}: {log}");
         if boundary != "agent.launched" {
             assert!(lines.is_empty(), "{boundary}: nothing had been launched");
-            assert!(!earlier, "{boundary}: {shown:?}");
         }
         // The repeated run may have ended before the first look. Only the earlier one can fail.
         assert!(shown.outcome.is_none() || earlier, "{boundary}: {shown:?}");

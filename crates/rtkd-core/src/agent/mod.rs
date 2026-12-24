@@ -339,11 +339,11 @@ async fn settle_earlier(
             let (end, shown) = match recover(&directory).map_err(domain)? {
                 Recovered::Ending => return Ok(false),
                 Recovered::NotStarted if run.started && !directory.exists() => (
-                    // The launch was authorized and its record is gone: the agent may have run.
+                    // The launch was authorized and left no record: the agent may have run.
                     ActivationEnd::Failed(Outcome::Failed),
                     Some((
                         Some(Outcome::OutcomeUnknown { reason: None }),
-                        "its record is gone, so the agent may have run".to_owned(),
+                        "it left no record, so the agent may have run".to_owned(),
                     )),
                 ),
                 Recovered::NotStarted => (ActivationEnd::NotStarted, None),
