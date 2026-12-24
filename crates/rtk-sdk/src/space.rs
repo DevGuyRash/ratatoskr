@@ -4740,6 +4740,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let consented = authorized(&pending);
     let expected = statement.group.clone();
     let space = statement.space;
+    let disputed =
+        crate::contradiction::disputed(ctx.tx, space, None)?.contains(&statement.inviter);
     if behind.is_some() {
         end_stay(ctx, space)?;
     }
@@ -4891,7 +4893,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         (statement.inviter_device, statement.inviter),
         &inviter_key,
         &welcome.state,
-        behind.as_ref(),
+        behind.as_ref().map(|record| (record, disputed)),
     );
     ctx.now = local_now;
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());

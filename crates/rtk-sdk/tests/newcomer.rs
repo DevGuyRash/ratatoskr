@@ -3493,6 +3493,111 @@ async fn what_the_host_damaged_for_two_is_found_out_by_the_one_who_has_it() {
     t.close(vec![c, d]).await;
 }
 
+/// Mallory sends something that opens for nobody and then states another state. If she says that she
+/// lacks something herself, her word changes nothing: the others compare and are sure of each
+/// other. If she says that she read it, they cannot tell and stop, and are shown whose word it
+/// was. She may let them in again, and hands Bob a state without the emergency stop that Alice raised:
+/// he takes nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn garbage_and_a_false_word_lift_no_stop() {
+    #[derive(serde::Serialize)]
+    struct Stated {
+        absent: BTreeSet<Seq>,
+        received: BTreeSet<Seq>,
+        older: Option<()>,
+    }
+    #[derive(serde::Serialize)]
+    struct Anchor {
+        epoch: u64,
+        digest: [u8; 32],
+        missed: Stated,
+    }
+    for (seed, claims) in [(10_561, false), (10_571, true)] {
+        let clock = clock_at(0);
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
+        let (mallory, m) = person(&t, seed + 3, &[&t.alice, &t.bob]).await;
+        t.admit(&mallory).await;
+        t.confirmed(&mallory).await;
+        let (trudy, r) = person(&t, seed + 4, &[&t.alice, &t.bob, &mallory]).await;
+        t.admit(&trudy).await;
+        t.confirmed(&trudy).await;
+        r.close().await;
+        let hire = write("hire", 0, &["invite"], &[mallory.principal]);
+        t.role(RoleMutation::Create, hire, &[&t.alice, &t.bob, &mallory])
+            .await;
+        let (scope, stop) = (AndonScope::Space, AndonControl::StopExecution);
+        let raised = t.alice.endpoint.andon(t.space, scope, stop, true).await;
+        t.a.wait_accepted(raised.unwrap(), WAIT).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+
+        t.away().await;
+        let spare = t.alice_away(seed + 5).await;
+        let garbage = aside(&t, &mallory).await;
+        for member in [&t.alice, &t.bob] {
+            deliver_altered(&t, member, &[garbage], damage).await;
+        }
+        t.alice_back(spare).await;
+        t.back().await;
+        // Nobody is admitted, so that no true statement of Mallory's client goes out.
+        let removal = t.alice.endpoint.remove_device(t.space, trudy.device);
+        t.a.wait_accepted(removal.await.unwrap(), WAIT)
+            .await
+            .unwrap();
+        t.caught_up(&[&t.alice, &t.bob, &mallory]).await;
+        let word = if claims {
+            let lie = FalseState {
+                without_stops: true,
+                ..Default::default()
+            };
+            mallory.endpoint.falsify_state(t.space, lie).await.unwrap();
+            mallory.endpoint.false_anchor(t.space).await.unwrap()
+        } else {
+            let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+            let missed = Stated {
+                absent: BTreeSet::from([Seq(1)]),
+                received: BTreeSet::new(),
+                older: None,
+            };
+            rtk_codec::to_vec(&Anchor {
+                epoch: info.epoch,
+                digest: [7; 32],
+                missed,
+            })
+            .unwrap()
+        };
+        let word = t.send_raw(&mallory, ANCHOR, word).await;
+        m.wait_accepted(word, WAIT).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        let both = [&t.alice, &t.bob];
+        if !claims {
+            m.close().await;
+            let sure = async || t.is_confirmed(both[0]).await && t.is_confirmed(both[1]).await;
+            t.works_it_out(&clock, &both, sure).await;
+            for member in both {
+                assert_eq!(t.state(member).await, SpaceState::Active);
+            }
+            t.close(vec![]).await;
+            continue;
+        }
+        let stopped = async || {
+            let alice = t.state(both[0]).await;
+            alice == SpaceState::Contradicted && t.state(both[1]).await == alice
+        };
+        t.works_it_out(&clock, &both, stopped).await;
+        for member in both {
+            let trouble = member.endpoint.trouble(t.space).await.unwrap();
+            assert!(trouble.disputed_with.contains(&mallory.principal));
+        }
+        t.heard_the_feeds(&[&t.alice, &t.bob, &mallory]).await;
+        let welcome = returning(&t, &t.bob, (&mallory, &m)).await;
+        let refused = t.bob.endpoint.accept_welcome(welcome).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+        assert_eq!(t.state(&t.bob).await, SpaceState::Contradicted);
+        assert_eq!(t.bob.endpoint.andons(t.space).await.unwrap().len(), 1);
+        t.close(vec![m]).await;
+    }
+}
+
 /// Bob sent something that opened for nobody and is gone. Alice is the only one left: there is nobody
 /// she could be behind, so she is sure of her state, and the space does not stop after a week.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
