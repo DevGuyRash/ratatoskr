@@ -1717,13 +1717,23 @@ fn apply_heads(
         {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
-        marks.kt = Some(kt);
-        // A replay proves only the original observation; receiving it again adds no freshness.
-        if marks.kt_at.filter(|at| *at <= ctx.now) > feeds.kt_at {
-            return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+        // The broker alone states this head. It does not take the place of one that independent
+        // witnesses cosigned while that one counts: the label of a space rests on them (§7.6), and
+        // it would fall at every regular read of these feeds.
+        let witnessed = marks.kt_witnesses > 0
+            && marks.kt_at.is_some_and(|at| {
+                at <= ctx.now
+                    && ctx.now.saturating_since(at) <= rtk_types::defaults::KT_MAX_STALENESS
+            });
+        if !witnessed {
+            marks.kt = Some(kt);
+            // A replay proves only the original observation; receiving it again adds no freshness.
+            if marks.kt_at.filter(|at| *at <= ctx.now) > feeds.kt_at {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            marks.kt_at = feeds.kt_at;
+            marks.kt_witnesses = 0;
         }
-        marks.kt_at = feeds.kt_at;
-        marks.kt_witnesses = 0;
     }
     put_marks(ctx.tx, &marks)?;
     for tombstone in feeds.tombstones {
