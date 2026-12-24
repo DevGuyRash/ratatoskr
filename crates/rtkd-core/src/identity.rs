@@ -1851,7 +1851,12 @@ pub(crate) async fn enroll_link(
             }
             let approval = if own_principal && org_authority(runtime).await.is_err() {
                 match admit_elsewhere(runtime, &admission).await? {
-                    Some(approval) => approval,
+                    Some(approval) => {
+                        // It was announced just now, and what is said below goes by the journal.
+                        let client = runtime.sequencer().await?;
+                        endpoint.sync_identity(&client).await.map_err(domain)?;
+                        approval
+                    }
                     None => {
                         return completed(
                             operation,

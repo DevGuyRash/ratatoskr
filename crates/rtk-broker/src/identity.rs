@@ -758,14 +758,13 @@ where
                 }
             }
             IdentityRecord::Settlement(settlement) => {
-                let by = listed
-                    .iter()
-                    .find(|device| found.keys_of(device.device).contains(&settlement.signer));
+                // Also where the log no longer names it: what it settled stands.
+                let by = found.holder(&settlement.signer);
                 let change = (
                     settlement.rotation.clone(),
                     Some(settlement.consent.clone()),
                 );
-                if by.is_some_and(|by| found.through(by.device).is_none())
+                if by.is_some_and(|by| found.through(by).is_none())
                     && settlement.consent.statement.device == settlement.removed()
                     && settlement.removal.verify(&settlement.signer).is_ok()
                     && agreed(
