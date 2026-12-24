@@ -545,7 +545,11 @@ async fn install_links(
 ) {
     for link in &config.links {
         if let Err(error) = install_link(config, gateway, link, broker_key).await {
-            report("a configured link was not installed", &error.outcome);
+            eprintln!(
+                "{}",
+                serde_json::json!({"warning": "a configured link was not installed",
+                    "outcome": error.outcome, "reason": error.reason})
+            );
         }
     }
 }
