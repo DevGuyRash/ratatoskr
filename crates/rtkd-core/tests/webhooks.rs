@@ -439,13 +439,18 @@ impl Running {
         message: MessageRef,
         state: WebhookUndeliveredState,
     ) -> rtk_api::dto::WebhookUndelivered {
-        awaited(&format!("{state:?}"), || async {
-            self.undelivered(registration, message)
-                .await
-                .is_some_and(|row| row.state == state)
-        })
-        .await;
-        self.undelivered(registration, message).await.unwrap()
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let row = self.undelivered(registration, message).await;
+            match row {
+                Some(row) if row.state == state => return row,
+                row => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "not {state:?} but {row:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
     /// A reconciler's word on the delivery `row` shows.
     async fn reconciles(
@@ -1893,6 +1898,8 @@ async fn severed() {
     })
     .await;
     r.base.pass_time(&r.clock, DurationMs::from_mins(40)).await;
+    // Bob's decision is good for an hour, and his endpoint states it again.
+    r.bob_allows().await;
     let not = r.undelivered(id, messages[1]).await.unwrap();
     r.reconciles(&not, rtk_proto::Resolution::ConfirmedNotDone)
         .await;
@@ -1956,10 +1963,13 @@ fn a_later_attempt_that_failed_for_certain_does_not_hide_one_that_may_have_arriv
 async fn hidden() {
     let _serial = SERIAL.lock().await;
     let (r, id) = repeatable().await;
-    // The sink refuses what it may already have acted on.
+    // The sink refuses what it may already have acted on. No attempt is under way meanwhile that
+    // would take the refusal and lose it.
     let refused = r.unanswered(id, "the sixth secret plan").await;
+    r.stop_worker().await;
     r.sink.queue_reply(Answer::Fail(404));
     r.road.is(OPEN);
+    r.start_worker();
     r.base.pass_time(&r.clock, DurationMs::from_secs(10)).await;
     r.becomes(id, refused, WebhookUndeliveredState::OutcomeUnknown)
         .await;

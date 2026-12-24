@@ -79,21 +79,26 @@ pub fn authorize_egress(a: &EgressAuthorization) -> AuthorizationDecision {
         a.burn.clone(),
         a.network.clone(),
     ];
+    // What refuses for good decides, whatever else is not known yet: a delivery nobody may send any
+    // more does not wait for news about something else.
+    let mut stale = None;
     for check in checks {
-        if let Err(e) = check {
-            return if matches!(
-                e,
-                Outcome::PolicyStaleSyncRequired
-                    | Outcome::PolicyInputStale
-                    | Outcome::QuoteHiddenSyncRequired
-            ) {
-                AuthorizationDecision::Deferred(e)
-            } else {
-                AuthorizationDecision::Rejected(e)
-            };
+        match check {
+            Ok(()) => {}
+            Err(
+                e @ (Outcome::PolicyStaleSyncRequired
+                | Outcome::PolicyInputStale
+                | Outcome::QuoteHiddenSyncRequired),
+            ) => {
+                stale.get_or_insert(e);
+            }
+            Err(e) => return AuthorizationDecision::Rejected(e),
         }
     }
-    AuthorizationDecision::Authorized
+    stale.map_or(
+        AuthorizationDecision::Authorized,
+        AuthorizationDecision::Deferred,
+    )
 }
 /// G1–G4 decide content eligibility; G5–G6 are `prepare` → durable `journal_result` → `start`.
 #[derive(Clone, Debug)]
