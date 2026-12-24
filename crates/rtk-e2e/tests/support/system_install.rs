@@ -621,15 +621,18 @@ pub fn guest() {
 
 /// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
 /// left, so that they can run beside one another and one's failure costs no other.
-pub const PARTS: [&str; 5] = ["custody", "veiled", "upgrades", "organization", "removal"];
+pub const PARTS: [&str; 6] = [
+    "custody",
+    "veiled",
+    "upgrades",
+    "organization",
+    "removal",
+    "journey",
+];
 
 /// What does not pass yet: the part that tries it, what it would show, and what is known. They run
 /// only when they are named, and the proof says that it does not cover them.
-pub const OPEN: [(&str, &str, &str); 1] = [(
-    "journey",
-    "the installed `rtkd run` and `rtkd bridge slack` post by themselves",
-    "two installed services join an organization and earn SC-2 there; nobody has seen a post yet",
-)];
+pub const OPEN: [(&str, &str, &str); 0] = [];
 
 async fn part(name: &str, report: &mut Report) {
     // Everything in the journey is made by the people in it, from an empty machine on.

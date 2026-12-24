@@ -10,7 +10,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
 - **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, some of them in the last hours. [How it was checked](#how-it-was-checked) says more.
-- **To connect Slack, GitHub, mail, Matrix or Telegram: no.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins). An ordinary installation cannot run one, and on a system install none has posted by itself yet.
+- **To connect Slack, GitHub, mail, Matrix or Telegram: no.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins). An ordinary installation cannot run one. On a system install only Slack's was run, against a stand-in.
 
 ### Before you start
 
@@ -79,7 +79,7 @@ Do not rely on these.
 
 - **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
 - **A second computer of your own, from linking it to working in your spaces.** The single steps are there ([how](operations.md#a-second-computer-for-the-same-person)). The whole way, and using one of your secrets on that computer, has not been seen passing through the built programs.
-- **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
+- **A bridge to anything but Slack on a system install,** the only kind of installation on Linux that can run one. Slack's bridge and its notices ran there by themselves, against a stand-in. The other bridges were run by the test.
 - **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs, `rtk-calls-media` ([where to put it](../crates/rtkd-core/README.md#telephone-calls)).
 - **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
 

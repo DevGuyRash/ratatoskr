@@ -8,7 +8,7 @@
   {
     "platform": "slack",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/sender.rs; rtkd-core ops_d_notify.rs; slack grammar: rtk-custodian tests/platform.rs. By installed `rtkd run` through an SC-2 custodian: not yet proven (rtk-e2e system_install.rs, part `journey`).",
+    "test_record": "rtk-bridges tests/sender.rs; rtkd-core ops_d_notify.rs; slack grammar: rtk-custodian tests/platform.rs. By installed `rtkd run` through an SC-2 custodian, against a stand-in: rtk-e2e system_install.rs, part `journey`.",
     "at": 1791716460000
   },
   {
@@ -44,7 +44,7 @@
   {
     "platform": "slack",
     "stage": "IngestMirror",
-    "test_record": "rtk-bridges tests; rtkd-core ops_d_bridge.rs; Socket Mode: rtk-custodian platform.rs. By installed `rtkd bridge` through an SC-2 custodian: not yet proven (rtk-e2e system_install.rs, part `journey`).",
+    "test_record": "Stand-in with Slack's two tokens, both directions: rtkd-core bridge_platforms.rs; by installed `rtkd bridge` through an SC-2 custodian: rtk-e2e system_install.rs, part `journey`. Socket Mode: rtk-custodian platform.rs.",
     "at": 1791716820000
   },
   {
