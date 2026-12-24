@@ -1092,14 +1092,24 @@ async fn an_unchecked_newcomer_vouches_for_nobody_and_only_incriminates_itself()
 
     // The body of a false anchor, as the endpoint would encode it.
     #[derive(serde::Serialize)]
+    struct Missed {
+        named: BTreeSet<Seq>,
+        more: bool,
+    }
+    #[derive(serde::Serialize)]
     struct Anchor {
         epoch: u64,
         digest: [u8; 32],
+        missed: Missed,
     }
     let epoch = carol.endpoint.space_info(t.space).await.unwrap().epoch;
     let forged = rtk_codec::to_vec(&Anchor {
         epoch,
         digest: [7; 32],
+        missed: Missed {
+            named: BTreeSet::new(),
+            more: false,
+        },
     })
     .unwrap();
     let forged = t.send_raw(&carol, ANCHOR, forged).await;
@@ -2843,6 +2853,7 @@ async fn a_root_rotation_only_some_have_heard_of_parts_nobody() {
     let (carol, c) = carol_of(&t, 10_103).await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;
+    common::confirm_growth(&t.bob, t.space).await;
     let (statement, _, root) = rotated_root(&t.pki, 10_109);
     let (erin, e) = person(&t, 10_104, &[&t.bob]).await;
     let elsewhere = erin
@@ -3136,6 +3147,8 @@ async fn a_leave_follows_a_text_whose_answer_is_still_out() {
     ));
 
     carol.endpoint.request_space_leave(t.space).await.unwrap();
+    // The answer was lost with the connection.
+    t.broker.cut();
     c.flush();
     eventually(&carol.endpoint, || async {
         t.state(&carol).await == SpaceState::Removed
@@ -3417,6 +3430,7 @@ async fn an_agent_starts_nothing_while_its_device_may_have_missed_a_stop() {
     t.admit(&carol).await;
     t.confirmed(&carol).await;
     t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    common::confirm_growth(&t.bob, t.space).await;
     c.close().await;
     t.away().await;
     let gone = aside(&t, &t.alice).await;
