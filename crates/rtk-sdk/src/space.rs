@@ -1979,6 +1979,23 @@ impl Endpoint {
         self.run(move |ctx| invite(ctx, space, invitee, None)).await
     }
 
+    /// [`invite`](Self::invite) into a space this endpoint made and publishes next. The invitation
+    /// names the number the space is published with, from which its sequencer counts on by itself.
+    pub async fn invite_before_publishing(
+        &self,
+        space: SpaceId,
+        invitee: PrincipalId,
+    ) -> Result<Signed<Invitation>> {
+        self.run(move |ctx| {
+            if broker_generation(ctx.tx, space)?.is_none() {
+                let first = load(ctx.tx, space)?.policy.generation;
+                begin_broker_generation(ctx.tx, space, first, first)?;
+            }
+            invite(ctx, space, invitee, None)
+        })
+        .await
+    }
+
     /// Evaluate an invitation under this principal's consent manifest (§4.3, §12.9). On `allow`
     /// a KeyPackage is generated and a join-consent signed; nothing else is created.
     pub async fn consider_invitation(
