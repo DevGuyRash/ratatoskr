@@ -788,25 +788,20 @@ impl Endpoint {
         self.run(move |ctx| resync_held(ctx.tx, space)).await
     }
 
-    /// What [`drive_rejoin`](Self::drive_rejoin) and
-    /// [`complete_resync`](Self::complete_resync) do for home, for the spaces that `partner`
-    /// sequences, each by itself: a fresh leaf where the old state was given up, then the replay of
-    /// the journal, which ends the hold on effects there.
+    /// What [`drive_rejoin`](Self::drive_rejoin) and [`complete_resync`](Self::complete_resync) do
+    /// for home, for one `space` that a partner sequences: a fresh leaf where the old state was
+    /// given up, then the replay of the journal, which ends the hold on effects there.
     pub(crate) async fn return_to_partner(
         &self,
         client: &crate::BrokerClient,
-        partner: Partner,
+        space: SpaceId,
     ) -> Result<()> {
-        let mut failure = None;
-        for space in self.run(move |ctx| held_with(ctx, &partner)).await? {
-            if let Err(error) = self.return_to_space(client, space).await {
-                failure.get_or_insert(error);
-            }
+        let held = self
+            .run(move |ctx| ctx.tx.exists(PARTNER_HELD, space.as_bytes()))
+            .await?;
+        if !held {
+            return Ok(());
         }
-        failure.map_or(Ok(()), Err)
-    }
-
-    async fn return_to_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
         let away = self
             .run(move |ctx| Ok(space::load(ctx.tx, space)?.state == SpaceState::Rejoining))
             .await?;

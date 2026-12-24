@@ -141,6 +141,8 @@ pub(crate) struct Inner {
     pub partners_compared: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
     /// Those that answered and refused their feeds, when they were last asked.
     pub partners_unfed: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
+    /// How far a round about each space of a partner's got, where it ended before it was through.
+    pub partners_reached: Mutex<BTreeMap<rtk_proto::BrokerId, SpaceId>>,
     /// Timers due before this instant were missed during downtime (§6.10).
     pub opened_at: Timestamp,
 }
@@ -618,6 +620,7 @@ impl Endpoint {
                 partner_sources: Default::default(),
                 partners_compared: Default::default(),
                 partners_unfed: Default::default(),
+                partners_reached: Default::default(),
                 opened_at,
             }),
         }

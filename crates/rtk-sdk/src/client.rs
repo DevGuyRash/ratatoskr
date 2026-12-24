@@ -301,8 +301,11 @@ const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 /// again.
 pub const MAX_APPLY_ATTEMPTS: u32 = 8;
 
-/// How long one round with one partner's broker takes at most.
+/// How long a partner's broker has for the two answers that all its spaces wait for, and how long a
+/// round goes on to begin with another of its spaces.
 const PARTNER_LIMIT: Duration = Duration::from_secs(20);
+/// How long one space of a partner's may take in a round. What was read of its burns stays read.
+const PARTNER_SPACE_LIMIT: Duration = Duration::from_secs(60);
 
 impl BrokerClient {
     /// Fetch a nonce-bound authority snapshot from the live native broker, then apply its
@@ -437,27 +440,29 @@ impl BrokerClient {
     }
 
     /// Take part in the spaces that partners' brokers sequence (§18.1): read each one's authority
-    /// feeds and burns, compare this device's state with what it has seen of it, once in the life of
-    /// this process, and return to spaces that an older copy of the state gave up. Until that is
-    /// done the spaces of that broker wait.
+    /// feeds and compare this device's state with what it has seen of it, once in the life of this
+    /// process. Until that is done the spaces of that broker wait. Then, space by space, replay the
+    /// burns, and return to a space that an older copy of the state gave up.
     ///
     /// Nothing of the own broker's waits for it, so a driver calls this apart from the upkeep of
-    /// home, when [`Endpoint::partners_due`] says so. The partners are asked at the same time, and
-    /// each has [`PARTNER_LIMIT`]; one that is away is asked again with the next call.
+    /// home, when [`Endpoint::partners_due`] says so. The partners are asked at the same time. One
+    /// that is away is asked again with the next call, and one that is slow goes on there with the
+    /// space after the last.
     pub async fn follow_partners(&self) -> Result<()> {
         let partners = self
             .endpoint
             .run(|ctx| crate::sequencer::partners(ctx))
             .await?;
-        let followed = futures::future::join_all(partners.into_iter().map(|partner| async move {
-            let done = tokio::time::timeout(PARTNER_LIMIT, self.follow(partner)).await;
-            (partner, done.unwrap_or(Err(Outcome::TimedOut.into())))
-        }));
+        let followed = futures::future::join_all(
+            partners
+                .into_iter()
+                .map(|partner| async move { (partner, self.follow(partner).await) }),
+        );
         for (partner, done) in followed.await {
             match done {
                 Ok(()) => {}
                 Err(error) if receive::item_error(&error) => {
-                    tracing::info!(target: "rtk_sdk", org = %partner.org, outcome = %error.outcome(), "a partner's server did not answer; its spaces wait");
+                    tracing::info!(target: "rtk_sdk", org = %partner.org, outcome = %error.outcome(), "a partner's server did not answer everything; what is open waits");
                 }
                 Err(error) => return Err(error),
             }
@@ -466,11 +471,41 @@ impl BrokerClient {
     }
 
     async fn follow(&self, partner: crate::sequencer::Partner) -> Result<()> {
-        let spaces = self
+        let began = tokio::time::Instant::now();
+        // The two answers every space there waits for come first, however many there are.
+        tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
+            .await
+            .unwrap_or(Err(Outcome::TimedOut.into()))?;
+        let mut failure = None;
+        let round = self
             .endpoint
-            .run(move |ctx| crate::sequencer::spaces_of(ctx, &partner))
+            .run(move |ctx| crate::sequencer::round(ctx, &partner))
             .await?;
-        self.synchronize_burns_in(spaces).await?;
+        let last = round.last().copied();
+        for space in round {
+            let done = async {
+                self.synchronize_burns_in(vec![space]).await?;
+                self.endpoint.return_to_partner(self, space).await
+            };
+            let done = tokio::time::timeout(PARTNER_SPACE_LIMIT, done).await;
+            if let Err(error) = done.unwrap_or(Err(Outcome::TimedOut.into())) {
+                failure.get_or_insert(error);
+            }
+            let open = (Some(space) != last).then_some(space);
+            self.endpoint
+                .run(move |ctx| {
+                    crate::sequencer::reached(ctx, &partner, open);
+                    Ok(())
+                })
+                .await?;
+            if began.elapsed() >= PARTNER_LIMIT {
+                break;
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn listen_to(&self, partner: crate::sequencer::Partner) -> Result<()> {
         // The feeds come before the comparison: what waited in those spaces is judged under them as
         // it comes in, and it comes once the comparison is done.
         let fed = crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await;
@@ -493,7 +528,7 @@ impl BrokerClient {
         {
             self.compare_with(partner).await?;
         }
-        self.endpoint.return_to_partner(self, partner).await
+        Ok(())
     }
 
     async fn compare_with(&self, partner: crate::sequencer::Partner) -> Result<()> {
