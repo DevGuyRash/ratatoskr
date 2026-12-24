@@ -835,7 +835,7 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
             "space": space, "thread": null, "text": words,
             "idempotency_key": rtk_types::RequestId::from_bytes([tag; 16]),
             "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
-            "burn": {"triggers": ["view-once"]},
+            "burn": ["view-once"],
         });
         machine.rtk(None, &["send", "--args", &args.to_string()])
     };
