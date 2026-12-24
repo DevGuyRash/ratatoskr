@@ -44,6 +44,13 @@ struct Team {
     clients: Vec<Arc<BrokerClient>>,
     space: SpaceId,
 }
+/// `member`'s client, released as a daemon releases its own once it is attached: until then it
+/// neither sends nor reads a space.
+async fn connect(world: &Deployment, member: &Member) -> Arc<BrokerClient> {
+    let client = world.client(member).await;
+    client.flush();
+    client
+}
 impl Team {
     async fn new(seed: u64, people: u64) -> Self {
         Self::new_on(Arc::new(SystemClock), seed, people).await
@@ -60,7 +67,7 @@ impl Team {
                     KeyCustody::PrincipalHeld,
                 )
                 .await;
-            let client = world.client(&member).await;
+            let client = connect(&world, &member).await;
             // Everybody publishes how a stranger reaches it.
             let first = member.endpoint.drive_introductions(&client, None).await;
             first.unwrap();
@@ -228,7 +235,7 @@ impl Team {
             )
             .await
             .unwrap();
-        let client = self.world.client(&device).await;
+        let client = connect(&self.world, &device).await;
         let first = device.endpoint.drive_introductions(&client, None).await;
         first.unwrap();
         self.members.push(device);
@@ -257,7 +264,7 @@ impl Team {
     async fn restart(&mut self, who: usize) {
         close_broker_client(self.clients.remove(who)).await;
         self.members[who].reopen(&self.world.pki).await;
-        let client = self.world.client(&self.members[who]).await;
+        let client = connect(&self.world, &self.members[who]).await;
         self.clients.insert(who, client);
     }
     async fn close(self) {
@@ -880,7 +887,7 @@ async fn a_member_who_joined_unheard_stays_when_it_is_invited_again() {
     close_broker_client(before).await;
     team.invite(ALICE, BOB).await;
     for who in [ALICE, BOB] {
-        let client = team.world.client(&team.members[who]).await;
+        let client = connect(&team.world, &team.members[who]).await;
         team.clients.push(client);
     }
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);

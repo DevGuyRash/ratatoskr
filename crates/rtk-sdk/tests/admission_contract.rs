@@ -637,146 +637,158 @@ enum Misdated {
 /// PRD §7.7: the times a host signs prove nothing against a member. An administrator whose right
 /// runs out later removes somebody, and the host dates what Carol gets so that the right does not
 /// count when she judges the commit. She stops, and is told of a dispute with Bob, not of a fault.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_administrator_is_not_blamed_for_the_times_the_host_signs() {
-    for (seed, case) in [
-        (7601, Misdated::Commit),
-        (7611, Misdated::Role),
-        (7621, Misdated::Grant),
-        (7631, Misdated::RoleBeforeAnEpoch),
-    ] {
-        let pki = common::system_pki();
-        let broker = pki.sqlite_broker();
-        let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
-        let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
-        let dave = Member::enroll(&pki, seed + 3, PrincipalKind::Human).await;
-        let erin = Member::enroll(&pki, seed + 4, PrincipalKind::Human).await;
-        let all = [&alice, &bob, &carol, &dave, &erin];
-        for (at, one) in all.iter().enumerate() {
-            for other in &all[at + 1..] {
-                introduce(one, other).await;
-            }
+async fn blames_nobody(seed: u64, case: Misdated) {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
+    let dave = Member::enroll(&pki, seed + 3, PrincipalKind::Human).await;
+    let erin = Member::enroll(&pki, seed + 4, PrincipalKind::Human).await;
+    let all = [&alice, &bob, &carol, &dave, &erin];
+    for (at, one) in all.iter().enumerate() {
+        for other in &all[at + 1..] {
+            introduce(one, other).await;
         }
-        let clients =
-            all.map(|member| BrokerClient::start(member.endpoint.clone(), broker.connector()));
-        for client in &clients {
-            client.connected(WAIT).await.unwrap();
-        }
-        let [a, b, c, d, e] = clients;
-        let space = alice
+    }
+    let clients =
+        all.map(|member| BrokerClient::start(member.endpoint.clone(), broker.connector()));
+    for client in &clients {
+        client.connected(WAIT).await.unwrap();
+    }
+    let [a, b, c, d, e] = clients;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    for member in [&bob, &carol, &dave, &erin] {
+        join(&pki, &alice, &a, member, space).await;
+    }
+    let at_most = |member: &Member| {
+        let endpoint = member.endpoint.clone();
+        async move { endpoint.space_info(space).await.unwrap().cursor }
+    };
+    // A device that is not sure of its own state names nobody anyhow, so Carol is.
+    common::eventually(&carol.endpoint, || async {
+        carol.endpoint.state_confirmation(space).await.unwrap()
+            == rtk_sdk::StateConfirmation::Confirmed
+    })
+    .await;
+    // Carol reads the rest as the host hands it to her.
+    c.close().await;
+    let read = at_most(&carol).await;
+    let expires = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(2));
+    let admin = || [rtk_policy::Right::new("space:admin").unwrap()].into();
+    let log = broker.log(space).await.len();
+    if case == Misdated::Grant {
+        a.issue_grant(
+            space,
+            bob.principal,
+            bob.endpoint.device_key(),
+            admin(),
+            expires,
+            None,
+        )
+        .await
+        .unwrap();
+    } else {
+        let role = alice
             .endpoint
-            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
-            .await
-            .unwrap();
-        for member in [&bob, &carol, &dave, &erin] {
-            join(&pki, &alice, &a, member, space).await;
-        }
-        let at_most = |member: &Member| {
-            let endpoint = member.endpoint.clone();
-            async move { endpoint.space_info(space).await.unwrap().cursor }
-        };
-        // A device that is not sure of its own state names nobody anyhow, so Carol is.
-        common::eventually(&carol.endpoint, || async {
-            carol.endpoint.state_confirmation(space).await.unwrap()
-                == rtk_sdk::StateConfirmation::Confirmed
-        })
-        .await;
-        // Carol reads the rest as the host hands it to her.
-        c.close().await;
-        let read = at_most(&carol).await;
-        let expires = pki
-            .now()
-            .saturating_add(rtk_types::DurationMs::from_mins(2));
-        let admin = || [rtk_policy::Right::new("space:admin").unwrap()].into();
-        let log = broker.log(space).await.len();
-        if case == Misdated::Grant {
-            a.issue_grant(
+            .write_role(
                 space,
-                bob.principal,
-                bob.endpoint.device_key(),
-                admin(),
-                expires,
-                None,
+                rtk_sdk::RoleWrite {
+                    role: "deputy".into(),
+                    expected: rtk_types::Generation(0),
+                    rights: admin(),
+                    constraints: Default::default(),
+                    holders: [bob.principal].into(),
+                    parents: vec![],
+                    expires: Some(expires),
+                    reason: "while Alice is away".into(),
+                    stop: Default::default(),
+                },
+                rtk_sdk::RoleMutation::Create,
             )
             .await
             .unwrap();
-        } else {
-            let role = alice
-                .endpoint
-                .write_role(
-                    space,
-                    rtk_sdk::RoleWrite {
-                        role: "deputy".into(),
-                        expected: rtk_types::Generation(0),
-                        rights: admin(),
-                        constraints: Default::default(),
-                        holders: [bob.principal].into(),
-                        parents: vec![],
-                        expires: Some(expires),
-                        reason: "while Alice is away".into(),
-                        stop: Default::default(),
-                    },
-                    rtk_sdk::RoleMutation::Create,
-                )
-                .await
-                .unwrap();
-            a.wait_accepted(role, WAIT).await.unwrap();
-        }
-        common::eventually(&alice.endpoint, || async {
-            broker.log(space).await.len() > log
-        })
-        .await;
-        let given = broker.log(space).await[log].annotation.statement.seq;
-        if case == Misdated::RoleBeforeAnEpoch {
-            let removal = alice
-                .endpoint
-                .remove_device(space, erin.device)
-                .await
-                .unwrap();
-            a.wait_accepted(removal, WAIT).await.unwrap();
-        }
-        let head = broker
-            .log(space)
-            .await
-            .last()
-            .unwrap()
-            .annotation
-            .statement
-            .seq;
-        common::eventually(&bob.endpoint, || async { at_most(&bob).await >= head }).await;
-        let removal = bob
+        a.wait_accepted(role, WAIT).await.unwrap();
+    }
+    common::eventually(&alice.endpoint, || async {
+        broker.log(space).await.len() > log
+    })
+    .await;
+    let given = broker.log(space).await[log].annotation.statement.seq;
+    if case == Misdated::RoleBeforeAnEpoch {
+        let removal = alice
             .endpoint
-            .remove_device(space, dave.device)
+            .remove_device(space, erin.device)
             .await
             .unwrap();
-        let removal = b.wait_accepted(removal, WAIT).await.unwrap();
-        let late = expires.saturating_add(rtk_types::DurationMs::from_mins(1));
-        let from = match case {
-            Misdated::Commit => removal,
-            Misdated::Role | Misdated::Grant | Misdated::RoleBeforeAnEpoch => given,
-        };
-        for mut delivery in broker.log(space).await {
-            let seq = delivery.annotation.statement.seq;
-            if seq <= read || seq > removal {
-                continue;
-            }
-            // A broker dates nothing before the item it follows.
-            if seq >= from {
-                let mut stamped = delivery.annotation.statement.clone();
-                stamped.delivered_at = late;
-                delivery.annotation = Signed::sign(stamped, &pki.broker).unwrap();
-            }
-            carol.endpoint.process_delivery(delivery).await.unwrap();
-        }
-        let trouble = carol.endpoint.trouble(space).await.unwrap();
-        let (fork, _) = trouble
-            .contradiction
-            .expect("Carol can't accept the commit");
-        assert_eq!(fork.response, None, "{}: {case:?}", fork.kind);
-        assert_eq!(trouble.disputed_with, [bob.principal].into(), "{case:?}");
-        for client in [a, b, d, e] {
-            client.close().await;
-        }
+        a.wait_accepted(removal, WAIT).await.unwrap();
     }
+    let head = broker
+        .log(space)
+        .await
+        .last()
+        .unwrap()
+        .annotation
+        .statement
+        .seq;
+    common::eventually(&bob.endpoint, || async { at_most(&bob).await >= head }).await;
+    let removal = bob
+        .endpoint
+        .remove_device(space, dave.device)
+        .await
+        .unwrap();
+    let removal = b.wait_accepted(removal, WAIT).await.unwrap();
+    let late = expires.saturating_add(rtk_types::DurationMs::from_mins(1));
+    let from = match case {
+        Misdated::Commit => removal,
+        Misdated::Role | Misdated::Grant | Misdated::RoleBeforeAnEpoch => given,
+    };
+    for mut delivery in broker.log(space).await {
+        let seq = delivery.annotation.statement.seq;
+        if seq <= read || seq > removal {
+            continue;
+        }
+        // A broker dates nothing before the item it follows.
+        if seq >= from {
+            let mut stamped = delivery.annotation.statement.clone();
+            stamped.delivered_at = late;
+            delivery.annotation = Signed::sign(stamped, &pki.broker).unwrap();
+        }
+        carol.endpoint.process_delivery(delivery).await.unwrap();
+    }
+    let trouble = carol.endpoint.trouble(space).await.unwrap();
+    let (fork, _) = trouble
+        .contradiction
+        .expect("Carol can't accept the commit");
+    assert_eq!(fork.response, None, "{}: {case:?}", fork.kind);
+    assert_eq!(trouble.disputed_with, [bob.principal].into(), "{case:?}");
+    for client in [a, b, d, e] {
+        client.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_is_not_blamed_for_a_commit_dated_late() {
+    blames_nobody(7601, Misdated::Commit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_is_not_blamed_for_a_role_dated_late() {
+    blames_nobody(7611, Misdated::Role).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_is_not_blamed_for_a_grant_dated_late() {
+    blames_nobody(7621, Misdated::Grant).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_is_not_blamed_for_a_role_dated_late_before_an_epoch() {
+    blames_nobody(7631, Misdated::RoleBeforeAnEpoch).await;
 }

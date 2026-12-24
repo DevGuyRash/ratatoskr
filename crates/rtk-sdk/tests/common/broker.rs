@@ -992,18 +992,19 @@ where
             let resume: SessionResume = frame.open().ok()?;
             let mut out = Vec::new();
             for cursor in resume.cursors {
+                let unreadable = {
+                    let unreadable = self.inner.unreadable.lock().unwrap();
+                    unreadable.get(&cursor.space).is_some_and(|left| *left > 0)
+                };
+                // As the product's broker: a space it can't read now it does not stream either.
+                if unreadable {
+                    continue;
+                }
                 {
                     let mut state = self.inner.state.lock().await;
                     if let Some(handle) = state.sessions.get_mut(&session) {
                         handle.spaces.insert(cursor.space);
                     }
-                }
-                let unreadable = {
-                    let unreadable = self.inner.unreadable.lock().unwrap();
-                    unreadable.get(&cursor.space).is_some_and(|left| *left > 0)
-                };
-                if unreadable {
-                    continue;
                 }
                 let principal = {
                     let state = self.inner.state.lock().await;
