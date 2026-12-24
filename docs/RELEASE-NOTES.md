@@ -15,7 +15,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 ### Before you start
 
 - **Installations and servers made before 23 December 2026, or with an earlier build of that day, cannot be opened.** There is no migration. Begin with a new state directory and new invitations. The next version may ask the same of you.
-- **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup does not bring a server back either. Read [Keep the server](operations.md#keep-the-server) before you set one up.
+- **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup brings a server back only if it was set up with its journals in an object store, and even then without the messages since that backup. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
 - **Set the clock right first.** If you change your devices or keys while the server's clock is more than an hour off, and change them again after it was set right, your identity can stop working, and nothing repairs it. Renewals that happen by themselves do no harm.
@@ -127,7 +127,7 @@ Do not rely on these.
 
 - **Keeping your keys and secrets from your agents on macOS and Windows.** There is no system install there.
 - **Waking agents on a system install.** Only hooks and file drop work there.
-- **A server that survives the loss of its disk.** No command sets a server up to keep its journals elsewhere, so a lost disk ends it.
+- **A server that loses nothing with its disk.** Set up with an object store it [comes back](operations.md#come-back-after-the-disk-is-lost) from a backup and keeps every removal, but the messages since that backup are gone. An existing server cannot be changed to that.
 - **A separate authority service with everything a server's own can do.** It learns of no second device, so their owners can save no recovery code. Somebody it revokes stays in their spaces. Its yearly certificate is renewed only by changing the root key.
 - **Changing the log key or a witness of the releases.** It takes a new installation by hand, and a system install cannot take on new release keys at all.
 - **A new recovery code for somebody who only lost the paper,** and a hardware key that recovers you without the code.
