@@ -274,7 +274,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **The key an introduction is sealed to** (PRD §12.9) is certified by a device key that the log lists. The log does not list that key itself.
 - **Somebody new is not told of the threads that exist already.** They cannot list them, and naming one answers `not-found`.
 - **A request that waited can be refused for good** when its member reconnects very slowly, or was removed from another space while it was away. It is then judged by old facts.
-- **A change of members that the server refuses can stay pending** (`a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administers` in `ops_g_governance`, ignored). When the space's policy changed a moment before, the server answers `policy-input-stale`, and the refused commit is not undone on the device that made it. A repair is written and being read.
 - **Two commands at the same moment while somebody enrolls:** one of them can answer `policy-input-stale` although nothing is stale (`overtaken` in `rtk-sdk/src/facts.rs`). A slow server makes it likelier. *By hand:* repeat the command.
 - **Two conversations started at the same moment** (PRD §6.11) give two direct spaces, and each side may prefer another one.
 - **A direct space takes the first device of each side.** A device linked later comes into a group only when somebody invites again: inviting yourself brings in your own.
