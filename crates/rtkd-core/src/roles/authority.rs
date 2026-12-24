@@ -419,7 +419,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         loop {
             let left = lapses.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
             if left <= RENEWAL_NOTICE {
-                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: rotate the org's root (`rtkd org-root rotate`)");
+                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: certify it again with the org's root (`rtkd org-root renew`) and install what that prints");
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
         }
