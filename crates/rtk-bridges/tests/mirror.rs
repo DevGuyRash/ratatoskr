@@ -1081,6 +1081,43 @@ async fn a_stable_opt_in_is_published_again_before_its_projection_goes_stale() {
     assert_eq!(s.texts().len(), 2);
 }
 
+tokio::task_local! {
+    /// What the first reading of [`PassClock`] in a pass says.
+    static BEGAN: std::cell::Cell<Option<rtk_types::Timestamp>>;
+}
+/// The system clock, except that the first reading in a pass under [`BEGAN`] is that pass's start.
+struct PassClock;
+impl rtk_env::Clock for PassClock {
+    fn now(&self) -> rtk_types::Timestamp {
+        BEGAN
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| rtk_env::SystemClock.now())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opt_in_that_arrives_during_a_pass_counts_for_the_message_after_it() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::with_clock(Arc::new(PassClock)).await;
+    let registration = s.adopted().await;
+    let before = rtk_env::Clock::now(&PassClock)
+        .checked_sub(DurationMs::from_secs(1))
+        .unwrap();
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "opted in and wrote at once").await;
+    let report = BEGAN
+        .scope(
+            std::cell::Cell::new(Some(before)),
+            s.bridge.mirror_pass(&registration),
+        )
+        .await
+        .unwrap();
+    assert_eq!((report.posted, report.withheld), (1, 0), "{report:?}");
+    assert_eq!(s.texts(), ["opted in and wrote at once"]);
+}
+
 /// One adoption that stops at `boundary`, as a crash or a failed publication would stop it,
 /// then runs on.
 async fn interrupted_adoption(boundary: &'static str) {
