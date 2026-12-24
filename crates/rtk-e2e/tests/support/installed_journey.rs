@@ -3,13 +3,13 @@
 //!
 //! The organization's operator runs the server. The endpoint and the Slack bridge are installed
 //! under identities of their own and join it with invitations. Each principal has a second device,
-//! where everything a person decides is decided. The platform fake answers only the credential as
-//! its bearer, and only the custodians hold it: a post that arrives was made by `rtkd run` or
-//! `rtkd bridge slack` through the installed custodian. Nothing here writes a state file.
+//! where everything a person decides is decided. The platform fake takes
+//! each of its two tokens only where Slack does, and only the custodians hold them: a post that
+//! arrives was made by `rtkd run` or `rtkd bridge slack` through the installed custodian. Nothing here writes a state file.
 use super::{first_device::Enrolling, *};
 use rtk_testkit::{
     TestCa,
-    platform::{Platform, PlatformFake},
+    provider::{Provider, ProviderFake, known},
 };
 
 /// The organization's server, run by an account of its own.
@@ -20,51 +20,75 @@ const FRIEND: u32 = 2005;
 const FRIENDS_PHONE: u32 = 2006;
 const ADDRESS: &str = "127.0.0.1:8443";
 
-/// A conforming Slack on a loopback origin, answering only the bearer it was given.
+/// A conforming Slack on loopback origins, and the two tokens its operator got there.
 struct Slack {
-    fake: PlatformFake,
-    token: Vec<u8>,
+    fake: ProviderFake,
+    bot: Vec<u8>,
+    app: Vec<u8>,
 }
 impl Slack {
     async fn start(ca: &TestCa) -> Self {
-        let token: Vec<u8> = {
-            let mut bytes = [0u8; 24];
-            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
-            format!("xoxb-{}", data_encoding::HEXLOWER.encode(&bytes)).into_bytes()
-        };
-        let fake = PlatformFake::start(
-            ca,
-            Platform::Slack,
-            zeroize::Zeroizing::new(b"signing-key-the-custodian-never-sees".to_vec()),
-            zeroize::Zeroizing::new(token.clone()),
+        let fake = ProviderFake::start(ca, Provider::Slack).await;
+        let (bot, app) = (fake.credential(), fake.app_token());
+        Self { fake, bot, app }
+    }
+    /// What was posted in `channel`, in order.
+    fn shown(&self, channel: &str) -> Vec<String> {
+        let posts = self.fake.posts().into_iter();
+        posts
+            .filter_map(|post| (post.to == channel).then_some(post.text))
+            .collect()
+    }
+    /// What was posted in the mirrored channel, in order.
+    fn mirrored(&self) -> Vec<String> {
+        self.shown(known::SLACK_CHANNEL)
+    }
+    /// A credential of `service` that is the bot's token, for these operations and nothing else.
+    fn bot_token(&self, service: &str, operations: &[&str]) -> SecretHandleId {
+        let files = (self.fake.url(), self.fake.spki());
+        self.token(service, &self.bot, files, operations)
+    }
+    /// The bridge's credential that is the app-level token, which opens the socket.
+    fn app_token(&self) -> SecretHandleId {
+        self.token("bridge-slack", &self.app, self.fake.gateway(), &["receive"])
+    }
+    fn token(
+        &self,
+        service: &str,
+        token: &[u8],
+        (gateway, gateway_pin): (String, [u8; 32]),
+        operations: &[&str],
+    ) -> SecretHandleId {
+        let up = result(rtk(OPERATOR, &["--service", service, "up"], b""));
+        assert_eq!(up["classes"]["custodian"], "SC-2", "{up}");
+        let pin = |value: &str| json!({"kind": "enumeration", "values": [value]});
+        create_with(
+            service,
+            &up,
+            std::str::from_utf8(token).unwrap(),
+            |policy| {
+                policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+                policy["bound_uses"] = operations
+                    .iter()
+                    .map(|operation| {
+                        json!({
+                            "adapter": "bridge-platform",
+                            "operation": operation,
+                            "parameters": {
+                                "platform": pin("slack"),
+                                "account": pin(known::TEAM),
+                                "gateway": pin(&gateway),
+                                "gateway_pin": pin(&hex(&gateway_pin)),
+                            },
+                            "charged": false,
+                            "twin": null,
+                            "destination": {"kind": "origin", "origin": self.fake.url()},
+                            "rate": {"uses": 600, "per": 60_000},
+                        })
+                    })
+                    .collect();
+            },
         )
-        .await;
-        Self { fake, token }
-    }
-    fn texts(&self) -> Vec<String> {
-        self.fake
-            .posts()
-            .iter()
-            .map(|post| {
-                serde_json::from_slice::<serde_json::Value>(&post.body).unwrap()["text"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect()
-    }
-    /// The channels the posts went to, in order.
-    fn channels(&self) -> Vec<String> {
-        self.fake
-            .posts()
-            .iter()
-            .map(|post| {
-                serde_json::from_slice::<serde_json::Value>(&post.body).unwrap()["channel"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect()
     }
 }
 
@@ -269,41 +293,6 @@ fn hold_controllers(service: Service) {
     );
 }
 
-/// A credential of `service` for these operations on `platform` and nothing else.
-fn slack_token(service: &str, platform: &Slack, operations: &[&str]) -> SecretHandleId {
-    let up = result(rtk(OPERATOR, &["--service", service, "up"], b""));
-    assert_eq!(up["classes"]["custodian"], "SC-2", "{up}");
-    let pin = |value: &str| json!({"kind": "enumeration", "values": [value]});
-    let origin = platform.fake.url();
-    create_with(
-        service,
-        &up,
-        std::str::from_utf8(&platform.token).unwrap(),
-        |policy| {
-            policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
-            policy["bound_uses"] = operations
-                .iter()
-                .map(|operation| {
-                    json!({
-                        "adapter": "bridge-platform",
-                        "operation": operation,
-                        "parameters": {
-                            "platform": pin("slack"),
-                            "account": pin("team"),
-                            "gateway": pin(&origin),
-                            "gateway_pin": pin(&hex(&platform.fake.spki())),
-                        },
-                        "charged": false,
-                        "twin": null,
-                        "destination": {"kind": "origin", "origin": origin},
-                        "rate": {"uses": 600, "per": 60_000},
-                    })
-                })
-                .collect();
-        },
-    )
-}
-
 /// The administrator adds `platform` to what `service`'s agents may send notices to.
 fn approve_destination(service: Service, platform: &str) {
     let path = service.state().join("daemon.toml");
@@ -350,11 +339,16 @@ pub async fn journey(report: &mut Report) {
         &network,
         rtk_codec::to_vec(&rtkd_core::custody::NetworkProvision {
             ca: env.ca.cert_der().to_vec(),
-            destinations: vec![rtkd_core::custody::PinnedDestination {
-                origin: platform.fake.url(),
+            destinations: [
+                (platform.fake.url(), platform.fake.spki()),
+                platform.fake.gateway(),
+            ]
+            .map(|(origin, spki)| rtkd_core::custody::PinnedDestination {
+                origin,
                 addresses: vec!["127.0.0.1".parse().unwrap()],
-                spki: platform.fake.spki(),
-            }],
+                spki,
+            })
+            .into(),
             postgres: None,
         })
         .unwrap(),
@@ -365,8 +359,10 @@ pub async fn journey(report: &mut Report) {
         fs::write(
             &path,
             format!(
-                "operator = \"Acme Bridges\"\nspaces = {}\nworkspace = \"team\"\ntarget = \"C-mirror\"\n",
-                json!(spaces)
+                "operator = \"Acme Bridges\"\nspaces = {}\nworkspace = \"{}\"\ntarget = \"{}\"\n",
+                json!(spaces),
+                known::TEAM,
+                known::SLACK_CHANNEL
             ),
         )
         .unwrap();
@@ -478,7 +474,7 @@ pub async fn journey(report: &mut Report) {
     });
 
     // ---- `rtkd run` tells its principal of activity ----
-    let token = slack_token("endpoint", &platform, &["notify"]);
+    let token = platform.bot_token("endpoint", &["notify"]);
     let notices = json!({
         "platform": "slack",
         "destinations": [{ "space": space, "space_alias": "team room" }],
@@ -497,9 +493,12 @@ pub async fn journey(report: &mut Report) {
     endpoint.done(&["notify", "add"], &notices);
     friend.say(&space, "the launch code is swordfish");
     let notice = eventually("a notice at the platform", || {
-        platform.texts().pop().ok_or_else(|| "no post yet".into())
+        platform
+            .shown("C-ops")
+            .pop()
+            .ok_or_else(|| "no post yet".into())
     });
-    assert_eq!(platform.channels(), ["C-ops"]);
+    assert_eq!(platform.fake.posts().len(), 1);
     let notice: Value = serde_json::from_str(&notice).unwrap();
     assert_eq!(notice["event"], "new-message");
     assert_eq!(notice["space_alias"], "team room");
@@ -507,15 +506,9 @@ pub async fn journey(report: &mut Report) {
     report.step("`rtkd run`, installed, notices its principal at the platform with a credential the operator created and only the installed custodian holds");
 
     // ---- `rtkd bridge slack` mirrors the space ----
-    let token = slack_token(
-        "bridge-slack",
-        &platform,
-        &["send", "receive", "upload", "download"],
-    );
-    bridge.done(
-        &["config", "set"],
-        &json!({ "toml": format!("[credentials]\nslack = \"{token}\"\n") }),
-    );
+    let token = platform.bot_token("bridge-slack", &["send", "upload", "download"]);
+    let credentials = format!("[credentials]\nslack = \"{token}\"\n");
+    bridge.done(&["config", "set"], &json!({ "toml": credentials }));
     let mut reconfigured = release.options(&rtkd, true);
     reconfigured.extend(configured(&[&space]));
     installed(&reconfigured);
@@ -597,20 +590,50 @@ pub async fn journey(report: &mut Report) {
         said += 1;
         friend.say(&space, &format!("hello from the other side {said}"));
         std::thread::sleep(Duration::from_secs(5));
-        let posts: Vec<_> = platform
-            .channels()
-            .into_iter()
-            .zip(platform.texts())
-            .collect();
+        let posts = platform.mirrored();
         posts
             .iter()
-            .any(|(channel, text)| {
-                channel == "C-mirror" && text.starts_with("hello from the other side")
-            })
+            .any(|text| text.starts_with("hello from the other side"))
             .then_some(())
             .ok_or_else(|| format!("{posts:?}"))
     });
     report.step("`rtkd bridge slack`, installed, mirrors a friend's message after they opted in, with a credential the operator created and only the installed custodian holds");
+
+    // ---- What is said at the platform reaches the space ----
+    platform
+        .fake
+        .slack_says("U0ANN", "hello from the channel", false);
+    // The bridge tells its operator what it lacks for that, and takes it up while it runs.
+    eventually("the service's log names the missing credential", || {
+        let log = must(Command::new("/usr/bin/journalctl").args(["-u", &slack.unit()]));
+        (log.contains("`[credentials]` has no `slack-socket`"))
+            .then_some(())
+            .ok_or(log)
+    });
+    assert_eq!(platform.fake.sessions().0, 0);
+    let socket = platform.app_token();
+    let credentials = format!("{credentials}slack-socket = \"{socket}\"\n");
+    bridge.done(&["config", "set"], &json!({ "toml": credentials }));
+    let heard = |text: &str| {
+        let inbox = friend.ask(&["inbox"]);
+        inbox["reply"]["result"]["messages"]
+            .as_array()
+            .and_then(|messages| messages.iter().find(|message| message["text"] == text))
+            .cloned()
+            .ok_or_else(|| inbox.to_string())
+    };
+    let hears = |text: &str| eventually(text, || heard(text));
+    let message = hears("hello from the channel");
+    assert_eq!(message["author"], principal, "{message}");
+    assert_eq!(
+        message["provenance"],
+        format!(
+            "asserted by its bridge: \"U0ANN\" on \"slack/{}\"",
+            known::TEAM
+        ),
+        "{message}"
+    );
+    report.step("what somebody writes in the channel reaches the space as what its bridge asserts of them, once the operator configured the token that Slack's socket needs");
 
     // ---- Only root says which spaces the bridge serves ----
     let list = slack.configured("bridge", "toml");
@@ -634,50 +657,53 @@ pub async fn journey(report: &mut Report) {
     );
 
     // ---- What is said while the bridge is away crosses when it is back, once ----
-    let mirrored = || {
-        let posts = platform.channels().into_iter().zip(platform.texts());
-        posts
-            .filter_map(|(channel, text)| (channel == "C-mirror").then_some(text))
-            .collect::<Vec<_>>()
-    };
     systemctl(&["stop", &slack.unit()]);
     let away = "said while the bridge was away".to_owned();
     friend.say(&space, &away);
+    let asked = "said in the channel while the bridge was away";
+    platform.fake.slack_says("U0BEN", asked, false);
     std::thread::sleep(Duration::from_secs(10));
-    assert!(!mirrored().contains(&away));
+    assert!(!platform.mirrored().contains(&away));
     systemctl(&["start", &slack.unit()]);
     eventually("what was said meanwhile", || {
-        let posts = mirrored();
-        (posts.contains(&away))
+        let posts = platform.mirrored();
+        posts
+            .contains(&away)
             .then_some(())
             .ok_or_else(|| format!("{posts:?}"))
     });
-    let posts = mirrored();
+    hears(asked);
+    let posts = platform.mirrored();
     let once: std::collections::BTreeSet<_> = posts.iter().collect();
     assert_eq!(once.len(), posts.len(), "posted twice: {posts:?}");
     report
-        .step("the bridge, stopped and started, posts what was said meanwhile, and nothing twice");
+        .step("the bridge, stopped and started, carries over what was said meanwhile on either side, and posts nothing twice");
 
     // ---- Once detached, nothing crosses any more ----
     let end = json!({ "registration": attached["registration"] });
     endpoint.done(&["bridge", "detach"], &end);
     let after = "said after the bridge was detached".to_owned();
     friend.say(&space, &after);
+    let late = "said in the channel after the bridge was detached";
+    platform.fake.slack_says("U0ANN", late, false);
     std::thread::sleep(Duration::from_secs(30));
-    assert!(!mirrored().contains(&after));
+    assert!(!platform.mirrored().contains(&after));
+    assert!(heard(late).is_err());
     let listed = endpoint.done(&["bridge", "list"], &json!({ "space": space, "limit": 10 }));
     assert_eq!(listed["items"], json!([]), "{listed}");
-    report.step("a detached bridge posts nothing more");
+    report.step("a detached bridge carries nothing more either way");
 
     for state in [
         "/var/lib/rtk-endpoint",
         "/var/lib/rtk-bridge-slack",
         "/home",
     ] {
-        assert!(
-            !holds(Path::new(state), &platform.token),
-            "the credential's value reached {state}"
-        );
+        for token in [&platform.bot, &platform.app] {
+            assert!(
+                !holds(Path::new(state), token),
+                "a credential's value reached {state}"
+            );
+        }
     }
-    report.step("the credential's value is on no disk outside the custodian's sealed store");
+    report.step("neither credential's value is on a disk outside the custodian's sealed store");
 }
