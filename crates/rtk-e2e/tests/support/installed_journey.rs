@@ -7,7 +7,10 @@
 //! its bearer, and only the custodians hold it: a post that arrives was made by `rtkd run` or
 //! `rtkd bridge slack` through the installed custodian. Nothing here writes a state file.
 use super::*;
-use crate::installed_workers::Platform_;
+use rtk_testkit::{
+    TestCa,
+    platform::{Platform, PlatformFake},
+};
 
 /// The organization's server, run by an account of its own.
 const SERVER: u32 = 2004;
@@ -16,6 +19,54 @@ const FRIEND: u32 = 2005;
 /// The friend's second device.
 const FRIENDS_PHONE: u32 = 2006;
 const ADDRESS: &str = "127.0.0.1:8443";
+
+/// A conforming Slack on a loopback origin, answering only the bearer it was given.
+struct Slack {
+    fake: PlatformFake,
+    token: Vec<u8>,
+}
+impl Slack {
+    async fn start(ca: &TestCa) -> Self {
+        let token: Vec<u8> = {
+            let mut bytes = [0u8; 24];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+            format!("xoxb-{}", data_encoding::HEXLOWER.encode(&bytes)).into_bytes()
+        };
+        let fake = PlatformFake::start(
+            ca,
+            Platform::Slack,
+            zeroize::Zeroizing::new(b"signing-key-the-custodian-never-sees".to_vec()),
+            zeroize::Zeroizing::new(token.clone()),
+        )
+        .await;
+        Self { fake, token }
+    }
+    fn texts(&self) -> Vec<String> {
+        self.fake
+            .posts()
+            .iter()
+            .map(|post| {
+                serde_json::from_slice::<serde_json::Value>(&post.body).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+    /// The channels the posts went to, in order.
+    fn channels(&self) -> Vec<String> {
+        self.fake
+            .posts()
+            .iter()
+            .map(|post| {
+                serde_json::from_slice::<serde_json::Value>(&post.body).unwrap()["channel"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+}
 
 /// Somebody who types `rtk`, and the device they decide on.
 struct Someone {
@@ -210,7 +261,7 @@ fn hold_controllers(service: Service) {
 }
 
 /// A credential of `service` for these operations on `platform` and nothing else.
-fn slack_token(service: &str, platform: &Platform_, operations: &[&str]) -> SecretHandleId {
+fn slack_token(service: &str, platform: &Slack, operations: &[&str]) -> SecretHandleId {
     let up = result(rtk(OPERATOR, &["--service", service, "up"], b""));
     assert_eq!(up["classes"]["custodian"], "SC-2", "{up}");
     let pin = |value: &str| json!({"kind": "enumeration", "values": [value]});
@@ -263,7 +314,7 @@ pub async fn journey(report: &mut Report) {
     let release = Release::new("release");
     let rtkd = program("rtkd");
     let env = common::Env::new(common::Backend::Sqlite).await.unwrap();
-    let platform = Platform_::start(&env.ca).await;
+    let platform = Slack::start(&env.ca).await;
     let slack = Service::parse("bridge-slack").unwrap();
 
     // ---- An organization, and two services that join it ----

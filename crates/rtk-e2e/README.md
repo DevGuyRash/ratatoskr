@@ -37,7 +37,7 @@ The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordere
 
 [system_install](tests/system_install.rs) needs root, distinct accounts and systemd, so it boots a disposable QEMU/KVM guest as an ordinary user. The guest runs the host's own kernel image and read-only `/usr` over 9p, keeps every write in memory, has no network, and is gone when the test ends. It needs `/dev/kvm`, `qemu-system-x86_64`, `cpio`, systemd and a readable `/usr/lib/modules/<version>/vmlinuz` with its 9p modules; `RTK_GUEST_KERNEL=<version>` picks one. Without them the test fails, unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
 
-A base installs the services and brings them to SC-2. The parts `custody`, `upgrades`, `organization`, `workers` and `removal` then each start from what the base left, two guests at a time. While you work on one, name it after `--`: only that part runs, on the base an earlier run left for the same builds of `rtkd`, `rtk-broker` and `rtk-cell-init`. That proves nothing by itself.
+A base installs the services and brings them to SC-2. The parts `custody`, `upgrades`, `organization` and `removal` then each start from what the base left, and `journey` from an empty machine, two guests at a time. While you work on one, name it after `--`: only that part runs, on the base an earlier run left for the same builds of `rtkd`, `rtk-broker` and `rtk-cell-init`. That proves nothing by itself.
 
 A passing run of all of it writes `target/system-install-proof.json`, which names the build it proved. The `release-records` tool turns that into the records an installation needs, signed by whoever ships the build:
 
