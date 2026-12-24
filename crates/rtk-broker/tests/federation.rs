@@ -346,7 +346,12 @@ async fn replay_gate(env: Env) {
     let mut fake = FakePeer::connect_unsynced(&site, &ca, &cert, key).await;
     assert!(fake.recv(Duration::from_millis(50)).await.is_none());
     fake.send(&PeerMessage::AuthoritySynced).await;
-    wait_peered(&broker, fake.id).await;
+    // This broker's snapshot may take longer than that, and its end is answered in `recv`.
+    let peer = fake.id;
+    tokio::select! {
+        () = wait_peered(&broker, peer) => {}
+        got = fake.recv(WAIT) => panic!("no traffic before the link is up: {}", got.is_some()),
+    }
     fake.send(&PeerMessage::Lookup {
         id: 124,
         identifier: rtk_kt::LookupIdentifier::Principal(foreign.identity().principal),
