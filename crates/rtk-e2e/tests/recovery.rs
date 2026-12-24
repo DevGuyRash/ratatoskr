@@ -101,7 +101,7 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
             "device",
             "list",
             "--args",
-            &json!({ "principal": principal }).to_string(),
+            &json!({ "principal": principal, "limit": 10 }).to_string(),
         ],
     )
     .await;

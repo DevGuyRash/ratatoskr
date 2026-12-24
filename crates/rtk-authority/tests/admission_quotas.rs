@@ -535,15 +535,22 @@ async fn a_recovery_brings_no_controllers_to_a_principal_the_org_manages() {
     ] {
         let (enrolled, first) = f.enroll(&a, n, kind).await;
         let principal = enrolled.credential.statement.principal_id;
-        let code = rtk_identity::RecoveryCode::generate(&mut f.rng);
-        let binding = rtk_identity::RecoveryBinding {
-            principal,
-            key: code.verifying_key(),
-            bound_at: f.clock.now(),
+        // A person enrolls with their code; an agent's first device names one afterwards.
+        let code = match f.recovery.remove(&principal) {
+            Some(code) => code,
+            None => {
+                let code = rtk_identity::RecoveryCode::generate(&mut f.rng);
+                let binding = rtk_identity::RecoveryBinding {
+                    principal,
+                    key: code.verifying_key(),
+                    bound_at: f.clock.now(),
+                };
+                a.bind_recovery_signer(Signed::sign(binding, &first).unwrap())
+                    .await
+                    .unwrap();
+                code
+            }
         };
-        a.bind_recovery_signer(Signed::sign(binding, &first).unwrap())
-            .await
-            .unwrap();
         f.clock.advance(DurationMs::from_millis(1));
         let device = DeviceId::from_bytes([n + 100; 16]);
         let (mut admission, _, key) = recovery(&mut f, principal, &code, device);
