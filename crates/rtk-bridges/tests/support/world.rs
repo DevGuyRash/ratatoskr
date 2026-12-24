@@ -442,6 +442,58 @@ impl Base {
             .await;
         }
     }
+    /// Alice admits one more human, whom everyone knows and has accepted: a new epoch.
+    pub async fn admits_another(&self) -> (sdk::Member, Arc<BrokerClient>) {
+        let member = self
+            .world
+            .member(9205, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+            .await;
+        for known in [&self.alice, &self.bob, &self.carol, &self.member] {
+            sdk::introduce(known, &member).await;
+        }
+        let client = self.world.client(&member).await;
+        self.world
+            .join(&self.alice, &self.a, &member, self.space)
+            .await;
+        for human in [&self.bob, &self.carol] {
+            acknowledge_growth(human, self.space, member.principal).await;
+        }
+        (member, client)
+    }
+    /// Bob's endpoint states another history of the space than everyone holds, which contradicts it
+    /// (PRD §7.7).
+    pub async fn contradicts(&self) {
+        #[derive(serde::Serialize)]
+        struct Anchor {
+            epoch: u64,
+            digest: [u8; 32],
+            missed: Missed,
+        }
+        /// He missed nothing, so it is not his own ignorance that speaks.
+        #[derive(Default, serde::Serialize)]
+        struct Missed {
+            named: BTreeSet<rtk_types::Seq>,
+            more: bool,
+        }
+        let info = self.bob.endpoint.space_info(self.space).await.unwrap();
+        let body = rtk_codec::to_vec(&Anchor {
+            epoch: info.epoch,
+            digest: [0; 32],
+            missed: Missed::default(),
+        })
+        .unwrap();
+        let mut compose = rtk_sdk::Compose::new(
+            self.space,
+            info.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.state-anchor/1".into(),
+                body,
+            }),
+        );
+        compose.audience = rtk_proto::Audience::Principals(info.members);
+        self.bob.endpoint.send(compose).await.unwrap();
+        self.b.flush();
+    }
     /// The space now requires `threshold` distinct approvers (PRD §6.9).
     pub async fn set_threshold(&self, threshold: usize) {
         self.set_threshold_at(threshold, &[&self.bob, &self.carol])
@@ -664,11 +716,28 @@ impl Base {
         let b = world.client(&bob).await;
         let c = world.client(&carol).await;
         let m = world.client(&member).await;
+        // A telephone joins calls, which exist only where every member holds them (PRD §23.4).
+        let required = (platform == Platform::Voice).then(|| "call.sframe".parse().unwrap());
         let space = alice
             .endpoint
-            .create_space(
+            .create_named_space(
                 pki.template(rtk_policy::SpaceTemplate::Team),
                 rtk_sdk::SpaceKind::Group,
+                rtk_sdk::space_management::CreationOptions {
+                    name: "team".into(),
+                    policy: None,
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    retention: None,
+                    group: rtk_mls::GroupPolicy {
+                        required: required.into_iter().collect(),
+                        history: rtk_mls::HistoryPolicy::None,
+                        ..Default::default()
+                    },
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
             )
             .await
             .unwrap();

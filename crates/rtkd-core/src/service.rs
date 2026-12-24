@@ -217,11 +217,14 @@ impl SystemInstall {
         if !request.services.contains(&Service::Endpoint) {
             return Err(Error::malformed("a system install includes the endpoint"));
         }
-        if request
-            .services
-            .contains(&Service::Bridge(BridgePlatform::Voice))
+        if !cfg!(feature = "voice")
+            && request
+                .services
+                .contains(&Service::Bridge(BridgePlatform::Voice))
         {
-            return Err(Error::absent("voice bridge needs call media"));
+            return Err(Error::absent(
+                "the voice bridge is not built into this daemon",
+            ));
         }
         let mut files = Vec::new();
         let custodian_hardening = [

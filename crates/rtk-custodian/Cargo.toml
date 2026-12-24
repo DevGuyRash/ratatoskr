@@ -35,6 +35,7 @@ adapter-platform-teams = ["adapter-platform"]
 adapter-platform-matrix = ["adapter-platform"]
 adapter-platform-telegram = ["adapter-platform"]
 adapter-platform-twilio = ["adapter-platform", "dep:hmac", "dep:sha1"]
+adapter-platform-voice = ["adapter-platform"]
 # Appendix G's worked-example adapter (`acme-http`) and its reflecting variant, for the
 # canonical scenario, the rehearsal harness and this crate's tests. Never enabled in rtkd.
 adapter-reference = ["adapter-http"]

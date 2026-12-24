@@ -94,5 +94,11 @@
     "stage": "IngestMirror",
     "test_record": "rtkd-core tests/bridge_platforms.rs a_telegram_group_is_bridged_both_ways_and_survives_what_telegram_does: bridge process, broker, custodian at a declared SC-2, provider fake. Live provider: not yet proven.",
     "at": 1791717300000
+  },
+  {
+    "platform": "voice",
+    "stage": "IngestMirror",
+    "test_record": "rtkd-core tests/phone/calls.rs (run by tests/bridge_platforms.rs with feature voice): bridge process, broker, custodian at a declared SC-2, real media and forwarder processes, provider fake. Live provider: not yet proven.",
+    "at": 1798000000000
   }
 ]
