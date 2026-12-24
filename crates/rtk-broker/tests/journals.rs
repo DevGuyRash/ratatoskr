@@ -607,7 +607,12 @@ async fn decided_removal(env: Env) {
             let standing = DeviceStanding {
                 principal,
                 device: device.device,
-                host: HostMark::new(principal, Some(machine.as_bytes()), Some(b"boot")),
+                // A device on the kernel that runs an agent is not apart from it.
+                host: HostMark::new(
+                    principal,
+                    Some(machine.as_bytes()),
+                    Some(machine.as_bytes()),
+                ),
                 serves_agents: agents,
                 controllers: key.into_iter().map(holding).collect(),
                 classes: None,

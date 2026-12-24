@@ -3325,6 +3325,55 @@ async fn what_an_admitter_missed_is_no_lie_of_its() {
     t.close(vec![d]).await;
 }
 
+/// Bob and the agent Carol come back after a control is gone for good: only its header is left. It may
+/// have been a stop, so Carol starts nothing in the space, and says so. Bob, a person, reads and writes
+/// there. Once another member is seen to hold the same, Carol takes up her work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_starts_nothing_while_its_device_may_have_missed_a_stop() {
+    let mut t = team(10_501).await;
+    let carol = Member::enroll(&t.pki, 10_503, PrincipalKind::Agent).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    c.close().await;
+    t.away().await;
+    let gone = aside(&t, &t.alice).await;
+    let thread = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let thread = thread.main_thread;
+    let work = t.alice.endpoint.send_text(t.space, thread, "work".into());
+    let work = work.await.unwrap();
+    t.a.wait_accepted(work, WAIT).await.unwrap();
+    let work = t.alice.endpoint.sent_ref(work).await.unwrap();
+    for member in [&t.bob, &carol] {
+        deliver_altered(&t, member, &[gone], withhold).await;
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert!(info.agents_held);
+        assert_eq!(info.state, SpaceState::Active);
+    }
+    let refused = carol.endpoint.dispatch(work).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+
+    t.bob.endpoint.body(work).await.unwrap();
+    t.back().await;
+    let answer = t.bob.endpoint.send_text(t.space, thread, "read".into());
+    let b = t.b.as_ref().unwrap();
+    b.wait_accepted(answer.await.unwrap(), WAIT).await.unwrap();
+
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let (erin, e) = person(&t, 10_504, &[&t.alice, &t.bob, &carol]).await;
+    t.admit(&erin).await;
+    t.confirmed(&carol).await;
+    let info = carol.endpoint.space_info(t.space).await.unwrap();
+    assert!(!info.agents_held);
+    carol.endpoint.dispatch(work).await.unwrap();
+    t.close(vec![c, e]).await;
+}
+
 /// The host keeps the admission data of an Add from Carol. She cannot judge the commit that rests on
 /// it, and that is no fault of whoever made it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

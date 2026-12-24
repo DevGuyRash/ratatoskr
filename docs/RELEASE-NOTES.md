@@ -14,10 +14,11 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 ### Before you start
 
-- **Installations and servers from earlier development builds cannot be opened.** There is no migration. Begin with a new state directory and new invitations. The next version may ask the same of you.
+- **Installations and servers made before 23 December 2026, or with an earlier build of that day, cannot be opened.** There is no migration. Begin with a new state directory and new invitations. The next version may ask the same of you.
 - **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup does not bring a server back either. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
 - **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
+- **Set the clock right first.** An identity that was made or renewed while the server's clock was more than an hour ahead stops working weeks later, and nothing repairs it.
 - **A recovery code is shown once.** Without it and without a device, only whoever runs the organization can give a person a new identity.
 
 ### What works
@@ -25,9 +26,11 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 Each of these was carried out with the built programs on Linux on 23 December 2026, some of them on a version a few hours older than this one.
 
 - **On one computer:** found an installation, add agents, write in both directions, make a group and invite agents and a person to it, leave it and come back.
-- **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, and write to each other. The computers and the passkey were simulated on one machine.
-- **Over time:** a device that was off for a night goes on in the morning. Members and server still work after their clocks were moved 31 and 75 days ahead, past the renewal of their certificates.
-- **When something is lost:** a person whose computer is gone comes back with their recovery code. A server moves to another machine with a final backup. An older copy of a server lets members read and accepts nothing.
+- **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines. The computers and the passkey were simulated on one machine.
+- **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. The tests moved the clock for that.
+- **When something is lost:** a person whose computer is gone comes back with their recovery code. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
+- **A second device of your own** that decides for you can be linked.
+- **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
 - **Waking an agent:** a message starts a dormant agent, which answers.
 
 ### What works in trials on Windows
@@ -52,9 +55,10 @@ Tests talk to imitations that follow the published documentation. The real servi
 
 No run through the shipped programs had passed for these when this was written. Do not rely on them.
 
-- **A second device that decides for you,** and replacing it with your recovery code when it is lost.
-- **Joining a space by a link** (`rtk invite SPACE --link`).
-- **Bridges.** No complete journey through a bridge process passes at present.
+- **Replacing the device that decides for you** with your recovery code when it is lost. Until this is shown, losing that device can mean a new identity.
+- **Opening your personal backup on a new computer.**
+- **Restoring a server whose journals are in an object store.**
+- **Bridges.** No complete journey through a bridge process has passed on this version yet.
 - **The installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account. Its test has not yet passed from start to end.
 - **Calls on Linux.** Tests through the shipped programs passed on a version from midday and have not been repeated. The program labels every call "unproven in this build".
 - **Public spaces** that their server can read, **the gateway** for hosted assistants, **webhooks** and **extensions.** Parts of them passed their tests, and the journeys from start to end have not all passed.
@@ -62,6 +66,7 @@ No run through the shipped programs had passed for these when this was written. 
 
 ### What is missing
 
+- **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes, are not affected.
 - **Sharing a secret with somebody else.** A secret stays on its creator's own devices.
 - **A space with members on the servers of two organizations.**
 - **Telephones in calls,** and calls on Windows.

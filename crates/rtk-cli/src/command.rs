@@ -3378,7 +3378,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             }
             SpaceCommand::Leave(args) => match &args.space.space {
                 Some(space) => plain::<ops::SpaceLeave>(&SpaceLeaveRequest {
-                    space: parse_id(space)?,
+                    space: parse_id(space).map_err(|error| (operation, error))?,
                     leave_unadministered: args.unadministered,
                 }),
                 None => space_invocation(operation, &args.space),
@@ -4520,7 +4520,12 @@ where
                 return code;
             }
             if json_requested {
-                let value = reported(hint, Outcome::Malformed, Some("command arguments"));
+                // A command that nobody knows has no arguments to name.
+                let why = match hint {
+                    OperationId::Up => error.kind().to_string(),
+                    _ => expected_arguments(hint),
+                };
+                let value = reported(hint, Outcome::Malformed, Some(&why));
                 emit_line(render(&value, true));
                 return response_exit_code(&value);
             }
@@ -4714,8 +4719,8 @@ where
         Ok(None) => return 0,
         Err((operation, error)) => {
             let why = match error {
-                SurfaceError::NoRecoveryKey => error.to_string(),
-                _ => "command arguments".into(),
+                SurfaceError::Malformed => expected_arguments(operation),
+                _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&why));
             emit_line(render(&value, cli.json));

@@ -171,6 +171,38 @@ async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
     assert_eq!(removed(&alice, space, device).await, before + 1);
 }
 
+/// The daemon that expels a member is killed once the broker shut it out, before the other members
+/// have the organization's word. Its next start finishes that by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expulsion_that_was_cut_off_is_finished_by_the_next_start() {
+    let mut alice = Daemon::start().await;
+    done(&alice, &["up"]).await;
+    let (carol, _, carol_up) = enrolled(&alice).await;
+    let space = team(&alice).await;
+    joins(&carol, &alice, &json!(space)).await;
+    let (before, _) = roster(&alice, space).await;
+
+    alice
+        .restart_with_failpoints("member.expulsion.revoked=crash")
+        .await;
+    done(&alice, &["up"]).await;
+    let [proposal, code] = alice.asked_to_expel(&carol_up.principal.to_string()).await;
+    alice
+        .cli_human(&["confirm", &proposal, "--code", &code])
+        .await;
+    let mut process = alice.process.take().unwrap();
+    assert!(!process.wait().await.success());
+    let log = String::from_utf8_lossy(&process.stderr()).into_owned();
+    assert!(
+        log.contains("rtk failpoint member.expulsion.revoked: crash"),
+        "{log}"
+    );
+
+    alice.restart().await;
+    done(&alice, &["up"]).await;
+    assert_eq!(removed(&alice, space, carol_up.device).await, before + 1);
+}
+
 /// The only administrator of a space is told what it leaves behind, and leaves all the same where it
 /// says so: whoever stays takes it out, although nobody there may remove anybody else (§12.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

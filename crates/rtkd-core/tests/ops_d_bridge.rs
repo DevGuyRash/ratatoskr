@@ -733,7 +733,7 @@ async fn held_by(member: &sdk::Member, space: rtk_types::SpaceId, expected: &[Re
     .await;
 }
 
-/// Somebody joined and Alice has not confirmed that yet, so nothing she says goes out. That she
+/// Bob let somebody in and Alice has not confirmed that yet, so nothing she says goes out. That she
 /// detached the bridge does, and whoever joins next is handed a space without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_detach_reaches_the_space_while_growth_waits() {
@@ -744,8 +744,17 @@ async fn detach_while_growth_waits() {
     let base = Base::build(Arc::new(rtk_env::SystemClock)).await;
     let daemon = Daemon::start(&base).await;
     let id = attached(&base, &daemon).await;
-    let (dora, _d) = base.joins_late(base.space, 9205, &[]).await;
+    base.grant(&base.bob, |rights| {
+        rights.extend(["invite", "admit"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    })
+    .await;
+    let (dora, _d) = base.admits_late(&base.bob, base.space, 9205, &[]).await;
     held_by(&dora, base.space, &[id]).await;
+    let alice_waits = || async {
+        let changes = base.alice.endpoint.membership_changes(base.space).await;
+        changes.unwrap().proposal.is_some()
+    };
+    sdk::eventually(&base.alice.endpoint, &alice_waits).await;
     let _: Committed = completed(
         daemon
             .call::<ops::BridgeDetach>(&RegistrationRequest { registration: id })
@@ -754,12 +763,10 @@ async fn detach_while_growth_waits() {
     for member in [&base.bob, &base.carol, &dora, &base.member] {
         held_by(member, base.space, &[]).await;
     }
-    let changes = base.alice.endpoint.membership_changes(base.space).await;
-    assert!(
-        changes.unwrap().proposal.is_some(),
-        "Alice still has the growth to confirm"
-    );
-    let (erin, _e) = base.joins_late(base.space, 9206, &[&dora]).await;
+    assert!(alice_waits().await, "Alice still has the growth to confirm");
+    let (erin, _e) = base
+        .admits_late(&base.bob, base.space, 9206, &[&dora])
+        .await;
     held_by(&erin, base.space, &[]).await;
     daemon.close().await;
 }
