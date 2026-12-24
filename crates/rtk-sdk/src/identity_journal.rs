@@ -370,27 +370,36 @@ pub(crate) fn withheld_from(
     {
         return Ok(true);
     }
-    let Some(vetoed) = vetoed(&recoveries) else {
+    let vetoed = vetoed(&recoveries);
+    if vetoed.is_empty() && recoveries.iter().all(|record| record.event.is_some()) {
         return Ok(false);
-    };
+    }
     // Whom that device admitted has no more than it has.
     let through = crate::facts::load(tx, principal)?
         .map(|facts| facts.device_set_with_trust(tx, now, trust))
         .transpose()?
         .and_then(|set| set.recovered_through(device));
-    Ok(vetoed.contains(&device) || through.is_some_and(|through| vetoed.contains(&through)))
+    // Nor has a recovered device that is announced, but not so that anybody could object to it.
+    let hidden = |device| {
+        let mut named = recoveries
+            .iter()
+            .filter(|record| record.announcement.statement.device == Some(device))
+            .peekable();
+        named.peek().is_some() && named.all(|record| record.event.is_none())
+    };
+    Ok(vetoed.contains(&device)
+        || through.is_some_and(|through| vetoed.contains(&through) || hidden(through)))
 }
 
-/// The devices whose recovery met an objection; `None` where there is none.
+/// The devices whose recovery met an objection.
 fn vetoed(
     recoveries: &[rtk_identity::RecoveryRecord],
-) -> Option<std::collections::BTreeSet<rtk_types::DeviceId>> {
-    let vetoed: std::collections::BTreeSet<_> = recoveries
+) -> std::collections::BTreeSet<rtk_types::DeviceId> {
+    recoveries
         .iter()
         .filter(|record| record.state == RecoveryState::Vetoed)
         .filter_map(|record| record.announcement.statement.device)
-        .collect();
-    (!vetoed.is_empty()).then_some(vetoed)
+        .collect()
 }
 
 /// The recovery and re-issuance events of `principal` in the journal entries held here (this
@@ -953,6 +962,14 @@ pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Resul
             certificate,
             signer,
         } => {
+            // Whom the recovery code admitted comes in with its announcement alone, which opens the
+            // window to object (§4.6).
+            if matches!(
+                certificate.statement.admitted_by,
+                rtk_proto::Admitter::RecoverySigner(_)
+            ) {
+                return Ok(());
+            }
             if facts
                 .chain
                 .iter()
