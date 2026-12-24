@@ -328,6 +328,7 @@ impl Endpoint {
                     authority: None,
                     certificate: None,
                     controllers: None,
+                    code: None,
                 },
             )
             .await?;

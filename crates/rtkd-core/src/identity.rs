@@ -491,6 +491,7 @@ async fn authority_announcement(
         authority: Some(identity.authority),
         certificate: None,
         controllers: None,
+        code: None,
     })
 }
 

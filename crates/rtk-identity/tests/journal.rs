@@ -324,6 +324,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
             authority: Some(p.certificate.clone()),
             certificate: None,
             controllers: None,
+            code: None,
         }),
     ));
     let open = p.replay(&set, &entries, &[], 21 * HOUR);
@@ -369,6 +370,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
             authority: Some(p.certificate.clone()),
             certificate: None,
             controllers: None,
+            code: None,
         }),
     ));
     let refused = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
@@ -574,6 +576,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
         authority: None,
         certificate: None,
         controllers: None,
+        code: None,
     });
     let entries = [(10 * HOUR, event.clone())];
     let open = p.replay_with(&devices, &set, &entries, &[], 11 * HOUR);
@@ -699,6 +702,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
             authority: None,
             certificate: None,
             controllers: None,
+            code: None,
         })
     };
     let rotation = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
@@ -793,6 +797,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
             authority: None,
             certificate: None,
             controllers: None,
+            code: None,
         })
     };
     // The approving device rotates its key in the same instant as the announcement.
@@ -2127,6 +2132,7 @@ impl Recovered {
             authority: None,
             certificate: Some(self.certificate.clone()),
             controllers,
+            code: None,
         })
     }
 }
@@ -2147,6 +2153,7 @@ impl Recovered {
             authority: None,
             certificate: None,
             controllers,
+            code: None,
         })
     }
 }

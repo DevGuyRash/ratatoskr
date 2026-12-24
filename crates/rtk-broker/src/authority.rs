@@ -236,15 +236,12 @@ where
         return Ok(());
     };
     let standings = crate::identity::standings(shared, principal).await?;
-    let devices = entry.devices;
+    let devices: Vec<_> = entry.devices.iter().map(|held| held.device).collect();
     crate::space::run_compute(shared, move || {
         let mut records = rtk_identity::CustodyRecords::default();
         for signed in &standings {
-            if let Some(held) = devices
-                .iter()
-                .find(|held| held.device == signed.statement.device)
-                && let Ok(standing) =
-                    rtk_identity::DeviceStanding::verify(signed, principal, &held.device_key)
+            if devices.contains(&signed.statement.device)
+                && let Some(standing) = recoveries.standing(signed, principal)
             {
                 records.state(standing.clone());
             }

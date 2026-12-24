@@ -11,9 +11,9 @@ use rtk_broker::wire::{
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_identity::{
-    IdentityAuthorityKeyCertificate, IdentityEvent, IdentityRecord, OrgRootRotation,
-    OrgRootStatement, OrgSigners, RecoveryAnnouncement, RecoveryCode, RootCompromiseStatement,
-    SignedOrgRootRotation,
+    DEVICE_SET_RECOVERY_KEY_ROTATION, IdentityAuthorityKeyCertificate, IdentityEvent,
+    IdentityRecord, OrgRootRotation, OrgRootStatement, OrgSigners, RecoveryAnnouncement,
+    RecoveryCode, RecoveryKeyRotation, RootCompromiseStatement, SignedOrgRootRotation, SpentCode,
 };
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalKind, Signed};
 use rtk_types::{
@@ -303,7 +303,7 @@ fn recovered(env: &Env, principal: PrincipalId) -> (Identity, IdentityRecord) {
         signature: code.sign(&certificate).unwrap(),
         statement: certificate,
     };
-    let record = announcement(&certificate, &key);
+    let record = announcement(&certificate, &key, &code);
     let identity = Identity {
         principal,
         device: certificate.statement.device,
@@ -314,13 +314,32 @@ fn recovered(env: &Env, principal: PrincipalId) -> (Identity, IdentityRecord) {
     (identity, record)
 }
 
-fn announcement(certificate: &Signed<DeviceCertificate>, key: &SigningKey) -> IdentityRecord {
+fn announcement(
+    certificate: &Signed<DeviceCertificate>,
+    key: &SigningKey,
+    code: &RecoveryCode,
+) -> IdentityRecord {
+    let rotation = RecoveryKeyRotation {
+        principal: certificate.statement.principal,
+        new_key: RecoveryCode::generate(&mut OsRng).verifying_key(),
+        rotated_at: certificate.statement.issued_at,
+    };
     IdentityRecord::Recovery {
         announcement: Signed::sign(RecoveryAnnouncement::recovered(&certificate.statement), key)
             .unwrap(),
         authority: None,
         certificate: Some(certificate.clone()),
         controllers: None,
+        code: Some(SpentCode {
+            signer: code.verifying_key(),
+            device_signature: key
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            rotation: Signed {
+                signature: code.sign(&rotation).unwrap(),
+                statement: rotation,
+            },
+        }),
     }
 }
 
@@ -498,7 +517,9 @@ async fn published_after(env: Env) {
     // place in the journal, so the same one is taken once its time has come.
     let mut ahead = device.certificate.clone();
     ahead.statement.issued_at = now().saturating_add(DurationMs::from_mins(5));
-    let ahead = announcement(&ahead, &device.key);
+    let code = RecoveryCode::generate(&mut OsRng);
+    ahead.signature = code.sign(&ahead.statement).unwrap();
+    let ahead = announcement(&ahead, &device.key, &code);
     assert_eq!(
         refused(&client.call(&submit(&ahead)).await),
         Outcome::PolicyDenied
