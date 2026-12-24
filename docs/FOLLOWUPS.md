@@ -9,7 +9,7 @@ This register has what is missing in Ratatoskr, what is not proven, and what the
 | Running a server | [Setting up a server](#setting-up-a-server), [Broker and storage](#broker-and-storage), [Organization, authority and root keys](#organization-authority-and-root-keys) |
 | People and their devices | [Devices, recovery and backups](#devices-recovery-and-backups), [Clocks and long absence](#clocks-and-long-absence) |
 | Talking to each other | [Spaces and members](#spaces-and-members), [Messages, burning and retention](#messages-burning-and-retention), [Consent, wakes and mentions](#consent-wakes-and-mentions), [When a space or its server breaks](#when-a-space-or-its-server-breaks), [Calls](#rtk-calls) |
-| Secrets | [Secrets and custodians](#rtk-secrets), [Linux system install](#linux-system-install) |
+| Secrets | [Secrets and custodians](#rtk-secrets), [Linux system install](#linux-system-install), [macOS system install](#macos-system-install) |
 | The outside world | [Links](#links), [Webhooks](#webhooks), [Bridges](#bridges), [Gateway and delegates](#gateway-and-delegates) |
 | Making a release | [The release and its evidence](#the-release-and-its-evidence), [Compatibility](#compatibility), [Tests that depend on the machine](#tests-that-depend-on-the-machine) |
 
@@ -133,8 +133,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **To run the suite on Windows,** use an ordinary account and a checkout with its history, in x64 Developer PowerShell. Set `$env:AWS_LC_SYS_PREBUILT_NASM = '1'`, point `$env:RTK_PG_BIN` at PostgreSQL 18 and `$env:TAR` at GNU tar (Git for Windows has one in `usr\bin`). Put `age.exe`, `age-keygen.exe`, `openssl.exe`, `sleep.exe` and a `curl.exe` with TLS 1.3 on the path, install `cargo-deny`, and run `cargo fetch --locked` first. Look for programs that aborted and count only tests that ran: several suites are for Unix and report zero tests.
 - **A release upgrade stops the service before it downloads** (PRD §7.8; `rtkd-core/src/user_service.rs`), because Windows does not replace a running program's file. The download and its check should come first.
 - **A server that was ended by force does not start again** on Windows and macOS. The operator's daemon goes on alone, and the next start says that it is already running. *By hand:* end that `rtkd` process. On Linux it ends together with the server.
-- **No system install on Windows or macOS,** and so no separation of the keys from agents there (PRD §17.5). The registration of a user service on both was compiled and never run.
-- **macOS and AArch64 have not been tried at all.**
+- **No system install on Windows,** and so no separation of the keys from agents there (PRD §17.5). The registration of a user service on Windows and macOS was compiled and never run.
+- **On macOS only the [system install](#macos-system-install) was tried,** on AArch64. Nothing else has run there, and nothing on AArch64 with another system.
 
 ## Setting up a server
 
@@ -426,6 +426,19 @@ Open:
 - **An authority or enrollment broker inside a service** starts before the service says that it serves, so going back could undo what it issued. The installer sets up neither.
 - **Removing one bridge** is not possible. `--uninstall` removes everything, with every key.
 - **The agents' token** can stop a service or revoke a secret.
+
+## macOS system install
+
+[The guide](../crates/rtkd-core/README.md#macos-system-install) says what it keeps from your agents and what still reaches the keys. `rtk-e2e`'s `system_install_macos` tries it on a Mac of GitHub's.
+
+Open:
+
+- **Full Disk Access opens the keys** through a snapshot of the disk, to any program that has it, also to one of an ordinary account. The files are the only place this version keeps them in. The installer says so; it cannot see which apps have that right. To do: wrap the custodian's keys with one in the Secure Enclave that only a program with our signature may use. That needs the [certificate](RELEASING.md#before-the-first-signed-release).
+- **No confinement of agents (X2)** and so no `rtk run` with a secret (PRD §17.5). It needs a Linux virtual machine under Apple's Virtualization framework, whose interface needs `unsafe` code or a helper in Swift, and a signature with Apple's entitlement for it.
+- **One custodian can look into another.** All run as `rtk-custodian`, and macOS has no setting without `unsafe` code that forbids a process of the same account to trace it, as Linux does. It matters only on an installation with bridges, whose custodian was taken over. A signature with Apple's hardened runtime closes it.
+- **Reports of a crash** go to `/Library/Logs/DiagnosticReports`, where an administrator's programs may read them. They hold the registers of the crashed process, and nobody has looked whether a piece of a key can be among them. Core dumps are off.
+- **Logs in `/var/log/ratatoskr` are not rotated.**
+- **Not in the proof:** a bridge, a restart of the machine, an organization's broker, an Intel Mac, and a person's second device on another Mac (the proof plays that one).
 
 ## Links
 

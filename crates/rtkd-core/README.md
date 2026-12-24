@@ -64,6 +64,26 @@ The operator's token is also what their agents hold, so no local operation may w
 
 Veiled uses (PRD §7.11 T-CELL) are not proven on an installed service yet, so no release record names a cell init and the service answers `capability-absent` ([what is known](../../docs/FOLLOWUPS.md#linux-system-install)). They need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`.
 
+## macOS system install
+
+`sudo rtk install --system` on a Mac makes the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, so the programs of your account cannot read the keys, trace the custodian or use its socket, also when your account is an administrator's. A [proof](../rtk-e2e/tests/system_install_macos.rs) tries that on a Mac. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
+
+**What still reaches the keys**, and only you can prevent:
+
+- **A program with Full Disk Access.** macOS takes snapshots of the disk, and such a program can open one as if every file were its own, without a password. An app you gave this right passes it to everything it starts. Look in System Settings, Privacy & Security, Full Disk Access: neither the terminal nor the editor your agents run in may be on, nor the agent itself.
+- **An administrator's password.** A program of your account can change your shell's start files and wait for you to type it, and is root from then on. The first account of a Mac is an administrator's. It is safer to run agents under a standard account and to install from another. A `sudo` that asks for no password, and one you used in the same terminal a moment ago, open the keys as well.
+- **A backup of the disk.** Time Machine copies the services' files with everything else. Encrypt the backup, and turn FileVault on: without it, whoever has the disk has the keys.
+
+An agent of your account can also do what your own `rtk` can: use a secret as its policy allows, stop a service, revoke a secret. It never gets the value.
+
+What differs from Linux:
+
+- launchd's definitions are `/Library/LaunchDaemons/org.ratatoskr.*.plist`. The services write what they report to `/var/log/ratatoskr`, one file each, which only root and that service can read.
+- Sockets are in `/var/lib/rtk-run`. Each service's seeds are in `/etc/ratatoskr/handed`, in files that it alone can read, because launchd hands over no secrets.
+- An access control list can let an account in where a file's mode does not show it. Any entry that allows something on the installed files, the stores or a directory above them withdraws SC-2, and the reason names the command that removes it.
+- `--root`, veiled cells and `rtk run` answer `capability-absent`. A secret is used with [`rtk secret use`](#secrets-through-the-local-api).
+- The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
+
 ## Second device
 
 A principal whose controller keys are where its agents run (CC-3) is refused the high-authority rights of a multi-party space with `separation-required` (PRD §12.9, §25 F1). A person moves them to a machine of their own:

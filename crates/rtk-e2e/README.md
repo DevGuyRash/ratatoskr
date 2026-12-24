@@ -23,6 +23,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [network_lifecycle](tests/network_lifecycle.rs) | Certificate issuance, renewal, replacement, restart and relay failure |
 | [release_channel](tests/release_channel.rs) | Native installer verification of delivered bytes and persisted downgrade authority |
 | [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, attacks, damage, restart, upgrade and removal |
+| [system_install_macos](tests/system_install_macos.rs) | The macOS system install and its SC-2 custodian on a Mac nobody uses, as GitHub's are: installation, a secret's use, attacks, damage, upgrade and removal. It runs only with `RTK_PROVE_ON_THIS_MAC=1` and a `sudo` that asks for no password, and writes `target/system-install-proof-macos.json` |
 | [remote_custodian](tests/remote_custodian.rs) | A custodian on another machine, for which a disposable guest stands: setup, SC-1 and its absence on the same machine, a signing key put there from a second computer, its use and its end |
 | [wording](tests/wording.rs) | Appendix F wording in CLI strings, rendered labels and six counterexamples |
 

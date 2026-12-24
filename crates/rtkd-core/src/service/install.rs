@@ -556,7 +556,10 @@ impl SystemInstaller {
                 point("install.started")
             });
         let Err(error) = applied else {
-            return give_up_undo(root);
+            give_up_undo(root)?;
+            #[cfg(target_os = "macos")]
+            manager::say_what_still_reaches_the_keys();
+            return Ok(());
         };
         let outcome = rtk_types::HasOutcome::outcome(&error);
         if upgrade.is_none() {
