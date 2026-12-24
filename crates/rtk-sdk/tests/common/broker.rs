@@ -124,6 +124,8 @@ struct Inner<P, J> {
     /// marked `evidence-gap`.
     serve_evidence: AtomicBool,
     gaps: StdMutex<BTreeSet<rtk_types::RequestId>>,
+    /// What it shows endpoints in place of its evidence journal.
+    shown_journal: StdMutex<Option<Vec<rtk_proto::JournalEntry>>>,
     after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
@@ -217,6 +219,7 @@ where
                 withhold_evidence: AtomicBool::new(false),
                 serve_evidence: AtomicBool::new(false),
                 gaps: StdMutex::new(BTreeSet::new()),
+                shown_journal: StdMutex::new(None),
                 after_attempt: StdMutex::new(None),
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
@@ -256,18 +259,53 @@ where
         assert!(!reply.is::<Refused>(), "the journal takes the event");
     }
 
+    /// Show endpoints a journal of its own signing that never had what `left_out` names.
+    pub async fn show_a_journal_without(&self, space: SpaceId, left_out: rtk_types::RequestId) {
+        let mut head = rtk_proto::JournalHead::genesis(Scope::Space(space));
+        let mut entries = Vec::new();
+        for entry in self.evidence_entries(space).await {
+            let request = match EvidenceEvent::from_body(entry.body()).unwrap() {
+                EvidenceEvent::Attempt(event) => event.record().statement.request_id,
+                EvidenceEvent::Outcome(outcome) => outcome.statement.request_id,
+                EvidenceEvent::Reconciliation(record) => record.statement.request_id,
+                EvidenceEvent::ApprovalConsumption(consumption) => consumption.request_id,
+            };
+            if request != left_out {
+                let entry = rtk_proto::JournalEntry::after(
+                    &head,
+                    entry.generation(),
+                    entry.dedup_key(),
+                    entry.body().to_vec(),
+                )
+                .unwrap();
+                head = entry.head();
+                entries.push(entry);
+            }
+        }
+        *self.inner.shown_journal.lock().unwrap() = Some(entries);
+    }
+
     async fn evidence_page(
         &self,
         query: &rtk_broker::endpoint_evidence::SyncRequest,
     ) -> rtk_broker::endpoint_evidence::EvidencePage {
         let scope = Scope::Space(query.space);
-        let journal = &self.inner.journal;
-        let head = journal.head(scope).await.unwrap();
+        let shown = self.inner.shown_journal.lock().unwrap().clone();
+        let (entries, head) = match shown {
+            Some(entries) => {
+                let head = entries.last().unwrap().head();
+                let mut entries = entries;
+                entries.retain(|entry| entry.position() > query.after);
+                (entries, head)
+            }
+            None => {
+                let journal = &self.inner.journal;
+                let entries = journal.read_from(scope, query.after + 1, 128).await;
+                (entries.unwrap(), journal.head(scope).await.unwrap())
+            }
+        };
         rtk_broker::endpoint_evidence::EvidencePage {
-            entries: journal
-                .read_from(scope, query.after + 1, 128)
-                .await
-                .unwrap(),
+            entries,
             head: Signed::sign(
                 rtk_broker::endpoint_evidence::EvidenceHead {
                     space: query.space,

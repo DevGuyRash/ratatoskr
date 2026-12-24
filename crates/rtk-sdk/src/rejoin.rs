@@ -45,6 +45,8 @@ pub struct RejoinState {
 }
 
 const REJOIN: &[u8] = b"rejoin";
+/// The restore, by the time it was detected, whose attempt logs were brought up to the journal.
+const LOGS_RESTORED: &[u8] = b"attempt-logs-restored";
 pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
     Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
 }
@@ -384,6 +386,14 @@ impl Endpoint {
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
                     }));
                 }
+            }
+            // Every start synchronizes. Only a restore rolls the attempt logs back, so they take
+            // over what the journal shows once for each restore and not after a mere crash.
+            if let Some(at) = state.detected_at
+                && ctx.tx.get(kind::SINGLETON, LOGS_RESTORED)? != Some(at)
+            {
+                crate::effect::adopt_journaled_attempts(ctx)?;
+                ctx.tx.put(kind::SINGLETON, LOGS_RESTORED, &at)?;
             }
             // Every effect this endpoint touched without a recorded outcome is an evidence gap,
             // unless the journal just replayed covers it (§4.6 rules 97–98, spec 02 §4.5 step 10).
