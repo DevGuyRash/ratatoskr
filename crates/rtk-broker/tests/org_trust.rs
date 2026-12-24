@@ -504,6 +504,19 @@ impl rtk_broker::DeviceCodeService for Beside {
     ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<rtk_broker::DeviceCodeReply>> {
         Box::pin(async { Err(rtk_broker::BrokerError::refused(Outcome::TargetUnavailable)) })
     }
+    fn follow(
+        &self,
+        _: PrincipalId,
+        _: rtk_broker::JournalPage,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<Option<rtk_broker::Followed>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn revoked(
+        &self,
+        from: u64,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<(u64, Vec<PrincipalId>)>> {
+        Box::pin(async move { Ok((from, vec![])) })
+    }
 }
 
 /// A broker beside `Beside`: its address, and what stops it.
