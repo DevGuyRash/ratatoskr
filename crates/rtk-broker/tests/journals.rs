@@ -31,6 +31,7 @@ on_both! {
     an_objection_reaches_the_next_recovery_with_a_stolen_code => recovered_again;
     only_the_authority_announces_a_recovery => recovery_by_a_device;
     each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
+    a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
     an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
@@ -1414,6 +1415,78 @@ async fn recovery_codes(env: Env) {
     let answer = offered(&env, &mut session, record, true).await;
     assert_eq!(answer.err(), Some(Outcome::PolicyInputStale));
     let (record, _) = recovery(&mut fresh(), &other, &next);
+    journaled(&env, &mut session, record).await;
+}
+
+/// §4.6: a device and the code settle a contested recovery, and the code that comes of it stays in force
+/// once the log no longer names that device.
+async fn recovery_settled(env: Env) {
+    use rtk_identity::{
+        DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceSetRecoveryRemoval, DeviceSetRemoval,
+        IdentityRecord, RecoveryKeyRotation, RecoverySettlement,
+    };
+    use rtk_proto::Signed;
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut laptop = env.org.device_of(founder.principal);
+    laptop.certificate = certificate(
+        founder.principal,
+        laptop.device,
+        &laptop.key,
+        rtk_proto::Admitter::Device(founder.device),
+        &founder.key,
+    );
+    laptop.credential = founder.credential.clone();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let all = [&founder, &laptop];
+    let digest = listed(&env, &mut session, &all, None, 0).await.unwrap();
+    let mut first = env.org.device_of(founder.principal);
+    let (record, brought) = recovery(&mut first, &founder, &recovery_code());
+    let (_, at) = journaled(&env, &mut session, record).await;
+    assert_eq!(objects(&env, broker.addr, &laptop, &first, at).await, 200);
+
+    let settled = recovery_code();
+    let (principal, device) = (founder.principal, first.device);
+    let consent = DeviceSetRecoveryRemoval {
+        principal,
+        device,
+        removed_at: now(),
+    };
+    let removal = DeviceSetRemoval {
+        principal,
+        device,
+        removed_at: now(),
+    };
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: settled.verifying_key(),
+        rotated_at: now(),
+    };
+    let settlement = RecoverySettlement {
+        removal: Signed::sign(removal, &laptop.key).unwrap(),
+        signer: laptop.key.verifying_key(),
+        consent: Signed::sign(consent, &brought).unwrap(),
+        device_signature: laptop
+            .key
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        rotation: Signed::sign(rotation, &brought).unwrap(),
+    };
+    let settlement = IdentityRecord::Settlement(Box::new(settlement));
+    let mut own = Client::connect(broker.addr, &env.ca, &laptop).await;
+    offered(&env, &mut own, settlement, false).await.unwrap();
+    let reply = session.call(&removal_of(&laptop)).await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    let end = journal_end(&mut session).await;
+    listed(&env, &mut session, &[&founder], Some(digest), end)
+        .await
+        .unwrap();
+
+    let fresh = || env.org.device_of(principal);
+    let (record, _) = recovery(&mut fresh(), &founder, &brought);
+    let answer = offered(&env, &mut session, record, true).await;
+    assert_eq!(answer.err(), Some(Outcome::PolicyInputStale));
+    let (record, _) = recovery(&mut fresh(), &founder, &settled);
     journaled(&env, &mut session, record).await;
 }
 
