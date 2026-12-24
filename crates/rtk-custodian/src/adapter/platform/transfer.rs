@@ -329,6 +329,9 @@ impl Custodian {
         {
             unchanged();
         }
+        if crate::net::coded(&response.headers, &response.body) {
+            return Err(Error::failed(crate::net::CODED));
+        }
         if plan.platform == "github" && github_rate_limited(status, &response.headers) {
             return Ok((429, response.body));
         }

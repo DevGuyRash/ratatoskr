@@ -86,6 +86,14 @@ impl ExternalResponse {
             body: Vec::new(),
         }
     }
+
+    /// The same answer with its body's SHA-256 in place of the body.
+    fn receipt(&self) -> Self {
+        Self {
+            status: self.status,
+            body: rtk_crypto::sha256(&self.body).to_vec(),
+        }
+    }
 }
 
 /// What one external call returned.
@@ -202,6 +210,12 @@ pub trait ExternalSystem: Send + Sync {
     /// The disclosure the call makes, when it is one.
     fn disclosure(&self) -> Option<Disclosure> {
         None
+    }
+    /// Whether what a call returns is for its caller alone, as what a credential reads is (§7.11
+    /// steps 7-8). The response then stays in this device's attempt log, where the same request
+    /// reads it again, and the space is told how the call ended and the response's digest.
+    fn private(&self) -> bool {
+        false
     }
     /// Make the call under `permit` with the request's operation and arguments.
     fn call(
@@ -2372,12 +2386,18 @@ impl<S: ExternalSystem> Run<'_, S> {
         if self.artifact_response() {
             // The adapter owns artifact retention. Outcome history and the execution log
             // retain a receipt, not an extra copy of encrypted exports and their key wraps.
-            ExternalResponse {
-                status: response.status,
-                body: rtk_crypto::sha256(&response.body).to_vec(),
-            }
+            response.receipt()
         } else {
             response.clone()
+        }
+    }
+
+    /// What the space, and so every member, is told of a response this device retains.
+    fn posted_response(&self, retained: &ExternalResponse) -> ExternalResponse {
+        if self.system.private() {
+            retained.receipt()
+        } else {
+            retained.clone()
         }
     }
     // Complete each attempt's future before polling its retry. Recursively awaiting retries
@@ -2758,7 +2778,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                 log.thread,
                 Payload::Control(ControlPayload::OutcomeDetails {
                     attempt_id,
-                    details: rtk_codec::to_vec(&self.retained_response(response))?,
+                    details: rtk_codec::to_vec(
+                        &self.posted_response(&self.retained_response(response)),
+                    )?,
                 }),
             ))
             .await?;
@@ -3019,6 +3041,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             Some(id) => id,
             None => {
                 let status = status.clone();
+                let posted = self.posted_response(&receipt);
                 // Commit the log before a transport can prepare this result. Its signed
                 // send generation must include the final rollback-sensitive write (§4.6).
                 self.endpoint()
@@ -3029,7 +3052,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                             log.thread,
                             log.request,
                             status,
-                            receipt.body,
+                            posted.body,
                             log.duplicates,
                         )?;
                         log.result = Some(id);

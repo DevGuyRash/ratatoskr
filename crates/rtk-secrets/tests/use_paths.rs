@@ -343,6 +343,10 @@ fn contained_constraints_require_the_actual_request_before_spend() {
             ..allowed
         },
         ContainedRequest {
+            path: Some("/orders/..%2Faccount/keys"),
+            ..allowed
+        },
+        ContainedRequest {
             path: None,
             ..allowed
         },

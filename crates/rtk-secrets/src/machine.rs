@@ -654,7 +654,9 @@ impl UseState {
                     || actual.position != position
                     || method.as_deref().is_some_and(|m| actual.method != Some(m))
                     || path_prefix.as_deref().is_some_and(|prefix| {
-                        actual.path.is_none_or(|path| !path.starts_with(prefix))
+                        actual
+                            .path
+                            .is_none_or(|path| !crate::policy::path_within(prefix, path))
                     })
                 {
                     return Err(Error::denied(
