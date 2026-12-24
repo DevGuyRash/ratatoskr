@@ -582,6 +582,13 @@ impl Sessions {
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
+        // Whoever relays a request proves nothing of the device: the credential alone says whose it
+        // is, and a peer's org says so only of its own people (§18.1).
+        if origin.is_some()
+            && crate::identity::of_another_org(shared, verified.principal_id, verified.org).await?
+        {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
         verify_certificate(shared, &certificate, &verified, now, origin.is_some()).await?;
         if shared
             .is_revoked(statement.principal, statement.device)
