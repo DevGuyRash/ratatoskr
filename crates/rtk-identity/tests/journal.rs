@@ -2980,6 +2980,49 @@ fn a_recovery_that_nobody_could_see_begins_no_window() {
     }
 }
 
+/// A code that a contested recovery brought was replaced before it became void. Whoever kept it cannot
+/// take the good one along by naming it in a change that no reader takes (§4.6).
+#[test]
+fn a_void_code_takes_no_good_one_with_it() {
+    let c = Contested::new(false);
+    let agrees = &c.p.device;
+    let mut devices = c.devices.clone();
+    let mut entries = c.entries.clone();
+    let change = |rotation, device_signature| {
+        IdentityEvent::Record(IdentityRecord::DeviceSet(
+            DeviceSetChange::RecoveryRotated {
+                rotation,
+                device_signature,
+                signer: agrees.verifying_key(),
+            },
+        ))
+    };
+    let (rotation, agreed) = next_code(&c.p, &c.codes[0], &c.codes[1], agrees, 25 * HOUR);
+    devices
+        .rotate_recovery_key(rotation.clone(), agreed, &agrees.verifying_key())
+        .unwrap();
+    entries.push((25 * HOUR, change(rotation, agreed)));
+    let removal = c.removal(c.new.device, &c.phone_key);
+    devices
+        .remove(removal.clone(), &c.phone_key.verifying_key())
+        .unwrap();
+    entries.push((
+        30 * HOUR,
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal,
+            signer: c.phone_key.verifying_key(),
+        })),
+    ));
+    let (again, _) = next_code(&c.p, &c.codes[0], &c.codes[1], agrees, 31 * HOUR);
+    entries.push((31 * HOUR, change(again, agreed)));
+
+    let state = c.p.replay_with(&devices, &c.set, &entries, &[], 200 * HOUR);
+    assert_eq!(state.void_codes, [c.codes[0].verifying_key()]);
+    let (took, state) = c.recovered_again(&devices, &c.codes[1], &entries);
+    assert!(took);
+    assert!(matches!(state, RecoveryState::Applied { .. }), "{state:?}");
+}
+
 /// The device that holds the controllers in force settles it by removing the recovered one. The code
 /// this recovery brought is void then, so a thief cannot start again with it.
 #[test]

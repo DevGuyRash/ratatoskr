@@ -354,3 +354,46 @@ async fn a_code_hands_over_to_the_next_once_it_is_journaled() {
     assert!(failed.is_err());
     assert_eq!(in_force().await.signer, next.verifying_key());
 }
+
+/// §4.6: two devices of a person change the code at once. The journal decides which change counts, and
+/// the device whose own came second says so: whoever was told to destroy the old code would otherwise
+/// keep one that brings nobody back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_of_two_changes_of_a_code_counts_on_every_device() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 9_531, PrincipalKind::Agent).await;
+    let principal = alice.principal;
+    let code = with_code(&mut alice).await;
+    let phone = alice.link_device(&pki, 9_532).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(phone.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let devices = [(&alice, &a), (&phone, &b)];
+    let mut changes = Vec::new();
+    for (index, (device, client)) in devices.into_iter().enumerate() {
+        device.endpoint.sync_identity(client).await.unwrap();
+        let asked = device.endpoint.code_change_request().await.unwrap();
+        assert_eq!(asked.signer, code.verifying_key());
+        let next = RecoveryCode::generate(&mut SeededRng::from_u64(20 + index as u64));
+        let rotation = RecoveryKeyRotation {
+            principal,
+            new_key: next.verifying_key(),
+            rotated_at: asked.not_before,
+        };
+        changes.push(signed(rotation, &code));
+    }
+    let first = changes[0].statement.new_key;
+    let changed = alice.endpoint.change_recovery_code(&a, changes[0].clone());
+    changed.await.unwrap();
+    let late = phone.endpoint.change_recovery_code(&b, changes[1].clone());
+    assert_eq!(late.await.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    for (device, client) in devices {
+        device.endpoint.sync_identity(client).await.unwrap();
+        let asked = device.endpoint.code_change_request().await.unwrap();
+        assert_eq!(asked.signer, first);
+    }
+    a.close().await;
+    b.close().await;
+}

@@ -673,7 +673,7 @@ impl Endpoint {
         let Some(change) = change else {
             return Ok(());
         };
-        self.submit_identity_record(client, IdentityRecord::DeviceSet(change))
+        self.submit_in_order(client, IdentityRecord::DeviceSet(change))
             .await?;
         let done = self
             .run(move |ctx| rotated(ctx, ctx.principal()?, &asked))
