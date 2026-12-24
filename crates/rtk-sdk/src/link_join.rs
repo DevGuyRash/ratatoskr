@@ -433,7 +433,8 @@ impl Endpoint {
         .await
     }
 
-    /// The creator compared codes and confirmed it on a separated channel: admit that device.
+    /// The creator of a link, or the approver of a join request, compared codes and confirmed it
+    /// on a separated channel: admit that device.
     /// A confirmation that says no refuses it.
     pub async fn confirm_redemption(
         &self,
@@ -442,10 +443,14 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?.ok_or(Outcome::NotFound)?;
-            let TypedDecision::Admission(AdmissionContext::Ticket { link, verb, .. }) =
-                crate::ceremony::decision(&pending)?
-            else {
-                return Err(Outcome::PolicyDenied.into());
+            let (link, verb) = match crate::ceremony::decision(&pending)? {
+                TypedDecision::Admission(AdmissionContext::Ticket { link, verb, .. }) => {
+                    (link, verb)
+                }
+                TypedDecision::Admission(AdmissionContext::Request { space, request, .. }) => {
+                    return join_flow::confirm(ctx, space, request, pending, confirmation);
+                }
+                _ => return Err(Outcome::PolicyDenied.into()),
             };
             if verb == LinkVerb::Enroll {
                 return crate::link_enroll::confirm(ctx, link, pending, confirmation).map(drop);
@@ -457,13 +462,8 @@ impl Endpoint {
                 .map(|(_, waiting)| waiting)
                 .find(|waiting| waiting.decision.is_none() && waiting.proposal == Some(proposal))
                 .ok_or(Outcome::NotFound)?;
-            match crate::ceremony::complete_own(ctx, &pending, &confirmation, Separation::Required)
-            {
-                Ok(_) => {}
-                Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => {
-                    return decide(ctx, waiting, Decision::Refuse).map(drop);
-                }
-                Err(error) => return Err(error),
+            if !confirmed(ctx, &pending, &confirmation)? {
+                return decide(ctx, waiting, Decision::Refuse).map(drop);
             }
             waiting.approval = Some(AdmissionApproval {
                 proposal: pending,
@@ -503,6 +503,20 @@ impl Endpoint {
             crate::link_enroll::decide(ctx, request, approve)
         })
         .await
+    }
+}
+
+/// Whether this device's human said on a separated channel that the codes `pending` shows are the
+/// same. `false` is a clear no.
+pub(crate) fn confirmed(
+    ctx: &Ctx<'_>,
+    pending: &rtk_proto::Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+) -> Result<bool> {
+    match crate::ceremony::complete_own(ctx, pending, confirmation, Separation::Required) {
+        Ok(_) => Ok(true),
+        Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

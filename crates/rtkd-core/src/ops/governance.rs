@@ -282,8 +282,8 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return Ok(answer);
             }
-            // Codes were compared with a device that redeemed a join link: its admission runs
-            // in the exchange the redemption opened (§13.8).
+            // Codes were compared with a device that redeemed a join link or asked to join: its
+            // admission runs in the exchange that opened with it (§13.8, §13.9).
             if let rtk_sdk::TypedDecision::Admission(_) = decision {
                 endpoint
                     .endpoint()
@@ -1178,6 +1178,8 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
         approved_by: request
             .approved_by
             .map(|(principal, device)| rtk_api::dto::JoinApprover { principal, device }),
+        comparison_code: request.code,
+        proposal: request.proposal,
     }
 }
 
@@ -1303,6 +1305,19 @@ async fn join_approve(
         .map_err(domain)?;
     if redemption {
         return crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None);
+    }
+    if input.proposal.is_some() {
+        let waiting = endpoint.endpoint().join_requests(input.space).await;
+        let waiting = waiting.map_err(domain)?;
+        if !waiting
+            .iter()
+            .any(|asked| asked.request == input.request && asked.proposal == input.proposal)
+        {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "ceremony of this request",
+            ));
+        }
     }
     endpoint
         .endpoint()

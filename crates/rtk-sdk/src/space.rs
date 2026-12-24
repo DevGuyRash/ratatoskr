@@ -4066,6 +4066,21 @@ pub(crate) fn check_admission(
         {
             return Err(Outcome::PolicyDenied.into());
         }
+        // Into a host-confidential space a person lets a requester in only after comparing codes
+        // with it (§13.9 step 4). Members judge that by the policy, which all of them share.
+        if record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            && request.committer.statement.right != AdmissionRight::AutoAdmit
+        {
+            let context = crate::join::comparison_context(
+                &intent.statement,
+                &candidate.device_key,
+                key_package_ref,
+            );
+            data.approval
+                .as_ref()
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                .verify(&request.committer_device_set, &context, at)?;
+        }
         // The rule answers requests only, so it is applied where there is one.
         if crate::auto_admit::permits(
             &record.policy,
@@ -4145,8 +4160,8 @@ struct Staged {
     admission: AdmissionData,
     /// Who its Welcome introduces.
     introduced: crate::identity_card::Introductions,
-    /// When the first runs out of what it rests on: this device's yes, the newcomer's consent, and
-    /// the link with its approval.
+    /// When the first runs out of what it rests on: this device's yes, the newcomer's consent, the
+    /// comparison of codes, and the link with its approval.
     until: Timestamp,
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
@@ -4232,6 +4247,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if let Some(right) = right_name(admission_right) {
         outbox::require_lasting(ctx, &record, right)?;
     }
+    let mut compared = None;
     if let Some(intent) = requested {
         crate::join::verify_intent(
             ctx.tx,
@@ -4241,6 +4257,10 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             space,
             offer.certificate.statement.principal,
         )?;
+        if crate::auto_admit::needs_comparison(ctx, &record)? {
+            let request = intent.statement.request;
+            compared = Some(crate::join::comparison_proof(ctx, space, request)?);
+        }
     }
     // The floor for that right (§25 F1): this device holds itself to it, and presents the posture the
     // members judge it by.
@@ -4292,7 +4312,13 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             until = until.min(link.until);
             (Some(link.redemption), link.approval)
         }
-        None => (None, None),
+        None => {
+            // The Add has to be sequenced while the comparison stands.
+            if let Some(proof) = &compared {
+                until = until.min(proof.proposal.expiry);
+            }
+            (None, compared)
+        }
     };
     // Everybody has to be able to authenticate everybody once the Add is sequenced, so whatever
     // that takes is in hand before it. A readmitted device met the members before, and so did the
