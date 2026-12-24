@@ -1422,12 +1422,25 @@ async fn scenario(mut env: Env) {
         Some((&key, &key_id, "mcp-1")),
     )
     .await;
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&mcp.body).unwrap()["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len()
-            > 10
+    // PRD §17.4: a delegate is offered what the gateway carries out for it, and nothing else.
+    let listed: serde_json::Value = serde_json::from_slice(&mcp.body).unwrap();
+    let mut tools: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(
+        tools,
+        [
+            "claim",
+            "inbox",
+            "message_read",
+            "message_send",
+            "request_submit",
+            "result"
+        ]
     );
     let prohibited = http(
         &network,
