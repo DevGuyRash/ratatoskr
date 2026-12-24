@@ -1804,13 +1804,16 @@ async fn a_role_lets_a_member_create_links() {
             )
             .await
             .unwrap();
-        world.client.wait_accepted(id, WAIT).await.unwrap();
+        world.client.wait_accepted(id, WAIT).await.unwrap()
     };
     write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
     let boxed = made_drop_by(&world, (&bob, &bob_client), input.clone(), None).await;
     assert!(world.fetch(&boxed.url, false).await.is_ok());
-    write(1, &[], rtk_sdk::RoleMutation::Edit).await;
-    common::eventually(&bob.endpoint, || async { prepare().await.is_err() }).await;
+    let taken_back = write(1, &[], rtk_sdk::RoleMutation::Edit).await;
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= taken_back
+    })
+    .await;
     assert_eq!(
         prepare().await.unwrap_err().outcome(),
         Outcome::PolicyDenied
@@ -2114,6 +2117,12 @@ async fn a_box_redeems_nothing_its_space_could_not_take() {
         .await
         .unwrap();
     let role = world.client.wait_accepted(role, WAIT).await.unwrap();
+    // As the daemon does after a role changed: the broker lets nobody add whom it knows no right of.
+    common::eventually(alice, || async {
+        let aligned = alice.align_broker_rights(&world.client, space).await;
+        aligned.unwrap()
+    })
+    .await;
     common::eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().cursor >= role
     })

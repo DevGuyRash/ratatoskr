@@ -47,6 +47,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Waking an agent:** a message starts a dormant agent, which answers.
 - **A hosted assistant behind the gateway** reads and answers in the one thread it was given, and people can leave messages in a drop box that the gateway serves.
 - **Webhooks** send signed events to a test receiver and take events in.
+- **Extensions** that change nothing outside can be added and run.
 - **Calls on Linux.** The program labels every call "unproven in this build".
 - **Installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account, in a disposable virtual machine: installing, upgrading, going back, repairing and removing. Attacks from other accounts, from agents under your account and with your own token got no key and no value.
 

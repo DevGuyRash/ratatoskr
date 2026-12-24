@@ -4528,23 +4528,26 @@ where
     }
 
     /// Whether `exchange` still goes on at `now`. Its deadline is for being let in. What follows an
-    /// Add is only its delivery, which waits for a requester that is away.
+    /// Add is only its delivery, which waits for a requester that is away, while it is a member:
+    /// whoever was removed meanwhile gets nothing any more.
     fn exchange_open(&self, exchange: &JoinPending, now: Timestamp) -> bool {
-        let added = match exchange.phase {
-            JoinPhase::Complete => true,
+        let deadline = exchange.expires;
+        if now < deadline {
+            return true;
+        }
+        let member = exchange.requester_device.is_some_and(|device| {
+            let held = self.roster.members.get(&device);
+            held.is_some_and(|held| held.principal == exchange.requester)
+        });
+        let delivers = match exchange.phase {
+            JoinPhase::Complete => member,
             // A device that asks to be readmitted was in the roster all the time.
             JoinPhase::AwaitWelcome => {
-                now < exchange.expires.saturating_add(CONSENT)
-                    || !exchange.readmission
-                        && exchange.requester_device.is_some_and(|device| {
-                            let held = self.roster.members.get(&device);
-                            held.is_some_and(|held| held.principal == exchange.requester)
-                        })
+                now < deadline.saturating_add(CONSENT) || member && !exchange.readmission
             }
             JoinPhase::AwaitApproval | JoinPhase::AwaitOffer | JoinPhase::Declined => false,
         };
-        now < exchange.expires
-            || added && now < exchange.expires.saturating_add(crate::wire::WELCOME_KEPT)
+        delivers && now < deadline.saturating_add(crate::wire::WELCOME_KEPT)
     }
 
     /// Enter a new exchange in the space's index, making room by dropping lapsed ones, and the

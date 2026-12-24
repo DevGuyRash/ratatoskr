@@ -154,6 +154,9 @@ pub struct Compose {
     pub wake_targets: BTreeSet<PrincipalId>,
     /// Burn triggers; `None` takes the space default.
     pub burn: Option<HeaderBurnClass>,
+    /// Those of `burn` that come from the messages this one is made of. They are no choice of the
+    /// sender's, so the space's list of triggers its members may choose does not apply to them.
+    pub(crate) inherited: rtk_types::BurnClass,
     /// Message-level tightening of the enclosing thread/space envelope (PRD §8.2).
     pub retention: Option<rtk_types::RetentionClass>,
     /// The request lineage and authority, for typed requests and their results.
@@ -183,11 +186,18 @@ impl Compose {
             wake: WakeLevel::None,
             wake_targets: BTreeSet::new(),
             burn: None,
+            inherited: rtk_types::BurnClass::default(),
             retention: None,
             request: None,
             state_change: None,
             budget_claim: None,
         }
+    }
+
+    /// Burn as the messages this one is made of do.
+    pub(crate) fn inherit(&mut self, burn: HeaderBurnClass) {
+        self.inherited = burn.triggers.clone();
+        self.burn = Some(burn);
     }
 }
 
@@ -709,7 +719,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     // The space says which triggers its members may choose. What a message inherits from its
     // sources, the time their own ceiling leaves among it, is no choice, and is checked where the
     // sources were sent.
-    crate::space_management::check_send(&record, &burn_class)?;
+    let chosen = burn_class.triggers.triggers().iter();
+    let chosen = chosen.filter(|trigger| !compose.inherited.triggers().contains(trigger));
+    let chosen = HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(chosen.copied()),
+        hide_until_floor: burn_class.hide_until_floor,
+    };
+    crate::space_management::check_send(&record, &chosen)?;
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
     let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
