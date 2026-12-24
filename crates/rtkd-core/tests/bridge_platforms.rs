@@ -975,8 +975,13 @@ impl Running {
                 .await
                 .reply,
         );
+        let late = "said on Slack after the detach";
+        if self.socket.is_some() {
+            self.fake.slack_says("U0ANN", late, false);
+        }
         self.bob_says("after the detach").await;
         tokio::time::sleep(ROUND).await;
+        assert!(!self.heard_texts().await.contains(&late.to_owned()));
         let since: Vec<_> = self.fake.posts()[before..]
             .iter()
             .map(|post| post.text.clone())
@@ -1743,6 +1748,9 @@ async fn slack() {
         r.fake.posts()[0].deleted
     })
     .await;
+    // Whoever has just heard something waits at the socket for more, and there the end finds it.
+    r.fake.slack_says("U0ANN", "last words", false);
+    r.hears("last words").await;
     r.detach().await;
     r.close().await;
 }
