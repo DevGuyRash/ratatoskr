@@ -3912,22 +3912,53 @@ async fn an_opted_in_custody_backup_restores_a_lost_custodian_without_partitione
     custody_backup_restores_a_lost_custodian(common::Backend::Postgres).await;
 }
 
-/// §6.15, §12.6: in a `swarm`, which takes S2 secrets for X2 members only, a member uses one through
-/// `rtk run`, whose tool is confined, once its authority names the contained use. Nothing reaches the
-/// API before that.
+/// §6.15, §12.6: a `swarm` takes S2 secrets for X2 members only, and an agent whose tools run beside
+/// its shell declares X1: its secret is refused before it is stored. A creator may set the minimum
+/// aside. The contained use then still waits until the member's authority names it.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_swarm_member_uses_a_secret_in_a_confined_tool() {
+async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_them() {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
-    let create = ["space", "create", "--name", "crawl", "--template", "swarm"];
-    let (_, created) = fixture
-        .daemon
-        .cli(&[&create[..], &["--without-separation"]].concat(), None)
+    let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Swarm).policy;
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    let swarm = async |fixture: &secret::Fixture, policy: &rtk_policy::TemplatePolicy| {
+        let created = fixture
+            .daemon
+            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                name: "crawl".into(),
+                template: "template.swarm".parse().unwrap(),
+                confidentiality: policy.confidentiality,
+                discoverability: policy.discoverability,
+                required_capabilities: Vec::new(),
+                retention: None,
+                policy: Some(policy.clone()),
+                profile: Default::default(),
+                history_policy: Default::default(),
+                archive_custodians: Vec::new(),
+                witnesses: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            })
+            .await;
+        completed(created).space
+    };
+    let strict = swarm(&fixture, &policy).await;
+    fixture
+        .grant_own_rights(strict, &["secret:create", "secret:use"])
         .await;
-    let space: rtk_types::SpaceId =
-        serde_json::from_value(created["reply"]["result"]["space"].clone())
-            .unwrap_or_else(|_| panic!("a swarm: {created}"));
+    let (_, refused) = fixture
+        .submit(canary.value(), |metadata| {
+            metadata["space"] = serde_json::json!(strict);
+        })
+        .await;
+    assert_eq!(
+        refused["reply"]["outcome"], "unsupported-for-recipient",
+        "{refused}"
+    );
+
+    policy.min_s2_enforcement = None;
+    let space = swarm(&fixture, &policy).await;
     fixture
         .grant_own_rights(space, &["secret:create", "secret:use"])
         .await;
@@ -3991,7 +4022,7 @@ async fn a_swarm_member_uses_a_secret_in_a_confined_tool() {
 
     let (_, response) = fixture.daemon.cli(&arguments, None).await;
     let run: RunResult = serde_json::from_value(response["reply"]["result"].clone())
-        .unwrap_or_else(|_| panic!("a confined tool in a swarm: {response}"));
+        .unwrap_or_else(|_| panic!("a confined tool: {response}"));
     assert_eq!(run.enforcement, rtk_types::EnforcementClass::X2);
     assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
     assert!(run.output.contains("{\"authorized\":true}"));

@@ -8,8 +8,9 @@
 //! request, with the secret's ID where the credential goes, which the custodian puts there toward
 //! the pinned origin; the response comes back scrubbed, and the use stays reveal-equivalent. A veiled
 //! use takes nothing: its program runs in the custodian's own cell, where the value goes and no
-//! caller, and one charged symbol comes back. Each is made with the class X1 this path has, so a
-//! space that asks for X2 refuses it here and takes `rtk run` ([`crate::bound_use::require_path`]).
+//! caller, and one charged symbol comes back. Each is made with the class of its caller, X1 unless
+//! the caller runs confined, and a space that asks for more refuses it
+//! ([`crate::bound_use::require_path`]).
 //!
 //! The use goes through the same gate path as the daemon's own workers ([`SecretUse`]). One with an
 //! external effect is journaled before the custodian is asked, under the caller's request ID: the

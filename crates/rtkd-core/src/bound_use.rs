@@ -45,15 +45,16 @@ pub(crate) async fn usable(
     .await
 }
 
-/// Refuse a use of `clause` on a path of the enforcement class `path` where the space asks for more
-/// (§6.15, §12.6). The path is what is really there: a tool that `rtk run` confined has X2, and a
-/// use this daemon makes for a caller or a worker X1.
+/// Refuse a use of `clause` where the space asks for a higher enforcement class than this device
+/// declares, or than `path`, the class this one use really has: a tool that `rtk run` confined has
+/// X2, and a use this daemon makes for an unconfined caller or a worker X1 (§6.15, §12.6).
 pub(crate) async fn require_path(
     endpoint: &rtk_sdk::Endpoint,
     space: rtk_types::SpaceId,
     clause: &UseClause,
     path: rtk_types::EnforcementClass,
 ) -> Result<()> {
+    require_member(endpoint, space).await?;
     let limits = endpoint
         .secret_delivery_constraints(space)
         .await
@@ -64,9 +65,26 @@ pub(crate) async fn require_path(
             let reason = if outcome == Outcome::PolicyDenied {
                 "this space allows a contained use only where its authority names it for the member"
             } else {
-                "this space takes secrets only where what uses them is confined: use rtk run"
+                "this space takes secrets only where what uses them is confined"
             };
             Error::refused(outcome, reason)
+        })
+}
+
+/// Refuse a space that takes secrets only for members of a higher enforcement class than this
+/// device declares (§6.15, §12.6): nothing of it could use one there.
+pub(crate) async fn require_member(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+) -> Result<()> {
+    endpoint
+        .require_secret_enforcement(space)
+        .await
+        .map_err(|error| {
+            Error::refused(
+                error.outcome(),
+                "this space takes secrets only for members whose agents are confined, and this device does not declare that",
+            )
         })
 }
 

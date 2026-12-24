@@ -3022,7 +3022,7 @@ async fn host_ingest() {
 /// policy pins it, have a veiled program run and read its one symbol, and spend a budget that is
 /// shared through the sequencer. The value is in nothing the endpoint keeps, what is outside the
 /// policy reaches nobody, and a space that takes secrets only for X2 members refuses it, because
-/// this path is X1 (§6.15, §12.6).
+/// this device declares X1 (§6.15, §12.6).
 #[cfg(all(feature = "test-support", feature = "egress-proxy"))]
 #[test]
 fn a_caller_makes_contained_veiled_and_counted_uses_through_the_local_api() {
@@ -3300,7 +3300,7 @@ async fn uses_of_every_form() {
         panic!("a use of the class X1 in a swarm: {refused:?}")
     };
     assert_eq!(outcome, Outcome::UnsupportedForRecipient);
-    assert!(reason.is_some_and(|reason| reason.contains("rtk run")));
+    assert!(reason.is_some_and(|reason| reason.contains("agents are confined")));
     assert_eq!(r.sink.deliveries().len(), 3);
 
     assert!(!holds(&context.state_dir, token.as_bytes()));

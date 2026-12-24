@@ -327,8 +327,8 @@ impl SecretDeliveryConstraints {
     }
 }
 impl Endpoint {
-    /// Refuse a space that takes S2 secrets only for members of an enforcement class this one
-    /// cannot give their uses.
+    /// Refuse a space that takes S2 secrets only for members of an enforcement class above the one
+    /// this device declares.
     pub async fn require_secret_enforcement(&self, space: rtk_types::SpaceId) -> Result<()> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
@@ -380,21 +380,12 @@ pub(crate) fn check_secret_constraints(
     }
     Ok(())
 }
-/// Whether this member may hold S2 secrets where the space asks for `minimum`. The class counts on
-/// the path of use (§7.11): a member whose driver confines what uses a secret has X2 there, with
-/// the custody of the cell it runs in, whatever its agents reach by other paths.
+/// Whether this member may hold S2 secrets where the space asks for `minimum`: the class its device
+/// declares counts (§12.6), whatever single uses of it would reach.
 fn check_minimum(ctx: &Ctx<'_>, minimum: Option<rtk_types::EnforcementClass>) -> Result<()> {
     let Some(minimum) = minimum else {
         return Ok(());
     };
-    if ctx
-        .inner
-        .confines_uses
-        .get()
-        .is_some_and(|confines| confines())
-    {
-        return Ok(());
-    }
     let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
     if posture.declaration.enforcement < minimum

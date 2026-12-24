@@ -2028,12 +2028,6 @@ async fn run(
                 .with_custodian(rtkd_core::custody::Separated::Remote(remote.clone())),
             _ => endpoint,
         };
-        // A custodian on another machine makes no cell for a tool of this one.
-        if custodian_peer.ingests_locally().is_ok() {
-            endpoint
-                .endpoint()
-                .set_confines_secret_uses(rtkd_core::platform::confines_uses);
-        }
         endpoint
             .endpoint()
             .configure_operational_defaults(config.operational().clone())
