@@ -122,7 +122,7 @@ Do not rely on these.
 
 - **Keeping your keys and secrets from your agents on macOS and Windows.** There is no system install there.
 - **A server that loses nothing with its disk.** Set up with an object store it [comes back](operations.md#come-back-after-the-disk-is-lost) from a backup and keeps every removal, but the messages since that backup are gone. An existing server cannot be changed to that.
-- **A separate authority service with everything a server's own can do.** It learns of no second device, so their owners can save no recovery code. Somebody it revokes stays in their spaces. Its yearly certificate is renewed only by changing the root key.
+- **A separate authority service with everything a server's own can do.** No shipped command enrolls a person there or revokes one, and its members cannot meet by link or by request.
 - **Changing the log key or a witness of the releases.** It takes a new installation by hand, and a system install cannot take on new release keys at all.
 - **A new recovery code for somebody who only lost the paper,** and a hardware key that recovers you without the code.
 
