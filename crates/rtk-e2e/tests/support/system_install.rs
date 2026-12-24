@@ -4,6 +4,8 @@ use crate::{common, support::Process};
 #[path = "authority.rs"]
 #[allow(dead_code)]
 mod authority;
+#[path = "first_device.rs"]
+mod first_device;
 #[path = "installed_journey.rs"]
 mod installed_journey;
 #[path = "second_device.rs"]

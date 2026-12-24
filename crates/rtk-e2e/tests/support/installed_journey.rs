@@ -6,7 +6,7 @@
 //! where everything a person decides is decided. The platform fake answers only the credential as
 //! its bearer, and only the custodians hold it: a post that arrives was made by `rtkd run` or
 //! `rtkd bridge slack` through the installed custodian. Nothing here writes a state file.
-use super::*;
+use super::{first_device::Enrolling, *};
 use rtk_testkit::{
     TestCa,
     platform::{Platform, PlatformFake},
@@ -14,7 +14,7 @@ use rtk_testkit::{
 
 /// The organization's server, run by an account of its own.
 const SERVER: u32 = 2004;
-/// A friend with an agent of their own, in the same organization.
+/// Another person in the same organization.
 const FRIEND: u32 = 2005;
 /// The friend's second device.
 const FRIENDS_PHONE: u32 = 2006;
@@ -106,7 +106,13 @@ impl Someone {
         let (read, confirmation) =
             self.device
                 .confirm(&program("rtkd"), "confirm", &shown.to_string());
-        let answered = self.ask(&["confirm", "--args", &confirmation]);
+        // The organization reads of a device that was just linked and declares it in its own time.
+        let answered = eventually("the organization knows the device", || {
+            let answered = self.ask(&["confirm", "--args", &confirmation]);
+            (answered["reply"]["outcome"] != "separation-required")
+                .then_some(answered.clone())
+                .ok_or_else(|| answered.to_string())
+        });
         assert!(
             answered["reply"]["status"] == "completed"
                 || answered["reply"]["outcome"] == "durably-queued",
@@ -127,7 +133,7 @@ impl Someone {
         let message = json!({
             "space": space,
             "text": text,
-            "idempotency_key": hex(&common::random16()),
+            "idempotency_key": rtk_types::RequestId::from_bytes(common::random16()),
             "derivative_policy": rtk_proto::DerivativePolicy {
                 cross_post: rtk_proto::DerivativeValue::Allow,
                 bridge_platforms: ["slack".to_owned()].into(),
@@ -136,6 +142,9 @@ impl Someone {
         });
         eventually("the message is taken", || {
             let sent = self.args(&["send"], &message);
+            if sent["reply"]["status"] == "completed" {
+                return Ok(());
+            }
             match sent["reply"]["outcome"].as_str() {
                 Some("durably-queued") => return Ok(()),
                 Some("ceremony-required") => {
@@ -295,6 +304,22 @@ fn slack_token(service: &str, platform: &Slack, operations: &[&str]) -> SecretHa
     )
 }
 
+/// The administrator adds `platform` to what `service`'s agents may send notices to.
+fn approve_destination(service: Service, platform: &str) {
+    let path = service.state().join("daemon.toml");
+    let before = fs::read_to_string(&path).unwrap_or_default();
+    assert!(!before.contains("[consent]"), "{before}");
+    fs::write(
+        &path,
+        format!("{before}\n[consent]\napproved_destinations = [\"{platform}\"]\n"),
+    )
+    .unwrap();
+    let owner = uid(&service.user());
+    chown(&path, Some(owner), Some(owner)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    systemctl(&["restart", &service.unit()]);
+}
+
 pub async fn journey(report: &mut Report) {
     for (name, id) in [
         ("operator", OPERATOR),
@@ -392,31 +417,32 @@ pub async fn journey(report: &mut Report) {
         daemon: ["--state-dir".into(), "/home/friend/state".into()],
         device: machine("friends-phone", FRIENDS_PHONE, Service::Endpoint),
     };
-    result(friend.ask(&[
-        "--start-daemon",
-        "enroll",
-        "--ticket",
-        &server.invitation(&[]),
-    ]));
+    // A person: only people approve what the space asks its members about (§6.9).
+    let invitation = "/home/friend/invitation";
+    fs::write(invitation, server.invitation(&["--human"])).unwrap();
+    chown(invitation, Some(FRIEND), Some(FRIEND)).unwrap();
+    let mut enroll = as_user(FRIEND, &rtkd);
+    enroll.args(["device", "enroll", "--state-dir", "/home/friend/state"]);
+    enroll.args(["--invitation", invitation]);
+    // Off this thread's runtime, where the browser's requests may not block.
+    std::thread::spawn(|| {
+        let mut enrolling = Enrolling::start(enroll);
+        enrolling.confirm();
+        enrolling.finish()
+    })
+    .join()
+    .unwrap();
     let mut daemon = as_user(FRIEND, program("rtk"));
     daemon.args(["--state-dir", "/home/friend/state", "daemon", "run"]);
     let _daemon = Process::spawn(daemon, &env.path("captures"), "friend");
-    let their = eventually("the friend's daemon", || {
-        let up = friend.ask(&["up"]);
-        (up["reply"]["status"] == "completed")
-            .then(|| up["reply"]["result"].clone())
-            .ok_or_else(|| up.to_string())
+    // Not `up`: it starts a daemon of its own for as long as it runs where none answers yet.
+    eventually("the friend's daemon", || {
+        let status = friend.ask(&["daemon", "status"]);
+        (status["reply"]["status"] == "completed")
+            .then_some(())
+            .ok_or_else(|| status.to_string())
     });
-    let shown = friend.ask(&["consent", "review"]);
-    let (_, code) = shown["reply"]["reason"]
-        .as_str()
-        .unwrap()
-        .rsplit_once("Code: ")
-        .unwrap();
-    refused(
-        &friend.ask(&["consent", "review", "--code", code]),
-        "durably-queued",
-    );
+    let their = result(friend.ask(&["up"]));
     let invitation = result(friend.ask(&["enroll", "--add-device"]));
     let answer = friend.device.join(&rtkd, &invitation);
     let answer: Vec<&str> = answer.iter().map(String::as_str).collect();
@@ -434,6 +460,16 @@ pub async fn journey(report: &mut Report) {
         .clone();
     let id = space.as_str().unwrap();
     result(endpoint.ask(&["invite", id, their["principal"].as_str().unwrap()]));
+    // A person is asked each time who takes them into a space.
+    let invited = eventually("the friend is invited", || {
+        let list = friend.ask(&["airlock", "list"]);
+        let held = list["reply"]["result"]["held"].as_array();
+        held.and_then(|held| held.iter().find(|invitation| invitation["space"] == space))
+            .map(|invitation| invitation["proposal"].clone())
+            .filter(Value::is_string)
+            .ok_or_else(|| list.to_string())
+    });
+    friend.decide(&invited);
     eventually("the friend is in the space", || {
         let got = friend.args(&["space", "get"], &json!({ "space": space }));
         (got["reply"]["status"] == "completed")
@@ -443,16 +479,22 @@ pub async fn journey(report: &mut Report) {
 
     // ---- `rtkd run` tells its principal of activity ----
     let token = slack_token("endpoint", &platform, &["notify"]);
-    endpoint.done(
-        &["notify", "add"],
-        &json!({
-            "platform": "slack",
-            "destinations": [{ "space": space, "space_alias": "team room" }],
-            "mentions": false, "replies": false, "sender_alias": false,
-            "choice": "every-message", "cadence": "immediate",
-            "credential": token, "target": "C-ops",
-        }),
-    );
+    let notices = json!({
+        "platform": "slack",
+        "destinations": [{ "space": space, "space_alias": "team room" }],
+        "mentions": false, "replies": false, "sender_alias": false,
+        "choice": "every-message", "cadence": "immediate",
+        "credential": token, "target": "C-ops",
+    });
+    // The endpoint is an agent: where its notices may go is its operator's to say, and the refusal
+    // says where (§25 F3).
+    let unapproved = endpoint.args(&["notify", "add"], &notices);
+    refused(&unapproved, "policy-denied");
+    let reason = unapproved["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("`approved_destinations`"), "{unapproved}");
+    approve_destination(Service::Endpoint, "slack");
+    earns_sc2("endpoint");
+    endpoint.done(&["notify", "add"], &notices);
     friend.say(&space, "the launch code is swordfish");
     let notice = eventually("a notice at the platform", || {
         platform.texts().pop().ok_or_else(|| "no post yet".into())
@@ -485,6 +527,19 @@ pub async fn journey(report: &mut Report) {
         "stance": rtk_bridges::Platform::Slack.outbound_kind().default_stance(),
         "approval": null,
     });
+    // Creating a space does not bring the right to attach a bridge (§17.6): its creator gives it out.
+    let creator = result(endpoint.ask(&["up"]))["principal"].clone();
+    refused(
+        &endpoint.args(
+            &["role", "create"],
+            &json!({
+                "space": space, "role": "bridge-attacher", "if_generation": 0,
+                "rights": ["bridge:attach"], "constraints": [], "holders": [creator],
+                "parents": [], "expires": null, "reason": "the team's Slack channel",
+            }),
+        ),
+        "durably-queued",
+    );
     // The space decides: its member asks, and another one approves, each on their own device.
     let proposal = Someone::asked(&eventually("the attachment is proposed", || {
         let asked = endpoint.args(&["bridge", "attach"], &request);
@@ -494,7 +549,10 @@ pub async fn journey(report: &mut Report) {
     }));
     endpoint.decide(&proposal);
     let waiting = eventually("the friend is asked", || {
-        let list = friend.args(&["approval", "list"], &json!({ "space": space }));
+        let list = friend.args(
+            &["approval", "list"],
+            &json!({ "space": space, "limit": 10 }),
+        );
         list["reply"]["result"]["items"]
             .as_array()
             .and_then(|items| items.first().cloned())
@@ -553,6 +611,63 @@ pub async fn journey(report: &mut Report) {
             .ok_or_else(|| format!("{posts:?}"))
     });
     report.step("`rtkd bridge slack`, installed, mirrors a friend's message after they opted in, with a credential the operator created and only the installed custodian holds");
+
+    // ---- Only root says which spaces the bridge serves ----
+    let list = slack.configured("bridge", "toml");
+    let before = fs::read_to_string(&list).unwrap();
+    assert!(before.contains(id), "{before}");
+    for user in [uid(&slack.user()), OPERATOR] {
+        must(as_user(user, "/usr/bin/cat").arg(&list));
+        for attempt in ["echo >> \"$0\"", "rm -f \"$0\"", "mv \"$0\" \"$0.old\""] {
+            let tried = as_user(user, "/usr/bin/sh")
+                .args(["-c", attempt])
+                .arg(&list)
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!tried.success(), "{user} did {attempt}");
+        }
+    }
+    assert_eq!(fs::read_to_string(&list).unwrap(), before);
+    report.step(
+        "neither the bridge's own user nor an agent changes the list of spaces the bridge serves",
+    );
+
+    // ---- What is said while the bridge is away crosses when it is back, once ----
+    let mirrored = || {
+        let posts = platform.channels().into_iter().zip(platform.texts());
+        posts
+            .filter_map(|(channel, text)| (channel == "C-mirror").then_some(text))
+            .collect::<Vec<_>>()
+    };
+    systemctl(&["stop", &slack.unit()]);
+    let away = "said while the bridge was away".to_owned();
+    friend.say(&space, &away);
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(!mirrored().contains(&away));
+    systemctl(&["start", &slack.unit()]);
+    eventually("what was said meanwhile", || {
+        let posts = mirrored();
+        (posts.contains(&away))
+            .then_some(())
+            .ok_or_else(|| format!("{posts:?}"))
+    });
+    let posts = mirrored();
+    let once: std::collections::BTreeSet<_> = posts.iter().collect();
+    assert_eq!(once.len(), posts.len(), "posted twice: {posts:?}");
+    report
+        .step("the bridge, stopped and started, posts what was said meanwhile, and nothing twice");
+
+    // ---- Once detached, nothing crosses any more ----
+    let end = json!({ "registration": attached["registration"] });
+    endpoint.done(&["bridge", "detach"], &end);
+    let after = "said after the bridge was detached".to_owned();
+    friend.say(&space, &after);
+    std::thread::sleep(Duration::from_secs(30));
+    assert!(!mirrored().contains(&after));
+    let listed = endpoint.done(&["bridge", "list"], &json!({ "space": space, "limit": 10 }));
+    assert_eq!(listed["items"], json!([]), "{listed}");
+    report.step("a detached bridge posts nothing more");
 
     for state in [
         "/var/lib/rtk-endpoint",
