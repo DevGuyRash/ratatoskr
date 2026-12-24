@@ -70081,7 +70081,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it. While it is leaving the space the answer is leave-pending: invite it once it is out.",
+        "summary": "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.space.invite/3",
         "x-rtk-outcome-families": [
