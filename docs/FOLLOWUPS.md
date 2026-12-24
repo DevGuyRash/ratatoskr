@@ -102,8 +102,6 @@ The PRD left these open, or a choice had to be made before the owner could be as
 - **`introduction.send` and `rtk dm` stay two operations** (PRD §6.11, §12.9). The first introduces somebody known to a member of a space you name. The second reaches somebody you share no space with. *Change:* `rtk-sdk/src/introduction.rs`, `contact.rs`.
 - **With SQLite, messages wait for a slow object store,** against the wording of PRD §19 ([why](#broker-and-storage)).
 - **The 5 milliseconds of PRD §15.3 for a use of a secret cannot be reached as built.** Both readings of "the same request without a secret" are to be shown when it is measured. One request for a whole `rtk run` is the way there ([how](#not-proven-yet)). *To confirm:* which reading counts.
-- **Linking a further daemon** (PRD §4.3) works only through the JSON steps `invite`, `offer`, `approve` and `install` of `rtk enroll --args`: give them flags, say at each step what comes next, and describe the way in the README.
-- **Counted views** (PRD §8.4): the broker keeps the count in its primary store and not in the authority journal, so restoring an older primary can forget a view.
 
 ## What the owner deferred
 
@@ -201,6 +199,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A restored backup leaves out a reply whose quoted message burned** (PRD §7.9, §8.5; `rtk-sdk/src/backup.rs`). The excerpt was taken out of the copy, which then no longer matches what its author signed. The log warns.
 - **A view-once message is one view for all of a person's devices** (PRD §8.4). Only tests that set the link up themselves have shown it. `own_devices`, which uses the shipped programs, has not passed yet.
 - **An honest device can be made to sign two statements that conflict** (PRD §4.6, §7.7; `accept_welcome` in `rtk-sdk/src/space.rs`). It takes two histories of one space: a broker that lost its record, or broker and device both put back from backups. The others then name the device. A device that was removed could refuse a Welcome that is not newer than the last epoch it knew, and compare positions with what it remembers. Neither is built.
+- **Linking a further daemon** (PRD §4.3) works only through the JSON steps `invite`, `offer`, `approve` and `install` of `rtk enroll --args`: give them flags, say at each step what comes next, and describe the way in the README.
 
 ## Clocks and long absence
 
@@ -269,6 +268,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A listed public space from an older broker** has no recorded start, so nobody outside sees anything until it is listed again. A device that returns to a space that became public is asked first, and no test covers it.
 - **A sender that is away misses a refusal** (PRD §6.4; `rtk-broker/src/session.rs`). A refusal by a recipient's device reaches the sender only while it is online. One that was away sees its request run into its deadline.
 - **Receipts for a sender that is away** (PRD §9.2) are kept by the broker, and nothing reads them back later.
+- **Counted views** (PRD §8.4): the broker keeps the count in its primary store and not in the authority journal, so restoring an older primary can forget a view.
 
 ## Consent, wakes and mentions
 
