@@ -2403,14 +2403,13 @@ async fn matrix() {
     r.hears("after the restore").await;
     assert_eq!(r.heard_texts().await.len(), before + 1);
 
-    // Mallory's server claims that Bob opened a room, in which she is and he is only invited. The
-    // bridge looks who is there, and leaves: nothing meant for Bob goes to it.
+    // Mallory's server claims that Bob opened rooms: one she is in, one she made and left, one
+    // that anybody can read. The bridge looks, and leaves; nothing meant for Bob goes to them. One
+    // that is never answered does not hold up the others.
     let bob = "@bob:matrix.example";
-    let trap = r
-        .fake
-        .matrix_forges_invitation("@mallory:evil.example", bob);
-    awaited("the bridge to leave the forged room", || async {
-        r.fake.matrix_left(&trap)
+    let (traps, silent) = r.fake.matrix_sets_traps("@mallory:evil.example", bob);
+    awaited("the bridge to leave the rooms", || async {
+        traps.iter().all(|trap| r.fake.matrix_left(trap))
     })
     .await;
     // Bob links his account: the code goes to a room of his own, which the bridge opens for him.
@@ -2418,7 +2417,9 @@ async fn matrix() {
         fake.matrix_room_of(bob).expect("a room for Bob alone")
     })
     .await;
-    assert!(r.fake.posts().iter().all(|post| post.to != trap));
+    let kept_from =
+        |post: &rtk_testkit::provider::Posted| post.to != silent && !traps.contains(&post.to);
+    assert!(r.fake.posts().iter().all(kept_from));
     r.fake.matrix_says(room, bob, "this is Bob");
     let heard = r.hears("this is Bob").await;
     assert_eq!(

@@ -540,7 +540,7 @@
     "schema": "cli.json.device.list/2"
   },
   "device.revoke": {
-    "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
+    "outcomes": "309ab223be4cc778092a5ec42272f1741fd93873f1ca41c45dc7c616957c8876",
     "request": "63be4e970872f8a1990683b564b922774e648902795339de45c420476db4a15f",
     "response": "b9261f6fc1f08af368c2a5dd55dc1330737f12b7576b604dad62126eabfe5f3c",
     "schema": "cli.json.device.revoke/2"
@@ -1344,7 +1344,7 @@
     "schema": "cli.json.secret.reveal/3"
   },
   "secret.revoke": {
-    "outcomes": "827a83a1d5cc3c4a4514de0da01e36c6d0012274e1d0d19ca71b923de3dd3ea9",
+    "outcomes": "44fb08c073d63cdbce0b4df48cf9a4b15e773d495f8e899d7510282cd08845b7",
     "request": "2431a703483c150337305922b3983c4e01acb85a6db7c856b85f4bb1a07e2730",
     "response": "b1b719a32566ee26c3622cb2c6baa8ffdf8954a4da521c334d9df4b10c834f04",
     "schema": "cli.json.secret.revoke/2"
