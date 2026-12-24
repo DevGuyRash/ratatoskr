@@ -1170,6 +1170,8 @@ async fn an_l3_link_is_created_for_its_gateway_to_import_and_ends_when_revoked()
     // The named gateway imports exactly what was handed over.
     #[cfg(feature = "gateway")]
     {
+        // It has read in the space's evidence that the link was made, as after every start.
+        bob_client.synchronize_evidence(space).await.unwrap();
         // Only the named gateway imports the link, and only with the generated credential.
         let imported = bob_client
             .import_gateway_link(handoff.creation.clone(), handoff.authorization.clone())
