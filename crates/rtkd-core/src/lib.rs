@@ -67,6 +67,11 @@ pub mod partners;
 mod phone;
 pub mod platform;
 pub mod process;
+#[cfg(any(
+    all(any(unix, windows), feature = "notify"),
+    all(target_os = "linux", feature = "egress-proxy")
+))]
+pub(crate) mod provider_budget;
 #[cfg(any(unix, windows))]
 pub(crate) mod reconciler;
 #[cfg(any(unix, windows))]

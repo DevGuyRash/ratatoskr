@@ -3911,3 +3911,90 @@ async fn an_opted_in_custody_backup_restores_a_lost_custodian_without_partitione
 {
     custody_backup_restores_a_lost_custodian(common::Backend::Postgres).await;
 }
+
+/// §6.15, §12.6: in a `swarm`, which takes S2 secrets for X2 members only, a member uses one through
+/// `rtk run`, whose tool is confined, once its authority names the contained use. Nothing reaches the
+/// API before that.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swarm_member_uses_a_secret_in_a_confined_tool() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let create = ["space", "create", "--name", "crawl", "--template", "swarm"];
+    let (_, created) = fixture
+        .daemon
+        .cli(&[&create[..], &["--without-separation"]].concat(), None)
+        .await;
+    let space: rtk_types::SpaceId =
+        serde_json::from_value(created["reply"]["result"]["space"].clone())
+            .unwrap_or_else(|_| panic!("a swarm: {created}"));
+    fixture
+        .grant_own_rights(space, &["secret:create", "secret:use"])
+        .await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            metadata["space"] = serde_json::json!(space);
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let origin = fixture.api.origin();
+    let mount = format!("CREDENTIAL={handle}@{origin}");
+    let url = format!("{origin}/resource");
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1\"",
+        "tool",
+        &url,
+    ];
+    let (_, unnamed) = fixture.daemon.cli(&arguments, None).await;
+    assert_eq!(unnamed["reply"]["outcome"], "policy-denied", "{unnamed}");
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 0);
+
+    let view = async |fixture: &secret::Fixture| {
+        completed(
+            fixture
+                .daemon
+                .call::<ops::AuthorityGet>(&AuthorityRequest {
+                    space,
+                    principal: fixture.up.principal,
+                    operation: None,
+                    thread: None,
+                })
+                .await,
+        )
+    };
+    let held = view(&fixture).await;
+    let mut authority = held.stated;
+    authority.contained_secret_uses = vec!["contained-0".into()];
+    let answer = fixture
+        .daemon
+        .call::<ops::AuthoritySet>(&AuthoritySetRequest {
+            space,
+            principal: fixture.up.principal,
+            if_generation: held.policy_generation,
+            authority: authority.clone(),
+        })
+        .await;
+    tokio::time::timeout(support::WAIT, async {
+        while view(&fixture).await.stated != authority {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the use is named: {answer:?}"));
+
+    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("a confined tool in a swarm: {response}"));
+    assert_eq!(run.enforcement, rtk_types::EnforcementClass::X2);
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert!(run.output.contains("{\"authorized\":true}"));
+    assert_eq!((fixture.api.authorized(), fixture.api.refused()), (1, 0));
+    fixture.stop().await;
+}

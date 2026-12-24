@@ -134,6 +134,8 @@ pub(crate) struct Inner {
     pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
     pub webauthn: std::sync::OnceLock<Arc<dyn rtk_identity::WebAuthnVerifier + Send + Sync>>,
+    /// Whether the driver can run what uses a secret confined (§12.6 X2), when it says so.
+    pub confines_uses: std::sync::OnceLock<fn() -> bool>,
     /// Where the log of each partner org is read, with the entry it was made for (§18.1).
     pub partner_sources:
         Mutex<BTreeMap<rtk_types::OrgId, (crate::provision::Connection, crate::KtSource)>>,
@@ -616,6 +618,7 @@ impl Endpoint {
                 told_public: Default::default(),
                 quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
+                confines_uses: std::sync::OnceLock::new(),
                 partner_sources: Default::default(),
                 partners_compared: Default::default(),
                 partners_unfed: Default::default(),
@@ -635,6 +638,18 @@ impl Endpoint {
             .load(std::sync::atomic::Ordering::Relaxed);
         let by = DurationMs::from_millis(ahead.unsigned_abs());
         (by > DurationMs::from_mins(1)).then_some((by, ahead > 0))
+    }
+
+    /// Say how to find out whether this endpoint's driver can confine what uses a secret (§12.6). A
+    /// space that takes S2 secrets only for X2 members then has this one take them, and the driver
+    /// holds every use to [`crate::SecretDeliveryConstraints::admits`]. It is asked where such a
+    /// space is met, and the device declares nothing more of itself. Only the first call counts.
+    pub fn set_confines_secret_uses(&self, confines: fn() -> bool) {
+        let _ = self.inner.confines_uses.set(confines);
+    }
+    /// What [`Self::set_confines_secret_uses`] was given.
+    pub fn confines_secret_uses(&self) -> Option<fn() -> bool> {
+        self.inner.confines_uses.get().copied()
     }
 
     /// Supply the adopted WebAuthn verifier that checks passkey assertions (§4.11). Without

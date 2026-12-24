@@ -1846,27 +1846,27 @@ async fn preflight_other(
                 .iter()
                 .find(|clause| clause.name == secret.use_name)
                 .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "secret use policy"))?;
-            let values = secret
-                .args
-                .as_object()
-                .ok_or_else(|| Error::malformed("secret use parameters"))?;
-            let mut parameters = std::collections::BTreeMap::new();
-            for (name, value) in values {
-                let parameter = if let Some(value) = value.as_i64() {
-                    rtk_secrets::policy::Parameter::Integer(value)
-                } else if let Some(value) = value.as_str() {
-                    rtk_secrets::policy::Parameter::Text(value.into())
-                } else if let Some(value) = value.as_bool() {
-                    rtk_secrets::policy::Parameter::Boolean(value)
-                } else {
-                    return Err(Error::refused(
-                        Outcome::SecretUseDenied {
-                            reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
-                        },
-                        "secret use grammar",
-                    ));
-                };
-                parameters.insert(name.clone(), parameter);
+            // What the use signs beside its typed parameters: a document or a request by digest, and
+            // a provider call's reservation.
+            let mut parameters = match secret.args.get("parameters") {
+                None => Default::default(),
+                Some(given) => rtk_custodian::adapter::typed_parameters(
+                    serde_json::from_value(given.clone())
+                        .map_err(|_| Error::malformed("secret use parameters"))?,
+                )
+                .map_err(domain)?,
+            };
+            for (given, signed) in [
+                ("content_base64", "content_sha256"),
+                ("request", "content_sha256"),
+                ("budget", "reservation_sha256"),
+            ] {
+                if secret.args.get(given).is_some() {
+                    parameters.insert(
+                        signed.into(),
+                        rtk_secrets::policy::Parameter::Text("0".repeat(64)),
+                    );
+                }
             }
             clause.validate_parameters(&parameters).map_err(domain)?;
             secrets.push(SecretPrediction {

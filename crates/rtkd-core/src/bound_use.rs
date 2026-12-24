@@ -45,6 +45,31 @@ pub(crate) async fn usable(
     .await
 }
 
+/// Refuse a use of `clause` on a path of the enforcement class `path` where the space asks for more
+/// (§6.15, §12.6). The path is what is really there: a tool that `rtk run` confined has X2, and a
+/// use this daemon makes for a caller or a worker X1.
+pub(crate) async fn require_path(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    clause: &UseClause,
+    path: rtk_types::EnforcementClass,
+) -> Result<()> {
+    let limits = endpoint
+        .secret_delivery_constraints(space)
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "the space's limits on secrets"))?;
+    limits
+        .admits(path, &clause.name, clause.class)
+        .map_err(|outcome| {
+            let reason = if outcome == Outcome::PolicyDenied {
+                "this space allows a contained use only where its authority names it for the member"
+            } else {
+                "this space takes secrets only where what uses them is confined: use rtk run"
+            };
+            Error::refused(outcome, reason)
+        })
+}
+
 struct Cell {
     key: SigningKey,
     attestation: Vec<u8>,
@@ -187,6 +212,7 @@ impl BoundUses {
             .iter()
             .find(|clause| clause.name == name)
             .ok_or_else(|| Error::denied("credential has no such use"))?;
+        require_path(endpoint, record.space, clause, context.classes.enforcement).await?;
         crate::secret_ends::require_standing(&runtime, record.gift).await?;
         self.hold(gate, handle, &record).await?;
         // Once: the lock it takes may be held while something waits for the broker.
