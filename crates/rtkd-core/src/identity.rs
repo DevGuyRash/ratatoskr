@@ -1046,6 +1046,20 @@ pub(crate) async fn give_handle(
         )
     })?;
     let endpoint = runtime.endpoint();
+    // A name that was given is never given again, so nobody gets one whom this organization does
+    // not know: a mistyped ID would use it up.
+    if principal != runtime.principal()
+        && !endpoint
+            .certified_principals(authority.verifying_key())
+            .await
+            .map_err(domain)?
+            .contains(&principal)
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this organization has nobody with this ID, and it gives names only to its own",
+        ));
+    }
     let client = runtime.sequencer().await?;
     let handle = endpoint
         .give_handle(principal, to, from.as_ref().map(|(old, _)| old.clone()))
