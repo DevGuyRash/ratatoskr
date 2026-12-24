@@ -72,9 +72,16 @@ impl Who {
                 .and_then(|root| root.namespace().map(str::to_owned)),
             None => None,
         };
+        let log = match credential {
+            Some(held) => {
+                let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, held.org);
+                crate::receive::verdict(log)?.ok()
+            }
+            None => None,
+        };
         let logged = known
             .as_ref()
-            .and_then(|facts| facts.logged_handle(ctx.now, &ctx.inner.trust))
+            .and_then(|facts| facts.logged_handle(ctx.now, log.as_ref().map(|log| &log.kt)))
             .and_then(|(raw, at)| Some((handle(raw)?, at)));
         let name = if let Some(here) = here {
             Name::OwnAgent(here)

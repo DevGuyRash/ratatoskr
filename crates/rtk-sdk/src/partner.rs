@@ -234,7 +234,7 @@ impl Endpoint {
             for (key, _) in ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
                 ctx.tx.delete(kind::PARTNER_ORG, &key)?;
             }
-            match judged {
+            match &judged {
                 Ok(()) => {
                     for partner in list.iter().flat_map(|list| &list.statement.partners) {
                         let org = partner.broker.anchor.org;
@@ -242,7 +242,7 @@ impl Endpoint {
                     }
                     ctx.tx.delete(kind::SINGLETON, REFUSED)?;
                 }
-                Err(outcome) => ctx.tx.put(kind::SINGLETON, REFUSED, &outcome)?,
+                Err(outcome) => ctx.tx.put(kind::SINGLETON, REFUSED, outcome)?,
             }
             crate::receive::retry_waiting(ctx)?;
             Ok(judged)
@@ -299,6 +299,37 @@ impl Endpoint {
             Some(partner) => self.partner_source(&partner),
             None => Ok(own.clone()),
         }
+    }
+
+    /// What the logs say of somebody this endpoint holds nothing of: its own org's, read from `own`,
+    /// or else that of the partner that knows them. Nothing but a log tells whose they are.
+    pub(crate) async fn proof_of_stranger(
+        &self,
+        own: &KtSource,
+        principal: PrincipalId,
+    ) -> Result<(OrgLog, crate::KtProof)> {
+        let request = crate::transparency::kt_lookup_request(principal)?;
+        let own = crate::transparency::look_up(&own.network, &own.broker, request.clone());
+        if let Some(proof) = own.await? {
+            return Ok((OrgLog::own(&self.inner.trust), proof));
+        }
+        let partners = self
+            .run(|ctx| ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[]))
+            .await?;
+        for (_, partner) in partners {
+            let org = partner.broker.anchor.org;
+            let source = self.partner_source(&partner)?;
+            let asked =
+                crate::transparency::look_up(&source.network, &source.broker, request.clone());
+            // One that cannot be reached is passed over: another may know them.
+            if let Ok(Some(proof)) = asked.await {
+                let log = self
+                    .run(move |ctx| log_of(ctx.tx, &ctx.inner.trust, org))
+                    .await?;
+                return Ok((log, proof));
+            }
+        }
+        Err(Outcome::NotAdmitted.into())
     }
 
     /// The partner whose people have names under `domain`, as its root signed it, and where its log

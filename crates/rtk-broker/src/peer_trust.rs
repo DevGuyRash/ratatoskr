@@ -1,7 +1,20 @@
 //! Witnessed KT inputs for explicit peering (§18.1). The operator pins the log and witness
 //! policy independently of the peer. A peer supplies only checkpoints and consistency proofs.
+//!
+//! A head counts for an hour ([`KT_MAX_STALENESS`]), so a running broker reads each one again from
+//! the org's own public log ([`LogSource`], [`watch`]). It does not ask over the peer link, which
+//! carries nothing without a current head, and whose other end may keep another log.
+//!
+//! [`KT_MAX_STALENESS`]: rtk_types::defaults::KT_MAX_STALENESS
 
-use rtk_types::{Outcome, Timestamp};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rtk_proto::BrokerId;
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_types::{OrgId, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::{BrokerError, BrokerResult};
@@ -17,9 +30,223 @@ pub struct PeerKt {
     pub witnesses: rtk_kt::WitnessPolicy,
     /// The most recently obtained checkpoint, including actual witness cosignatures.
     pub checkpoint: rtk_kt::CheckpointNote,
+    /// Where the org serves its log. `None`: whoever runs this broker brings each new head
+    /// ([`crate::Broker::peer_checkpoint`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<LogSource>,
+}
+
+/// The public surface of an org's broker, where its log is read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogSource {
+    /// `https://host:port`, without a trailing slash.
+    pub origin: String,
+    /// The DER certificate authority of that listener. Empty: the public web roots.
+    #[serde(with = "serde_bytes")]
+    pub ca: Vec<u8>,
+    /// The addresses of the host. Empty: those its name resolves to.
+    pub addresses: Vec<IpAddr>,
+}
+
+/// The largest checkpoint or proof taken from a log.
+const MAX_ANSWER: usize = 256 * 1024;
+
+impl LogSource {
+    /// The network that reaches this log and nothing else.
+    pub(crate) fn network(&self, clock: Arc<dyn rtk_env::Clock>) -> BrokerResult<rtk_net::Network> {
+        let unusable = |_| BrokerError::Config("federation: unusable log address".into());
+        let destination = rtk_net::Destination::parse(&self.origin).map_err(unusable)?;
+        if destination.protocol() != rtk_net::Protocol::Https {
+            return Err(BrokerError::Config(
+                "federation: a log is read over https".into(),
+            ));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        policy.allowed_ports.clear();
+        policy
+            .allowed_ports
+            .insert((destination.protocol(), destination.port()));
+        policy.allowed_origins.insert(destination.origin().clone());
+        if !self.addresses.is_empty() {
+            policy
+                .internal_destinations
+                .push(rtk_net::InternalDestination {
+                    origin: destination.origin().clone(),
+                    addresses: self.addresses.iter().copied().collect(),
+                });
+        }
+        let roots = match self.ca.is_empty() {
+            true => rtk_net::tls::TrustRoots::Public,
+            false => rtk_net::tls::TrustRoots::Private(vec![self.ca.clone().into()]),
+        };
+        let tls = rtk_net::tls::ClientTls::new(roots, None, None, clock).map_err(unusable)?;
+        let dns = LogDns {
+            host: destination.host().to_owned(),
+            addresses: self.addresses.clone(),
+            others: rtk_net::SystemDns::new().map_err(unusable)?,
+        };
+        Ok(rtk_net::Network::new(policy, Arc::new(dns), tls))
+    }
+
+    async fn read(&self, network: &rtk_net::Network, path: &str) -> BrokerResult<Vec<u8>> {
+        let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+        let destination = rtk_net::Destination::parse(&format!("{}{path}", self.origin))
+            .map_err(|_| unavailable())?;
+        let answer = network
+            .send(
+                rtk_net::HttpRequest::new(
+                    http::Method::GET,
+                    destination,
+                    zeroize::Zeroizing::new(Vec::new()),
+                ),
+                rtk_net::Limits {
+                    response_bytes: MAX_ANSWER,
+                    ..Default::default()
+                },
+                rtk_net::SendProgress::default(),
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        match answer.status {
+            http::StatusCode::OK => Ok(answer.body.to_vec()),
+            _ => Err(unavailable()),
+        }
+    }
+
+    /// The log's present head, with the proof that it extends `from`.
+    async fn head_after(
+        &self,
+        network: &rtk_net::Network,
+        from: &rtk_kt::LogHead,
+    ) -> BrokerResult<(rtk_kt::CheckpointNote, Vec<u8>)> {
+        let note = rtk_kt::CheckpointNote::from_note(self.read(network, CHECKPOINT).await?)
+            .map_err(|error| BrokerError::from_outcome(&error))?;
+        let proof = if note.head() == from {
+            Vec::new()
+        } else {
+            let root = data_encoding::HEXLOWER.encode(&from.root);
+            let path = format!("{CONSISTENCY}?size={}&root={root}", from.size);
+            self.read(network, &path).await?
+        };
+        Ok((note, proof))
+    }
+}
+
+const CHECKPOINT: &str = "/v1/kt/checkpoint";
+const CONSISTENCY: &str = "/v1/kt/consistency";
+
+/// The addresses a source gives for its host; every other name resolves as usual.
+struct LogDns {
+    host: String,
+    addresses: Vec<IpAddr>,
+    others: rtk_net::SystemDns,
+}
+
+impl rtk_net::Dns for LogDns {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>>
+    {
+        if host == self.host && !self.addresses.is_empty() {
+            return Box::pin(std::future::ready(Ok(self.addresses.clone())));
+        }
+        self.others.resolve(host)
+    }
+}
+
+/// How often a peer org's head is read: several tries fit into the hour one counts for.
+const REFRESH: Duration =
+    Duration::from_millis(rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 6);
+/// How often while there is none that counts, and the peer carries nothing for it.
+const RETRY: Duration = Duration::from_secs(15);
+
+/// Keep the head of `org`'s log at `peer` current for as long as this broker runs.
+pub(crate) async fn watch<P, J>(
+    shared: Arc<crate::context::Shared<P, J>>,
+    peer: BrokerId,
+    org: OrgId,
+    source: LogSource,
+    network: rtk_net::Network,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    loop {
+        let read = async {
+            let federation = shared
+                .federation
+                .as_ref()
+                .ok_or_else(|| BrokerError::refused(Outcome::CapabilityAbsent))?;
+            let (_, held) = federation.checkpoint_input(peer, org)?;
+            let (note, proof) = source.head_after(&network, held.head()).await?;
+            take(&shared, peer, org, note, proof).await
+        };
+        let wait = tokio::select! {
+            read = read => {
+                if let Err(error) = read {
+                    tracing::warn!(?peer, %org, %error, "the log of a peer's org was not read");
+                }
+                let trusted = shared
+                    .federation
+                    .as_ref()
+                    .is_some_and(|federation| federation.require_trust(peer).is_ok());
+                if trusted { REFRESH } else { RETRY }
+            }
+            () = shared.cancel.cancelled() => return,
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = shared.cancel.cancelled() => return,
+        }
+    }
+}
+
+/// Take `checkpoint` as the head of `org`'s log at `peer`. The log key and witness policy remain
+/// operator-pinned; a changed head needs a valid consistency proof.
+pub(crate) async fn take<P, J>(
+    shared: &Arc<crate::context::Shared<P, J>>,
+    peer: BrokerId,
+    org: OrgId,
+    checkpoint: rtk_kt::CheckpointNote,
+    consistency: Vec<u8>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let federation = shared
+        .federation
+        .as_ref()
+        .ok_or_else(|| BrokerError::refused(Outcome::CapabilityAbsent))?;
+    let (mut input, old) = federation.checkpoint_input(peer, org)?;
+    input.checkpoint = checkpoint;
+    let previous = old.clone();
+    let now = shared.now();
+    let fresh = crate::space::run_compute(shared, move || {
+        input.verify(Some(&previous), &consistency, now)
+    })
+    .await?;
+    federation.update_checkpoint(peer, org, &old, fresh)
 }
 
 impl PeerKt {
+    /// The head this broker starts from. One that counts no longer is no reason not to start where
+    /// the log can be read: the peer carries nothing until it was. A head that another key signed is
+    /// refused all the same.
+    pub(crate) fn starting(&self, now: Timestamp) -> BrokerResult<Option<rtk_kt::FreshHead>> {
+        match self.verify(None, &[], now) {
+            Ok(head) => Ok(Some(head)),
+            Err(error)
+                if self.source.is_some()
+                    && rtk_types::HasOutcome::outcome(&error) == Outcome::PolicyInputStale =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn verify(
         &self,
         previous: Option<&rtk_kt::CheckpointNote>,

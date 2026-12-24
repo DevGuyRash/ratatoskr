@@ -1596,7 +1596,18 @@ impl Endpoint {
         space: SpaceId,
         recipient: PrincipalId,
     ) -> Result<Option<BTreeMap<DeviceId, X25519Public>>> {
-        let org = self.homed_at(recipient).await?;
+        let known = self
+            .run(move |ctx| Ok(facts::load(ctx.tx, recipient)?.is_some()))
+            .await?;
+        let org = match kt {
+            // Of somebody never met, only a log tells whose they are.
+            Some(kt) if !known => match self.proof_of_stranger(kt, recipient).await {
+                Ok((log, _)) => log.partner(),
+                Err(error) if crate::receive::item_error(&error) => None,
+                Err(error) => return Err(error),
+            },
+            _ => self.homed_at(recipient).await?,
+        };
         let cards = cards_at(client, org, recipient).await?;
         let outside: Vec<_> = self
             .run(move |ctx| {
