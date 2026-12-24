@@ -1977,14 +1977,33 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
         env.now(),
     );
     stale.recipients[0].custodian_key = first;
+    let waits = sender
+        .put(&creator.context(), stale, value.clone().into_bytes().into())
+        .await;
+    assert!(
+        matches!(waits, IngestAnswer::PendingActivation { .. }),
+        "{waits:?}"
+    );
+    let confirmation = creator.confirm(&approver, late.handle, late.generation, env.now());
     let stale = sealed(
         sender
-            .put(&creator.context(), stale, value.clone().into_bytes().into())
+            .activate(
+                &creator.context(),
+                late.handle,
+                &confirmation,
+                &approver.verifying_key(),
+                &[],
+            )
             .await,
     );
+    let mut confirmed = creator.facts(IngestOrigin::ImportFromDevice);
+    confirmed.activation = Some(rtk_custodian::protocol::DeviceActivation {
+        confirmation,
+        device_key: approver.verifying_key(),
+    });
     assert_eq!(
         custodian
-            .accept(stale, creator.facts(IngestOrigin::ImportFromDevice))
+            .accept(stale, confirmed)
             .await
             .unwrap_err()
             .outcome,
