@@ -223,8 +223,9 @@ rtkd server run --dir /srv/ratatoskr/restored
 | How the server was copied | What you get |
 |---|---|
 | `rtkd server backup` | A copy that members can read from |
-| `tar`, `rsync`, `cp` or an image of the disk | The same, also when it is put back at the same place |
-| A snapshot of the whole machine | **Nothing can tell it from the original.** After you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
+| `tar`, `rsync` or `cp` | The same, also when it is put back at the same place |
+| An image or a snapshot of the disk the server is on, put into another machine with a system of its own | The same |
+| An image or a snapshot of that disk or its file system, put back into the same machine. Or one that holds the whole system, wherever it runs | **Nothing can tell it from the original.** After you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
 | Files copied over the ones that are there | The same danger. Do not do it. |
 
 ### Move to another machine or another disk
@@ -240,6 +241,8 @@ Only a final backup moves the server. **If you change the disk or the machine wi
    ```
 
 3. Carry the directory `move` to the new machine over an encrypted channel, and give it to the account there. Restoring has to be able to write in it, because that is how the backup is used up.
+
+   **This makes a second unused final backup, and nothing can tell the two apart. Restore only the one on the new machine, and restore it once.** A server restored from the other one would have the same keys and bring back whom you removed since.
 
    ```sh
    sudo rsync -a old-server:/srv/ratatoskr/move /srv/ratatoskr/
