@@ -10,7 +10,9 @@ use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_identity::{RecoveryAdmission, RecoveryAnnouncement, RecoveryCode, RecoveryKeyRotation};
 use rtk_proto::{Admitter, DeviceCertificate, Signed};
 use rtk_sdk::local_broker::{self, LocalSequencer};
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, PrincipalId, Timestamp};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp,
+};
 use rtkd_core::config::ConsentConfig;
 use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
 use std::path::{Path, PathBuf};
@@ -482,33 +484,30 @@ async fn recovery_code(home: &Installation) -> RecoveryCode {
     RecoveryCode::from_bytes(&code).unwrap()
 }
 
-/// A device was admitted with the recovery code while the clock was two months ahead. No reader
-/// accepts what it announces, and it stays out of the log (§4.6). Everything else the authority has
-/// to say of its own principal and of the others is published all the same.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recovery_that_is_refused_for_good_holds_up_nothing_else() {
-    let home = Installation::new().await;
-    let code = recovery_code(&home).await;
-    let principal = home.founder.principal();
-    let endpoint = home.founder.endpoint();
-    let start = home.clock.now();
-
-    home.clock.advance(days(60));
+/// A new device that `code` admits to `principal` at `now`, and what it sends of itself. `next`
+/// replaces the code.
+fn admission(
+    principal: PrincipalId,
+    code: &RecoveryCode,
+    next: &RecoveryCode,
+    now: Timestamp,
+) -> (DeviceId, RecoveryAdmission) {
     let key = SigningKey::generate(&mut rand_core::OsRng, KeyClass::Device);
     let recovered = DeviceCertificate {
-        device: DeviceId::from_bytes([84; 16]),
+        device: DeviceId::from_bytes(key.verifying_key().to_bytes()[..16].try_into().unwrap()),
         principal,
         device_key: key.verifying_key(),
         client_class: ClientClass::Native,
         key_custody: KeyCustody::PrincipalHeld,
         admitted_by: Admitter::RecoverySigner(principal),
-        issued_at: home.clock.now(),
+        issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
         principal,
-        new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
-        rotated_at: home.clock.now(),
+        new_key: next.verifying_key(),
+        rotated_at: now,
     };
+    let device = recovered.device;
     let admission = RecoveryAdmission {
         controllers: None,
         announcement: Signed::sign(RecoveryAnnouncement::recovered(&recovered), &key).unwrap(),
@@ -524,6 +523,105 @@ async fn a_recovery_that_is_refused_for_good_holds_up_nothing_else() {
             statement: recovered,
         },
     };
+    (device, admission)
+}
+
+/// Two recoveries wait at the authority, and the first is dated ahead of the broker's clock. The
+/// second goes with the code that the first brings, so it waits too: nothing is journaled before the
+/// first one's time has come, and then both are, in their order, before the log names either (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_waits_for_the_one_that_brings_its_code() {
+    let home = Installation::new().await;
+    let code = recovery_code(&home).await;
+    let principal = home.founder.principal();
+    let endpoint = home.founder.endpoint();
+    let start = home.clock.now();
+    let identity = endpoint.identity().await.unwrap();
+    let codes = [(); 2].map(|()| RecoveryCode::generate(&mut rand_core::OsRng));
+
+    home.clock.advance(days(5));
+    let mut devices = Vec::new();
+    for (code, next) in [(&code, &codes[0]), (&codes[0], &codes[1])] {
+        home.clock.advance(DurationMs::from_mins(1));
+        let (device, admission) = admission(principal, code, next, home.clock.now());
+        let authority = identity.authority.key;
+        endpoint
+            .admit_recovered_device(admission, authority)
+            .await
+            .unwrap();
+        devices.push(device);
+    }
+
+    let authority = key_of(home.state.path(), "daemon-identity-authority");
+    // What refuses the announcement now, and whose recoveries the journal holds then. `None` while a
+    // session that the clock ended is opened anew.
+    let announce = async || {
+        let client = home.founder.sequencer().await.ok()?;
+        let access = rtk_broker::wire::IdentityAuthorityAccess {
+            org: identity.credential.statement.org,
+            principal,
+            issued_at: home.clock.now(),
+        };
+        let access = rtk_broker::wire::AuthorityAccess {
+            access: Signed::sign(access, &authority).unwrap(),
+            authority: identity.authority.clone(),
+        };
+        let announced = endpoint.announce_admitted(&client, access, principal).await;
+        let state = endpoint.sync_identity(&client).await.ok()?;
+        let journaled: Vec<_> = state
+            .recoveries
+            .iter()
+            .map(|record| record.announcement.statement.device.unwrap())
+            .collect();
+        Some((announced.err().map(|error| error.outcome()), journaled))
+    };
+    home.clock
+        .set(start.saturating_add(DurationMs::from_mins(1)));
+    until("the first one is refused for its date", async || {
+        let answer = announce().await;
+        assert!(answer.as_ref().is_none_or(|(_, held)| held.is_empty()));
+        answer.is_some_and(|(refused, _)| refused == Some(Outcome::PolicyDenied))
+    })
+    .await;
+    home.clock.set(start.saturating_add(days(5)));
+    home.clock.advance(DurationMs::from_mins(5));
+    until("both are announced in their order", async || {
+        announce().await == Some((None, devices.clone()))
+    })
+    .await;
+
+    let listed = async || {
+        let client = home.founder.sequencer().await.unwrap();
+        let current: KtCurrent = client.request(&KtRead { principal }, WAIT).await.unwrap();
+        let listed = current.entry.unwrap().devices;
+        devices
+            .iter()
+            .filter(|device| listed.iter().any(|held| held.device == **device))
+            .count()
+    };
+    assert_eq!(listed().await, 0);
+    until("the log names both", async || {
+        let _ = maintain(&home.founder, &home.founder).await;
+        listed().await == 2
+    })
+    .await;
+    home.close().await;
+}
+
+/// A device was admitted with the recovery code while the clock was two months ahead. No reader
+/// accepts what it announces, and it stays out of the log (§4.6). Everything else the authority has
+/// to say of its own principal and of the others is published all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_that_is_refused_for_good_holds_up_nothing_else() {
+    let home = Installation::new().await;
+    let code = recovery_code(&home).await;
+    let principal = home.founder.principal();
+    let endpoint = home.founder.endpoint();
+    let start = home.clock.now();
+
+    home.clock.advance(days(60));
+    let next = RecoveryCode::generate(&mut rand_core::OsRng);
+    let (_, admission) = admission(principal, &code, &next, home.clock.now());
     let authority = endpoint.identity().await.unwrap().authority.key;
     endpoint
         .admit_recovered_device(admission, authority)
