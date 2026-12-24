@@ -362,13 +362,15 @@ async fn bounced_and_answered(
     owner_id: rtk_types::PrincipalId,
 ) {
     let consent: ConsentView = done(member, &["consent", "list"], json!({})).await;
-    let _: Committed = done(
+    let (outcome, narrowed) = rtk(
         member,
         &["consent", "narrow"],
         json!({"base_version": consent.version, "changes": [{"kind": "add-deny", "subject": {"principal": owner_id},
             "action": "dispatch", "scope": "global", "bridge": null}]}),
     )
     .await;
+    // It holds here at once; the spaces are told of it.
+    assert_eq!(outcome, Some(Outcome::DurablyQueued), "{narrowed}");
     let threads: Page<ThreadView> = done(owner, &["thread", "list"], requests(space)).await;
     let deadline = rtk_env::Clock::now(&rtk_env::SystemClock)
         .saturating_add(rtk_types::DurationMs::from_mins(10));
