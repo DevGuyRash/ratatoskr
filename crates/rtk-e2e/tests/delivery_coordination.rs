@@ -898,7 +898,7 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn workflow_execution_preserves_the_daemons_default_consent_after_restart() {
+async fn a_workflow_step_waits_for_the_one_before_it_across_a_restart() {
     use rtk_delivery::{WorkflowStep, WorkflowStepState};
     let mut daemon = Daemon::start().await;
     let solo = completed(
@@ -971,13 +971,10 @@ async fn workflow_execution_preserves_the_daemons_default_consent_after_restart(
     };
     outcome(
         daemon.call::<ops::CoordinationApply>(&begin(second)).await,
-        Outcome::DeclinedByExecutor,
+        Outcome::DependencyMissing,
     );
-    // A default daemon is an agent without an affirmative dispatch manifest (§12.9).
-    outcome(
-        daemon.call::<ops::CoordinationApply>(&begin(first)).await,
-        Outcome::DeclinedByExecutor,
-    );
+    // Its own request needs nobody's consent (§12.9), so nothing else holds the first step back.
+    completed(daemon.call::<ops::CoordinationApply>(&begin(first)).await);
     daemon.restart().await;
     let state: CoordinationView = completed(
         daemon
@@ -992,8 +989,8 @@ async fn workflow_execution_preserves_the_daemons_default_consent_after_restart(
     let CoordinationView::Workflow(state) = state else {
         panic!("workflow view")
     };
-    assert_eq!(state.state(first), Some(WorkflowStepState::Pending));
-    assert!(state.ready(first));
+    assert_eq!(state.state(first), Some(WorkflowStepState::Executing));
+    assert_eq!(state.state(second), Some(WorkflowStepState::Pending));
     assert!(!state.ready(second));
 }
 
