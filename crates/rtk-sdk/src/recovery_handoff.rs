@@ -76,12 +76,16 @@ impl Endpoint {
                     made
                 }
                 (None, None) => {
-                    let (key, _) = generate(ctx, principal)?;
                     let mut facts = crate::facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                    if facts.recovery_key.is_some() || facts.chain.len() != 1 {
+                    if facts.recovery_key.is_some() {
                         return Err(Outcome::PolicyDenied.into());
                     }
+                    // Only the first device, while it is alone, binds a signer (§4.6).
+                    if facts.chain.len() != 1 {
+                        return Ok(None);
+                    }
+                    let (key, _) = generate(ctx, principal)?;
                     facts.recovery_key = Some(key);
                     facts.recovery_binding = Some(Signed::sign(
                         crate::RecoveryBinding {
@@ -100,6 +104,12 @@ impl Endpoint {
             Ok(Some(setup(ctx, principal, key, None)?.id))
         })
         .await
+    }
+
+    /// Whether a recovery code can bring this principal back.
+    pub async fn is_recoverable(&self) -> Result<bool> {
+        self.run(|ctx| Ok(in_force(ctx, ctx.principal()?)?.is_some()))
+            .await
     }
 
     /// The binding of the recovery signer this device made, while its org's authority has not

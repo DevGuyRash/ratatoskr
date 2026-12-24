@@ -1046,6 +1046,51 @@ async fn custody(world: &World, report: &mut Report) {
         api,
         ..
     } = world;
+    // ---- The attacks, which need no credential ----
+    assert_eq!(
+        attacks(OPERATOR),
+        Vec::<String>::new(),
+        "the operator's user, which agents run as"
+    );
+    assert_eq!(attacks(OTHER), Vec::<String>::new(), "another user");
+    assert_eq!(
+        attacks(uid("rtk-bridge-slack")),
+        Vec::<String>::new(),
+        "another service"
+    );
+    // The one client has its own seed and with it the socket, and nothing else of the custodian's.
+    let client = attacks(uid("rtk-endpoint"));
+    assert_eq!(
+        client,
+        ["read the client's seed", "use the custodian"],
+        "the endpoint's own user"
+    );
+    // The probes themselves work: the custodian's own user and root succeed at what they may.
+    let root = attacks(0);
+    for reachable in [
+        "read the custodian's keys",
+        "read its memory",
+        "trace it",
+        "copy its memory",
+        "signal it",
+        "read the client's seed",
+        "replace the executable",
+        "change the unit",
+    ] {
+        assert!(
+            root.iter().any(|name| name == reachable),
+            "{reachable} proves nothing: {root:?}"
+        );
+    }
+    assert!(
+        !root.iter().any(|name| name == "use the custodian"),
+        "only the client's user is admitted"
+    );
+    let _ = fs::remove_dir("/etc/systemd/system/rtkd-custodian.service.d");
+    systemctl(&["daemon-reload"]);
+    earns_sc2("endpoint");
+    report.step("no other user, no agent of the operator's own user and no other service reads the custodian's keys, traces it, uses its socket or replaces what it runs");
+
     // ---- The operator creates each service's credential, held by that service's custodian ----
     let mut handles = Vec::new();
     for service in ["endpoint", "bridge-slack"] {
@@ -1086,51 +1131,10 @@ async fn custody(world: &World, report: &mut Report) {
     let use_once = || use_once("endpoint", api, &handle);
     report.step("the operator creates a credential straight into each service's custodian, and only that service can use it, by reference");
 
-    // ---- The attacks ----
-    assert_eq!(
-        attacks(OPERATOR),
-        Vec::<String>::new(),
-        "the operator's user, which agents run as"
-    );
-    assert_eq!(attacks(OTHER), Vec::<String>::new(), "another user");
-    assert_eq!(
-        attacks(uid("rtk-bridge-slack")),
-        Vec::<String>::new(),
-        "another service"
-    );
-    // The one client has its own seed and with it the socket, and nothing else of the custodian's.
-    let client = attacks(uid("rtk-endpoint"));
-    assert_eq!(
-        client,
-        ["read the client's seed", "use the custodian"],
-        "the endpoint's own user"
-    );
-    // The probes themselves work: the custodian's own user and root succeed at what they may.
-    let root = attacks(0);
-    for reachable in [
-        "read the custodian's keys",
-        "read its memory",
-        "trace it",
-        "copy its memory",
-        "signal it",
-        "read the client's seed",
-        "replace the executable",
-        "change the unit",
-    ] {
-        assert!(
-            root.iter().any(|name| name == reachable),
-            "{reachable} proves nothing: {root:?}"
-        );
-    }
-    assert!(
-        !root.iter().any(|name| name == "use the custodian"),
-        "only the client's user is admitted"
-    );
+    // ---- What the operator's own token can ask ----
     api_attacks(api, &handle, stranger);
     use_once();
-    let _ = fs::remove_dir("/etc/systemd/system/rtkd-custodian.service.d");
-    systemctl(&["daemon-reload"]);
-    report.step("no other user, no agent of the operator's own user and no other service reads the custodian's keys, traces it, uses its socket or replaces what it runs; and nothing the operator's own token can ask of the services exports a value or key, or changes what protects them");
+    report.step("nothing the operator's own token can ask of the services exports a value or key, or changes what protects them");
     installed(&release.options(rtkd, true));
     earns_sc2("endpoint");
 

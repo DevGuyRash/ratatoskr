@@ -67,6 +67,10 @@ pub(super) async fn dispatch(
             return crate::api::reported(operation, error.outcome(), None, error.context());
         }
     };
+    let recovery_note = match proposal {
+        None => Some(crate::recovery::no_handoff(endpoint.endpoint()).await?),
+        Some(_) => None,
+    };
     crate::identity::register_recovery(&endpoint).await;
     crate::api::completed(
         operation,
@@ -76,9 +80,7 @@ pub(super) async fn dispatch(
             solo: super::space_view(&info),
             embedded_broker,
             recovery_proposal: proposal,
-            recovery_note: proposal
-                .is_none()
-                .then(|| crate::recovery::CODE_EXISTS.to_owned()),
+            recovery_note,
             consent: crate::consent::standing(&endpoint).await?,
             classes: context.current_classes().await,
         },
