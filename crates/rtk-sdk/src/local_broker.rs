@@ -120,7 +120,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     let config = match &parsed.journal.object_store {
         Some(store) => format!(
             "{config}backup_retention_days = {}\n",
-            store.retention_days.saturating_sub(7)
+            store.backup_retention_days()
         ),
         None => config,
     };

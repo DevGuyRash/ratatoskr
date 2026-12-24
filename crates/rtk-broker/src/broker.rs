@@ -332,7 +332,13 @@ where
                     }
                     self.witnessed = Some(retained);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !self.restored => {}
+                // A restore without them proves nothing, so it ends fail-closed and still lets
+                // members read (§19 step 3).
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if self.restored {
+                        tracing::warn!("no retained witnessed heads show the journals complete");
+                    }
+                }
                 Err(error) => {
                     return Err(BrokerError::Config(format!(
                         "retained witnessed heads unavailable: {error}"
@@ -372,7 +378,7 @@ where
             BrokerError::Config(format!("cannot create {}: {e}", self.state_dir.display()))
         })?;
         let kt = crate::kt::KtLog::open(
-            &self.state_dir.join("kt.db"),
+            &self.state_dir.join(crate::kt::DATABASE),
             &self.kt_origin,
             self.keys.kt_vrf(),
             self.restored,

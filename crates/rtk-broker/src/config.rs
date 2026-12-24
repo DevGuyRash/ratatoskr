@@ -343,6 +343,14 @@ pub struct ObjectStoreConfig {
     pub journal: rtk_store::StoreResources,
 }
 
+impl ObjectStoreConfig {
+    /// The longest backup retention that the lock covers (§25 C3), which a configuration that a
+    /// program writes declares in `operator.backup_retention_days`.
+    pub fn backup_retention_days(&self) -> u64 {
+        self.retention_days.saturating_sub(7)
+    }
+}
+
 /// One journal store.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]

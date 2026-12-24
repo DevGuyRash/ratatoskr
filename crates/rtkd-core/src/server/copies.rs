@@ -17,7 +17,7 @@ const FINAL: &str = "final";
 const USED: &str = "used-";
 /// In a directory that a backup or a restore is still making: which one makes it.
 const UNFINISHED: &str = "unfinished";
-const RUNNING: &str = "this server is running: stop it first";
+pub(super) const RUNNING: &str = "this server is running: stop it first";
 
 #[derive(Serialize, Deserialize)]
 struct Final {
@@ -158,6 +158,9 @@ pub fn hold_operator(state: &Path) -> Result<Option<Held>> {
 
 /// What can still be done for a server that was closed because its disk or its machine changed.
 pub const WAY_BACK: &str = "If you changed the disk or the machine yourself, the old disk is still the server while it exists: put it back into its machine, start the server there, stop it, and move it with `rtkd server backup --final` and `rtkd server restore`. Without the old disk this stays closed: set up a new server and invite everybody again.";
+
+/// The same for a server whose journals are in an object store.
+pub const GOES_ON: &str = "If the original is gone for good, `rtkd server resume` makes this copy the server, once the journals in the object store show that nothing is missing.";
 
 fn read<T: serde::de::DeserializeOwned>(path: PathBuf) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
@@ -579,7 +582,7 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
 }
 
 /// One transaction's view of a database that may be in use.
-fn copy_database(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn copy_database(from: &Path, to: &Path) -> Result<()> {
     let failed = |error: rusqlite::Error| {
         tracing::error!(%error, "a database could not be copied");
         Error::refused(Outcome::Failed, "database copy")
@@ -688,7 +691,8 @@ fn fill(source: &Layout, partial: &Path, layout: &Layout, witnessed: Option<&Pat
     if witnessing.try_exists()? {
         let mut value: rtk_broker::witnessing::JournalWitnessing =
             rtk_codec::from_slice(&std::fs::read(&witnessing)?).map_err(domain)?;
-        value.retained_heads = layout.root.join(WITNESSED).join("heads.rce");
+        let heads = value.retained_heads.file_name().unwrap_or_default();
+        value.retained_heads = layout.root.join(WITNESSED).join(heads);
         crate::connection::replace(
             &partial.join("broker"),
             "witnessing.rce",
@@ -716,7 +720,7 @@ fn fill(source: &Layout, partial: &Path, layout: &Layout, witnessed: Option<&Pat
 }
 
 /// The brokers inside `directory` that claimed their places in the old server move with it.
-fn take_along(directory: &Path, becomes: &Path) -> Result<()> {
+pub(super) fn take_along(directory: &Path, becomes: &Path) -> Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -737,7 +741,7 @@ fn take_along(directory: &Path, becomes: &Path) -> Result<()> {
 
 /// Bind every key file below `directory` to `machine`. The backup holds what unlocks each of them, so
 /// this gives nobody a key they did not have; the binding tells a move from a stray copy.
-fn bind_keys(directory: &Path, machine: &rtk_crypto::MachineId) -> Result<()> {
+pub(super) fn bind_keys(directory: &Path, machine: &rtk_crypto::MachineId) -> Result<()> {
     let unlock = directory.join("machine.key");
     if unlock.try_exists()? {
         let unlock = rtk_crypto::MachineKey::load_or_create(&unlock).map_err(domain)?;

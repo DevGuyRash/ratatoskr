@@ -423,6 +423,15 @@ impl BrokerClient {
         self.status.clone()
     }
 
+    /// The session requests go through now. `None` while there is none, or while the broker's record
+    /// of a space is behind this endpoint's.
+    pub(crate) fn session(&self) -> Option<SessionId> {
+        match &*self.status.borrow() {
+            ClientStatus::Connected { session } => Some(*session),
+            _ => None,
+        }
+    }
+
     /// Compare the freshly reopened endpoint against the authenticated broker before allowing
     /// MLS state to advance. This read never overwrites the broker's high-water mark.
     pub async fn synchronize_endpoint(&self) -> Result<crate::StartupState> {
