@@ -78,6 +78,9 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
             recipient
         }
     };
+    if invited.resumed(&runtime).await? {
+        return show_code(&runtime, &recipient, state).await;
+    }
     let present = async |confirmation, authentication| {
         endpoint
             .present_enrollment_ticket(
@@ -238,26 +241,49 @@ impl Invited {
             }
             Self::ByLink(link, network) => {
                 let redeemed = endpoint.redeem_enrollment_link(*link, presentation).await;
-                println!(
-                    "Compare this code with whoever sent you the link, in person or on a call:\n\n  Code   {}\n\nThis goes on once they said yes. You can stop it and run the same command again.",
-                    redeemed.map_err(domain)?.code
-                );
-                answered(endpoint, *link, network).await?
+                answered(endpoint, redeemed.map_err(domain)?, network).await?
             }
         };
-        let identity = endpoint.install_link(approval).await.map_err(domain)?;
-        runtime.save_bootstrap(identity)
+        take_on(runtime, approval).await
+    }
+
+    /// Go on with a link this device redeemed before. Its answer stays there for days, also when
+    /// the link and its ticket have expired since. `false` when there is nothing to go on with.
+    async fn resumed(&self, runtime: &EndpointRuntime) -> Result<bool> {
+        let Self::ByLink(link, network) = self else {
+            return Ok(false);
+        };
+        let endpoint = runtime.endpoint();
+        let redeemed = endpoint.enrollment_link_redemption(*link).await;
+        let Some(redeemed) = redeemed.map_err(domain)? else {
+            return Ok(false);
+        };
+        let approval = answered(endpoint, redeemed, network).await?;
+        take_on(runtime, approval).await?;
+        Ok(true)
     }
 }
 
-/// What the creator of `link` had made of this device, once they decided.
+async fn take_on(runtime: &EndpointRuntime, approval: rtk_identity::LinkApproval) -> Result<()> {
+    let identity = runtime.endpoint().install_link(approval).await;
+    runtime.save_bootstrap(identity.map_err(domain)?)
+}
+
+/// What the creator of the link `redeemed` made of this device, once they compared its code.
 async fn answered(
     endpoint: &rtk_sdk::Endpoint,
-    link: rtk_types::LinkId,
+    redeemed: rtk_sdk::LinkRedemption,
     network: &rtk_net::Network,
 ) -> Result<rtk_identity::LinkApproval> {
+    println!(
+        "Compare this code with whoever sent you the link, in person or on a call:\n\n  Code   {}\n\nThis goes on once they said yes. You can stop it and run the same command again.",
+        redeemed.code
+    );
     loop {
-        match endpoint.enrollment_link_answer(link, network).await {
+        match endpoint
+            .enrollment_link_answer(redeemed.link, network)
+            .await
+        {
             Ok(Some(rtk_sdk::LinkAnswer::Approval(approval))) => return Ok(*approval),
             Ok(Some(rtk_sdk::LinkAnswer::OrgTicket(..))) => {
                 return Err(Error::denied("an organization's ticket is for an agent"));
