@@ -914,7 +914,7 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
             let tombstone = w.broker.signs(rtk_proto::Tombstone {
                 seq: target.seq,
                 signed_header: header,
-                burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+                burn_authorization: rtk_proto::BurnAuthorization::Explicit(request.clone()),
                 time: w.alice.endpoint.now(),
             });
             let notice = Notice::Burn(tombstone.statement.notice().unwrap());
@@ -938,6 +938,9 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
                 assert!(w.alice.endpoint.broker_regressed());
                 let trouble = w.alice.endpoint.trouble(space).await.unwrap();
                 assert_eq!(trouble.regressions.len(), 1);
+                // Nor does what the outbox never sees: its notice would take a position, too.
+                let burn = w.client().burn(request.clone()).await;
+                assert_eq!(burn.unwrap_err().outcome(), Outcome::BrokerRecordRegressed);
                 assert_eq!(w.info(space).await.state, SpaceState::Active);
                 assert_eq!(w.broker.log(space).await.len(), log, "nothing went out");
             }

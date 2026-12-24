@@ -838,6 +838,7 @@ impl Endpoint {
     ) -> Result<()> {
         let (policy, retention) = self
             .run(move |ctx| {
+                crate::contradiction::require_whole(ctx.tx, space)?;
                 let record = space::load(ctx.tx, space)?;
                 let stored = ctx
                     .tx

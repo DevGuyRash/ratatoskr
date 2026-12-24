@@ -189,9 +189,33 @@ pub enum ClientStatus {
     Closed,
 }
 
+/// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
+/// a space whose record is short (§19); these take a position there without passing through it.
+fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
+    use rtk_broker::wire::{BurnSubmit, MembershipCommit, PolicyChange};
+    use rtk_broker::{floor::FloorChange, request_control::ForceClose};
+    Ok(if frame.is::<MembershipCommit>() {
+        let commit: MembershipCommit = frame.open()?;
+        Some(commit.header.statement.space)
+    } else if frame.is::<PolicyChange>() {
+        Some(frame.open::<PolicyChange>()?.space)
+    } else if frame.is::<FloorChange>() {
+        Some(frame.open::<FloorChange>()?.space)
+    } else if frame.is::<ForceClose>() {
+        Some(frame.open::<ForceClose>()?.space)
+    } else if frame.is::<BurnSubmit>() {
+        Some(frame.open::<BurnSubmit>()?.request.statement.target.space)
+    } else {
+        None
+    })
+}
+
 impl ClientStatus {
     /// Whether a session is established. One whose broker lost part of a space goes on for the
-    /// other spaces.
+    /// other spaces; [`BrokerClient::request`] refuses what would be sequenced in that one. The loss
+    /// of the broker's record of this device itself does not show here: the requests that bring the
+    /// two together again need the session, and until a person takes that loss the outbox holds
+    /// every message.
     fn in_session(&self) -> bool {
         matches!(
             self,
@@ -544,6 +568,11 @@ impl BrokerClient {
         }
         if !self.status.borrow().in_session() {
             return Err(Outcome::TargetUnavailable.into());
+        }
+        if let Some(space) = sequenced_in(&frame)? {
+            self.endpoint
+                .run(move |ctx| crate::contradiction::require_whole(ctx.tx, space))
+                .await?;
         }
         let (reply, response) = oneshot::channel();
         self.commands
