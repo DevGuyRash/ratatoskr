@@ -199,6 +199,7 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
         },
         |held| held.statement,
     );
+    let mut again = Vec::new();
     for action in [
         ConsentAction::Contact,
         ConsentAction::Admission,
@@ -220,7 +221,9 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
             None,
         )
         .map_err(domain)?;
-        if !next.rules.contains(&deny) {
+        if next.rules.contains(&deny) {
+            again.push(deny);
+        } else {
             next.rules.push(deny);
         }
     }
@@ -229,6 +232,9 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
     next.issued_at = endpoint.now();
     // What it already sent burns with this: it has nothing to wait for any more.
     endpoint.narrow_consent(next).await.map_err(domain)?;
+    if !again.is_empty() {
+        endpoint.block_again(again).await.map_err(domain)?;
+    }
     let left_out = endpoint.devices_without_blocks().await;
     Ok(if left_out.is_ok_and(|devices| devices.is_empty()) {
         "on this device, and on every other one that is in the same note-to-self, now or later, as soon as it is online"

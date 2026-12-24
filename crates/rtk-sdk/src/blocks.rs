@@ -7,8 +7,12 @@
 //! ([`Endpoint::devices_without_blocks`]).
 //!
 //! What a device says there is every block it knows and not what changed. So one word makes good what
-//! an earlier one lost, and a device that is let in later gets them all with its first one. For each
-//! block the higher count holds, so an old word that comes late changes nothing.
+//! an earlier one lost, and a device that is let in later gets them all with its first one.
+//!
+//! Several devices can refuse the same person the same thing. Each one's decision is kept by itself, and
+//! the refusal holds while one of them stands. Only the device itself counts its decision up, so an old
+//! word that comes late changes nothing, and what one device lifts leaves standing what another one
+//! decided meanwhile (§12.9: concurrent narrowings take the stricter of each).
 //!
 //! A block needs no controller. Lifting one does (§12.9 `consent:loosen`), so what is said there of a
 //! lifted block only points to the controllers' statement: each device goes by its own copy of the
@@ -20,7 +24,7 @@ use rtk_proto::{
 };
 use rtk_types::{DeviceId, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::endpoint::Ctx;
 use crate::space::{SpaceKind, SpaceRecord};
@@ -32,34 +36,60 @@ const BLOCKS: &str = "consent-blocks";
 /// How many go into one message.
 const IN_ONE: usize = 64;
 
-/// One denial of a principal, and what became of it.
+/// One device's decision to refuse a principal something, and what became of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Block {
     rule: ConsentRule,
-    /// How often this principal decided about it.
+    /// Which device decided it. Nobody knows that of a denial that a backup brought back or that is
+    /// older than this record. Such a one counts only while no device's own decision is known: a
+    /// backup from before the controllers lifted a block does not bring it back.
+    by: Option<DeviceId>,
+    /// How often that device decided it.
     count: u64,
-    /// The last entry of its identity journal that the blocking device knew. Only a later statement
-    /// lifts the block.
+    /// The last entry of its identity journal that the device knew then. Only a later statement lifts
+    /// the block.
     after: u64,
-    /// The digest of the controllers' statement that lifts it.
-    lifted: Option<[u8; 32]>,
+    /// The digests of the controllers' statements that lift this decision.
+    lifted: BTreeSet<[u8; 32]>,
 }
 
 impl Block {
-    fn key(rule: &ConsentRule) -> Result<[u8; 32]> {
-        Ok(rtk_proto::tagged_digest("ratatoskr.sdk.block", rule)?)
+    fn new(rule: ConsentRule, by: Option<DeviceId>) -> Self {
+        Self {
+            rule,
+            by,
+            count: 1,
+            after: 0,
+            lifted: BTreeSet::new(),
+        }
     }
 
-    /// What decides between two words about the same block. Of two decisions made at the same time
-    /// the block stands.
-    fn order(&self) -> (u64, bool, Option<[u8; 32]>, u64) {
-        (self.count, self.lifted.is_none(), self.lifted, self.after)
+    fn key(&self) -> Result<[u8; 32]> {
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.sdk.block",
+            &(&self.rule, &self.by),
+        )?)
     }
 
-    /// Whether the statement that lifts it took effect, as `state` has it.
+    /// This decision after `heard`, another word about it, in whatever order words arrive.
+    fn merged(mut self, heard: Self) -> Self {
+        match heard.count.cmp(&self.count) {
+            std::cmp::Ordering::Greater => {
+                self.count = heard.count;
+                self.lifted = heard.lifted;
+            }
+            std::cmp::Ordering::Equal => self.lifted.extend(heard.lifted),
+            std::cmp::Ordering::Less => {}
+        }
+        // No device makes a statement lift what was blocked after it.
+        self.after = self.after.max(heard.after);
+        self
+    }
+
+    /// Whether a statement that lifts it took effect, as `state` has it.
     fn is_lifted(&self, state: &IdentityState) -> bool {
         state.statements.iter().any(|record| {
-            Some(record.digest) == self.lifted
+            self.lifted.contains(&record.digest)
                 && record.position > self.after
                 && matches!(record.state, StatementState::Applied { .. })
                 && version(&record.statement.statement.body)
@@ -86,37 +116,42 @@ pub(crate) fn is_block(rule: &ConsentRule) -> bool {
         && rule.bridge().is_none()
 }
 
-/// Every block this device knows, those from before it kept a record of them included.
-fn all(ctx: &Ctx<'_>) -> Result<Vec<Block>> {
-    let held = ctx.tx.scan::<Block>(BLOCKS, &[])?;
-    let mut blocks: Vec<_> = held.into_iter().map(|(_, block)| block).collect();
+/// Every decision this device goes by, together with the others about the same rule. Those from before
+/// it kept a record of them are included.
+fn all(ctx: &Ctx<'_>) -> Result<BTreeMap<Vec<u8>, Vec<Block>>> {
+    let mut known: BTreeMap<_, Vec<Block>> = BTreeMap::new();
+    for (_, block) in ctx.tx.scan::<Block>(BLOCKS, &[])? {
+        let rule = rtk_codec::to_vec(&block.rule)?;
+        known.entry(rule).or_default().push(block);
+    }
     for rule in crate::consent_review::denials(ctx)? {
-        if is_block(&rule) && !blocks.iter().any(|block| block.rule == rule) {
-            blocks.push(Block {
-                rule,
-                count: 1,
-                after: 0,
-                lifted: None,
-            });
+        if is_block(&rule) {
+            known
+                .entry(rtk_codec::to_vec(&rule)?)
+                .or_insert_with(|| vec![Block::new(rule, None)]);
         }
     }
-    Ok(blocks)
+    for decisions in known.values_mut() {
+        if decisions.iter().any(|block| block.by.is_some()) {
+            decisions.retain(|block| block.by.is_some());
+        }
+    }
+    Ok(known)
 }
 
-/// This device added `rule` to what it refuses.
-pub(crate) fn decided(ctx: &Ctx<'_>, rule: &ConsentRule) -> Result<()> {
-    if !is_block(rule) {
-        return Ok(());
+/// This device decided to refuse what `rules` say, for the first time or once more.
+pub(crate) fn decided(ctx: &Ctx<'_>, rules: &[ConsentRule]) -> Result<()> {
+    let after = crate::identity_journal::last_position(ctx)?;
+    for rule in rules.iter().filter(|rule| is_block(rule)) {
+        let mut block = Block::new(rule.clone(), Some(ctx.inner.device));
+        let key = block.key()?;
+        if let Some(held) = ctx.tx.get::<Block>(BLOCKS, &key)? {
+            block.count = held.count.saturating_add(1);
+        }
+        block.after = after;
+        ctx.tx.put(BLOCKS, &key, &block)?;
     }
-    let key = Block::key(rule)?;
-    let held: Option<Block> = ctx.tx.get(BLOCKS, &key)?;
-    let block = Block {
-        rule: rule.clone(),
-        count: held.map_or(0, |held| held.count).saturating_add(1),
-        after: crate::identity_journal::last_position(ctx)?,
-        lifted: None,
-    };
-    ctx.tx.put(BLOCKS, &key, &block)
+    Ok(())
 }
 
 /// Whether whoever made `next` from a version of this device had `rule` before them there. Only a
@@ -131,8 +166,8 @@ pub(crate) fn seen(ctx: &Ctx<'_>, next: &ConsentManifest, rule: &ConsentRule) ->
     Ok(made_from.is_some_and(|version| version.rules.contains(rule)))
 }
 
-/// The statement `digest` is about to be journaled from this device and puts `next` in force: say of
-/// each block it leaves out that it lifts it.
+/// The statement `digest` is about to be journaled from this device and puts `body` in force: say of
+/// each decision known here that it leaves out that it lifts it.
 pub(crate) fn lifts(
     ctx: &mut Ctx<'_>,
     digest: [u8; 32],
@@ -143,18 +178,15 @@ pub(crate) fn lifts(
     };
     let denied = crate::consent_review::denials(ctx)?;
     let mut changed = false;
-    for mut block in all(ctx)? {
-        if !denied.contains(&block.rule)
-            || next.rules.contains(&block.rule)
-            || block.lifted == Some(digest)
-            || !seen(ctx, next, &block.rule)?
+    for mut block in all(ctx)?.into_values().flatten() {
+        if denied.contains(&block.rule)
+            && !next.rules.contains(&block.rule)
+            && seen(ctx, next, &block.rule)?
+            && block.lifted.insert(digest)
         {
-            continue;
+            ctx.tx.put(BLOCKS, &block.key()?, &block)?;
+            changed = true;
         }
-        block.count = block.count.saturating_add(1);
-        block.lifted = Some(digest);
-        ctx.tx.put(BLOCKS, &Block::key(&block.rule)?, &block)?;
-        changed = true;
     }
     if changed {
         tell(ctx, None)?;
@@ -166,12 +198,16 @@ pub(crate) fn lifts(
 /// identity as its journal has it, only what stands for certain counts.
 pub(crate) fn settle(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()> {
     let (mut standing, mut lifted) = (Vec::new(), Vec::new());
-    for block in all(ctx)? {
-        match state {
-            _ if block.lifted.is_none() => standing.push(block.rule),
-            Some(state) if block.is_lifted(state) => lifted.push(block.rule),
-            Some(_) => standing.push(block.rule),
-            None => {}
+    for decisions in all(ctx)?.into_values() {
+        let stands = decisions.iter().any(|block| match state {
+            Some(state) => !block.is_lifted(state),
+            None => block.lifted.is_empty(),
+        });
+        let rule = decisions.into_iter().next().map(|block| block.rule);
+        if stands {
+            standing.extend(rule);
+        } else if state.is_some() {
+            lifted.extend(rule);
         }
     }
     crate::consent_review::take_blocks(ctx, &standing, &lifted)
@@ -205,7 +241,8 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !is_shared(ctx, &record)? {
         return Ok(());
     }
-    for blocks in all(ctx)?.chunks(IN_ONE) {
+    let blocks: Vec<_> = all(ctx)?.into_values().flatten().collect();
+    for blocks in blocks.chunks(IN_ONE) {
         let said = crate::outbox::queue(
             ctx,
             crate::Compose::new(
@@ -236,15 +273,17 @@ pub(crate) fn receive(
         return Err(rtk_types::Outcome::PolicyDenied.into());
     }
     let mut news = false;
-    for mut block in rtk_codec::from_slice::<Vec<Block>>(bytes)? {
-        if !is_block(&block.rule) || *block.rule.subject() == ConsentSubject::Principal(me) {
+    for heard in rtk_codec::from_slice::<Vec<Block>>(bytes)? {
+        if !is_block(&heard.rule) || *heard.rule.subject() == ConsentSubject::Principal(me) {
             continue;
         }
-        let key = Block::key(&block.rule)?;
+        let key = heard.key()?;
         let held: Option<Block> = ctx.tx.get(BLOCKS, &key)?;
-        // No device makes a statement lift what was blocked after it.
-        block.after = block.after.max(held.as_ref().map_or(0, |held| held.after));
-        if held.is_none_or(|held| held.order() < block.order()) {
+        let block = match held.clone() {
+            Some(held) => held.merged(heard),
+            None => heard,
+        };
+        if held.as_ref() != Some(&block) {
             ctx.tx.put(BLOCKS, &key, &block)?;
             news = true;
         }
@@ -265,6 +304,17 @@ pub(crate) fn receive(
 }
 
 impl Endpoint {
+    /// Refuse once more what this device refuses already. A statement of the controllers that was made
+    /// before, and that may still be waiting out its objection window, does not lift that.
+    pub async fn block_again(&self, rules: Vec<ConsentRule>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            decided(ctx, &rules)?;
+            settle(ctx, None)?;
+            tell(ctx, None)
+        })
+        .await
+    }
+
     /// The other devices of this principal that hear nothing of its blocks from this one, because no
     /// note-to-self holds both.
     pub async fn devices_without_blocks(&self) -> Result<Vec<DeviceId>> {

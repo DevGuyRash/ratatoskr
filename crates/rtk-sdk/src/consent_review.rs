@@ -232,23 +232,25 @@ pub(crate) fn denials(ctx: &Ctx<'_>) -> Result<Vec<ConsentRule>> {
         .unwrap_or_default())
 }
 
-/// Remember the denials that a narrowing or a restored backup adds here to `old`.
+/// Remember the denials that a narrowing or a restored backup adds here to `old`, and return those
+/// that are new.
 pub(crate) fn denied_here(
     ctx: &Ctx<'_>,
     old: Option<&ConsentManifest>,
     new: &ConsentManifest,
-) -> Result<()> {
+) -> Result<Vec<ConsentRule>> {
     let mut denials = denials(ctx)?;
+    let known = denials.len();
     for rule in &new.rules {
         if rule.decision() == ConsentDecision::Deny
             && !old.is_some_and(|old| old.rules.contains(rule))
             && !denials.contains(rule)
         {
             denials.push(rule.clone());
-            crate::blocks::decided(ctx, rule)?;
         }
     }
-    ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)
+    ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
+    Ok(denials.split_off(known))
 }
 
 pub(crate) fn submitted_here(
