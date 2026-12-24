@@ -61,8 +61,7 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        // How it ended does not matter: it may have tried again already, beside its old session.
-        world.client.stop().await.ok();
+        world.client.stop().await.unwrap();
         failpoints::remove(HOLD);
         assert_eq!(status(alice, &seen).await, JoinStatus::Pending);
 
@@ -72,8 +71,19 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
             bob_client.revoke_link(space, link).await.unwrap();
         }
 
-        let client = connect(&world, &world.alice);
-        client.connected(WAIT).await.unwrap();
+        // The session that broke off may still stand at the broker for a moment.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let client = loop {
+            let client = connect(&world, &world.alice);
+            let connected = client.connected(WAIT).await;
+            if connected.is_ok() {
+                break client;
+            }
+            assert_eq!(refused(connected), Outcome::DeviceDuplicate);
+            assert!(tokio::time::Instant::now() < deadline, "the old session");
+            client.stop().await.ok();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
         let parties = [(&carol.endpoint, &carol_client), (alice, &client)];
         drive(&parties, "the guest is turned away", || async {
             status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
