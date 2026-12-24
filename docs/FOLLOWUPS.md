@@ -196,6 +196,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Devices, recovery and backups
 
+- **A daemon linked with `rtk enroll --args` before the first `rtk up` leaves its person without a recovery code** (`EnrollLink::Approve` in `rtkd-core/src/identity.rs`). Only a device that is alone makes the first code. `rtk up` does, and so does `rtk enroll --add-device`; this way does not. *By hand:* run `rtk up` once before linking anything.
 - **No new code from the controllers in force** (PRD §4.6, §4.11). Only the recovery code itself hands over to the next. So whoever lost the paper gets no new one, and after the deciding device settles a contest the person has no code. Whoever checks a device chain without the principal's journal would have to know which controllers were in force then, and the chain does not carry that.
 - **What somebody gains with a stolen device or code** (PRD §4.6). These stay as they are, so keep the code away from your devices, choose a deciding device, and remove a stolen device at once.
   - Your recovery code and one of your active devices together can settle every objection.
@@ -294,6 +295,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Messages, burning and retention
 
+- **A bundle from somebody who changed their device key cannot be read by a member who has not heard of the new key** (PRD §5.1, §4.5; `open` in `rtk-sdk/src/bundle.rs`). The file is signed with the new key, and what proves that key lies inside it, encrypted for the space. The import is refused as a bad signature. *By hand:* let another member export the bundle, or connect once.
 - **Where the broker's copy outlives the members' copies.** The broker cannot see who closes a request sealed from it: by a named authority, by force, by cancelling its descendants or from another device. Members delete under `on-operational-close` and `on-dispute-close`, and the ciphertext stays until the retention ceiling. A copy shared with a newcomer goes with its original at the members, and stays at the broker until its own deadline.
 - **A copy posted elsewhere** outlives a burn of its source when no device of whoever posted it comes back, until its own limits or somebody's burn end it ([derived copies](notes/derived-copies.md)).
 - **Burns that wait for a request need one.** `message.send` names no request, so it refuses those two triggers, and a space's default of that kind does not apply to ordinary messages. A reply inherits the trigger and not the request, so it stays until the ceiling.
