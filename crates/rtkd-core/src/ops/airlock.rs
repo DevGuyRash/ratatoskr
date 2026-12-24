@@ -63,7 +63,11 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
             _ => None,
         },
         ended_by: sent.ended_by,
-        notice: sent.replaces.then(|| REPLACES.to_owned()),
+        notice: match (sent.replaces, sent.stays) {
+            (true, _) => Some(REPLACES.to_owned()),
+            (false, true) => Some(STAYS.to_owned()),
+            (false, false) => None,
+        },
     }
 }
 
@@ -71,6 +75,11 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
 const REPLACES: &str = "This member was added before and nothing was heard of it since. Unless \
     something arrives while this device catches up, its device is removed now and invited anew. \
     Until it answers it misses what is written in the space.";
+
+/// What an inviter is told while a device that never joined could not be removed.
+const STAYS: &str = "This invitation is over, but a device of the recipient was added to the space \
+    and is still a member there. This daemon goes on trying to remove it. If you may not remove \
+    members, ask whoever administers the space to do it with `rtk space remove`.";
 
 /// Beats an endpoint whose state stands still waits between two looks at the broker.
 const IDLE_BEATS: u32 = 10;

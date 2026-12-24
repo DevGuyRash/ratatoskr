@@ -36,6 +36,22 @@ const STEP: &str = "introduction.after_step";
 const ALICE: usize = 0;
 const BOB: usize = 1;
 const CAROL: usize = 2;
+const DAVE: usize = 3;
+
+/// While it lives, every member hears four seconds late what the broker sequenced.
+struct Unheard;
+impl Unheard {
+    const FANOUT: &str = "broker.before_fanout";
+    fn start() -> Self {
+        failpoints::set(Self::FANOUT, Action::Sleep(4000));
+        Self
+    }
+}
+impl Drop for Unheard {
+    fn drop(&mut self) {
+        failpoints::remove(Self::FANOUT);
+    }
+}
 
 /// A `team` space of Alice's, and people who share no space with her or each other.
 struct Team {
@@ -109,6 +125,51 @@ impl Team {
     async fn pass(&self, who: usize) -> rtk_sdk::Result<()> {
         let endpoint = &self.members[who].endpoint;
         endpoint.drive_introductions(&self.clients[who], None).await
+    }
+    /// `who` may from here on do what `rights` say.
+    async fn give(&self, who: usize, rights: &[&str]) {
+        let rights = rights
+            .iter()
+            .map(|right| rtk_policy::Right::new(*right).unwrap());
+        let (alice, client) = (&self.members[ALICE].endpoint, &self.clients[ALICE]);
+        let principal = self.members[who].principal;
+        let given = alice.extend_authority(client, self.space, principal, rights.collect());
+        let accepted = client.wait_accepted(given.await.unwrap(), sdk::WAIT);
+        accepted.await.unwrap();
+    }
+    /// `by` removes `whom` with a commit of the space, once the broker has it.
+    async fn remove(&self, by: usize, whom: usize) {
+        let (endpoint, client) = (&self.members[by].endpoint, &self.clients[by]);
+        let device = self.members[whom].device;
+        let removal = endpoint.queue_native_removal(self.space, device).await;
+        client.flush();
+        let committed = endpoint.commit_native_change(client, removal.unwrap());
+        committed.await.unwrap();
+    }
+    /// Alice takes one pass right after Carol's removal of Dave was sequenced, of which her device
+    /// has not heard: whatever that pass commits is of an epoch that is over.
+    async fn pass_overtaken(&self) {
+        let at = async |who: usize| {
+            let info = self.members[who].endpoint.space_info(self.space).await;
+            info.map(|info| (info.epoch, info.cursor)).unwrap()
+        };
+        let abreast = async || at(CAROL).await == at(ALICE).await;
+        // Carol's own commit is made in the epoch the space is in.
+        sdk::eventually(&self.members[CAROL].endpoint, abreast).await;
+        let unheard = Unheard::start();
+        self.remove(CAROL, DAVE).await;
+        let _ = self.pass(ALICE).await;
+        drop(unheard);
+        sdk::eventually(&self.members[ALICE].endpoint, abreast).await;
+    }
+    /// What `by` is told of its invitation of `whom`: how it stands, and whether a device that never
+    /// joined is in the space still.
+    async fn told(&self, by: usize, whom: usize) -> Option<(IntroductionStatus, bool)> {
+        let sent = self.members[by].endpoint.sent_introductions().await;
+        sent.unwrap()
+            .into_iter()
+            .find(|sent| sent.recipient == self.members[whom].principal)
+            .map(|sent| (sent.status, sent.stays))
     }
     /// Take passes at everybody until `done`.
     async fn until(&self, what: &str, done: impl AsyncFn() -> bool) {
@@ -597,6 +658,87 @@ async fn a_refused_welcome_takes_the_device_out_again() {
     team.close().await;
 }
 
+/// Bob refuses his Welcome, and his removal is made in an epoch that another member's commit ended.
+/// The broker refuses it, and Alice's device removes him in the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_welcome_takes_the_device_out_although_another_commit_came_first() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7501, 4).await;
+    for whom in [CAROL, DAVE] {
+        team.invite(ALICE, whom).await;
+        team.until("a join", async || team.is_in(whom).await).await;
+        team.settled(ALICE, whom).await;
+    }
+    team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
+        .await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 4)
+        .await;
+    team.pass(ALICE).await.unwrap();
+    let sees_bob = async || team.size(CAROL).await == 4;
+    sdk::eventually(&team.members[CAROL].endpoint, sees_bob).await;
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.pass(BOB).await.unwrap();
+    team.pass_overtaken().await;
+    let declined = IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy);
+    assert_eq!(team.told(ALICE, BOB).await, Some((declined.clone(), true)));
+    team.until("Bob's removal", async || team.size(ALICE).await == 2)
+        .await;
+    team.until("the end", async || {
+        team.told(ALICE, BOB).await == Some((declined.clone(), false))
+    })
+    .await;
+    assert!(!team.is_in(BOB).await);
+    team.close().await;
+}
+
+/// Bob was invited by a member that may not remove anybody, was added and refused his Welcome. That
+/// member is told that his device is in the space still, also after it withdrew the invitation,
+/// until an administrator took it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_its_inviter_may_not_remove_is_shown_until_it_is_out() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7511, 3).await;
+    team.invite(ALICE, CAROL).await;
+    team.until("Carol's join", async || team.is_in(CAROL).await)
+        .await;
+    team.settled(ALICE, CAROL).await;
+    team.give(CAROL, &["read", "send", "invite"]).await;
+    let (carol, bob) = (&team.members[CAROL].endpoint, team.members[BOB].principal);
+    let may_invite = async || carol.invite(team.space, bob).await.is_ok();
+    sdk::eventually(carol, may_invite).await;
+    team.invite(CAROL, BOB).await;
+    team.pass(CAROL).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(CAROL, async || team.size(CAROL).await == 3)
+        .await;
+    team.pass(CAROL).await.unwrap();
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.pass(BOB).await.unwrap();
+    for _ in 0..3 {
+        team.pass(CAROL).await.unwrap();
+    }
+    let declined = IntroductionStatus::Ended(Outcome::DeclinedByRecipientPolicy);
+    assert_eq!(team.told(CAROL, BOB).await, Some((declined, true)));
+    carol.withdraw_invitation(team.space, bob).await.unwrap();
+    for _ in 0..3 {
+        team.pass(CAROL).await.unwrap();
+    }
+    let withdrawn = IntroductionStatus::Ended(Outcome::NotAdmitted);
+    assert_eq!(team.told(CAROL, BOB).await, Some((withdrawn, true)));
+    let sees_bob = async || team.size(ALICE).await == 3;
+    sdk::eventually(&team.members[ALICE].endpoint, sees_bob).await;
+    team.remove(ALICE, BOB).await;
+    team.until("the end", async || team.told(CAROL, BOB).await.is_none())
+        .await;
+    assert_eq!(team.size(CAROL).await, 2);
+    team.close().await;
+}
+
 /// Bob's device is added and then away until nobody can hand it its Welcome any more. Alice invites
 /// him again, and he comes in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -719,6 +861,51 @@ async fn an_invitation_that_replaces_a_dead_device_ends_like_any_other() {
             .await;
         team.close().await;
     }
+}
+
+/// Alice withdraws that second invitation, and the removal of the dead device is made in an epoch
+/// that another member's commit ended. She is told that it is in the space until it is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_invitation_is_forgotten_once_the_dead_device_is_out() {
+    let _serial = FAILPOINTS.lock().await;
+    let away = DurationMs::from_days(15);
+    let start = SystemClock.now().as_millis() - away.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let mut team = Team::new_on(clock.clone(), 7521, 4).await;
+    for whom in [CAROL, DAVE] {
+        team.invite(ALICE, whom).await;
+        team.until("a join", async || team.is_in(whom).await).await;
+        team.settled(ALICE, whom).await;
+    }
+    team.give(CAROL, &["read", "send", "invite", "remove", "space:admin"])
+        .await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 4)
+        .await;
+    team.pass(ALICE).await.unwrap();
+    clock.advance(away);
+    for who in [ALICE, BOB, CAROL, DAVE] {
+        let feeds = team.world.pki.feeds(2);
+        team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
+        team.restart(who).await;
+    }
+    team.consult_log().await;
+    let _ = team.pass(ALICE).await;
+    let sees_bob = async || team.size(CAROL).await == 4;
+    sdk::eventually(&team.members[CAROL].endpoint, sees_bob).await;
+    team.invite(ALICE, BOB).await;
+    let (alice, bob) = (&team.members[ALICE].endpoint, team.members[BOB].principal);
+    alice.withdraw_invitation(team.space, bob).await.unwrap();
+    team.pass_overtaken().await;
+    let withdrawn = IntroductionStatus::Ended(Outcome::NotAdmitted);
+    assert_eq!(team.told(ALICE, BOB).await, Some((withdrawn, true)));
+    team.until_alone(ALICE, async || team.size(ALICE).await == 2)
+        .await;
+    team.until_alone(ALICE, async || team.told(ALICE, BOB).await.is_none())
+        .await;
+    team.close().await;
 }
 
 /// Alice removes Bob, and invites him again before that removal left her device: the invitation is
@@ -1077,7 +1264,6 @@ async fn an_agents_machine_does_not_confirm_as_the_separated_device() {
 async fn two_members_may_invite_the_same_person_at_once() {
     let _serial = FAILPOINTS.lock().await;
     let team = Team::new(7381, 4).await;
-    const DAVE: usize = 3;
     team.invite(ALICE, BOB).await;
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
     team.until("Bob's join", async || team.is_in(BOB).await)
