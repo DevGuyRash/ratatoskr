@@ -1056,7 +1056,7 @@ pub enum LocatorView {
         thread: ThreadView,
     },
     Space {
-        space: SpaceView,
+        space: Box<SpaceView>,
     },
 }
 
