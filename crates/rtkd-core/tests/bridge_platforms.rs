@@ -2042,6 +2042,10 @@ async fn notices() {
         Some(keys),
     )
     .await;
+    // The daemon publishes the space a notice's request goes through when it attaches to its broker.
+    let runtime = bob.context.endpoint().unwrap();
+    let (solo, _) = runtime.ensure_solo().await.unwrap();
+    runtime.publish_space(solo).await.unwrap();
     let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
     let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
         platform: serde_json::from_value(terms.platform.name().into()).unwrap(),
