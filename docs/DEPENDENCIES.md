@@ -992,6 +992,22 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Attack surface:** Read-only registry access to the local installation identifier. A missing identifier prevents enrollment. The identifier is not a credential.
 - **Features:** `std` on Windows. Defaults disabled.
 
+### `windows-service`
+
+- **Version · license:** 0.8.1 · MIT OR Apache-2.0.
+- **Why:** A Windows service has to answer the service manager through callbacks, and the installer registers, starts and stops services with their own virtual accounts (PRD §17.5, Windows system install).
+- **Alternatives considered:** The service manager's functions need unsafe Rust, which the workspace forbids outside `rtk-ffi`. `sc.exe` can register a service and cannot answer as one; it is used for the one setting this crate lacks, the privileges a service keeps.
+- **Attack surface:** Runs elevated in the installer, and in every installed service for its state and its stop. It takes local names and arguments the installer built. Its callback macro expands to one unsafe block that reads the arguments the service manager passes.
+- **Features:** None, on Windows only.
+
+### `windows-dpapi`
+
+- **Version · license:** 0.2.0 · MIT OR Apache-2.0.
+- **Why:** Puts the machine key of an installed custodian under its account's data protection, as the PRD's Windows row asks (§17.5).
+- **Alternatives considered:** The two system functions need unsafe Rust. A key that only file permissions protect opens for whoever gets the disk or a backup.
+- **Attack surface:** Two calls, `CryptProtectData` and `CryptUnprotectData`, with 32 bytes of ours. The whole source was read. It does not erase the copy of the opened key that Windows allocates before freeing it; that copy is in the custodian's own memory, which holds the key anyway.
+- **Features:** Defaults disabled, on Windows only.
+
 ### `rustc-demangle`
 
 - **Version · license:** 0.1.28 · MIT OR Apache-2.0 (already locked).

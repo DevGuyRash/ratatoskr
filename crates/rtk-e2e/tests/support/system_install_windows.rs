@@ -721,7 +721,20 @@ fn steps(proof: &mut Proof) {
     result(proof.install(&["--operator".into(), OPERATOR.into()]));
     proof.operator.set(OPERATOR);
     proof.earns_sc2();
-    proof.step("for an operator who administers the computer the service says that the keys do not count as separated, and why");
+    let member = |action: &str| {
+        must(
+            powershell()
+                .args([
+                    "-Command",
+                    &format!("$ErrorActionPreference = 'Stop'; {action}-LocalGroupMember -SID {administrators} -Member {OPERATOR}"),
+                ]),
+        );
+    };
+    member("Add");
+    proof.stays_sc3("administers this computer");
+    member("Remove");
+    proof.earns_sc2();
+    proof.step("for an operator who administers the computer, or who comes to later, the service says that the keys do not count as separated, and why");
 
     // ---- Removal ----
     refused(

@@ -64,6 +64,25 @@ The operator's token is also what their agents hold, so no local operation may w
 
 Veiled uses (PRD §7.11 T-CELL) are not proven on an installed service yet, so no release record names a cell init and the service answers `capability-absent` ([what is known](../../docs/FOLLOWUPS.md#linux-system-install)). They need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`.
 
+## Windows system install
+
+An administrator installs the services with the same options in an elevated terminal (PRD §17.5):
+
+```powershell
+rtk install --system --operator alice --release-trust release-trust.rce --executable rtkd.exe --release release.rce --conformance conformance.rce
+& "$env:ProgramFiles\Ratatoskr\rtkd.exe" install --system --uninstall
+```
+
+`rtk --service endpoint …` works as on Linux, and so does what is said there about releases, upgrades and what the operator's token can ask. The differences:
+
+- Every service and every custodian is a Windows service with a virtual account of its own, such as `NT SERVICE\rtk-endpoint` and `NT SERVICE\rtk-custodian-endpoint`. Nobody can log on with one. The program is in `%ProgramFiles%\Ratatoskr`; the receipt, the configuration and the services' directories are in `%ProgramData%\Ratatoskr`. A service writes what it has to say to `service.log` in its directory, which administrators can read.
+- A custodian's keys are in a directory that only its account opens, under that account's data protection (DPAPI). Its pipe admits only the account of the service it was installed for.
+- **The operator must not administer the computer.** Programs of an administrator's account can make themselves elevated without a question, so nothing is out of their reach. The installer accepts such an account, says that the keys are not separated, and every status reports SC-3 with that reason. Members of Server Operators, Backup Operators and Hyper-V Administrators count too. The built-in administrator is refused.
+- `rtk run` confines nothing on Windows, so secrets are used through the custodian's bound adapters only. Veiled uses, `--cell-init` and `--root` are refused.
+- While an upgrade can still go back, the program it replaced lies beside the new one as `rtkd.replaced.exe`. If the new one does not start, run that with `install --system`.
+
+SC-2 needs the release signers' record for `windows-virtual-service-account` and this exact build. Without it the installation works and reports SC-3.
+
 ## Second device
 
 A principal whose controller keys are where its agents run (CC-3) is refused the high-authority rights of a multi-party space with `separation-required` (PRD §12.9, §25 F1). A person moves them to a machine of their own:
@@ -227,7 +246,7 @@ Running `rtk install` again changes nothing that is in place and still is the ac
 | macOS | a launchd agent, `~/Library/LaunchAgents/org.ratatoskr.ratatoskr-<id>.plist` | launchd restarts it |
 | Windows | the user's `Run` registry key | nothing restarts it before the next logon |
 
-`<id>` comes from the state directory, so one user can have a service for each. Windows runs a real service only when an administrator registers it, which is a system install and is not built. A Linux service ends with the user's last session unless the user enables lingering (`loginctl enable-linger`). A host without a service manager for the user answers `capability-absent`, with the executable installed.
+`<id>` comes from the state directory, so one user can have a service for each. Windows runs a real service only when an administrator registers it, which is the [system install](#windows-system-install). A Linux service ends with the user's last session unless the user enables lingering (`loginctl enable-linger`). A host without a service manager for the user answers `capability-absent`, with the executable installed.
 
 The service shares its token with its user's commands as `rtk daemon run` does, so `rtk`, `rtk --agent NAME` and `rtk-mcp --start-daemon` use the running service. The token comes from a seed in `<state>/service/token`, which only that user can read, and `rtkd token --state-dir` uses it when no other credential is given. An agent that must not have the bootstrap credential needs a token of its own from `rtkd token`, and confinement if it runs as the same user.
 

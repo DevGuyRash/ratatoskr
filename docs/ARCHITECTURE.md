@@ -165,7 +165,7 @@ Behavior first, through the interfaces users and callers use.
 ## 10. Honest gaps (decided up front)
 
 - macOS and Windows SC-2/X2 constructions (dedicated role users, Virtualization framework VMs, Hyper-V) and platform keystores (Secure Enclave, TPM, DPAPI) are not built in this repository's first pass; those platforms report `capability-absent` for them. Linux user and system constructions are built.
-- A Windows user install starts at logon from the user's `Run` key. A Windows service needs an administrator, so it belongs to the Windows system install, which is not built. The macOS and Windows user services have not run on their platforms.
+- A Windows user install starts at logon from the user's `Run` key. A Windows service needs an administrator, so it belongs to the Windows system install (`service/windows*.rs`). The macOS and Windows user services have not run on their platforms.
 - Pairing (D1) is unavailable in this build by decision, with its typed refusal.
 - **Flagged for the owner: passkeys use `passkey-auth`, not the `webauthn-rs` that §22.6 names.** `webauthn-rs` 0.5 needs OpenSSL, for which no license decision exists, and is MPL-2.0, which §22.1 admits only case by case; its OpenSSL-free line is unreleased. `rtk-crypto`'s `webauthn` feature wraps the substitute (ES256 only, user verification always, a complete authenticator-data envelope) and the reasons, alternatives and attack surface are in docs/DEPENDENCIES.md. Neither has a §22.4 vetting record.
 - Real third-party platforms (Slack, GitHub, Discord, Telnyx, Twilio, Teams, APNs/FCM, S3) are exercised against conforming fakes; live use needs operator credentials.
