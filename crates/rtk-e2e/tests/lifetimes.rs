@@ -699,17 +699,15 @@ impl Person {
         (admitted, finished)
     }
 
-    /// Remove `device`, which needs no decision, once the transparency log carries the controllers in
-    /// force: the broker decides from there.
-    fn removes(&self, device: &str) {
+    /// Remove `device`, which the person confirms on `decides`.
+    fn removes(&self, device: &str, decides: &SecondDevice) {
         let device = json!({"device": device}).to_string();
-        self.home.eventually("the device is removed", || {
-            self.home.rtk(None, &["up"]);
-            let (reply, _) = self
-                .home
-                .rtk(None, &["device", "revoke", "--args", &device]);
-            (reply["status"] == "completed").then_some(())
-        });
+        let remove = ["device", "revoke", "--args", &device];
+        let proposal = self.shown(&self.home.rtk(None, &remove).0);
+        let (_, confirmation) = decides.confirm(&self.rtkd, "confirm", &proposal.to_string());
+        let (confirmed, _) = self.home.rtk(None, &["confirm", "--args", &confirmation]);
+        assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
+        self.home.done(None, &remove);
     }
 }
 
@@ -747,14 +745,14 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
     );
     assert!(decides["objection_until"].is_null(), "{decides}");
 
-    // An agent on the daemon's machine cannot take the new device away: that is asked on it. The
-    // lost phone holds no controller any more, so nobody is asked on it.
+    // An agent on the daemon's machine takes no device away by itself, neither the new one nor the
+    // lost phone: both are asked on the new one.
     let taken = json!({"device": decides["device"]}).to_string();
     let (asked, _) = person
         .home
         .rtk(None, &["device", "revoke", "--args", &taken]);
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
-    person.removes(&person.phone_id);
+    person.removes(&person.phone_id, &next.device);
     person.home.stop();
 }
 
