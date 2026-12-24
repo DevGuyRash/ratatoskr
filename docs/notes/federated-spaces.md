@@ -1,48 +1,42 @@
-# Spaces with members at two brokers (PRD §18.1): what works, what is missing, how to build it
+# Spaces with members at two brokers (PRD §18.1)
 
-PRD §18.1 says that a space can include members homed on different brokers. **In this build it cannot.** This note says what exists, the four things that are missing, the decision about trust between orgs, and an order to build it in. It was written on 2026-12-23 from the code at `e03d2123`.
+PRD §18.1 says that a space can include members homed on different brokers. This note says how that works here, who is trusted for what, and what is left. The code is in `rtk-sdk/src/partner.rs`, `sequencer.rs` and `contact.rs`, and in `rtk-broker/src/federation.rs`, `peer_trust.rs` and `introduction.rs`.
 
-## What works today
+## How it works
 
-Brokers of different orgs peer over mutually authenticated TLS, with each other's root pinned and a witnessed checkpoint of each other's log that must stay fresh. Over that link they relay requests, answers, deliveries and pairing ends for a space that one of them sequences, look up handles in each other's log, vouch for a device's admission, serve a member the identity journal of a principal the other homes, and carry revocations ahead of other traffic. `rtk-broker/tests/federation.rs` covers this with clients that speak the broker protocol directly. No endpoint takes part in it.
+Each device talks to its own broker and to no other. A space is sequenced by the broker of the org it was made in. The other org's broker hands its members' requests over the peer link and hands the answers back. It cannot sign in the sequencer's place, and an endpoint checks every item of the space under the sequencer's key.
 
-## What people see
+1. **An invitation crosses.** The inviter's broker hands each step to the broker that homes the recipient's org (`introduction.across`). That broker keeps the introduction like any other, with its own limits and refusals. The recipient answers at the own broker.
+2. **The recipient joins.** The invitation names the sequencer and is signed by the inviting device. The endpoint takes the key of that broker from its own list of partners. A broker the list does not name is refused as `not-admitted` before anybody is asked.
+3. **It stays current.** Revocations, burns, execution evidence and the state of this device are asked of each sequencer about its own spaces, and kept apart for each. What starts an effect in such a space needs current answers of both brokers: the home broker journals the revocations of this device.
+4. **It starts again.** A reopened database may be an older copy. The home broker tells for its spaces, and each partner's broker for its own. Until a partner's broker has answered, its spaces wait: nothing is read or sent there. All others go on.
 
-| | Until this change | With this change |
-|---|---|---|
-| `rtk join` for a space that a peer sequences | `not-found`, as for a space that does not exist | `capability-absent`: "this space is run by another organization's server, and this version cannot join it" |
-| `rtk dm` to somebody the inviter's own broker does not serve | `ceremony-required`, as if the invitation waited for its recipient. It had already ended with `not-found`, which only `rtk airlock list` showed | `not-found`, with the reason: nobody with this identity takes introductions at this server, and this version cannot invite people whose server is another organization's |
-| An invitation that names another sequencer, handed to a client built on the SDK | The person is asked and consents, and the endpoint then cannot verify what the space's broker signs | `capability-absent` before anybody is asked or anything is signed (`space::require_own_sequencer`) |
+## Who is trusted for what
 
-The first column is read from the code at `e03d2123`, not from a run.
+**An administrator installs a signed list of partner orgs.** This was decided by the coordinating agent on 2026-12-23 and is open to change by the owner. Each entry is the partner's connection file: its root, its broker's key, and its log with that log's witnesses. The own org's root signs the list. This is §18.1 in its own words: "trust between orgs is explicit: pinned roots plus witnessed KT." A partner that is no longer on the list is a stranger again. What was said stays readable, and nothing more goes either way.
 
-A space that shows its card to nobody stays `not-found`, so that its existence is not given away (§13.9). The answer to `rtk dm` covers a stranger and a person at another broker alike, because the broker cannot tell them apart. It still names the proposal that carries the invitation another way. With the shipped programs the third case does not occur, because of gap 2. A join link made at another broker is refused with `target-mismatch` before anything is exchanged (`rtkd-core/src/ops/link.rs`).
+Not chosen: each person comparing a partner's fingerprint, which would make everybody decide something that is not theirs; and taking the partner from the home broker's peer directory, which is that broker's word alone.
 
-`rtk-e2e/tests/across_brokers.rs` tests the first two with shipped daemons and two peering brokers. `rtk-e2e/tests/federated_space.rs` tests the third, beside a control in which members of two orgs share a space at one broker.
+**Each org's people are checked against that org's own log.** What an endpoint remembers of one log says nothing about another, also where two logs have the same name. A log that contradicts itself stops the spaces with that org's people, and everything only where it is the own org's log.
 
-## The four gaps
+**The space's creator decides about witnesses** (open to the owner). Every member has to judge an admission alike, or one keeps an epoch that another refuses. So the org of the creator, which the signed policy fixes, decides whether the space asks for witnesses at all and how many. The number is never lowered for a partner: an org whose log has fewer has nobody admitted. A space made by an org without independent witnesses is never host-confidential.
 
-1. **An endpoint trusts one org.** A daemon pins one org root (`rtkd-core/src/endpoint.rs`), and `TrustAnchors::kt` (`rtk-sdk/src/facts.rs`, `KtTrust`) holds one log with its witnesses. It cannot authenticate anybody of another org. Nothing that ships can add a second.
-2. **Invitations do not cross brokers.** The broker keeps an introduction under its recipient (`rtk-broker/src/introduction.rs`) and answers `not-found` when that principal publishes no card there. It does not ask its peers. The join card of a space is not relayed either.
-3. **An endpoint knows one broker key.** It checks the Welcome's commit, every delivered item, burns, budgets, receipts and evidence against `TrustAnchors::broker`. A relayed item keeps the signature of the broker that sequenced it.
-4. **Startup and freshness come from the home broker alone.** `endpoint.startup`, `endpoint.feeds`, `endpoint.evidence` and `burn.sync` are answered by the broker that receives them, which does not hold the space. A member would be blocked after its first restart, and its authority would go stale.
+**The price of a partner without witnesses.** Nobody but itself watches its log, so it can show different members different devices of its own people. The list an org installs protects that org from the partner. Only the list the partner installed protects the partner.
 
-## The decision about trust
+**Roles** (§18.6). A role that somebody of another org issues carries only rights that person holds in the space (`require_delegated` in `rtk-sdk/src/governance.rs`).
 
-**Decided by the coordinating agent on 2026-12-23, and open to change by the owner:** an administrator installs a signed list of partner orgs. Each entry names the partner's org root, its log with that log's witnesses, and its broker's key. This is §18.1 in its own words: "trust between orgs is explicit: pinned roots plus witnessed KT."
+**An agent accepts no inviter from another org by itself** (`agent_allow_matches` in `rtk-policy/src/consent.rs`). A person decides.
 
-An endpoint rests on what the administrator pinned. The sequencer an invitation names, which the inviter's device signs, and the peer directory the home broker signs must both agree with it. Neither is believed by itself.
+## What an operator sets up
 
-Not chosen: each person pinning the partner in a ceremony, which would make everybody compare fingerprints for a decision that is not theirs; and taking the partner from the home broker's peer directory, which is that broker's word alone.
+Both servers peer, and both organizations install each other's connection file in their list. A broker trusts a peer only with a witnessed head of each of its orgs' logs that is less than an hour old. It reads those heads itself from the address in the `kt` file (`LogSource`), every ten minutes. Without an address somebody has to bring them, and the broker does not start with an old one.
 
-An inviter from another org stays a question for a person. An agent accepts none by itself (`agent_allow_matches` in `rtk-policy/src/consent.rs`).
+## What is left
 
-## Order of building
-
-1. **Partner list.** The signed document, its installation beside `kt-trust.rce`, and its removal. `TrustAnchors` takes several roots already; `KtTrust` has to become one per org, chosen by the org of the principal whose proof is checked. The test is that a daemon records and verifies a person of a partner org, and refuses one of an org that is not listed.
-2. **The sequencer's key per space.** `rtk-sdk/src/sequencer.rs` on `feat/w2-succession` has the lookup and the list of places that need it. Take the key from the partner entry, not from the peer directory. That branch's routes, sessions with other brokers and undo journal are for succession and are not needed: the home broker relays.
-3. **Freshness, startup, evidence and burns.** Let the home broker relay these when all the spaces asked about are at one peer, and let the endpoint ask per sequencer and keep its marks per sequencer (`marks_in`, `apply_feeds_of` and `refresh_from` on the same branch, never compiled). Decide what a restart does when the peer is away: only that space should wait, not the whole endpoint.
-4. **Invitations across brokers.** Relay the introduction steps and the join card to the broker that serves the recipient or the space. The recipient's broker applies its own limits and its answer stays the same for everybody it does not know.
-5. **Remove the refusals** listed above, and prove the feature with shipped `rtkd` and `rtk`: invite, accept, write both ways, restart either side, remove the member and see that nothing arrives any more, in a direct space and in a group.
-
-Steps 1 to 3 each stand alone behind the refusal. Only step 5 makes the feature visible.
+- **Introductions reach only a direct peer.** A space works through a forwarding broker, an invitation does not: the forwarding broker knows no such recipient.
+- **A link made at another org's server is refused** with `target-mismatch` (`rtkd-core/src/ops/link.rs`).
+- **The directory lists what the own broker serves.** Somebody who knows a space at a partner can ask to join it.
+- **A partner that changes its broker's key** ends the spaces joined under the old one. They stay readable.
+- **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.
+- **A restored device** starts no effects anywhere until every server its spaces are on has answered.
+- **Offline bundles between members of two orgs** carry the head of the sender's own log, which the receiver compares with that of its own. Nobody has tried what comes of it.
