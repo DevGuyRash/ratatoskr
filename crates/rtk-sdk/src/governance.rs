@@ -589,7 +589,7 @@ impl Endpoint {
     ) -> Result<BTreeSet<PrincipalId>> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            Ok(space::roster(ctx, space)?
+            Ok(space::shown_roster(ctx, space)?
                 .into_iter()
                 .map(|member| member.principal)
                 .filter(|principal| {
