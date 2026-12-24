@@ -368,6 +368,7 @@ async fn authorize(
 struct Replacement {
     principal: PrincipalId,
     broker: RemoteBrokerProvision,
+    log: rtk_sdk::KtTrust,
 }
 
 /// What comes back once that device is admitted: its identity, and the principal's identity journal,
@@ -390,6 +391,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     text(&Replacement {
         principal: runtime.principal(),
         broker: runtime.broker_provision().await?,
+        log: runtime.endpoint().kt_trust().clone(),
     })
 }
 
@@ -442,7 +444,7 @@ pub async fn replace(state: &Path) -> Result<()> {
     offered()?;
     let mut input = DeviceInput::stdin();
     let shown: Replacement = carried(&mut input, "handover", "replacement request").await?;
-    let runtime = second_device::begin(state, &shown.broker).await?;
+    let runtime = second_device::begin(state, &shown.broker, &shown.log).await?;
     let saved = state.join(ADMISSION);
     if saved.try_exists()? {
         let admission: RecoveryAdmission = rtk_codec::from_slice(&std::fs::read(&saved)?)

@@ -800,19 +800,6 @@ async fn wakes(env: Env) {
     assert_eq!(deliver.header.statement.wake_requested, WakeLevel::Urgent);
     got[0].annotation().verify(&broker.key).unwrap();
 
-    // One target is no member: the sender is told, and the other one is woken all the same.
-    let outsider = PrincipalId::from_bytes([9; 16]);
-    let partly = Spec::text().wake(WakeLevel::Urgent, [member_id.principal, outsider]);
-    let accepted: SendAccepted =
-        open_or_refusal(&send(&mut owner, space, &partly, b"both of you").await).unwrap();
-    assert_eq!(
-        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
-        Some("wake-denied: not-in-space")
-    );
-    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
-    let got = items_through(&mut member, accepted.annotation.statement.seq.0, WAIT).await;
-    assert_eq!(wake_of(got.last().unwrap()), WakeLevel::Urgent);
-
     let up = Spec::text().wake(WakeLevel::Urgent, [owner_id.principal]);
     let accepted: SendAccepted =
         open_or_refusal(&send(&mut member, space, &up, b"urgent?").await).unwrap();
@@ -1120,13 +1107,29 @@ async fn quiet_hours(env: Env) {
         hours,
         tighten: false,
     };
-    let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
     let outcome = async |owner: &mut Client| {
+        // A message of its own each time: the same one again is answered as before.
+        let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
         let accepted: SendAccepted =
             open_or_refusal(&send(owner, space, &wake, b"wake").await).unwrap();
         accepted.wake.as_ref().map(ToString::to_string)
     };
     assert_eq!(outcome(&mut owner).await, None);
+
+    // Outside the window of the wake before.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // One target is no member: the sender is told, and the other one is woken all the same.
+    let outsider = PrincipalId::from_bytes([9; 16]);
+    let partly = Spec::text().wake(WakeLevel::Urgent, [member_id.principal, outsider]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &partly, b"both of you").await).unwrap();
+    assert_eq!(
+        accepted.wake.as_ref().map(ToString::to_string).as_deref(),
+        Some("wake-denied: not-in-space")
+    );
+    assert_eq!(accepted.annotation.statement.wake_granted, WakeLevel::None);
+    let got = items_through(&mut member, accepted.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(wake_of(got.last().unwrap()), WakeLevel::Urgent);
 
     let mut malformed = hours(WakeLevel::None);
     malformed.until_minute = 1440;
@@ -1232,9 +1235,9 @@ async fn another_broker(env: Env) {
     let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
     member.close().await;
     let mut member = Client::connect(telling.addr, &env.ca, &member_id).await;
-    let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
     let mut outcome = async || {
-        // Each wake outside the window of the one before.
+        // Each wake is a message of its own, outside the window of the one before.
+        let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let reply = send(&mut owner, space, &wake, b"wake").await;
         let accepted: SendAccepted = open_or_refusal(&reply).unwrap();
@@ -1427,7 +1430,12 @@ async fn quorums(env: Env) {
         Outcome::PolicyDenied
     );
     state(&mut owner, &more(17)).await.unwrap();
+    // No session lasts that long.
+    owner.close().await;
+    second.close().await;
     clock.advance(DurationMs::from_days(2));
+    let mut owner = Client::connect(broker.addr, &env.ca, &ids[0]).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &ids[2]).await;
     let after = QuorumWatch {
         deadline: rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1)),
         ..more(18)

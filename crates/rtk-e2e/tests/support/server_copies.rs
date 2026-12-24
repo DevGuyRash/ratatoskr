@@ -458,7 +458,13 @@ fn a_person_may_move_their_own_installation() {
     let daemon = machine.daemon();
     let up = machine.done(&["up"]);
     assert_eq!(up["embedded_broker"], true, "{up}");
-    machine.done(&["space", "create", "--name", "before"]);
+    machine.done(&[
+        "space",
+        "create",
+        "--name",
+        "before",
+        "--without-separation",
+    ]);
     daemon.stop();
     let moved = machine.disk.path().join("moved");
     cp(&machine.state, &moved);
@@ -466,6 +472,6 @@ fn a_person_may_move_their_own_installation() {
     machine.state = moved;
     let daemon = machine.daemon();
     machine.done(&["up"]);
-    machine.done(&["space", "create", "--name", "after"]);
+    machine.done(&["space", "create", "--name", "after", "--without-separation"]);
     daemon.stop();
 }

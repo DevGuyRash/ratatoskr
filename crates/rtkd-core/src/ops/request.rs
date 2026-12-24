@@ -847,12 +847,10 @@ pub(super) async fn dispatch(
             }
             if let Some(attempt) = input.attempt
                 && runner
-                    .attempt_records(space, input.request)
+                    .latest_attempt(space, input.request)
                     .await
                     .map_err(domain)?
-                    .iter()
-                    .max_by_key(|record| record.statement.time)
-                    .is_none_or(|record| record.statement.attempt_id != attempt)
+                    != Some(attempt)
             {
                 return Err(Error::refused(
                     Outcome::NotFound,

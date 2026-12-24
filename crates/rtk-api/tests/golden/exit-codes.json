@@ -288,6 +288,10 @@
     9
   ],
   [
+    "wake-denied: not-in-space",
+    9
+  ],
+  [
     "wake-downgraded",
     9
   ],
@@ -301,6 +305,10 @@
   ],
   [
     "wake-downgraded: recipient-policy",
+    9
+  ],
+  [
+    "wake-downgraded: not-in-space",
     9
   ],
   [

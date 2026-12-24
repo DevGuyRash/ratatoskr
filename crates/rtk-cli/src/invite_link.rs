@@ -9,6 +9,10 @@ use rtk_api::{
 };
 use rtk_types::{LinkId, LinkLevel, SpaceId, ThreadId, Timestamp};
 
+/// Whether joining by link has been shown to work with the shipped programs. While it is not,
+/// `rtk invite SPACE --link` says so and makes nothing, and the README does not show it.
+const READY: bool = true;
+
 /// The longest a join link works.
 const LONGEST: &str = "24h";
 
@@ -43,6 +47,9 @@ pub struct Told {
 
 /// The `link.create` of a join link into `space`.
 pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceError> {
+    if !READY {
+        return Err(SurfaceError::JoinLinksNotReady);
+    }
     let lifetime = terms.expires.clone().unwrap_or_else(|| LONGEST.to_owned());
     let length = crate::link::parse_expiry(&lifetime).ok_or(SurfaceError::Malformed)?;
     if crate::link::parse_expiry(LONGEST).is_none_or(|longest| length > longest) {

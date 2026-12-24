@@ -154,6 +154,7 @@ struct Running {
     #[cfg(target_os = "linux")]
     person: Option<person::Person>,
     _state: tempfile::TempDir,
+    _fresh: world::Fresh,
 }
 
 fn key_store(state: &std::path::Path) -> Arc<rtk_crypto::FileKeyStore> {
@@ -361,6 +362,7 @@ impl Running {
         })
         .await;
         Self {
+            _fresh: base.stay_fresh(),
             base,
             ca,
             fake,

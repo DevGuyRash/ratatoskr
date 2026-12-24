@@ -674,8 +674,13 @@ async fn check_approval_service(
     };
     let (reviewer, _) = org.enroll_human(daemon, 82).await;
     let now = SystemClock.now();
-    let body = ControllerStatementBody::Reveal {
-        secret: rtk_types::SecretHandleId::from_bytes([18; 16]),
+    let body = ControllerStatementBody::BridgeOptIn {
+        target: rtk_proto::BridgeTarget::Platform {
+            platform: "slack".into(),
+            operator: "Acme Bridges".into(),
+        },
+        space: None,
+        expiry: now.saturating_add(DurationMs::from_days(30)),
     };
     let manifest = ConsentManifest {
         principal: agent,

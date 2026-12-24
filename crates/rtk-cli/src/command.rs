@@ -1702,6 +1702,19 @@ pub enum SecretCommand {
     Restore(SecretRestoreArgs),
 }
 
+fn space_invocation(operation: OperationId, args: &SpaceArgs) -> Result<Invocation, SurfaceError> {
+    let arguments = match &args.space {
+        Some(space) => {
+            let space: rtk_types::SpaceId = parse_id(space)?;
+            serde_json::json!({ "space": space })
+                .to_string()
+                .into_bytes()
+        }
+        None => json_arguments(args.args.as_deref())?,
+    };
+    Ok(Invocation::new(operation, arguments))
+}
+
 fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, SurfaceError> {
     // A list that needs nothing but how much of it to show is shown.
     if args.args.is_none()
@@ -3314,26 +3327,15 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
             SpaceCommand::Create(args) => space_create_invocation(&args),
+            SpaceCommand::Get(args) | SpaceCommand::Leave(args) | SpaceCommand::Recovery(args) => {
+                space_invocation(operation, &args)
+            }
             SpaceCommand::Remove(args) => match (args.space, args.principal) {
                 (Some(space), Some(principal)) => {
                     plain::<ops::SpaceRemove>(&MemberRequest { space, principal })
                 }
                 _ => generic(operation, &args.json),
             },
-            SpaceCommand::Get(args) | SpaceCommand::Leave(args) | SpaceCommand::Recovery(args) => {
-                match args.space {
-                    Some(space) => Ok(Invocation::new(
-                        operation,
-                        serde_json::json!({ "space": parse_id::<rtk_types::SpaceId>(&space)? })
-                            .to_string()
-                            .into_bytes(),
-                    )),
-                    None => Ok(Invocation::new(
-                        operation,
-                        json_arguments(args.args.as_deref())?,
-                    )),
-                }
-            }
             SpaceCommand::Other(command) => generic(operation, command.request().1),
         }
         .map(Some),
@@ -4965,12 +4967,12 @@ where
         Ok(bodies) => bodies,
         Err(error) => {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
-            let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
-                SurfaceError::DaemonDied | SurfaceError::DaemonStopped => error.to_string(),
-                _ if operation == OperationId::Up => {
-                    "the installation is not finished: `rtk up` goes on where it stopped".into()
-                }
+            let reason = match (&error, operation) {
+                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::DaemonDied, _) => error.to_string(),
+                (_, OperationId::Up) => format!(
+                    "{error}. The installation is not finished: `rtk up` goes on where it stopped"
+                ),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));
