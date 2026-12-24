@@ -588,14 +588,14 @@ pub(super) async fn dispatch(
             {
                 Ok(id) => id,
                 Err(error) if error.outcome() == Outcome::CeremonyRequired => {
-                    // Publishing a projection carries no controller authority (§12.9), and a signed
-                    // `derivative-relax` is about one message.
+                    // Publishing a projection carries no controller authority (§12.9).
+                    // The separate relaxation operation takes the signed controller statement.
                     return crate::api::reported(
                         operation,
                         Outcome::PolicyDenied,
                         None,
                         Some(
-                            "what is published for you in this space is narrower, by your own decision or with your opt-in to a bridge, and nothing in this build widens it again",
+                            "Projection publication cannot relax consent; use consent.derivative-relax with a controller statement",
                         ),
                     );
                 }
@@ -609,19 +609,9 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::DerivativeConsentView {
+                rtk_api::dto::Committed {
                     generation: Generation(1),
                     seq,
-                    explanation: match input.value {
-                        rtk_proto::DerivativeValue::Allow => {
-                            "What you send in this space from now on may leave it: agents may read it through a gateway, and members may quote, cross-post and snapshot it elsewhere and pass it to webhooks. Bridges still need an opt-in of their own."
-                        }
-                        rtk_proto::DerivativeValue::WithinSpace
-                        | rtk_proto::DerivativeValue::Deny => {
-                            "What you wrote and write in this space may not leave it, so an agent behind a gateway cannot read it either. Nothing in this build opens it again."
-                        }
-                    }
-                    .into(),
                 },
             )
         }

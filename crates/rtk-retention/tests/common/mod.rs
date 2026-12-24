@@ -129,7 +129,6 @@ impl Fixture {
             devices: &self.devices,
             annotation: &self.annotation,
             envelope: &self.envelope,
-            applied_generation: self.envelope.generation,
             effective_burn: &self.header.statement.burn_class,
             recipient_endpoints: &self.endpoints,
             receipts: &self.receipts,

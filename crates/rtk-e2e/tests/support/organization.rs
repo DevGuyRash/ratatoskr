@@ -120,43 +120,25 @@ impl Organization {
         self.answer(&arguments(name, &input.to_string()))["reply"].take()
     }
 
-    /// A change that has happened, or that is on its way to the others.
-    pub fn change(&self, name: &str, input: &Value) {
-        let reply = self.reply(name, input);
-        assert!(
-            reply["status"] == "completed" || reply["outcome"] == "durably-queued",
-            "{name}: {reply}"
-        );
-    }
-
     pub fn decide_join(&self, request: &Value) {
         let input = json!({"request": request, "approve": true, "proposal": null}).to_string();
-        let reply = self.answer(&["join", "approve", "--args", &input])["reply"].take();
-        assert!(
-            reply["status"] == "completed" || reply["outcome"] == "durably-queued",
-            "{reply}"
-        );
+        let answer = self.answer(&["join", "approve", "--args", &input]);
+        assert_eq!(answer["reply"]["outcome"], "durably-queued", "{answer}");
     }
 
-    /// A space whose policy admits nothing the host could read.
+    /// A space whose policy admits nothing the host could read. It is listed, so that one can ask
+    /// to join it.
     pub fn host_confidential_space(&self, name: &str) -> SpaceId {
-        self.create(name, rtk_policy::SpaceTemplate::Team)
+        self.create(name, "template.team", "listed")
     }
 
-    /// A space that takes requests to join. Its creator administers it from the machine that holds
-    /// its controller keys, and accepts that as `rtk space create --without-separation` does.
-    fn create(&self, name: &str, template: rtk_policy::SpaceTemplate) -> SpaceId {
-        let id = template.id();
-        let mut policy = rtk_policy::TemplateDocument::builtin(template).policy;
-        policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
-        policy.discoverability = rtk_types::Discoverability::Unlisted;
-        policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    fn create(&self, name: &str, template: &str, discoverability: &str) -> SpaceId {
         let created = self.operation(
             "space.create",
             &json!({
-                "name": name, "template": id, "confidentiality": policy.confidentiality,
-                "discoverability": policy.discoverability, "required_capabilities": [],
-                "retention": null, "policy": policy, "witnesses": null, "kt_max_staleness": null,
+                "name": name, "template": template, "confidentiality": "sealed",
+                "discoverability": discoverability, "required_capabilities": [],
+                "retention": null, "policy": null, "witnesses": null, "kt_max_staleness": null,
             }),
         );
         created["space"].as_str().unwrap().parse().unwrap()
@@ -164,7 +146,7 @@ impl Organization {
 
     /// A group space that takes requests to join.
     pub fn space(&self, name: &str) -> SpaceId {
-        self.create(name, rtk_policy::SpaceTemplate::Community)
+        self.create(name, "template.community", "unlisted")
     }
 
     /// Let the operator's daemon admit the organization's own members to `space` by a rule, which
@@ -220,42 +202,35 @@ impl Organization {
             answer["reply"]["status"] == "completed" || outcome == "durably-queued",
             "{answer}"
         );
-        if answer["reply"]["status"] == "completed" {
-            return answer["reply"]["result"]["message"].clone();
-        }
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(message) = self
-                .found(space, text)
+                .messages(space)
                 .into_iter()
                 .find(|message| message["text"] == text)
             {
                 return message["message"].clone();
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{text} is sequenced: {answer}"
-            );
+            assert!(std::time::Instant::now() < deadline, "{text} is sequenced");
             std::thread::sleep(Duration::from_millis(200));
         }
     }
 
-    /// The messages of `space` that hold the words of `text`.
-    pub fn found(&self, space: SpaceId, text: &str) -> Vec<Value> {
+    pub fn messages(&self, space: SpaceId) -> Vec<Value> {
         let page = self.operation(
             "message.search",
-            &json!({"space": space, "query": text,
+            &json!({"space": space, "query": "",
                     "page": {"space": space, "cursor": null, "limit": 100}}),
         );
         page["items"].as_array().unwrap().clone()
     }
 
-    /// How often the members read exactly `text` in `thread`.
-    pub fn said(&self, space: SpaceId, thread: ThreadId, text: &str) -> usize {
-        self.found(space, text)
+    pub fn texts(&self, space: SpaceId, thread: ThreadId) -> Vec<String> {
+        self.messages(space)
             .iter()
-            .filter(|message| message["thread"] == json!(thread) && message["text"] == text)
-            .count()
+            .filter(|message| message["thread"] == json!(thread))
+            .filter_map(|message| message["text"].as_str().map(str::to_owned))
+            .collect()
     }
 
     /// Who receives plaintext in `space`, as each of its members declares it.

@@ -1,7 +1,7 @@
 //! Local API coordination operations (PRD §6.5–6.6, §6.13, §10.1 and §14).
 use super::*;
 use crate::schema::Via;
-use rtk_types::{Generation, MessageRef, Outcome, RequestId, Seq, SpaceId, Timestamp};
+use rtk_types::{Generation, MessageRef, Outcome, RequestId, SpaceId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -82,17 +82,6 @@ pub struct DerivativeConsentRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::DerivativeValue>")]
     pub value: rtk_proto::DerivativeValue,
-}
-
-/// The published decision, and what it means for what its author writes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct DerivativeConsentView {
-    #[schemars(with = "Via<Generation>")]
-    pub generation: Generation,
-    #[schemars(with = "Via<Seq>")]
-    pub seq: Seq,
-    #[serde(default)]
-    pub explanation: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

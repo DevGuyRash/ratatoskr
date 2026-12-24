@@ -984,22 +984,6 @@ impl EndpointRuntime {
         Ok((route.origin()?, route))
     }
 
-    /// Keep what this principal decided about derivatives of their messages in force: others count
-    /// it for an hour (§3.9, §12.9). One that could not be renewed is tried again at the next pass.
-    pub async fn renew_derivative_consent(&self) {
-        match self.endpoint.renew_derivative_consent().await {
-            Ok(true) => {
-                if let Ok(client) = self.sequencer().await {
-                    client.flush();
-                }
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "derivative consent not renewed");
-            }
-        }
-    }
-
     /// The HTTPS origin of the attached broker.
     pub(crate) async fn broker_origin(&self) -> Result<String> {
         Ok(self.broker_route().await?.0)

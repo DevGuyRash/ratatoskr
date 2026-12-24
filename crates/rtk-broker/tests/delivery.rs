@@ -1912,7 +1912,6 @@ async fn automatic_time_burn(env: Env) {
             devices: &devices,
             annotation: &annotation,
             envelope: &envelope,
-            applied_generation: envelope.generation,
             effective_burn: &tombstone.statement.signed_header.statement.burn_class,
             recipient_endpoints: &recipients,
             receipts: &[],

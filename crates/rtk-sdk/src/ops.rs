@@ -3329,8 +3329,6 @@ pub(crate) fn queue_request(
             independently_reproducible_evidence,
         }),
     );
-    // A request states nothing about derivatives, so what its author decided for the space holds.
-    compose.derivative_policy = crate::derivation::standing_policy(ctx, spec.space)?;
     compose.budget_claim = budget;
     compose.audience = spec.audience;
     compose.wake = spec.wake;
