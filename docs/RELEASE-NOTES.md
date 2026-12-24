@@ -76,7 +76,6 @@ Tests talk to imitations that follow the published documentation. The real servi
 Do not rely on these.
 
 - **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
-- **A second computer of your own, from linking it to working in your spaces.** The single steps are there ([how](operations.md#a-second-computer-for-the-same-person)). The whole way, and using one of your secrets on that computer, has not been seen passing through the built programs.
 - **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
 - **Deciding on your second device what a bridge asks:** whether it is attached, whose account somebody's is, and whether a command from outside is run. The test of this fails, and the cause is not known.
 - **Running a program with a secret in a hardware cell on a system install** (a veiled use). The service refuses it.

@@ -162,7 +162,7 @@ A name is not listed anywhere: whoever knows it can look it up, and nobody can l
 
 ### A second computer for the same person
 
-A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). The whole way has not been seen passing in a test yet. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
+A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
 
 1. **New:** `rtk connect connection.toml --fingerprint '…'`, with the file and fingerprint of the same server.
 2. **First:** ask for an invitation, and carry the `invitation` from the answer to the new computer.
