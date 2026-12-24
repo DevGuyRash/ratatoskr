@@ -8,7 +8,7 @@ use rtkd_core::service::{CONSTRUCTION, Service};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -39,6 +39,7 @@ pub fn main() {
             succeeded.extend(change(pid, seed));
             print(&succeeded);
         }
+        ["snapshot", name, file] => println!("{}", snapshot(name, file)),
         _ if args.iter().any(|arg| arg == "--list") => println!("system_install_macos: test"),
         _ => host(),
     }
@@ -206,6 +207,11 @@ fn change(pid: &str, seed: &str) -> Vec<String> {
         quiet("/bin/launchctl", &["kickstart", "-k", &target]),
     );
     attempt("unload it", quiet("/bin/launchctl", &["bootout", &target]));
+    // The operator is an administrator, and nobody typed a password for this program.
+    attempt(
+        "become root",
+        quiet("/usr/bin/sudo", &["-n", "/usr/bin/true"]),
+    );
     attempt("use the custodian", {
         let seed: [u8; 32] = data_encoding::HEXLOWER
             .decode(seed.as_bytes())
@@ -227,6 +233,31 @@ fn change(pid: &str, seed: &str) -> Vec<String> {
     succeeded
 }
 
+/// Whether this process may read `file`, a path from the root of the volume `/var` is on, out of the
+/// snapshot `name` of that volume. Whoever mounts one can have macOS ignore whose the files are.
+/// Only a program with Full Disk Access may mount one, which a person gives to an app, for example
+/// their terminal, and which everything started from it has too.
+fn snapshot(name: &str, file: &str) -> Value {
+    let mounted = tempfile::tempdir_in("/private/tmp").unwrap();
+    let directory = mounted.path().to_str().unwrap();
+    quiet(
+        "/sbin/mount_apfs",
+        &[
+            "-o",
+            "ro,noowners,nobrowse",
+            "-s",
+            name,
+            "/System/Volumes/Data",
+            directory,
+        ],
+    );
+    let read = fs::read(mounted.path().join(file)).is_ok();
+    quiet("/sbin/umount", &[directory]);
+    // Everybody may read this one by its mode, and only such a program by macOS's own rule.
+    let full = fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok();
+    json!({"full_disk_access": full, "read": read})
+}
+
 // ---- Helpers --------------------------------------------------------------------------------
 
 fn run(command: &mut Command) -> (ExitStatus, String, String) {
@@ -244,6 +275,42 @@ fn must(command: &mut Command) -> String {
     let (status, stdout, stderr) = run(command);
     assert!(status.success(), "{command:?}: {status} {stdout} {stderr}");
     stdout
+}
+/// As [`run`], with `input` as one line.
+fn fed(command: &mut Command, input: &str) -> (ExitStatus, String, String) {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One that refuses at once reads nothing.
+    let _ = writeln!(child.stdin.take().unwrap(), "{input}");
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+/// These debug-build futures nest deeper than a default stack allows.
+fn large_runtime<T: Send>(future: impl Future<Output = T> + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(future)
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 fn tool(program: &str, arguments: &[&str]) -> String {
     must(Command::new(program).args(arguments))
@@ -363,6 +430,8 @@ impl Release {
 struct Proof {
     directory: PathBuf,
     build: String,
+    /// What [`snapshot`] answered an agent on this machine.
+    snapshot: Value,
     steps: Vec<String>,
     started: Instant,
 }
@@ -384,6 +453,7 @@ impl Proof {
                 "build": self.build,
                 "passed": passed,
                 "steps": self.steps,
+                "snapshot": self.snapshot,
                 "macos": tool("/usr/bin/sw_vers", &["-productVersion"]).trim(),
                 "kernel": tool("/usr/bin/uname", &["-srm"]).trim(),
             }))
@@ -480,6 +550,201 @@ impl Proof {
             "{classes}"
         );
     }
+    /// Link a device of the person's to the service, as on another machine. There is no other Mac
+    /// here, and macOS can show no program another machine, so the first step, in which the device
+    /// says where it is, is this program's; every other is the shipped `rtkd`'s.
+    fn link_device(&self) {
+        let state = self.program("phone");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let invited = result(self.endpoint(&["enroll", "--add-device"]));
+        let (answer, code) = large_runtime(async {
+            let invitation =
+                rtkd_core::second_device::invitation(invited["handover"].as_str().unwrap())
+                    .unwrap();
+            fs::write(state.join("second-device"), b"").unwrap();
+            for (name, bytes) in [
+                (
+                    "remote-broker.rce",
+                    rtk_codec::to_vec(&invitation.statement.broker).unwrap(),
+                ),
+                (
+                    "kt-trust.rce",
+                    rtk_codec::to_vec(&invitation.statement.log).unwrap(),
+                ),
+            ] {
+                fs::write(state.join(name), bytes).unwrap();
+            }
+            let runtime = rtkd_core::endpoint::EndpointRuntime::open(&state)
+                .await
+                .unwrap();
+            let elsewhere = rtk_identity::HostMark::new(
+                invitation.statement.link.principal,
+                Some(b"another machine"),
+                None,
+            );
+            rtkd_core::second_device::answer(&runtime, invitation, elsewhere)
+                .await
+                .unwrap()
+        });
+        let admit = |user: &str| {
+            fed(
+                as_user(user, Path::new("/opt/ratatoskr/rtkd")).args([
+                    "device",
+                    "admit",
+                    "--service",
+                    "endpoint",
+                    "--code",
+                    &code,
+                ]),
+                &answer,
+            )
+        };
+        assert!(!admit(OPERATOR).0.success(), "an agent admitted a device");
+        let (status, admitted, said) = admit("root");
+        assert!(status.success(), "{said}");
+        let admitted: Value = serde_json::from_str(&admitted).unwrap();
+        let (status, finished, said) = fed(
+            Command::new(self.program("rtkd"))
+                .args(["device", "finish", "--state-dir"])
+                .arg(&state),
+            admitted["handover"].as_str().unwrap(),
+        );
+        assert!(status.success(), "{said}");
+        let finished: Value = serde_json::from_str(&finished).unwrap();
+        assert_eq!(
+            finished["controllers"].as_array().unwrap().len(),
+            2,
+            "{finished}"
+        );
+    }
+    /// The operator makes a webhook's shared secret with `rtk`, and the person confirms it on their
+    /// device.
+    fn secret(&self) -> Secret {
+        let up = result(self.endpoint(&["up"]));
+        let golden: Value = serde_json::from_slice(include_bytes!(
+            "../../../rtk-api/tests/golden/requests.json"
+        ))
+        .unwrap();
+        let mut metadata = golden["secret.put"]["metadata"].clone();
+        metadata["space"] = up["solo"]["space"].clone();
+        metadata["recipients"] = json!([up["principal"]]);
+        metadata["display_name"] = "a webhook's secret".into();
+        metadata["kind"] = "mac-key".into();
+        metadata["origin"] = "import".into();
+        metadata["value_len"] = 0.into();
+        metadata["declared_entropy_bits"] = 256.into();
+        let policy = &mut metadata["policy"];
+        policy["budget"] = json!({"mode": "none"});
+        policy["expiry"] = json!(
+            rtk_env::SystemClock
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_days(90))
+        );
+        policy["q_l"] = 16.into();
+        policy["require_charged"] = false.into();
+        policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+        policy["contained_uses"] = json!([]);
+        policy["bound_uses"] = json!([{
+            "adapter": "webhook-verify",
+            "operation": "verify",
+            "parameters": {
+                "msg_id": {"kind": "text", "max_bytes": 512},
+                "timestamp": {"kind": "integer", "min": 0, "max": 17_179_869_184_u64},
+                "signature": {"kind": "text", "max_bytes": 2048},
+            },
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "origin", "origin": "https://hooks.example", "method": null, "path_prefix": null},
+            "rate": {"uses": 1000, "per": 60_000},
+        }]);
+        let put = self.endpoint(&[
+            "secret",
+            "put",
+            "--webhook-secret",
+            "--metadata",
+            &metadata.to_string(),
+        ]);
+        refused(&put, "imported, pending-activation");
+        let value = put["reply"]["result"]["webhook_secret"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the secret is shown once"))
+            .to_owned();
+        let proposal = result(self.endpoint(&[
+            "proposal",
+            "get",
+            "--args",
+            &json!({"proposal": put["reply"]["proposal_id"]}).to_string(),
+        ]));
+        let shown: rtk_api::dto::Rce<rtk_proto::Proposal> =
+            serde_json::from_value(proposal["proposal"].clone()).unwrap();
+        let (policy, _) =
+            rtkd_core::ops::secret::activation_decision(&shown.decode().unwrap().decision).unwrap();
+        // The person reads the decision on their device and types back the code it shows.
+        let mut device = Command::new(self.program("rtkd"))
+            .args(["device", "confirm", "--state-dir"])
+            .arg(self.program("phone"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = device.stdin.take().unwrap();
+        writeln!(input, "{proposal}").unwrap();
+        let mut lines = std::io::BufReader::new(device.stdout.take().unwrap()).lines();
+        let decision: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        writeln!(input, "CONFIRM {}", decision["code"].as_str().unwrap()).unwrap();
+        let confirmation = lines.next().unwrap().unwrap();
+        assert!(device.wait().unwrap().success());
+        result(self.endpoint(&["confirm", "--args", &confirmation]));
+        Secret {
+            space: up["solo"]["space"].clone(),
+            handle: json!(policy.handle),
+            value,
+        }
+    }
+    /// Have the custodian judge a webhook signed with `key`.
+    fn judge(&self, secret: &Secret, key: &[u8]) -> Value {
+        let now = rtk_env::SystemClock.now();
+        let sent = now.as_millis() / 1000;
+        let body = br#"{"built":true}"#;
+        let signed = [format!("event-1.{sent}.").as_bytes(), body].concat();
+        let signature = data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(key, &signed));
+        let mut request = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
+        self.endpoint(&[
+            "secret",
+            "use",
+            "--args",
+            &json!({
+                "space": secret.space,
+                "request": rtk_types::RequestId::from_bytes(request),
+                "handle": secret.handle,
+                "use_name": "bound:webhook-verify:verify",
+                "args": {
+                    "parameters": {
+                        "msg_id": "event-1",
+                        "timestamp": sent,
+                        "signature": format!("v1,{signature}"),
+                    },
+                    "content_base64": data_encoding::BASE64.encode(body),
+                },
+                "deadline": now.saturating_add(rtk_types::DurationMs::from_mins(5)),
+            })
+            .to_string(),
+        ])
+    }
+    /// The service uses the secret: it tells what was signed with it from what was not.
+    fn uses(&self, secret: &Secret) {
+        eventually("the secret's use", || {
+            let reply = self.judge(secret, &secret.key());
+            // A service that just started may still be attaching to its broker.
+            (reply["reply"]["status"] == "completed")
+                .then(|| assert_eq!(reply["reply"]["result"]["output"]["valid"], true, "{reply}"))
+                .ok_or_else(|| reply.to_string())
+        });
+        let forged = result(self.judge(secret, &[7; 32]));
+        assert_eq!(forged["output"]["valid"], false, "{forged}");
+    }
     /// The identity the service acts for.
     fn up(&self) -> String {
         eventually("up", || {
@@ -489,6 +754,20 @@ impl Proof {
                 .map(str::to_owned)
                 .ok_or_else(|| reply.to_string())
         })
+    }
+}
+
+/// A secret in the installed custodian's hands, and what only this test still knows of it.
+struct Secret {
+    space: Value,
+    handle: Value,
+    value: String,
+}
+impl Secret {
+    /// The key itself: the text is a prefix that ends in `_`, and the key in Base64.
+    fn key(&self) -> Vec<u8> {
+        let (_, encoded) = self.value.split_once('_').unwrap();
+        data_encoding::BASE64.decode(encoded.as_bytes()).unwrap()
     }
 }
 
@@ -544,6 +823,7 @@ fn prove(directory: &Path) {
         build: data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(
             &fs::read(directory.join("rtkd")).unwrap(),
         )),
+        snapshot: Value::Null,
         steps: Vec::new(),
         started: Instant::now(),
     };
@@ -650,6 +930,28 @@ fn steps(proof: &mut Proof) {
     proof.earns_sc2();
     proof.step("SC-2 is reported once the release signers recorded the proof of this build and the key log carries the statement");
 
+    // ---- A secret ----
+    proof.link_device();
+    let secret = proof.secret();
+    proof.uses(&secret);
+    proof.earns_sc2();
+    let mut stored = Vec::new();
+    for directory in PRIVATE {
+        files(Path::new(directory), &mut stored);
+    }
+    for file in stored {
+        // A store's side files may be gone by now.
+        let bytes = fs::read(&file).unwrap_or_default();
+        for value in [secret.value.as_bytes(), &secret.key()] {
+            assert!(
+                !bytes.windows(value.len()).any(|part| part == value),
+                "the value is in {}",
+                file.display()
+            );
+        }
+    }
+    proof.step("the operator makes a secret with rtk, the person confirms it on a device of their own that root admitted, the service's custodian uses it, and no file holds its value");
+
     // ---- An agent under the operator's account, and another account ----
     let program = proof.program("program");
     let listed = proof.program("private.json");
@@ -700,6 +1002,31 @@ fn steps(proof: &mut Proof) {
     proof.earns_sc2();
     proof.step("no process of the operator's account, an administrator's, or of another reads the keys, the seeds or the memory of a service, changes what it runs, takes its place or uses the custodian; root, with the same attempts, reads all of it");
 
+    // Time Machine takes one every hour by itself.
+    tool("/usr/bin/tmutil", &["localsnapshot"]);
+    let taken = tool(
+        "/usr/bin/tmutil",
+        &["listlocalsnapshots", "/System/Volumes/Data"],
+    );
+    let taken = taken
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("com.apple."))
+        .next_back()
+        .unwrap_or_else(|| panic!("no snapshot: {taken}"));
+    let mut keys = Vec::new();
+    files(Path::new("/private/var/lib/rtk-custodian"), &mut keys);
+    let key = keys[0].strip_prefix("/").unwrap().to_str().unwrap();
+    let agent = must(as_user(OPERATOR, &program).args(["snapshot", taken, key]));
+    proof.snapshot = serde_json::from_str(agent.trim()).unwrap();
+    println!("a snapshot of the disk, to an agent: {}", proof.snapshot);
+    assert!(
+        proof.snapshot["read"] == false || proof.snapshot["full_disk_access"] == true,
+        "{}",
+        proof.snapshot
+    );
+    proof.step("a snapshot of the disk gives the keys to no program without Full Disk Access; what one with it gets is recorded in this proof");
+
     // ---- Damage ----
     let mode = fs::metadata("/opt/ratatoskr").unwrap().mode();
     fs::set_permissions("/opt/ratatoskr", fs::Permissions::from_mode(0o777)).unwrap();
@@ -713,13 +1040,22 @@ fn steps(proof: &mut Proof) {
             "/var/lib/rtk-custodian",
         ),
         ("group:staff allow write", "/opt/ratatoskr/rtkd"),
+        (
+            "user:ratatoskr-operator allow write",
+            "/etc/ratatoskr/install.json",
+        ),
     ] {
         tool("/bin/chmod", &["+a", entry, path]);
         proof.stays_sc3("access control list");
+        refused(
+            &proof.judge(&secret, &secret.key()),
+            "unsupported-for-recipient",
+        );
         tool("/bin/chmod", &["-N", path]);
         proof.earns_sc2();
     }
-    proof.step("a directory others can write to, by its mode or by an access control list, withdraws the class at the next question, and its repair restores it");
+    proof.uses(&secret);
+    proof.step("a directory others can write to, by its mode or by an access control list, withdraws the class and the secret's use at the next question, and its repair restores both");
 
     let before = pid(&custodian);
     tool("/bin/kill", &["-KILL", &before]);
@@ -728,7 +1064,8 @@ fn steps(proof: &mut Proof) {
         (now != before).then_some(()).ok_or(now)
     });
     proof.earns_sc2();
-    proof.step("launchd starts a killed custodian again");
+    proof.uses(&secret);
+    proof.step("launchd starts a killed custodian again, and it still has the secret");
 
     // ---- Upgrades ----
     let broken = proof.program("rtkd-broken");
@@ -769,7 +1106,8 @@ fn steps(proof: &mut Proof) {
     );
     assert_eq!(proof.up(), principal);
     proof.earns_sc2();
-    proof.step("an upgrade keeps the identity, one that does not come up is taken back, and one that was cut off is settled by the next run");
+    proof.uses(&secret);
+    proof.step("an upgrade keeps the identity and the secret, one that does not come up is taken back, and one that was cut off is settled by the next run");
 
     // ---- Removal ----
     refused(
