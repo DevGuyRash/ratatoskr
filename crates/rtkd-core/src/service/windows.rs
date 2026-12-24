@@ -185,7 +185,7 @@ pub(super) struct Receipt {
     /// The SID of the account whose processes may use the services' local APIs (§4.9).
     pub operator: String,
     /// Whether that account's programs could make themselves administrators when this was
-    /// installed. Only an administrator can change that later.
+    /// installed. [`Installation::verify`] asks again.
     pub operator_administers: bool,
     /// The release signers in force (§7.8).
     pub release_signers: ReleaseSignerSet,
@@ -203,7 +203,8 @@ impl Receipt {
             version: RECEIPT_VERSION,
             progress: Progress::Installing,
             services: BTreeSet::new(),
-            operator_administers: acl::administers(&operator),
+            // An answer that cannot be had counts as yes.
+            operator_administers: acl::administers(&operator).unwrap_or(true),
             operator,
             release_signers,
             files: BTreeMap::new(),
@@ -371,7 +372,8 @@ impl Installation {
         if current.progress != Progress::Complete {
             return Err(damaged("the installation is not complete"));
         }
-        if current.operator_administers {
+        // Not every service account may ask, and then the installer's answer holds.
+        if current.operator_administers || acl::administers(&current.operator).unwrap_or(false) {
             return Err(damaged(super::windows_install::ADMINISTERING_OPERATOR));
         }
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);

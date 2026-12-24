@@ -37,6 +37,11 @@
           "description": "Instead of the whole check: the proof of the system install on macOS",
           "type": "boolean",
           "default": false
+        },
+        "windows_install": {
+          "description": "Instead of the whole check: the proof of the system install on Windows",
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -50,7 +55,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux || inputs.macos) && github.run_id || github.sha }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux || inputs.macos || inputs.windows_install) && github.run_id || github.sha }}",
     "cancel-in-progress": false
   },
   "defaults": {
@@ -145,11 +150,11 @@
           }
         }
       ],
-      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos }}"
+      "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}"
     },
     "verdict": {
       "needs": "part",
-      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos }}",
+      "if": "${{ !cancelled() && (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "ubuntu-24.04",
       "timeout-minutes": 30,
       "steps": [
@@ -496,6 +501,70 @@
           "with": {
             "name": "system-install-proof-macos",
             "path": "target/system-install-proof-macos.json",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        }
+      ]
+    },
+    "windows-system-install": {
+      "name": "Windows: system install",
+      "if": "${{ inputs.windows_install }}",
+      "runs-on": "windows-2025",
+      "timeout-minutes": 150,
+      "steps": [
+        {
+          "name": "Keep line endings and long paths",
+          "run": "git config --global core.autocrlf false\ngit config --global core.longpaths true\n"
+        },
+        {
+          "name": "Check out the commit under test",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "ref": "${{ inputs.commit || github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Check out the setup of this workflow",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "path": "ci-setup",
+            "sparse-checkout": ".github",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Move the setup out of the checkout",
+          "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
+        },
+        {
+          "name": "Prepare the machine",
+          "shell": "pwsh",
+          "run": "& \"$env:RUNNER_TEMP/ci-setup/.github/windows/setup.ps1\""
+        },
+        {
+          "name": "Fetch the toolchain and locked dependencies",
+          "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Try the pipes and the protected key",
+          "run": "cargo test --locked -p rtk-ipc -p rtk-crypto --lib --test local --test keystore"
+        },
+        {
+          "name": "Install the services, attack them, upgrade and remove them",
+          "if": "${{ !cancelled() }}",
+          "env": {
+            "RTK_PROVE_ON_THIS_COMPUTER": "1"
+          },
+          "run": "cargo test --locked -p rtk-e2e --test system_install_windows"
+        },
+        {
+          "name": "Keep the proof",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "system-install-proof-windows",
+            "path": "target/system-install-proof-windows.json",
             "if-no-files-found": "error",
             "retention-days": 30
           }

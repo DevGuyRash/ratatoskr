@@ -236,8 +236,8 @@ pub(super) fn open_handed(path: &Path, owner: &str) -> Result<File> {
 /// Whether programs of `account` can become an administrator's without asking anybody else, so
 /// that no service account is out of their reach. Membership counts, also where User Account
 /// Control holds it back until it is used: Windows elevates some of its own programs for a member
-/// without a question, and does not call that a boundary. An answer that cannot be had counts too.
-pub(super) fn administers(account: &str) -> bool {
+/// without a question, and does not call that a boundary.
+pub(super) fn administers(account: &str) -> Result<bool> {
     // Server operators change every service, backup operators read every file, and Hyper-V
     // administrators every disk.
     let powerful = [
@@ -250,14 +250,11 @@ pub(super) fn administers(account: &str) -> bool {
         .iter()
         .map(|group| format!("(A;;{FILE_GENERIC_READ:#x};;;{group})"))
         .collect();
-    let rights = || -> Result<bool> {
-        let policy: LocalBox<SecurityDescriptor> = format!("D:{listed}").parse()?;
-        let account: LocalBox<Sid> = account.parse()?;
-        let rights = policy
-            .dacl()
-            .ok_or_else(denied)?
-            .effective_rights(&Trustee::from(&*account))?;
-        Ok(!rights.is_empty())
-    };
-    rights().unwrap_or(true)
+    let policy: LocalBox<SecurityDescriptor> = format!("D:{listed}").parse()?;
+    let account: LocalBox<Sid> = account.parse()?;
+    let rights = policy
+        .dacl()
+        .ok_or_else(denied)?
+        .effective_rights(&Trustee::from(&*account))?;
+    Ok(!rights.is_empty())
 }
