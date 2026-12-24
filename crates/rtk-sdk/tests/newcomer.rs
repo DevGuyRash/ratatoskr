@@ -3276,7 +3276,8 @@ async fn a_member_without_the_admitters_posture_follows_its_admissions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_that_each_missed_a_control_settle_it_between_them() {
     for (seed, role) in [(10_171, false), (10_181, true)] {
-        let clock = clock_at(0);
+        // MLS judges a KeyPackage's lifetime by the machine's clock, so this one may not run ahead.
+        let clock = clock_at(-3 * 60 * 60 * 1000);
         let mut t = team_on(Pki::new(clock.clone()), seed).await;
         t.away().await;
         let hers = if role {
@@ -3325,14 +3326,10 @@ async fn members_that_each_missed_a_control_settle_it_between_them() {
             t.close(vec![]).await;
             continue;
         }
-        eventually(&t.alice.endpoint, || async {
-            for member in [&t.alice, &t.bob] {
-                let asked = member.endpoint.request_state_confirmations().await;
-                asked.unwrap();
-            }
-            t.is_confirmed(&t.alice).await && t.is_confirmed(&t.bob).await
-        })
-        .await;
+        // Both begin an epoch at once, and the one that comes too late tries again after a while.
+        let sure = async || t.is_confirmed(&t.alice).await && t.is_confirmed(&t.bob).await;
+        t.works_it_out(&clock, &[&t.alice, &t.bob], sure).await;
+        t.heard_the_feeds(&[&t.alice, &t.bob]).await;
         let (carol, c) = carol_of(&t, seed + 3).await;
         t.admit(&carol).await;
         t.confirmed(&carol).await;
