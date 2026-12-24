@@ -105,7 +105,7 @@ pub(super) async fn dispatch(
                     return crate::api::completed(
                         operation,
                         LocatorView::Space {
-                            space: space_view(&info),
+                            space: Box::new(space_view(&info)),
                         },
                     );
                 }

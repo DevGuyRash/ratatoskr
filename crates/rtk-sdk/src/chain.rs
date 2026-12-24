@@ -9,6 +9,11 @@
 //! sees from the start (the space's creator, a device added by a commit this endpoint
 //! processed); from the committer-signed checkpoint carried in a Welcome for devices that sent
 //! before this endpoint joined.
+//!
+//! An honest sender may sign two messages for one place: it takes one the broker never answered for
+//! out of its chain, and the broker puts that one in order after all. Nothing is missing then, and
+//! nobody is at fault. A header that joins on to an earlier link of its sender therefore stands
+//! beside the chain; the chain goes on with whichever side is longer.
 
 use rtk_proto::{ChainHead, ChainLink, Checkpoint, SignedHeader};
 use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
@@ -26,7 +31,7 @@ pub(crate) struct ChainState {
 }
 
 impl ChainState {
-    const GENESIS: ChainState = ChainState {
+    pub(crate) const GENESIS: ChainState = ChainState {
         position: 0,
         link: ChainLink::GENESIS,
     };
@@ -42,9 +47,43 @@ pub(crate) fn load(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Opti
     tx.get(kind::SENDER_CHAIN, &chain_key(space, device))
 }
 
+/// Every link of a sender this device has seen, by `space ‖ device ‖ link`.
+const LINK: &str = "sender-chain-link";
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Known {
+    position: u64,
+    /// Whether it stands beside the chain.
+    beside: bool,
+}
+fn link_key(space: SpaceId, device: DeviceId, link: &ChainLink) -> Vec<u8> {
+    let mut key = chain_key(space, device);
+    key.extend_from_slice(&link.0);
+    key
+}
+fn known(tx: &Tx<'_>, space: SpaceId, device: DeviceId, link: &ChainLink) -> Result<Option<Known>> {
+    tx.get(LINK, &link_key(space, device, link))
+}
+fn know(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    state: &ChainState,
+    beside: bool,
+) -> Result<()> {
+    tx.put(
+        LINK,
+        &link_key(space, device, &state.link),
+        &Known {
+            position: state.position,
+            beside,
+        },
+    )
+}
+
 /// Start a device's chain at genesis unless it already has one (a re-added device continues).
 pub(crate) fn start(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
     if load(tx, space, device)?.is_none() {
+        know(tx, space, device, &ChainState::GENESIS, false)?;
         tx.put(
             kind::SENDER_CHAIN,
             &chain_key(space, device),
@@ -64,14 +103,12 @@ const START: &str = "sender-chain-start";
 /// Start chains from a checkpoint's heads.
 pub(crate) fn start_from(tx: &Tx<'_>, space: SpaceId, heads: &[ChainHead]) -> Result<()> {
     for head in heads {
-        tx.put(
-            kind::SENDER_CHAIN,
-            &chain_key(space, head.sender),
-            &ChainState {
-                position: head.position,
-                link: head.link,
-            },
-        )?;
+        let state = ChainState {
+            position: head.position,
+            link: head.link,
+        };
+        know(tx, space, head.sender, &state, false)?;
+        tx.put(kind::SENDER_CHAIN, &chain_key(space, head.sender), &state)?;
     }
     Ok(())
 }
@@ -145,50 +182,115 @@ pub(crate) fn authenticator(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32
         .ok_or(SdkError::Invalid("epoch authenticator"))
 }
 
-/// Take the next authenticated header of its sender at sequence `seq`. A broken link keeps the
-/// two conflicting artifacts as evidence and contradicts the space; the chain then follows the
-/// header it received.
-pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Result<()> {
+/// How an authenticated header joins on to its sender's chain, with where it stands itself.
+enum Joins {
+    /// It is the next one.
+    Next(ChainState),
+    /// It joins on to an earlier link.
+    Beside(ChainState),
+    /// It joins on to nothing this device has seen, or it was here before.
+    Not(ChainState),
+}
+
+fn joins(tx: &Tx<'_>, state: &ChainState, header: &SignedHeader) -> Result<Joins> {
     let statement = &header.statement;
-    let key = chain_key(statement.space, statement.sender_device);
-    let state =
-        load(ctx.tx, statement.space, statement.sender_device)?.unwrap_or(ChainState::GENESIS);
-    let position = state
-        .position
-        .checked_add(1)
-        .ok_or_else(|| crate::store::corrupt("sender chain position"))?;
-    if statement.prev_link != state.link {
-        tracing::warn!(target: "rtk_sdk", "sender chain gap or fork; space contradicted");
-        ctx.tx.put(
-            kind::CHAIN_EVIDENCE,
-            &seq_key(statement.space, seq),
-            &(state, header.clone()),
-        )?;
-        if let Some(sender) = crate::facts::principal_of(ctx.tx, statement.sender_device)? {
-            crate::contradiction::concerns(ctx, statement.space, sender)?;
-        }
-        crate::space::contradict_with(ctx, statement.space, "sender-chain-gap")?;
-    }
-    let next = ChainState {
-        position,
-        link: statement.prev_link.next(position, header)?,
+    let (space, sender) = (statement.space, statement.sender_device);
+    let after = |position: u64| -> Result<ChainState> {
+        let position = position
+            .checked_add(1)
+            .ok_or_else(|| crate::store::corrupt("sender chain position"))?;
+        Ok(ChainState {
+            position,
+            link: statement.prev_link.next(position, header)?,
+        })
     };
-    ctx.tx.put(
-        STEP,
-        &seq_key(statement.space, seq),
-        &(statement.sender_device, state),
-    )?;
-    if let Some(old) = seq.0.checked_sub(REMEMBERED) {
-        ctx.tx.delete(STEP, &seq_key(statement.space, Seq(old)))?;
+    if statement.prev_link == state.link {
+        return after(state.position).map(Joins::Next);
     }
-    crate::space_archive::sequenced(
-        ctx.tx,
-        statement.space,
-        seq,
-        statement.sender_device,
-        position,
-    )?;
-    ctx.tx.put(kind::SENDER_CHAIN, &key, &next)
+    if let Some(earlier) = known(tx, space, sender, &statement.prev_link)? {
+        let stands = after(earlier.position)?;
+        // One left out is alone beside the chain. A second one there that does not make that side
+        // the longer one comes from a sender that goes on in two ways, as a copied device does.
+        if (!earlier.beside || stands.position > state.position)
+            && known(tx, space, sender, &stands.link)?.is_none()
+        {
+            return Ok(Joins::Beside(stands));
+        }
+    }
+    after(state.position).map(Joins::Not)
+}
+
+/// Where its sender's chain stands once `header` is taken.
+pub(crate) fn after(tx: &Tx<'_>, header: &SignedHeader) -> Result<ChainState> {
+    let statement = &header.statement;
+    let state = load(tx, statement.space, statement.sender_device)?.unwrap_or(ChainState::GENESIS);
+    Ok(match joins(tx, &state, header)? {
+        Joins::Beside(stands) if stands.position <= state.position => state,
+        Joins::Next(stands) | Joins::Beside(stands) | Joins::Not(stands) => stands,
+    })
+}
+
+/// Take the next authenticated header of its sender at sequence `seq`. One that joins on to nothing
+/// keeps the two conflicting artifacts as evidence and contradicts the space; the chain then follows
+/// the header it received. With `outdated`, the item was sealed for an epoch that was over, which
+/// the broker has to refuse: what this device cannot place then was signed before it joined, and
+/// says nothing about the chain. Had it been the next one, the one after it shows the gap.
+pub(crate) fn append(
+    ctx: &mut Ctx<'_>,
+    seq: Seq,
+    header: &SignedHeader,
+    outdated: bool,
+) -> Result<()> {
+    let statement = &header.statement;
+    let (space, sender) = (statement.space, statement.sender_device);
+    let state = load(ctx.tx, space, sender)?.unwrap_or(ChainState::GENESIS);
+    let (stands, beside) = match joins(ctx.tx, &state, header)? {
+        Joins::Next(stands) => (stands, false),
+        Joins::Beside(stands) => {
+            tracing::info!(target: "rtk_sdk", "a message its sender had left out was sequenced after all");
+            (stands, true)
+        }
+        Joins::Not(_)
+            if outdated && known(ctx.tx, space, sender, &statement.prev_link)?.is_none() =>
+        {
+            return Ok(());
+        }
+        Joins::Not(stands) => {
+            tracing::warn!(target: "rtk_sdk", "sender chain gap or fork; space contradicted");
+            ctx.tx.put(
+                kind::CHAIN_EVIDENCE,
+                &seq_key(space, seq),
+                &(state, header.clone()),
+            )?;
+            if let Some(principal) = crate::facts::principal_of(ctx.tx, sender)? {
+                crate::contradiction::concerns(ctx, space, principal)?;
+            }
+            crate::space::contradict_with(ctx, space, "sender-chain-gap")?;
+            (stands, false)
+        }
+    };
+    let next = after(ctx.tx, header)?;
+    let leads = next.link == stands.link;
+    know(ctx.tx, space, sender, &stands, !leads)?;
+    if beside && leads {
+        // The side it stands on is the chain from here on.
+        let before = ChainState {
+            position: stands.position - 1,
+            link: statement.prev_link,
+        };
+        know(ctx.tx, space, sender, &before, false)?;
+    }
+    ctx.tx.put(STEP, &seq_key(space, seq), &(sender, state))?;
+    if let Some(old) = seq.0.checked_sub(REMEMBERED) {
+        ctx.tx.delete(STEP, &seq_key(space, Seq(old)))?;
+    }
+    crate::space_archive::sequenced(ctx.tx, space, seq, sender, stands.position)?;
+    ctx.tx
+        .put(kind::SENDER_CHAIN, &chain_key(space, sender), &next)?;
+    if beside && sender == ctx.inner.device {
+        crate::outbox::follow_members(ctx, space, header, next)?;
+    }
+    Ok(())
 }
 
 /// The checkpoint a committer signs into a Welcome: every sender chain head of the space at the

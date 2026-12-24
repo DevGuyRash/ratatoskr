@@ -232,11 +232,17 @@ const ASKED: &str = "lookup-asked";
 /// How long an answer that did not help is left before the log is asked again: what waits for it is
 /// tried every few seconds.
 const ASK_AGAIN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(15);
+const ASK_AGAIN_FOR_OWN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(1);
 
 /// Whether to ask the log for `principal` now, noting that it is.
 fn ask_again(ctx: &crate::endpoint::Ctx<'_>, principal: rtk_types::PrincipalId) -> Result<bool> {
+    // This principal's own entry was published a moment ago, and everybody it writes to waits for it.
+    let pause = match principal == ctx.principal()? {
+        true => ASK_AGAIN_FOR_OWN,
+        false => ASK_AGAIN,
+    };
     let asked: Option<Timestamp> = ctx.tx.get(ASKED, principal.as_bytes())?;
-    if asked.is_some_and(|at| ctx.now.saturating_since(at) < ASK_AGAIN) {
+    if asked.is_some_and(|at| ctx.now.saturating_since(at) < pause) {
         return Ok(false);
     }
     ctx.tx.put(ASKED, principal.as_bytes(), &ctx.now)?;

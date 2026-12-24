@@ -89,6 +89,10 @@ pub enum Standing {
 /// its link, and means that this call queued nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one is made for each posting and matched at once"
+)]
 pub enum PostResult {
     /// The deposit or its link does not allow it: nothing was queued.
     Refused,

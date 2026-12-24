@@ -192,7 +192,7 @@ fn a_copy_never_becomes_the_whole_server_by_a_final_backup() {
         &["--final", "--to", text(&washed)],
     );
     assert!(!done && said.contains("copy of a server"), "{said}");
-    assert!(!washed.exists() && !washed.with_extension("partial").exists());
+    assert!(!washed.exists() && !path("washed.partial").exists());
     let restored = Server {
         machine: Machine {
             disk: tempfile::tempdir().unwrap(),
@@ -367,6 +367,7 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
     let (last, new) = (path("last"), path("new"));
 
     let away = ["--final", "--to", text(&last)];
+    interrupted(machine, "backup", old, &away, "server.backup.ready");
     interrupted(machine, "backup", old, &away, "server.backup.moved");
     assert!(!last.exists());
     refuses(machine, rtkd(), &["server", "run", "--dir", text(old)]);
@@ -378,12 +379,13 @@ fn an_interrupted_move_is_finished_by_the_same_command() {
         &other.directory,
         &["--to", text(&last)],
     );
-    assert!(!done && said.contains("was interrupted"), "{said}");
+    assert!(!done && said.contains("finish what began it"), "{said}");
     succeeds(machine, "backup", old, &away);
     let (again, said) = step(machine, "backup", old, &away);
     assert!(!again && said.contains("moved"), "{said}");
 
     let back = ["--from", text(&last)];
+    interrupted(machine, "restore", &new, &back, "server.restore.ready");
     interrupted(machine, "restore", &new, &back, "server.restore.used");
     assert!(!new.exists());
     let said = succeeds(machine, "restore", &new, &back);
@@ -474,4 +476,88 @@ fn a_person_may_move_their_own_installation() {
     machine.done(&["up"]);
     machine.done(&["space", "create", "--name", "after", "--without-separation"]);
     daemon.stop();
+}
+
+/// The names somebody chooses are no reason to delete what lies beside them.
+#[test]
+fn a_backup_and_a_restore_delete_nothing_they_did_not_make() {
+    let machine = Machine::new();
+    let path = |name: &str| machine.disk.path().join(name);
+    let port = rtk_testkit::free_port();
+    let address = format!("127.0.0.1:{port}");
+    let server = path("team.partial");
+    let decided = [
+        ["--domain", "example.org"],
+        ["--address", &address],
+        ["--listen", &address],
+        ["--member-address", "127.0.0.1"],
+        ["--operator", "Example Org"],
+        ["--jurisdiction", "NL"],
+        ["--infrastructure", "our own rack"],
+    ];
+    succeeds(&machine, "init", &server, &decided.concat());
+    succeeds(
+        &machine,
+        "backup",
+        &server,
+        &["--to", text(&path("team.bak"))],
+    );
+    assert!(server.join("connection.toml").exists());
+
+    // The one name it does use may belong to somebody else.
+    let theirs = path("copy.partial");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("letter"), "mine").unwrap();
+    let (done, said) = step(&machine, "backup", &server, &["--to", text(&path("copy"))]);
+    assert!(!done && said.contains("did not make it"), "{said}");
+    assert_eq!(std::fs::read(theirs.join("letter")).unwrap(), b"mine");
+
+    let last = path("last.partial");
+    let away = ["--final", "--to", text(&last)];
+    succeeds(&machine, "backup", &server, &away);
+    let back = ["--from", text(&last)];
+    let (done, said) = step(&machine, "restore", &path("last"), &back);
+    assert!(!done && said.contains("did not make it"), "{said}");
+    let said = succeeds(&machine, "restore", &path("last.new"), &back);
+    assert!(said.contains("as it was when it was stopped"), "{said}");
+    assert!(last.join("connection.toml").exists());
+}
+
+#[test]
+fn of_two_restores_at_once_one_makes_the_server() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    server.run().stop();
+    let machine = &server.machine;
+    let path = |name: &str| machine.disk.path().join(name);
+    let last = path("last");
+    let away = ["--final", "--to", text(&last)];
+    succeeds(machine, "backup", &server.directory, &away);
+    let places = [path("one"), path("two")];
+    // Each has read the backup as unused before the other one takes it.
+    let restores = places.each_ref().map(|place| {
+        machine
+            .command(rtkd())
+            .env("RTK_FAILPOINTS", "server.restore.ready=sleep(20000)")
+            .args(["server", "restore", "--from", text(&last), "--dir"])
+            .arg(place)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    let mut whole = 0;
+    for (restore, place) in restores.into_iter().zip(&places) {
+        let output = restore.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (_, checked) = step(machine, "check", place, &[]);
+        if said.contains("as it was when it was stopped") {
+            whole += 1;
+            assert!(checked.contains("This is the server itself"), "{checked}");
+        } else {
+            assert!(said.contains("may miss"), "{said}");
+            assert!(checked.contains("a copy of a server"), "{checked}");
+        }
+    }
+    assert_eq!(whole, 1);
 }

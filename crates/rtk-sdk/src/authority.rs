@@ -701,6 +701,13 @@ impl Endpoint {
 
     /// Apply the stale-authority gate before a service starts an effect, uses a secret, or
     /// creates an exposure. Service adapters call it again at the actual action boundary.
+    /// Whether the authority feeds should be read again
+    /// ([`refresh_authority`](crate::BrokerClient::refresh_authority)) for this endpoint to stay
+    /// ready: before they are too old to act on, not after.
+    pub async fn authority_due(&self) -> Result<bool> {
+        self.run(|ctx| crate::facts::authority_due(ctx.tx, ctx.now))
+            .await
+    }
     pub async fn require_fresh_authority(&self) -> Result<()> {
         self.run(|ctx| {
             crate::recovery_evidence::require_ready(ctx)?;

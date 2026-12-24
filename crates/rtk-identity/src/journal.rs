@@ -326,7 +326,7 @@ impl RecoveryAnnouncement {
                 if certificate.org != root.org() {
                     return Err(IdentityError::PolicyDenied);
                 }
-                certificate.verify(root, sequenced_at)?;
+                root.vouched(certificate, sequenced_at)?;
                 signed
                     .verify(&certificate.key)
                     .map_err(|_| IdentityError::SignatureInvalid)?;
@@ -376,6 +376,10 @@ pub enum IdentityRecord {
         /// before it could.
         #[serde(skip_serializing_if = "Option::is_none")]
         controllers: Option<RecoveredControllers>,
+        /// How the recovery uses its code up. Every announcement by a device that a recovery signer
+        /// admitted has it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<SpentCode>,
     },
     /// The two-way attestation evidence of a role binding, journaled before the controller
     /// statement that authorizes it, so every device of the principal installs the same binding
@@ -431,13 +435,53 @@ pub enum IdentityRecord {
     },
 }
 
+/// The change to the next recovery code, in the announcement of the recovery that used the last one
+/// (§4.6): whoever reads of the device puts the next code in force with it, and nothing that stops in
+/// between leaves the used one good.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpentCode {
+    /// The recovery signer that admitted the device.
+    pub signer: rtk_crypto::VerifyingKey,
+    /// Its rotation to the key of the next code.
+    pub rotation: Signed<crate::core::RecoveryKeyRotation>,
+    /// The new device's signature over the rotation.
+    pub device_signature: rtk_crypto::Signature,
+}
+
+impl SpentCode {
+    /// Check that one recovery signer admitted the device of `certificate` and handed over to the
+    /// next, and that the device agreed. Whether it is the signer in force only a reader of the
+    /// device set can tell.
+    pub fn check(&self, certificate: &Signed<DeviceCertificate>) -> Result<(), IdentityError> {
+        let device = &certificate.statement;
+        let rotation = &self.rotation.statement;
+        if rotation.principal != device.principal
+            || device.admitted_by != Admitter::RecoverySigner(device.principal)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let invalid = |_| IdentityError::SignatureInvalid;
+        certificate.verify(&self.signer).map_err(invalid)?;
+        self.rotation.verify(&self.signer).map_err(invalid)?;
+        device
+            .device_key
+            .verify(
+                crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
+                rotation,
+                &self.device_signature,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+}
+
 type RecoveryFields = (
     Signed<RecoveryAnnouncement>,
     Option<IdentityAuthorityKeyCertificate>,
     Option<Signed<DeviceCertificate>>,
     Option<RecoveredControllers>,
+    Option<SpentCode>,
 );
-/// The fields of [`IdentityRecord::Recovery`], with or without its newer one.
+/// The fields of [`IdentityRecord::Recovery`], with or without its newer ones.
 fn recovery_fields<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<RecoveryFields, D::Error> {
@@ -449,6 +493,8 @@ fn recovery_fields<'de, D: serde::Deserializer<'de>>(
         certificate: Option<Signed<DeviceCertificate>>,
         #[serde(default)]
         controllers: rtk_proto::compat::Newer<Option<RecoveredControllers>>,
+        #[serde(default)]
+        code: rtk_proto::compat::Newer<Option<SpentCode>>,
     }
     let fields: Fields = rtk_proto::compat::fields(deserializer)?;
     Ok((
@@ -456,6 +502,7 @@ fn recovery_fields<'de, D: serde::Deserializer<'de>>(
         fields.authority,
         fields.certificate,
         fields.controllers.0,
+        fields.code.0,
     ))
 }
 
@@ -1901,6 +1948,21 @@ fn sequenced_device_set(device_set: &DeviceSet, ordered: &[&JournaledIdentity]) 
                     .changes()
                     .iter()
                     .any(|change| change.journals(&entry.kind)) =>
+            {
+                Some(journaled.position)
+            }
+            // The announcement of a recovery admits its device and changes the code (§4.6).
+            IdentityEvent::Record(IdentityRecord::Recovery {
+                certificate: Some(certificate),
+                code: Some(code),
+                ..
+            }) if match &entry.kind {
+                DeviceSetEntryKind::Certificate(held) => held == certificate,
+                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
+                    *recovery == code.rotation
+                }
+                _ => false,
+            } =>
             {
                 Some(journaled.position)
             }

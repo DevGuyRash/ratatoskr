@@ -76,6 +76,22 @@ const REPLACES: &str = "This member was added before and nothing was heard of it
 const IDLE_BEATS: u32 = 10;
 
 impl DispatchContext {
+    /// Wait until `peer` can be reached by strangers, where this daemon serves it: an agent that was
+    /// added a moment ago has not left its card at the broker yet, and the broker then knows nobody
+    /// of that identity.
+    pub(super) async fn introducible(&self, peer: rtk_types::PrincipalId) {
+        let Some(local) = self.agents.local(peer).await else {
+            return;
+        };
+        let ready = async {
+            while !local.endpoint().takes_introductions().await.unwrap_or(true) {
+                self.lifecycle.introductions.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), ready).await;
+    }
+
     /// Where what `endpoint` just sent `peer` about `space` stands. Where both are served by this
     /// daemon, what the peer's consent decides is known at once and waited for: unless it asks
     /// its controller, or takes longer than a caller should be kept. Another machine takes a few
@@ -159,22 +175,23 @@ impl DispatchContext {
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let pass = async |runtime: &EndpointRuntime| {
             let Ok(client) = runtime.sequencer().await else {
-                return;
+                return None;
             };
-            let Ok(kt) = runtime.kt_reader().await else {
-                return;
+            let kt = match runtime.kt_reader().await {
+                Ok(kt) => kt,
+                Err(error) => return Some(error.outcome()),
             };
-            if let Err(error) = runtime
-                .endpoint()
-                .drive_introductions(&client, Some(&kt))
-                .await
-            {
-                tracing::debug!(outcome = %error.outcome(), "an introduction waits for the next pass");
-            }
+            let endpoint = runtime.endpoint();
+            let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
+            let outcome = pass.err()?.outcome();
+            tracing::debug!(%outcome, "an introduction waits for the next pass");
+            Some(outcome)
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
         // does when a controller decides; what another principal did is looked for less often.
         let mut asked = std::collections::HashMap::new();
+        // Since when an endpoint's passes fail, until its operator was told once.
+        let mut failing = std::collections::HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -184,8 +201,9 @@ impl DispatchContext {
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
+                let device = runtime.device();
                 let (changes, idle) = asked
-                    .entry(runtime.device())
+                    .entry(device)
                     .or_insert_with(|| (runtime.endpoint().changes(), IDLE_BEATS));
                 *idle += 1;
                 if !changes.has_changed().unwrap_or(true) && *idle < IDLE_BEATS {
@@ -194,9 +212,20 @@ impl DispatchContext {
                 changes.mark_unchanged();
                 *idle = 0;
                 // A stop ends a pass midway: every step it interrupts is committed or not.
-                tokio::select! {
+                let failed = tokio::select! {
                     () = stop.cancelled() => return,
-                    () = pass(runtime) => {}
+                    failed = pass(runtime) => failed,
+                };
+                let Some(outcome) = failed else {
+                    failing.remove(&device);
+                    continue;
+                };
+                let since = failing
+                    .entry(device)
+                    .or_insert_with(|| Some(std::time::Instant::now()));
+                if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
+                    *since = None;
+                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, "an invitation or introduction makes no progress");
                 }
             }
         }

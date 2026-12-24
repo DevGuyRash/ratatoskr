@@ -211,6 +211,11 @@ pub(crate) enum Command {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<crate::wire::Readmitters>>,
     },
+    /// The calling device asks to be taken out of the space (§12.4).
+    Leave {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<Accepted>>,
+    },
     /// A redeemed join ticket opens the exchange its redeemer and its creator use (§13.8).
     OpenJoinExchange {
         request: RequestId,
@@ -518,6 +523,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::SecretRevocation { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
+        Command::Leave { reply, .. } => drop(reply.send(Err(error))),
         Command::OpenJoinExchange { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinCard { reply } => drop(reply.send(Err(error))),
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
@@ -607,6 +613,13 @@ struct Readmission {
     request: RequestId,
 }
 
+/// A member device's own request to be taken out of the space (§12.4).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Leaving {
+    /// Where the stay it ends began: it says nothing about a later one.
+    joined_at: Seq,
+}
+
 /// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BridgeHandoffState {
@@ -656,6 +669,11 @@ fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
 /// `device`'s open request to be readmitted (§4.6).
 fn readmission_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("readmission", device.as_bytes())
+}
+
+/// `device`'s request to be taken out of the space (§12.4).
+fn leaving_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("leaving", device.as_bytes())
 }
 
 /// How long a device's request to be readmitted lets a member replace its old leaf: as long as the
@@ -1064,6 +1082,7 @@ where
             | Command::ModeratePost { caller, .. }
             | Command::JoinRequest { caller, .. }
             | Command::Readmitters { caller, .. }
+            | Command::Leave { caller, .. }
             | Command::BridgeHandoff { caller, .. }
             | Command::BridgeHandoffs { caller, .. }
             | Command::Evidence { caller, .. } => Some(caller),
@@ -1378,6 +1397,10 @@ where
             }
             Command::Readmitters { caller, reply } => {
                 let _ = reply.send(self.readmitters(&caller));
+            }
+            Command::Leave { caller, reply } => {
+                let result = self.leave(&caller).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::OpenJoinExchange {
                 request,
@@ -2970,6 +2993,37 @@ where
         holders.iter().eq([&returning])
     }
 
+    /// Keep the caller's request to be taken out of the space until a commit does it (§12.4).
+    async fn leave(&mut self, caller: &Caller) -> BrokerResult<Accepted> {
+        self.member_write(caller).await?;
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        let joined_at = self.member(caller)?.joined_at;
+        if !self.leaves(&mut txn, caller.device, joined_at).await? {
+            let request = encode(&Leaving { joined_at })?;
+            txn.put(StateTable::Registers, leaving_key(caller.device), request)
+                .await?;
+            txn.commit().await?;
+        }
+        Ok(Accepted {
+            seq: None,
+            data: None,
+        })
+    }
+
+    /// Whether `device`, a member since `joined_at`, asked to be taken out of the space.
+    async fn leaves(
+        &self,
+        txn: &mut P::Txn,
+        device: DeviceId,
+        joined_at: Seq,
+    ) -> BrokerResult<bool> {
+        let request = txn.get(StateTable::Registers, leaving_key(device)).await?;
+        let request = request.map(|bytes| decode::<Leaving>(&bytes)).transpose()?;
+        Ok(request.is_some_and(|leaving| leaving.joined_at == joined_at))
+    }
+
     /// Whom a restored member device asks for its readmission: the `invite` holders, its own
     /// principal last; or, where that principal is the only one, its other devices and then
     /// every other member.
@@ -3266,8 +3320,16 @@ where
                 .as_ref()
                 .is_some_and(|guest| guest.creator == caller.principal)
                 && self.guest(caller.principal).is_none();
+            // Whoever asked to leave is taken out by any member, in a commit that does nothing else.
+            let leaves = commit.adds.is_empty()
+                && commit.removes.len() == 1
+                && self.leaves(&mut txn, *device, entry.joined_at).await?;
             // Replaced, and judged with its Add above.
-            if entry.principal != caller.principal && !added.contains(device) && !own_guest {
+            if entry.principal != caller.principal
+                && !added.contains(device)
+                && !own_guest
+                && !leaves
+            {
                 authorize(
                     registry,
                     caller.principal,
@@ -3404,8 +3466,9 @@ where
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
         for device in &removed {
-            txn.delete(StateTable::Registers, readmission_key(*device))
-                .await?;
+            for key in [readmission_key(*device), leaving_key(*device)] {
+                txn.delete(StateTable::Registers, key).await?;
+            }
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;

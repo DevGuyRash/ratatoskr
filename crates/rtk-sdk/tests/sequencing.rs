@@ -316,6 +316,40 @@ async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_case<P, 
     a.close().await;
 }
 
+/// PRD §7.7, §18.5: the broker signs another time for an item Bob holds ahead of his cursor, and for
+/// one he applied. Either way he keeps both signatures and names the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_time_for_a_held_or_applied_item_is_equivocation() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    for (seeds, sent_at) in [(533, 0), (535, 1)] {
+        let (_alice, bob, a, space, sent) = offline_texts(&pki, &broker, seeds, 2).await;
+        let item = logged(&broker, sent[sent_at]).await;
+        let mut annotation = item.annotation.statement.clone();
+        annotation.delivered_at = annotation
+            .delivered_at
+            .saturating_add(DurationMs::from_mins(1));
+        let redated = Deliver {
+            annotation: Signed::sign(annotation, &pki.broker).unwrap(),
+            ..item.clone()
+        };
+        // The same item twice is nothing.
+        for item in [item.clone(), item] {
+            bob.endpoint.process_delivery(item).await.unwrap();
+        }
+        let info = bob.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, SpaceState::Active);
+        assert_eq!(info.cursor >= sent[sent_at].seq, sent_at == 0);
+        bob.endpoint.process_delivery(redated).await.unwrap();
+        assert!(matches!(
+            bob.endpoint.fork_response(space).await.unwrap(),
+            rtk_sdk::ForkResponse::BrokerSuccession { broker, .. }
+                if broker == pki.broker.verifying_key()
+        ));
+        a.close().await;
+    }
+}
+
 async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the_cursor_case<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
@@ -368,6 +402,7 @@ async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the
     b.close().await;
 }
 
+#[cfg(feature = "test-support")]
 async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
@@ -399,7 +434,9 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         .unwrap();
     common::join(pki, &alice, &a, &bob, space).await;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
-    // Carol is added before Bob has her identity facts; the device claim travels with the Add.
+    // Carol is added before Bob has her identity facts: the Add carries the device claim, and no card
+    // that says who she is.
+    alice.endpoint.admit_without_card(space).await.unwrap();
     common::join(pki, &alice, &a, &carol, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let id = alice
@@ -734,6 +771,36 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_on_postg
     a_welcome_position_is_the_broker_signed_position_of_its_commit_case(&pki, &broker).await;
 }
 
+/// A message this device cannot open is lost alone: its place says why, and its sender's chain, which
+/// its signed header carries on, accuses nobody (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_does_not_open_is_lost_alone() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let (_alice, bob, a, space, sent) = offline_texts(&pki, &broker, 561, 3).await;
+    let mut damaged = logged(&broker, sent[1]).await;
+    *damaged.mls.last_mut().unwrap() ^= 1;
+    for item in [
+        logged(&broker, sent[0]).await,
+        damaged,
+        logged(&broker, sent[2]).await,
+    ] {
+        bob.endpoint.process_delivery(item).await.unwrap();
+    }
+    for (message, expected) in sent.iter().zip([
+        HistoryStatus::Validated,
+        HistoryStatus::Denied(Outcome::DecryptFailed),
+        HistoryStatus::Validated,
+    ]) {
+        assert_eq!(status(&bob, space, *message).await, Some(expected));
+    }
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Active
+    );
+    a.close().await;
+}
+
 /// The declaration an org makes of a member's device reaches the others in a message of their space
 /// (§12.1, §12.9), and other items may wait for what it says. They are tried after that message, in
 /// every space, and never from inside it: applied twice, it would count twice in its sender's chain,
@@ -885,12 +952,14 @@ async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the
     .await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case(&pki, &broker).await;
 }
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_on_postgresql() {
     let pki = common::system_pki();

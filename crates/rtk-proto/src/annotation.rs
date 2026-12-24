@@ -44,6 +44,17 @@ impl DeliveryAnnotation {
             header_digest: self.header_digest,
         }
     }
+
+    /// Whether both say the same of one position. Members judge an item by the time and in the
+    /// epoch it was sequenced in, so a sequencer that signs another one of either tells another
+    /// history, of the same header too (§7.7, §18.5). The rest may differ between two deliveries of
+    /// one item: the wake level is each recipient's own, and nothing is judged by which generation
+    /// or franking key signed it.
+    pub fn same_item(&self, other: &Self) -> bool {
+        self.message_ref() == other.message_ref()
+            && self.delivered_at == other.delivered_at
+            && self.epoch == other.epoch
+    }
 }
 
 impl Statement for DeliveryAnnotation {

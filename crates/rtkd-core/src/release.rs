@@ -3,7 +3,12 @@ use crate::{Error, Result};
 use rtk_env::Clock;
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::IpAddr, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Installer-delivered public trust, independent of the broker and its update surface.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,10 +157,49 @@ fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "release channel")
 }
 
+/// One installation's release records, held by the only process that may change it. Accepting a
+/// release, putting its program in place and running it are one step to every other update:
+/// otherwise an update that accepted an older release could put it over a newer one.
+pub(crate) struct Held {
+    state: PathBuf,
+    /// The lock ends when the last clone closes, or with the process.
+    lock: Arc<std::fs::File>,
+}
+
+/// Hold the records in `state`, or refuse because another process does.
+pub(crate) fn hold(state: &Path) -> Result<Held> {
+    #[cfg(windows)]
+    rtk_ipc::ensure_secure_socket_dir(state)?;
+    #[cfg(not(windows))]
+    std::fs::create_dir_all(state)?;
+    // The file stays: another process may be about to lock it, and a new one would be another lock.
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    // Whoever can open it can hold it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let lock = options.open(state.join("release.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Held {
+            state: state.to_owned(),
+            lock: Arc::new(lock),
+        }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::refused(
+            Outcome::Overloaded,
+            "another update of this installation is running",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 /// The package is fetched directly from the installer-pinned HTTPS channel through rtk-net.
 /// Acceptance commits before installation; a failed install can retry the exact accepted
 /// package without weakening the rollback floor. No code is loaded from the broker.
-pub async fn refresh(state: &Path, configuration: &Path, destination: &Path) -> Result<Verified> {
+pub(crate) async fn refresh(
+    held: &Held,
+    configuration: &Path,
+    destination: &Path,
+) -> Result<Verified> {
     let configuration = configuration.to_owned();
     let pool = crate::custody::pool()?;
     let config: ReleaseConfiguration = pool
@@ -224,10 +268,13 @@ pub async fn refresh(state: &Path, configuration: &Path, destination: &Path) -> 
             "release channel response",
         ));
     }
-    let state = state.to_owned();
+    let state = held.state.clone();
+    // The pool finishes this even when the caller goes away, so it keeps the lock as well.
+    let lock = held.lock.clone();
     let destination = destination.to_owned();
     let now = clock.now();
     pool.submit(move || -> Result<_> {
+        let _lock = lock;
         let package: ReleasePackage = rtk_codec::from_slice_with_limits(
             &response.body,
             rtk_codec::Limits {
@@ -237,10 +284,6 @@ pub async fn refresh(state: &Path, configuration: &Path, destination: &Path) -> 
             },
         )
         .map_err(|_| Error::malformed("release package"))?;
-        #[cfg(windows)]
-        rtk_ipc::ensure_secure_socket_dir(&state)?;
-        #[cfg(not(windows))]
-        std::fs::create_dir_all(&state)?;
         let mut channel =
             rtk_kt::ReleaseChannel::open(state.join("release.db"), config.trust).map_err(domain)?;
         if channel.accepted().map_err(domain)?.is_none() {

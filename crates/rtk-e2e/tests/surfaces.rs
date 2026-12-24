@@ -806,6 +806,34 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     let mut f = Fixture::with_humans(2, &[1]).await;
     let space = f.space;
     let address = f.address.clone();
+    // Whoever burns a message ends the epoch with a commit of their own, unless the space does
+    // without. Here it does, so that nothing follows the notice.
+    let owner = f.members[0].endpoint();
+    let known = owner.managed_policy(space).await.unwrap().generation;
+    let (change, _) = owner
+        .change_space_policy(
+            space,
+            known,
+            rtk_sdk::space_management::PolicyChange {
+                retention_options: Some(rtk_sdk::space_management::RetentionOptions {
+                    allowed_triggers: Default::default(),
+                    compact_tombstones: false,
+                    force_mls_update: false,
+                    reporting: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let client = f.members[0].sequencer().await.unwrap();
+    let change = client.wait_accepted(change, WAIT).await.unwrap();
+    drop(client);
+    team::until(async || {
+        let info = f.members[1].endpoint().space_info(space).await;
+        info.unwrap().cursor >= change
+    })
+    .await;
     for member in f.members.drain(..) {
         stop(std::sync::Arc::into_inner(member).expect("nothing else holds the runtime")).await;
     }
@@ -843,10 +871,28 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     let state = std::mem::replace(&mut bob.daemon.state, tempfile::tempdir().unwrap());
     let runtime = team::open_runtime(state.path()).await;
     let last = runtime.endpoint().space_info(space).await.unwrap().cursor;
-    assert_eq!(last.0, hasty.seq.0 + 1, "the notice is the last item");
     stop(runtime).await;
 
     broker.stop().await;
+    let (end, item): (i64, Vec<u8>) = rusqlite::Connection::open(
+        broker.directory.join("primary.db"),
+    )
+    .unwrap()
+    .query_row(
+        "SELECT seq, ciphertext FROM space_log WHERE space_id = ?1 ORDER BY seq DESC LIMIT 1",
+        [space.as_bytes().as_slice()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap();
+    assert_eq!(
+        i64::try_from(last.0).unwrap(),
+        end,
+        "Bob read all there was"
+    );
+    assert!(
+        item.windows(10).any(|word| word == b"burn_proof"),
+        "and the notice of his burn was the last of it"
+    );
     std::fs::remove_dir_all(&broker.directory).unwrap();
     copy(&backup, &broker.directory);
     broker.start().await;

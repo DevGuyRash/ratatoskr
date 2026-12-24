@@ -1734,7 +1734,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked || now >= record.enrollment.credential.statement.expiry {
             return Err(missing());
         }
-        admission.announced(now)?;
+        admission.check(now)?;
         if record.recoveries.iter().any(|recovery| {
             recovery.certificate == admission.certificate && recovery.rotation == admission.rotation
         }) {

@@ -62,7 +62,9 @@ async fn a_consent_that_runs_out_under_way_admits_nobody_and_stops_nobody() {
 /// nothing else happened in between. What he said before does not come back with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_right_that_ran_out_and_is_given_again_revives_no_invitation() {
-    let clock = ManualClock::new(SystemClock.now());
+    // MLS reads the real clock for a KeyPackage, so this one stays behind it.
+    let start = SystemClock.now().as_millis() - DurationMs::from_mins(30).as_millis();
+    let clock = ManualClock::new(Timestamp::from_millis(start));
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
     let world = connect_world(pki, alice).await;
@@ -92,7 +94,7 @@ async fn a_right_that_ran_out_and_is_given_again_revives_no_invitation() {
         })
         .await;
     };
-    let evening = DurationMs::from_mins(10);
+    let evening = DurationMs::from_mins(2);
     host(
         Generation(0),
         clock.now().saturating_add(evening),
@@ -108,7 +110,7 @@ async fn a_right_that_ran_out_and_is_given_again_revives_no_invitation() {
         Ok::<_, rtk_sdk::SdkError>(*offer)
     };
     let held = invite().await.unwrap();
-    clock.advance(DurationMs::from_mins(11));
+    clock.advance(DurationMs::from_mins(3));
     assert_eq!(invite().await.unwrap_err().outcome(), Outcome::PolicyDenied);
     host(
         Generation(1),

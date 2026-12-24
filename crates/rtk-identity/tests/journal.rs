@@ -22,6 +22,7 @@ struct Principal {
     recovery: SigningKey,
     device: SigningKey,
     devices: DeviceSet,
+    root_key: SigningKey,
     root: OrgRoot,
     authority: SigningKey,
     certificate: IdentityAuthorityKeyCertificate,
@@ -63,6 +64,7 @@ impl Principal {
             &root_key,
         )
         .unwrap();
+        let signers = OrgSigners::new(vec![authority.verifying_key()], 1).unwrap();
         Self {
             id,
             org,
@@ -72,9 +74,67 @@ impl Principal {
             recovery,
             device,
             devices,
-            root: OrgRoot::new(org, root_key.verifying_key()),
+            root: OrgRoot::new(org, root_key.verifying_key())
+                .pinned(0, Some(signers))
+                .unwrap(),
+            root_key,
             authority,
             certificate,
+        }
+    }
+
+    /// The org's root after a rotation, and its key. The authority's key is certified again.
+    fn rotated(&self) -> (OrgRoot, SigningKey) {
+        let next = SigningKey::generate(&mut SeededRng::from_u64(4101), KeyClass::OrgRoot);
+        let signers = self.root.signers().unwrap().clone();
+        let again = IdentityAuthorityKeyCertificate::sign(
+            self.org,
+            self.authority.verifying_key(),
+            self.certificate.issued_at,
+            self.certificate.expiry,
+            &next,
+        )
+        .unwrap();
+        let mut rotation = SignedOrgRootRotation::sign(
+            OrgRootRotation {
+                org: self.org,
+                old_root: self.root_key.verifying_key(),
+                new_root: next.verifying_key(),
+                generation: 1,
+                issued_at: at(50 * HOUR),
+                agreed_by: signers.clone(),
+                signers,
+                authorities: vec![again],
+            },
+            &self.root_key,
+            &next,
+        )
+        .unwrap();
+        rotation.add_signer(&self.authority).unwrap();
+        let mut root = self.root.clone();
+        root.apply_rotation(&rotation, at(50 * HOUR)).unwrap();
+        (root, next)
+    }
+
+    /// Assert that what was journaled at `journaled` holds under the root it was said under, after a
+    /// rotation, and after the next root was stolen later, and not if that theft came first.
+    fn keeps_across_roots(&self, journaled: u64, holds: impl Fn(&Self) -> bool) {
+        let mut p = Self::new();
+        assert!(holds(&p), "under the root it was said under");
+        let (rotated, key) = self.rotated();
+        p.root = rotated.clone();
+        assert!(holds(&p), "after a rotation");
+        for (since, expected) in [(journaled + 1, true), (journaled, false)] {
+            let declared = RootCompromiseStatement {
+                org: p.org,
+                root: key.verifying_key(),
+                compromised_since: at(since),
+            };
+            p.root = rotated.clone();
+            p.root
+                .apply_compromise(&Signed::sign(declared, &key).unwrap())
+                .unwrap();
+            assert_eq!(holds(&p), expected, "stolen since {since}");
         }
     }
 
@@ -324,6 +384,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
             authority: Some(p.certificate.clone()),
             certificate: None,
             controllers: None,
+            code: None,
         }),
     ));
     let open = p.replay(&set, &entries, &[], 21 * HOUR);
@@ -369,6 +430,7 @@ fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set
             authority: Some(p.certificate.clone()),
             certificate: None,
             controllers: None,
+            code: None,
         }),
     ));
     let refused = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
@@ -421,6 +483,111 @@ fn only_the_identity_authority_vetoes_a_one_key_sets_change() {
     let vetoed = p.replay(&set, &entries, &[], 100 * HOUR);
     assert_eq!(state(&vetoed, &change), StatementState::Vetoed);
     assert_eq!(vetoed.controller_set.as_ref(), Some(&set));
+}
+
+/// §4.5, §18.6: what the org said under a root it left since still counts when the journal is read
+/// again: its veto stops the change, and the set it manages stays managed.
+#[test]
+fn a_root_changed_since_takes_back_no_veto() {
+    let p = Principal::new();
+    let set = p.set(1);
+    let change = p.change(4, &[&p.controllers[0]], 10);
+    let veto = IdentityEvent::Record(IdentityRecord::AuthorityVeto {
+        veto: Signed::sign(
+            IdentityAuthorityVeto {
+                principal: p.id,
+                change: change.digest().unwrap(),
+            },
+            &p.authority,
+        )
+        .unwrap(),
+        authority: p.certificate.clone(),
+    });
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, veto),
+    ];
+    p.keeps_across_roots(11 * HOUR, |p| {
+        state(&p.replay(&set, &entries, &[], 100 * HOUR), &change) == StatementState::Vetoed
+    });
+
+    let custody = SignedOrgCustody {
+        custody: Signed::sign(
+            OrgControllerCustody {
+                principal: p.id,
+                keys: Vec::new(),
+                at: at(11 * HOUR),
+            },
+            &p.authority,
+        )
+        .unwrap(),
+        authority: p.certificate.clone(),
+    };
+    custody.verify(p.id, &p.rotated().0).unwrap();
+}
+
+/// §4.6, §18.6: a principal the org re-issued has ended, and a set it re-established is in force,
+/// whatever root the org has when the journal is read again.
+#[test]
+fn a_root_changed_since_takes_back_no_announcement_of_the_authority() {
+    let p = Principal::new();
+    let announced = |kind, controller_set| {
+        let announcement = RecoveryAnnouncement {
+            principal: p.id,
+            kind,
+            signer: AnnouncementSigner::Authority,
+            device: None,
+            approving_device: None,
+            removed_device: None,
+            org: Some(p.org),
+            controller_set,
+            proposed_at: at(20 * HOUR),
+        };
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: Signed::sign(announcement, &p.authority).unwrap(),
+            authority: Some(p.certificate.clone()),
+            certificate: None,
+            controllers: None,
+            code: None,
+        })
+    };
+    // Named with no device, this is what ends the principal.
+    let reissued = [(
+        20 * HOUR,
+        announced(RecoveryEventKind::IdentityReissued, None),
+    )];
+    p.keeps_across_roots(20 * HOUR, |p| {
+        p.recoveries(&p.devices, &reissued, 100 * HOUR)
+            == [RecoveryState::Applied { at: at(92 * HOUR) }]
+    });
+
+    let set = p.set(2);
+    let thief = p.change(2, &[&p.controllers[0]], 10);
+    let holder = p.change(3, &[&p.controllers[1]], 10);
+    let again = ControllerSet::new(
+        2,
+        vec![KeyMaterial::Ed25519(p.controllers[1].verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let contested = [
+        (10 * HOUR, IdentityEvent::Statement(thief.clone())),
+        (11 * HOUR, IdentityEvent::Statement(holder.clone())),
+        (12 * HOUR, p.veto(&thief, &p.controllers[1])),
+        (13 * HOUR, p.veto(&holder, &p.controllers[0])),
+        (
+            20 * HOUR,
+            announced(
+                RecoveryEventKind::ControllerSetReestablished,
+                Some(again.clone()),
+            ),
+        ),
+    ];
+    p.keeps_across_roots(20 * HOUR, |p| {
+        let read = p.replay(&set, &contested, &[], 100 * HOUR);
+        read.controller_set.as_ref() == Some(&again) && !read.contested()
+    });
 }
 
 #[test]
@@ -574,6 +741,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
         authority: None,
         certificate: None,
         controllers: None,
+        code: None,
     });
     let entries = [(10 * HOUR, event.clone())];
     let open = p.replay_with(&devices, &set, &entries, &[], 11 * HOUR);
@@ -699,6 +867,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
             authority: None,
             certificate: None,
             controllers: None,
+            code: None,
         })
     };
     let rotation = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
@@ -793,6 +962,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
             authority: None,
             certificate: None,
             controllers: None,
+            code: None,
         })
     };
     // The approving device rotates its key in the same instant as the announcement.
@@ -2127,6 +2297,7 @@ impl Recovered {
             authority: None,
             certificate: Some(self.certificate.clone()),
             controllers,
+            code: None,
         })
     }
 }
@@ -2147,6 +2318,7 @@ impl Recovered {
             authority: None,
             certificate: None,
             controllers,
+            code: None,
         })
     }
 }
@@ -2340,7 +2512,13 @@ fn a_recovery_brings_no_controllers_without_every_condition() {
         closed
     };
 
-    let open = p.replay_with(&new.devices, &set, &[announced.clone()], &[], 11 * HOUR);
+    let open = p.replay_with(
+        &new.devices,
+        &set,
+        std::slice::from_ref(&announced),
+        &[],
+        11 * HOUR,
+    );
     let veto = DeviceControllerVeto {
         principal: p.id,
         change: open.recoveries[0].event.as_ref().unwrap().digest().unwrap(),
@@ -2628,9 +2806,9 @@ fn a_device_and_the_code_together_settle_a_contested_recovery() {
     // Neither alone, and not whom the recovery brought.
     let code = c.codes[0].verifying_key();
     let check = |settlement: &RecoverySettlement| settlement.check(&c.devices, &code);
-    let stranger = SigningKey::generate(&mut SeededRng::from_u64(4611), KeyClass::Device);
-    assert!(check(&c.settlement(&c.p.device, &stranger)).is_err());
-    assert!(check(&c.settlement(&stranger, &c.codes[0])).is_err());
+    let stranger = |class| SigningKey::generate(&mut SeededRng::from_u64(4611), class);
+    assert!(check(&c.settlement(&c.p.device, &stranger(KeyClass::RecoverySigner))).is_err());
+    assert!(check(&c.settlement(&stranger(KeyClass::Device), &c.codes[0])).is_err());
     assert!(check(&c.settlement(&c.new.key, &c.codes[0])).is_err());
     assert!(check(&c.settlement(&c.p.device, &c.p.recovery)).is_err());
     // What the code agreed to for one device says nothing about another.

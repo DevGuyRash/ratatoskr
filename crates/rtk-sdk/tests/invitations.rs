@@ -44,6 +44,13 @@ struct Team {
     clients: Vec<Arc<BrokerClient>>,
     space: SpaceId,
 }
+/// `member`'s client, released as a daemon releases its own once it is attached: until then it
+/// neither sends nor reads a space.
+async fn connect(world: &Deployment, member: &Member) -> Arc<BrokerClient> {
+    let client = world.client(member).await;
+    client.flush();
+    client
+}
 impl Team {
     async fn new(seed: u64, people: u64) -> Self {
         Self::new_on(Arc::new(SystemClock), seed, people).await
@@ -60,7 +67,7 @@ impl Team {
                     KeyCustody::PrincipalHeld,
                 )
                 .await;
-            let client = world.client(&member).await;
+            let client = connect(&world, &member).await;
             // Everybody publishes how a stranger reaches it.
             let first = member.endpoint.drive_introductions(&client, None).await;
             first.unwrap();
@@ -185,7 +192,22 @@ impl Team {
         let message = sender.sent_ref(id).await.unwrap();
         for reader in to {
             let endpoint = &self.members[*reader].endpoint;
-            sdk::eventually(endpoint, || async { endpoint.body(message).await.is_ok() }).await;
+            let read = async || endpoint.body(message).await;
+            for _ in 0..400 {
+                if read().await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if let Err(error) = read().await {
+                panic!(
+                    "{reader} does not read {message:?} of {from}: {error:?}\nclient of {reader}: {:?}\nclient of {from}: {:?}\n{reader} has {:#?}\n{from} has {:#?}",
+                    self.clients[*reader].status().borrow().clone(),
+                    client.status().borrow().clone(),
+                    endpoint.space_info(self.space).await,
+                    sender.space_info(self.space).await,
+                );
+            }
         }
     }
     /// Give `who` another device, which takes the next place in the team's members.
@@ -213,18 +235,36 @@ impl Team {
             )
             .await
             .unwrap();
-        let client = self.world.client(&device).await;
+        let client = connect(&self.world, &device).await;
         let first = device.endpoint.drive_introductions(&client, None).await;
         first.unwrap();
         self.members.push(device);
         self.clients.push(client);
         self.members.len() - 1
     }
+    /// Everybody here reads anew what the log says of everybody. A daemon does so by itself;
+    /// these passes have no log to ask.
+    async fn consult_log(&self) {
+        for subject in &self.members {
+            let devices = |member: &&Member| member.principal == subject.principal;
+            let longest = self.members.iter().filter(devices);
+            let mut facts = longest
+                .max_by_key(|member| member.facts.chain.len())
+                .unwrap()
+                .facts
+                .clone();
+            facts.kt.push(self.world.pki.kt_current(subject.principal));
+            for member in &self.members {
+                let endpoint = &member.endpoint;
+                endpoint.record_principal(facts.clone()).await.unwrap();
+            }
+        }
+    }
     /// End the process of `who` and start it again.
     async fn restart(&mut self, who: usize) {
         close_broker_client(self.clients.remove(who)).await;
         self.members[who].reopen(&self.world.pki).await;
-        let client = self.world.client(&self.members[who]).await;
+        let client = connect(&self.world, &self.members[who]).await;
         self.clients.insert(who, client);
     }
     async fn close(self) {
@@ -429,6 +469,7 @@ async fn either_side_may_be_away_for_hours() {
             let feeds = team.world.pki.feeds(position);
             member.endpoint.apply_feeds(feeds).await.unwrap();
         }
+        team.consult_log().await;
     };
     team.invite(ALICE, BOB).await;
     team.pass(ALICE).await.unwrap();
@@ -455,6 +496,24 @@ async fn either_side_may_be_away_for_hours() {
     team.until("Bob's join", async || team.is_in(BOB).await)
         .await;
     team.say(BOB, &[ALICE]).await;
+    team.close().await;
+}
+
+/// A daemon that ran for a while without doing anything else holds stale authority. It reads what
+/// counts now before it admits somebody, and does not wait for a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inviter_that_was_idle_admits_all_the_same() {
+    let _serial = FAILPOINTS.lock().await;
+    let start = SystemClock.now().as_millis() - DurationMs::from_hours(1).as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let team = Team::new_on(clock.clone(), 7491, 2).await;
+    clock.advance(DurationMs::from_mins(20));
+    let alice = &team.members[ALICE].endpoint;
+    assert!(alice.require_fresh_authority().await.is_err());
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
     team.close().await;
 }
 
@@ -542,6 +601,7 @@ async fn somebody_who_was_added_and_stayed_away_can_be_invited_again() {
         team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
         team.restart(who).await;
     }
+    team.consult_log().await;
     let _ = team.pass(ALICE).await;
     assert_eq!(team.size(ALICE).await, 2);
     team.invite(ALICE, BOB).await;
@@ -600,6 +660,7 @@ async fn an_invitation_that_replaces_a_dead_device_ends_like_any_other() {
             team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
             team.restart(who).await;
         }
+        team.consult_log().await;
         let _ = team.pass(ALICE).await;
         let sees_him = async || team.size(CAROL).await == 3;
         sdk::eventually(&team.members[CAROL].endpoint, sees_him).await;
@@ -731,6 +792,11 @@ async fn a_second_device_does_not_return_after_the_persons_removal() {
     let _serial = FAILPOINTS.lock().await;
     let mut team = Team::new(7471, 2).await;
     let phone = team.link(BOB, 7478).await;
+    // This test carries the invitation by hand, so nobody met anybody on the way.
+    for who in [BOB, phone] {
+        sdk::introduce(&team.members[ALICE], &team.members[who]).await;
+    }
+    team.consult_log().await;
     let alice = &team.members[ALICE].endpoint;
     let bob = team.members[BOB].principal;
     let invitation = alice.invite(team.space, bob).await.unwrap();
@@ -817,6 +883,7 @@ async fn a_member_who_joined_unheard_stays_when_it_is_invited_again() {
         team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
         team.members[who].reopen(&team.world.pki).await;
     }
+    team.consult_log().await;
     // The first pass after the window, and the invitation, come before she has read the space.
     let alice = &team.members[ALICE].endpoint;
     let before = team.world.client(&team.members[ALICE]).await;
@@ -824,7 +891,7 @@ async fn a_member_who_joined_unheard_stays_when_it_is_invited_again() {
     close_broker_client(before).await;
     team.invite(ALICE, BOB).await;
     for who in [ALICE, BOB] {
-        let client = team.world.client(&team.members[who]).await;
+        let client = connect(&team.world, &team.members[who]).await;
         team.clients.push(client);
     }
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
@@ -846,6 +913,8 @@ async fn an_invitation_made_while_the_last_one_closes_is_sent() {
     team.pass(BOB).await.unwrap();
     let bob = team.members[BOB].principal;
     let alice = &team.members[ALICE].endpoint;
+    let airlock = async || team.members[BOB].endpoint.airlock().await.unwrap();
+    let first = airlock().await[0].proposal;
     alice.withdraw_invitation(team.space, bob).await.unwrap();
     // The end reaches the broker, and its reply is held up while she invites again.
     failpoints::set(STEP, Action::Sleep(1_500));
@@ -855,11 +924,10 @@ async fn an_invitation_made_while_the_last_one_closes_is_sent() {
     });
     failpoints::remove(STEP);
     closed.unwrap();
-    let airlock = async || team.members[BOB].endpoint.airlock().await.unwrap();
-    team.until("the second invitation", async || {
-        team.status(ALICE, BOB).await == Some(IntroductionStatus::Pending)
-            && airlock().await.len() == 1
-    })
+    team.until(
+        "the second invitation",
+        async || matches!(&airlock().await[..], [held] if held.proposal != first),
+    )
     .await;
     sdk::accept_from_airlock(&team.members[BOB], team.space).await;
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
@@ -1020,7 +1088,14 @@ async fn two_members_may_invite_the_same_person_at_once() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    may_invite().await.expect("Bob holds `invite`");
+    if let Err(error) = may_invite().await {
+        panic!(
+            "Bob holds no `invite`: {error:?}\nclient of Bob: {:?}\nBob has {:#?}\nAlice has {:#?}",
+            team.clients[BOB].status().borrow().clone(),
+            endpoint.space_info(team.space).await,
+            alice.space_info(team.space).await,
+        );
+    }
 
     team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
         .await;
@@ -1119,6 +1194,7 @@ async fn every_device_of_both_sides_comes_in() {
     let _serial = FAILPOINTS.lock().await;
     let mut team = Team::new(7401, 2).await;
     let bobs_phone = team.link(BOB, 7408).await;
+    team.consult_log().await;
     team.invite(ALICE, BOB).await;
     team.until("Bob's devices", async || {
         team.is_in(BOB).await && team.is_in(bobs_phone).await
@@ -1126,6 +1202,7 @@ async fn every_device_of_both_sides_comes_in() {
     .await;
     assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
     let alices_phone = team.link(ALICE, 7409).await;
+    team.consult_log().await;
     team.invite(ALICE, ALICE).await;
     team.until("Alice's phone", async || team.is_in(alices_phone).await)
         .await;

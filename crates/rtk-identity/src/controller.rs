@@ -645,7 +645,7 @@ fn has_authority_veto(
     {
         return false;
     }
-    if certificate.verify(root, veto_at).is_err() {
+    if root.vouched(certificate, veto_at).is_err() {
         return false;
     }
     signed.verify(&certificate.key).is_ok()

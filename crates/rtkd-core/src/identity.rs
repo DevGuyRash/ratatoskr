@@ -110,6 +110,13 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     if let Err(error) = state_custody(runtime, &client).await {
         tracing::warn!(target: "rtk_service", %error, "where this device stands was not journaled");
     }
+    // Before the round, which journals what this signs and removes the device from the spaces.
+    if let Err(error) = crate::identity_authority::resume_removals(runtime).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off removals were not looked for");
+    }
+    if let Err(error) = resume_expulsions(runtime).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off expulsions were not finished");
+    }
     let published = maintain_with(runtime.endpoint(), &client, authority.as_ref()).await;
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
@@ -491,6 +498,7 @@ async fn authority_announcement(
         authority: Some(identity.authority),
         certificate: None,
         controllers: None,
+        code: None,
     })
 }
 
@@ -677,9 +685,59 @@ pub(crate) async fn confirm(
     }
 }
 
-/// Expel `principal` with the org's `authority`, for good (§4.7). Repeating it finishes one that was
-/// cut off.
+/// Finish the expulsions that were decided here and cut off (§4.7). One that is refused now stays
+/// open: the broker may have taken half of it before.
+async fn resume_expulsions(runtime: &EndpointRuntime) -> Result<()> {
+    // A command that is at one of them finishes it first.
+    let _one = runtime.removals.lock().await;
+    let endpoint = runtime.endpoint();
+    let unfinished = endpoint.unfinished_expulsions().await.map_err(domain)?;
+    if unfinished.is_empty() {
+        return Ok(());
+    }
+    let authority = org_authority(runtime).await?;
+    for principal in unfinished {
+        let resumed = async {
+            shut_out(runtime, &authority, principal).await?;
+            announce_expulsion(runtime, &authority, principal).await
+        };
+        match resumed.await {
+            Ok(()) => {
+                tracing::info!(target: "rtk_service", %principal, "finished the expulsion of a member");
+            }
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %principal, outcome = %error.outcome(), "the expulsion of a member is not finished");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expel `principal` with the org's `authority`, for good (§4.7). What is cut off in between goes on
+/// in [`resume_expulsions`]; what the broker refuses at once does not.
 async fn expel(
+    runtime: &EndpointRuntime,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let _one = runtime.removals.lock().await;
+    let endpoint = runtime.endpoint();
+    endpoint.open_expulsion(principal).await.map_err(domain)?;
+    if let Err(error) = shut_out(runtime, authority, principal).await {
+        if matches!(
+            error.outcome(),
+            Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::NotFound
+        ) {
+            endpoint.close_expulsion(principal).await.map_err(domain)?;
+        }
+        return Err(error);
+    }
+    announce_expulsion(runtime, authority, principal).await
+}
+
+/// The first half of an expulsion: the broker ends the sessions of `principal` and takes nothing from
+/// it any more.
+async fn shut_out(
     runtime: &EndpointRuntime,
     authority: &SigningKey,
     principal: rtk_types::PrincipalId,
@@ -705,8 +763,18 @@ async fn expel(
         )
         .await
         .map_err(domain)?;
-    // The signed word on which the members of its spaces remove it, then the log. Whoever
-    // repeats a command that stopped in between finishes it.
+    rtk_env::failpoint!("member.expulsion.revoked").map_err(domain)
+}
+
+/// The second half: the signed word on which the members of its spaces remove `principal`, then the
+/// log.
+async fn announce_expulsion(
+    runtime: &EndpointRuntime,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer().await?;
     let identity = endpoint.identity().await.map_err(domain)?;
     let expulsion = Signed::sign(
         rtk_identity::Expulsion {
@@ -728,6 +796,7 @@ async fn expel(
         )
         .await
         .map_err(domain)?;
+    endpoint.close_expulsion(principal).await.map_err(domain)?;
     if let Err(error) = publish_principal(endpoint, &client, authority, principal, None).await {
         tracing::warn!(target: "rtk_service", %principal, %error, "the log says of an expulsion in the next round");
     }

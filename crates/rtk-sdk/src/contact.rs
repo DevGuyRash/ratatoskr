@@ -414,6 +414,7 @@ fn open(
     id: IntroductionId,
     from: PrincipalId,
     bytes: &[u8],
+    shown: Option<facts::KtProof>,
 ) -> Result<(DeviceId, X25519Public, JoinHandoff)> {
     let sealed: SealedStep = rtk_codec::from_slice(bytes)?;
     let Some(share) = sealed.shares.get(&ctx.inner.device) else {
@@ -442,7 +443,10 @@ fn open(
             .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
     ));
     let bytes = key.open(&AeadNonce(sealed.nonce), &aad, &sealed.body)?;
-    let step: Step = rtk_codec::from_slice(&bytes)?;
+    let mut step: Step = rtk_codec::from_slice(&bytes)?;
+    if let Some(proof) = shown {
+        step.card.principal.shown_by(proof);
+    }
     let (device, key) = accept_card(ctx, step.card, from)?;
     Ok((device, key, step.handoff))
 }
@@ -830,6 +834,11 @@ impl Endpoint {
         {
             failure = Some(error);
         }
+        // Whoever receives a card that the log does not show yet refuses it for good, and what it
+        // came with. Everything of this pass carries this endpoint's card, so all of it waits.
+        if kt.is_some() && !self.run(|ctx| IdentityCard::own_in_log(ctx)).await? {
+            return Err(failure.unwrap_or(Outcome::PolicyInputStale.into()));
+        }
         self.publish_introduction_card(client).await?;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
         // What the broker lists no more has lapsed there.
@@ -894,6 +903,12 @@ impl Endpoint {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Whether the broker has this device's card, so that strangers can introduce themselves to it.
+    pub async fn takes_introductions(&self) -> Result<bool> {
+        self.run(|ctx| ctx.tx.exists(crate::store::kind::SINGLETON, PUBLISHED))
+            .await
     }
 
     async fn publish_introduction_card(&self, client: &BrokerClient) -> Result<()> {
@@ -996,9 +1011,24 @@ impl Endpoint {
                 let Some(bytes) = read().await?.introduction else {
                     return settle(Received::Done).await;
                 };
-                let (device, key, handoff) = self
-                    .run_changed(move |ctx| open(ctx, id, sender, &bytes))
-                    .await?;
+                let sealed = bytes.clone();
+                let opened = self
+                    .run_changed(move |ctx| open(ctx, id, sender, &sealed, None))
+                    .await;
+                let (device, key, handoff) = match (opened, kt) {
+                    // Its sender may have sent it before it knew that the log shows it. What the
+                    // log says now decides, not how old the proof in the card is.
+                    (Err(error), Some(kt)) if error.outcome() == Outcome::NotAdmitted => {
+                        let asked = rtk_kt::LookupIdentifier::Principal(sender);
+                        let asked = rtk_codec::to_vec(&asked)?;
+                        let proof =
+                            crate::transparency::fetch_proof_of(&kt.network, &kt.broker, asked)
+                                .await?;
+                        self.run_changed(move |ctx| open(ctx, id, sender, &bytes, Some(proof)))
+                            .await?
+                    }
+                    (opened, _) => opened?,
+                };
                 let JoinHandoff::Invitation(invitation, cards) = handoff else {
                     return Err(Outcome::Malformed.into());
                 };
@@ -1037,7 +1067,7 @@ impl Endpoint {
                 };
                 let joined = async {
                     let (_, _, handoff) = self
-                        .run_changed(move |ctx| open(ctx, id, sender, &bytes))
+                        .run_changed(move |ctx| open(ctx, id, sender, &bytes, None))
                         .await?;
                     let JoinHandoff::Welcome(welcome) = handoff else {
                         return Err(Outcome::Malformed.into());
@@ -1274,7 +1304,7 @@ impl Endpoint {
                 };
                 let refused = self
                     .run_changed(move |ctx| {
-                        let (from, _, handoff) = open(ctx, id, recipient, &refusal)?;
+                        let (from, _, handoff) = open(ctx, id, recipient, &refusal, None)?;
                         Ok(from == device && matches!(handoff, JoinHandoff::Declined))
                     })
                     .await?;
@@ -1393,7 +1423,7 @@ impl Endpoint {
         let (id, recipient) = (sent.id, sent.recipient);
         let digest = rtk_crypto::sha256(&answer);
         let (device, key, handoff) = self
-            .run_changed(move |ctx| open(ctx, id, recipient, &answer))
+            .run_changed(move |ctx| open(ctx, id, recipient, &answer, None))
             .await?;
         let JoinHandoff::Offer(offer) = handoff else {
             return Err(Outcome::Malformed.into());

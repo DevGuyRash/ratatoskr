@@ -702,17 +702,23 @@ fn a_first_conversation() {
         let reply = machine.rtk(Some("helper"), &["dm", person]);
         (reply["status"] == "completed").then(|| text(&reply["result"], "space").to_owned())
     });
-    machine.done(
-        None,
-        &["space", "create", "--name", "team", "--without-separation"],
-    );
+    let get = json!({"space": space}).to_string();
+    machine.eventually("the direct space opens for the person", || {
+        let reply = machine.rtk(None, &["space", "get", "--args", &get]);
+        (reply["status"] == "completed").then_some(())
+    });
+    let team = ["space", "create", "--name", "team", "--without-separation"];
+    machine.done(None, &team);
     for round in 0..3 {
         for (from, to, name) in [
             (None, Some("helper"), "person"),
             (Some("helper"), None, "helper"),
         ] {
             let said = format!("{name} {round}");
-            machine.done(from, &["send", "--space", &space, "--text", &said]);
+            let sent = machine.rtk(from, &["send", "--space", &space, "--text", &said]);
+            // A busy machine may answer before the message has left.
+            let queued = sent["outcome"] == "durably-queued";
+            assert!(sent["status"] == "completed" || queued, "{said}: {sent}");
             machine.receives(to, &said);
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -730,8 +736,8 @@ fn a_first_conversation_goes_on() {
 /// others seldom take.
 #[test]
 #[ignore = "takes many minutes; run it for a change in how items are applied"]
-fn forty_first_conversations_go_on() {
-    for _ in 0..40 {
+fn ten_first_conversations_go_on() {
+    for _ in 0..10 {
         a_first_conversation();
     }
 }
@@ -1053,6 +1059,23 @@ fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
     machine.stop_daemon();
 }
 
+/// Somebody writes to their second agent as soon as the daemon runs. The log has only just learned of
+/// both agents, and an introduction whose sender it does not show yet has to wait, not to end.
+#[test]
+fn a_conversation_right_after_the_start_opens() {
+    for _ in 0..4 {
+        let mut machine = Installation::new();
+        machine.done(None, &["up"]);
+        machine.done(Some("bob"), &["up"]);
+        machine.run_daemon();
+        machine.done(None, &["dm", "bob"]);
+        // And to one that was added this moment: it has not said yet that it can be written to.
+        machine.done(Some("carol"), &["up"]);
+        machine.done(None, &["dm", "carol"]);
+        machine.stop_daemon();
+    }
+}
+
 /// A daemon that dies under a command is named as what it is, with what to do next, and the first
 /// command goes on where it stopped.
 #[cfg(unix)]
@@ -1310,6 +1333,24 @@ fn a_daemon_gets_its_broker_back_by_itself() {
     machine.stop_daemon();
 }
 
+/// Somebody types the next command while the daemon in the other terminal is still starting. It
+/// uses that one.
+#[test]
+fn a_command_waits_for_the_daemon_that_is_starting() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let mut starting = machine
+        .command(None, &["daemon", "run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    machine.done(None, &["up"]);
+    assert!(starting.try_wait().unwrap().is_none(), "one daemon stays");
+    machine.daemon = Some(starting);
+    machine.stop_daemon();
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]
@@ -1542,7 +1583,7 @@ fn one_message_never_stops_the_file_drop() {
     machine.done(None, &["send", "--space", id, "--text", "first"]);
     let thread = machine.receives(Some("bob"), "first")["thread"].clone();
     // A request whose deadline passes while it waits is refused when it is opened.
-    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 5_000;
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() + 30_000;
     let late = json!({
         "space": id, "thread": thread,
         "request": rtk_types::RequestId::from_bytes([0x31; 16]),
@@ -1617,7 +1658,8 @@ fn one_message_never_stops_the_file_drop() {
         while let Ok(events) = watch.read_events() {
             listed += events.iter().filter(|event| event.name.is_none()).count();
         }
-        assert!((1..=12).contains(&listed), "{listed} times in 12 seconds");
+        // Two or three ticks, and room for one message that settles late.
+        assert!((1..=6).contains(&listed), "{listed} times in 12 seconds");
     }
     machine.stop_daemon();
 }

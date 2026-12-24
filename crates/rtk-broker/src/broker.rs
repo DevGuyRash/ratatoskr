@@ -353,7 +353,7 @@ where
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
-            .await;
+            .await?;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
@@ -521,6 +521,7 @@ where
             ),
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
+        crate::org_root::check(&shared).await?;
         #[cfg(feature = "gateway-links")]
         {
             gateway.attach(&shared)?;

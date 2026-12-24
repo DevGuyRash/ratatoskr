@@ -161,7 +161,30 @@ where
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
     };
-    if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
+    if principal != caller.principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let lock = shared.scope_lock(Scope::Principal(principal));
+    let _serial = lock.lock().await;
+    may_revoke(shared, caller, &submit.target, ground).await?;
+    commit_revocation_locked(shared, sessions, &caller.credential, submit).await
+}
+
+/// Refuse the revocation of `target`, of the caller's own principal, where the caller may not decide
+/// it. Whoever asks holds the lock of the principal's scope and commits under it: an objection or
+/// another removal that is journaled first counts.
+pub(crate) async fn may_revoke<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    target: &RevocationTarget,
+    ground: Option<crate::wire::RemovalGround>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let principal = caller.principal;
+    if shared.is_revoked(principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     // From an objection on, whom the recovery brought removes nobody.
@@ -169,10 +192,18 @@ where
     if recoveries.contested(caller.device) {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    if let RevocationTarget::Device { device, .. } = submit.target {
-        removal_decided(shared, principal, device, caller.device, ground, recoveries).await?;
+    if let RevocationTarget::Device { device, .. } = target {
+        removal_decided(
+            shared,
+            principal,
+            *device,
+            caller.device,
+            ground,
+            recoveries,
+        )
+        .await?;
     }
-    commit_revocation(shared, sessions, &caller.credential, submit).await
+    Ok(())
 }
 
 /// Refuse to remove `device` of `principal` for `caller` where it holds the controllers in force and
@@ -205,15 +236,12 @@ where
         return Ok(());
     };
     let standings = crate::identity::standings(shared, principal).await?;
-    let devices = entry.devices;
+    let devices: Vec<_> = entry.devices.iter().map(|held| held.device).collect();
     crate::space::run_compute(shared, move || {
         let mut records = rtk_identity::CustodyRecords::default();
         for signed in &standings {
-            if let Some(held) = devices
-                .iter()
-                .find(|held| held.device == signed.statement.device)
-                && let Ok(standing) =
-                    rtk_identity::DeviceStanding::verify(signed, principal, &held.device_key)
+            if devices.contains(&signed.statement.device)
+                && let Some(standing) = recoveries.standing(signed, principal)
             {
                 records.state(standing.clone());
             }
@@ -284,10 +312,13 @@ where
     if verified.principal_id != principal {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    commit_revocation(shared, sessions, credential, submit.revocation).await
+    let lock = shared.scope_lock(Scope::Principal(principal));
+    let _serial = lock.lock().await;
+    commit_revocation_locked(shared, sessions, credential, submit.revocation).await
 }
 
-async fn commit_revocation<P, J>(
+/// Commit and enforce a revocation, for a caller that holds the lock of its scope.
+async fn commit_revocation_locked<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
@@ -314,8 +345,6 @@ where
         at: submit.requested_at,
     };
     let scope = event.scope();
-    let lock = shared.scope_lock(scope);
-    let _serial = lock.lock().await;
     let lease = scope_lease(shared, scope).await?;
     let outcome = shared
         .journals
@@ -355,12 +384,7 @@ where
 {
     let devices = match target {
         RevocationTarget::Device { principal, device } => {
-            shared
-                .revoked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((*principal, Some(*device)));
-            vec![*device]
+            return end_device(shared, *principal, *device);
         }
         RevocationTarget::Principal(principal) => {
             shared
@@ -375,6 +399,23 @@ where
         | RevocationTarget::ExternalBinding { .. } => Vec::new(),
     };
     shared.hub.close_all(devices, &Outcome::PolicyDenied);
+}
+
+/// End the sessions of a revoked device, and refuse its later requests.
+pub(crate) fn end_device<P, J>(
+    shared: &Shared<P, J>,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared
+        .revoked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((principal, Some(device)));
+    shared.hub.close_all([device], &Outcome::PolicyDenied);
 }
 
 /// A peer's revocation of a principal it homes (§18.6). The principal's credential, verified
@@ -554,6 +595,13 @@ where
             for entry in entries {
                 let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
+                };
+                // A journaled removal that has the credential with it is itself the revocation.
+                let event = match crate::journal::removal_in(&event) {
+                    Some(removal) if data.credential.is_some() => {
+                        crate::journal::revocation_by(&removal)?
+                    }
+                    _ => event,
                 };
                 let AuthorityEvent::Revocation { target, .. } = &event else {
                     continue;

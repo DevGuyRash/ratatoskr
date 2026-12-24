@@ -252,8 +252,11 @@ async fn post(https: &Https, link: LinkId, credential: &DepositCredential, body:
         .await
 }
 
+/// A status, the headers that may differ and the body.
+type Seen<'a> = (u16, Vec<(String, Vec<u8>)>, &'a [u8]);
+
 /// Everything a poster can tell two answers apart by.
-fn seen(reply: &Reply) -> (u16, Vec<(String, Vec<u8>)>, &[u8]) {
+fn seen(reply: &Reply) -> Seen<'_> {
     let mut headers: Vec<_> = reply
         .headers
         .iter()

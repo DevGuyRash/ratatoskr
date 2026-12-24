@@ -49,6 +49,12 @@ async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
     match response.status {
         http::StatusCode::OK => {}
         http::StatusCode::NOT_FOUND => return Err(refused(Outcome::NotFound)),
+        http::StatusCode::GONE => {
+            return Err(Error::refused(
+                Outcome::PolicyInputStale,
+                "the 72 hours to object to this recovery are over, and the objection counts for nothing",
+            ));
+        }
         http::StatusCode::TOO_MANY_REQUESTS => return Err(refused(Outcome::Overloaded)),
         _ => return Err(refused(Outcome::TargetUnavailable)),
     }
@@ -218,7 +224,12 @@ pub async fn object_here(state: &Path, remove: bool) -> Result<()> {
             })
             .await?;
         let removal = endpoint.sign_device_removal(device).await.map_err(domain)?;
-        post(&runtime, RecoveryAppeal::Remove(removal)).await?;
+        let credential = Box::new(endpoint.identity().await.map_err(domain)?.credential);
+        let appeal = RecoveryAppeal::Remove {
+            removal,
+            credential,
+        };
+        post(&runtime, appeal).await?;
         removed.push(device);
     }
     second_device::print(&serde_json::json!({ "objected": objected, "removed": removed }))

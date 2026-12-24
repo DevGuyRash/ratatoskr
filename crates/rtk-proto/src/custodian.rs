@@ -199,6 +199,10 @@ pub struct IngestRequest {
 /// The custodian's answer to an ingest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an answer is made once for each request and matched at once"
+)]
 pub enum IngestResult {
     /// The secret is sealed: the payload for the `secret` message, and who saw the value before
     /// sealing on the path used.
@@ -248,6 +252,10 @@ pub struct RelayRequest {
 /// The custodian's answer to a relay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an answer is made once for each request and matched at once"
+)]
 pub enum RelayResult {
     /// The child secret, re-sealed to the recipient custodian with policy original ∩ narrowing,
     /// carrying the transferred budget.

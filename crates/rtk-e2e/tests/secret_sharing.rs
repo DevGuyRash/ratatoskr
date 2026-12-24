@@ -471,7 +471,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     // ---- Whoever leaves ends what they gave first, while the space's journal still takes it ----
     let leaving = person
         .daemon
-        .call::<ops::SpaceLeave>(&SpaceRequest { space })
+        .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
         .await
         .reply;
     assert!(

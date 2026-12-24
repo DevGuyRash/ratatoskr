@@ -30,6 +30,9 @@ async fn a_stranger_joins_by_link_after_the_code_is_compared_and_sends_only_wher
     let alice = &world.alice.endpoint;
     let main = alice.space_info(space).await.unwrap().main_thread;
 
+    let unapproved = request(&world, space, &[thread], false);
+    let denied = alice.prepare_link(unapproved, world.origin(), None).await;
+    assert_eq!(refused(denied), Outcome::PolicyDenied, "a team space");
     let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
     admit(&world, link, &url, &carol, &carol_client).await;
     assert_eq!(
@@ -206,7 +209,7 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_for_several_without_approval_opens_the_label_until_it_and_its_guests_are_gone() {
     let world = world().await;
-    let (space, thread, bob, bob_client) = room(&world).await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
     let alice = &world.alice.endpoint;
     let open = |at: &Endpoint| {
         let at = at.clone();
@@ -1002,7 +1005,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_does_not_return_with_its_creators_right() {
     let world = world().await;
-    let (space, thread, bob, bob_client) = room(&world).await;
+    let (space, thread, bob, bob_client) = open_room(&world).await;
     let made = ["read", "send", "invite", "declassify", "link:create:L1"];
     empower(&world, space, &bob, &made).await;
     let open = |at: &Endpoint| {
@@ -1052,7 +1055,7 @@ async fn a_link_does_not_return_with_its_creators_right() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_yes_is_taken_back_until_the_guest_is_in() {
     let world = world().await;
-    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (space, thread, _bob, bob_client) = open_room(&world).await;
     let alice = &world.alice.endpoint;
     for (seed, taken_back) in [(393, true), (394, false)] {
         let (guest, client) = stranger(&world, seed).await;

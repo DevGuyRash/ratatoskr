@@ -301,7 +301,8 @@ impl Server {
     /// A joined computer whose owner enrolled it as their first device. Returns the recovery code
     /// they wrote down.
     /// Another machine, which comes back as `principal` with the recovery code `written`.
-    fn recover(&self, principal: &str, written: &str) -> Machine {
+    /// A new machine that took the code `written`, and the code that replaced it.
+    fn recovered(&self, principal: &str, written: &str) -> (Machine, String) {
         let new = self.join();
         let asked = new.done(&["--start-daemon", "enroll", "--recover", principal]);
         let mut client = new
@@ -334,7 +335,10 @@ impl Server {
             proof["handover"].as_str().unwrap(),
         ]);
         assert!(admitted["credential"].is_string(), "{admitted}");
-        new
+        (new, sheet["code"].as_str().unwrap().to_owned())
+    }
+    fn recover(&self, principal: &str, written: &str) -> Machine {
+        self.recovered(principal, written).0
     }
     fn enroll_person(&self) -> (Machine, Service, String, String) {
         let machine = self.join();
@@ -1088,7 +1092,7 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
         "space": burning, "thread": null, "text": "for one pair of eyes",
         "idempotency_key": rtk_types::RequestId::from_bytes([7; 16]),
         "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
-        "burn": ["view-once"],
+        "burn": {"triggers": ["view-once"]},
     });
     petra.done(&["send", "--args", &once.to_string()]);
 
@@ -1170,6 +1174,34 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
         daemon.stop();
     }
     running.stop();
+}
+
+/// §4.6: whoever has the code recovers twice while the person's computer is off, and removes it. The
+/// second recovery is signed with a code that computer never saw. It learns of both all the same.
+#[test]
+fn a_computer_that_was_off_learns_of_every_recovery() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (petra, petra_daemon, petra_id, written) = server.enroll_person();
+    let own = petra.done(&["up"])["device"].clone();
+    petra_daemon.stop();
+    let (first, next) = server.recovered(&petra_id, &written);
+    let (first_daemon, _) = first.up();
+    let second = server.recover(&petra_id, &next);
+    let (second_daemon, _) = second.up();
+    let revoke = json!({ "device": own }).to_string();
+    second.done(&["device", "revoke", "--args", &revoke]);
+
+    let petra_daemon = petra.daemon();
+    petra.rtk(&["up"]);
+    petra.wait_for(&["daemon", "status"], |status| {
+        let expiring = status["expiring"].as_array()?.iter();
+        let recoveries = expiring.filter(|item| item["what"] == "recovery-objection");
+        (recoveries.count() == 2).then_some(())
+    });
+    for daemon in [petra_daemon, first_daemon, second_daemon, running] {
+        daemon.stop();
+    }
 }
 
 /// One machine is off for a night, and in the meantime somebody new joins and writes.

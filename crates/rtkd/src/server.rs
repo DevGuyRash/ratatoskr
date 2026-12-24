@@ -436,14 +436,26 @@ async fn serve(dir: &Path) -> Result<()> {
             .ok_or_else(|| Error::refused(Outcome::Failed, "daemon input"))?;
         input.write_all(&*seed).await?;
     }
-    eprintln!(
-        "The broker and the operator's daemon of {} are running. Stop both with Ctrl-C.",
-        dir.display()
-    );
+    let operator = layout.operator();
+    // Whoever reads that they run types the next command, which needs the daemon's answer.
+    let announced = async {
+        let socket = operator.join("api").join("rtkd.sock");
+        while rtkd_core::api::shared_token(&operator).is_none()
+            || rtk_ipc::connect_stream(&socket).await.is_err()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        eprintln!(
+            "The broker and the operator's daemon of {} are running. Stop both with Ctrl-C.",
+            dir.display()
+        );
+        std::future::pending::<std::convert::Infallible>().await
+    };
     let ended = tokio::select! {
         signal = crate::shutdown_signal() => { signal?; None }
         status = broker.wait() => Some(("the broker", status?)),
         status = daemon.wait() => Some(("the operator's daemon", status?)),
+        never = announced => match never {},
     };
     // The daemon first: it finishes what it is sending while the broker still answers.
     for child in [&mut daemon, &mut broker] {
