@@ -270,6 +270,13 @@ fn regression_key(space: Option<SpaceId>) -> Vec<u8> {
 pub(crate) fn lost(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(REGRESSION, &regression_key(Some(space)))
 }
+/// Refuse what would take a position in `space` while the broker's record of it is short.
+pub(crate) fn require_whole(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    if lost(tx, space)? {
+        return Err(Outcome::BrokerRecordRegressed.into());
+    }
+    Ok(())
+}
 /// Where the broker's record of `space` was found to end, while that is short.
 pub(crate) fn lost_from(tx: &Tx<'_>, space: SpaceId) -> Result<Option<u64>> {
     Ok(tx
