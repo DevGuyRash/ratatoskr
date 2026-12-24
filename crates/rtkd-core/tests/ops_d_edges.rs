@@ -360,7 +360,15 @@ async fn directory_search_reads_the_brokers_deliberately_listed_cards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_state() {
-    let daemon = Daemon::start().await;
+    // Telephones are not in every build: this one runs the daemon with the features it has itself.
+    let voice = cfg!(feature = "voice");
+    let binary = tokio::task::spawn_blocking(move || {
+        let features: &[&str] = if voice { &["voice"] } else { &[] };
+        rtk_testkit::bin_path_with_features("rtkd", "rtkd", features)
+    })
+    .await
+    .unwrap();
+    let daemon = Daemon::start_binary(rtk_testkit::private_tempdir().unwrap(), binary, None).await;
     let up = daemon.up().await;
     let registration = RegistrationId::from_bytes([102; 16]);
     let attach = |platform| BridgeAttachRequest {
@@ -374,17 +382,23 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
         approval: None,
         relay_certificate: None,
     };
-    // Every platform's ingest/mirror evidence is recorded (PRD §25 E3), but a solo space cannot carry
-    // a bridge (`bridge:attach` does not exist there), so no ceremony is offered for one.
-    for platform in [
-        Platform::Email,
-        Platform::Matrix,
-        Platform::Telegram,
-        Platform::Voice,
+    // Every built platform's ingest/mirror evidence is recorded (PRD §25 E3), but a solo space cannot
+    // carry a bridge (`bridge:attach` does not exist there), so no ceremony is offered for one.
+    // Telephones without the feature `voice` are absent before any of that is asked.
+    let telephones = if voice {
+        Outcome::PolicyDenied
+    } else {
+        Outcome::CapabilityAbsent
+    };
+    for (platform, refusal) in [
+        (Platform::Email, Outcome::PolicyDenied),
+        (Platform::Matrix, Outcome::PolicyDenied),
+        (Platform::Telegram, Outcome::PolicyDenied),
+        (Platform::Voice, telephones),
     ] {
         outcome(
             daemon.call::<ops::BridgeAttach>(&attach(platform)).await,
-            Outcome::PolicyDenied,
+            refusal,
         );
     }
     outcome(
