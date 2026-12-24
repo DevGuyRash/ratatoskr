@@ -210,6 +210,58 @@ async fn a_secret_ends_with_the_stay_of_the_device_that_made_it() {
     }
 }
 
+/// A holder is on again after a while: its feed is fresh, but a removal still waits in the log. The
+/// feed alone does not say that the secret stands, so uses wait; then the removal ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_feed_does_not_vouch_for_a_log_that_is_behind_it() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let world = Deployment::start_on(std::sync::Arc::new(clock.clone())).await;
+    let owner = member(&world, 7331, PrincipalKind::Human).await;
+    let creator = member(&world, 7332, PrincipalKind::Human).await;
+    let agent = member(&world, 7333, PrincipalKind::Agent).await;
+    for (a, b) in [(&owner, &creator), (&owner, &agent), (&creator, &agent)] {
+        introduce(a, b).await;
+    }
+    let (owners, creators) = (world.client(&owner).await, world.client(&creator).await);
+    let agents = world.client(&agent).await;
+    let space = world
+        .team(
+            (&owner, &owners),
+            &[(&creator, &creators), (&agent, &agents)],
+        )
+        .await;
+    let (_, gift) = give((&creator, &creators), space, 1, 1, &[&agent]).await;
+    read((&agent, &agents), &creator, space).await;
+    let stands = async || matches!(standing(&agent, gift).await, SecretStanding::Stands { .. });
+    assert!(stands().await);
+
+    // ---- Nothing read for longer than the revocation bound ----
+    let long = rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    clock.advance(long);
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+    read((&agent, &agents), &creator, space).await;
+    assert!(stands().await, "its feed and its log are both read");
+
+    // ---- The same, with a removal that the log has not brought yet ----
+    close_broker_client(agents).await;
+    world.remove((&owner, &owners), space, creator.device).await;
+    clock.advance(long);
+    // It asks for its feeds at once, and for its spaces only when it is flushed.
+    let agents = world.client(&agent).await;
+    agents.refresh_authority().await.unwrap();
+    assert_eq!(
+        standing(&agent, gift).await,
+        SecretStanding::Unknown,
+        "the feed is fresh, and the log is behind it"
+    );
+    read((&agent, &agents), &owner, space).await;
+    assert_eq!(standing(&agent, gift).await, ended(SecretEnd::CreatorAway));
+    for client in [owners, creators, agents] {
+        close_broker_client(client).await;
+    }
+}
+
 /// Whoever has no device in the space any more is told so, by an answer and not by a refusal:
 /// everything it gave there ended for each holder with its removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
