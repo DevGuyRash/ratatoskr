@@ -175,12 +175,14 @@ pub(crate) async fn unanswered(
         let ended = tokio::time::timeout(Duration::from_secs(1), lease.ended()).await;
         return ended.map_or(error, |()| SurfaceError::DaemonDied);
     }
-    // Where nobody took the request, nothing of it was carried out.
-    if matches!(error, SurfaceError::OutcomeUnknown)
-        && let Ok((socket, _)) = client.socket()
+    if let Ok((socket, _)) = client.socket()
         && rtk_ipc::connect_stream(socket).await.is_err()
     {
-        return SurfaceError::DaemonStopped;
+        // Where nobody took the request, nothing of it was carried out.
+        return match error {
+            SurfaceError::OutcomeUnknown => SurfaceError::DaemonStopped,
+            _ => SurfaceError::DaemonAway,
+        };
     }
     error
 }
@@ -243,6 +245,8 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
             _ if agent.ticket.is_some() => SurfaceError::Unanswered,
             // It goes on where it stopped when it is asked again.
             Outcome::TimedOut => SurfaceError::TimedOut,
+            // The daemon took it and was gone before it answered.
+            Outcome::OutcomeUnknown { .. } => SurfaceError::OutcomeUnknown,
             _ => SurfaceError::TargetUnavailable,
         },
     })?;
