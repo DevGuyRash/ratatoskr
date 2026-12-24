@@ -1,4 +1,4 @@
-/* Moves the wall clock of every program that loads it by the number of seconds in CLOCK_FILE,
+/* Moves the wall clock of every program that loads it by the number of milliseconds in CLOCK_FILE,
  * read at each call, so a running program sees time pass. Test support only: the programs under
  * test are the shipped ones and know nothing of it. */
 #define _GNU_SOURCE
@@ -22,8 +22,13 @@ static long long moved(void) {
 
 int clock_gettime(clockid_t clock, struct timespec *now) {
     int result = (int)syscall(SYS_clock_gettime, clock, now);
-    if (result == 0 && (clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE))
-        now->tv_sec += moved();
+    if (result == 0 && (clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE)) {
+        long long time = moved() * 1000000 + now->tv_nsec;
+        long long part = time % 1000000000;
+        if (part < 0) part += 1000000000;
+        now->tv_sec += (time - part) / 1000000000;
+        now->tv_nsec = part;
+    }
     return result;
 }
 

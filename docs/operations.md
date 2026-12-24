@@ -268,6 +268,8 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 Credentials (30 days) are renewed when 10 days are left.
 
+**Keep every computer's clock within a minute of the server's.** A smaller difference stops nothing; joining the organization then takes up to a minute longer. Beyond a minute, commands answer `policy-input-stale` and their reason names the clocks. Set the clock right and repeat the command.
+
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 
 ### Back up
