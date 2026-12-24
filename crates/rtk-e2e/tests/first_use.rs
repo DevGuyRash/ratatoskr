@@ -702,6 +702,10 @@ fn a_first_conversation() {
         let reply = machine.rtk(Some("helper"), &["dm", person]);
         (reply["status"] == "completed").then(|| text(&reply["result"], "space").to_owned())
     });
+    // The agent adds the person, whose own device takes that in a moment later.
+    machine.eventually("the person is in the space too", || {
+        (machine.rtk(None, &["space", "get", &space])["status"] == "completed").then_some(())
+    });
     machine.done(
         None,
         &["space", "create", "--name", "team", "--without-separation"],
