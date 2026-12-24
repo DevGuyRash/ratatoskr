@@ -283,7 +283,13 @@ fn image() {
     back.release_trust = None;
     back.apply().unwrap();
     assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"first");
-    let mut second = released(&desk, "second", 3, None);
+    // Going back withdrew the version it left: the same release is refused, though its signers
+    // log it again as the newest, and what follows needs a version of its own.
+    let mut withdrawn = released(&desk, "second", 3, None);
+    withdrawn.release_trust = None;
+    refused(withdrawn.apply(), Outcome::PolicyDenied);
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"first");
+    let mut second = released(&desk, "second", 4, None);
     second.release_trust = None;
     second.apply().unwrap();
 
@@ -299,7 +305,7 @@ fn image() {
         (1001, 0o600)
     );
     // A record this build is not covered by goes with the build it covered.
-    let mut third = released(&desk, "third", 4, None);
+    let mut third = released(&desk, "third", 5, None);
     third.conformance = None;
     third.apply().unwrap();
     assert!(!at("etc/ratatoskr/conformance.rce").exists());
@@ -319,7 +325,7 @@ fn image() {
 
     // Two runs of an upgrade cut off before they replaced anything, then the same upgrade: what
     // is on disk is still the version before both.
-    let fourth = released(&desk, "fourth", 5, None);
+    let fourth = released(&desk, "fourth", 6, None);
     let failing = |release: &str, failpoints: &str| {
         let status = Command::new("/proc/self/exe")
             .args(["installation-apply", release])
