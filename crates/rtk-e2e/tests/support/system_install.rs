@@ -480,6 +480,19 @@ impl Release {
         }
         options
     }
+    /// The same for an earlier version, whose record says nothing of going back to it.
+    fn without_a_word(&self, executable: &Path) -> Vec<String> {
+        let (version, _) = self.version(executable);
+        assert!(version < self.accepted.load(Ordering::Relaxed));
+        let bytes = fs::read(executable).unwrap();
+        let record = self.desk.release(version, &bytes, None, None).unwrap();
+        vec![
+            "--executable".into(),
+            executable.to_str().unwrap().into(),
+            "--release".into(),
+            self.write("without-a-word.release", &record),
+        ]
+    }
     fn write<T: serde::Serialize>(&self, name: &str, record: &T) -> String {
         fs::write(
             self.directory.join(name),
@@ -709,7 +722,7 @@ async fn base(report: &mut Report) {
     );
     refused(&unprivileged, "policy-denied");
     let foreign = install(&with(stranger.options(&rtkd, false), &first));
-    assert_eq!(foreign["reply"]["status"], "reported", "{foreign}");
+    refused(&foreign, "signature-invalid");
     assert!(!Path::new("/etc/ratatoskr").exists() && !Path::new("/opt/ratatoskr").exists());
     report.step(
         "an installation is root's alone to make, from a release the pinned signers and their witnessed log carry",
@@ -875,7 +888,9 @@ async fn base(report: &mut Report) {
             writeln!(child.stdin.take().unwrap(), "{}", answer[2]).ok();
             child.wait_with_output().unwrap()
         };
-        assert!(!admit(OPERATOR).status.success());
+        let by_operator = admit(OPERATOR);
+        let said = String::from_utf8_lossy(&by_operator.stderr);
+        assert!(said.starts_with("policy-denied: "), "{said}");
         let admitted = admit(0);
         assert!(
             admitted.status.success(),
@@ -1324,8 +1339,12 @@ async fn upgrades(world: &World, report: &mut Report) {
         .unwrap()
         .write_all(b"\nnext version")
         .unwrap();
-    let foreign = install(&stranger.options(&next, true));
-    assert_eq!(foreign["reply"]["status"], "reported", "{foreign}");
+    // It is a later version of theirs as well, so that only who signed it is wrong.
+    stranger.installed(rtkd);
+    refused(
+        &install(&stranger.options(&next, true)),
+        "signature-invalid",
+    );
     let mut other_trust = release.options(&next, true);
     other_trust.extend(stranger.trust());
     refused(&install(&other_trust), "policy-denied");
@@ -1343,6 +1362,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     .unwrap();
     systemctl(&["daemon-reload"]);
     let failed = install(&release.options(&next, true));
+    refused(&failed, "failed");
     assert!(
         failed["reply"]["reason"]
             .as_str()
@@ -1374,7 +1394,7 @@ async fn upgrades(world: &World, report: &mut Report) {
         release.options(&broken, true),
         &["--operator", "other"],
     ));
-    assert_eq!(failed["reply"]["status"], "reported", "{failed}");
+    refused(&failed, "failed");
     assert!(
         failed["reply"]["reason"]
             .as_str()
@@ -1395,10 +1415,7 @@ async fn upgrades(world: &World, report: &mut Report) {
     }
     use_once();
     // An earlier release is installed again only on the signers' word that it may be.
-    let mut unsigned = release.options(&next, true);
-    unsigned.splice(1..2, [rtkd.to_str().unwrap().to_owned()]);
-    let unsigned = install(&unsigned);
-    assert_eq!(unsigned["reply"]["status"], "reported", "{unsigned}");
+    refused(&install(&release.without_a_word(rtkd)), "policy-denied");
     // Upgrades to a version that cannot start, cut off before its files are in place, after them,
     // and when it is installed in full: the next run goes back before it does what it was asked.
     for point in [
@@ -1847,8 +1864,7 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
     );
     // A device of its own, linked in the shell it controls.
     refused(&ask(&["enroll", "--add-device"]), "separation-required");
-    // The value itself, sealed to its key: the proposal waits for the person's device, and
-    // nothing the agent signs is that.
+    // The value itself, sealed to its key: this credential's policy reveals it to nobody.
     let reveal = ask(&[
         "secret",
         "reveal",
@@ -1860,8 +1876,7 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         })
         .to_string(),
     ]);
-    assert!(reveal["reply"]["result"]["sealed"].is_null(), "{reveal}");
-    assert_ne!(reveal["reply"]["outcome"], "malformed", "{reveal}");
+    refused(&reveal, "policy-denied");
     // Asking a role to stop ends only what systemd starts again.
     let _ = ask(&["daemon", "stop", "--role", "custodian"]);
     earns_sc2("endpoint");
