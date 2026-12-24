@@ -609,9 +609,9 @@ async fn a_change_is_finished_although_the_identity_journal_stays_unreadable() {
 }
 
 /// Alice confirms another device of hers while the broker does not answer about one of her spaces.
-/// She has an answer long before the command line gives up.
+/// She has an answer long before the command line gives up, and the log names the device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_decision_is_answered_although_a_space_does_not_answer() {
+async fn a_decision_is_published_and_answered_although_a_space_does_not_answer() {
     let _serial = FAILPOINTS.lock().await;
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
@@ -649,6 +649,8 @@ async fn a_decision_is_answered_although_a_space_does_not_answer() {
     drop(slow);
     reported(confirmed.unwrap(), Outcome::DurablyQueued);
     assert!(took < std::time::Duration::from_secs(28), "{took:?}");
+    let left = rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    assert!(left.is_none(), "the log did not name the device yet");
     d.close().await;
     a.close().await;
     drop(laptop);

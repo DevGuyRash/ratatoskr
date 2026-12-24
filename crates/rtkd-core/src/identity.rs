@@ -255,12 +255,19 @@ pub async fn maintain_with(
     client: &BrokerClient,
     authority: Option<&SigningKey>,
 ) -> Result<Option<KtPublished>> {
+    // What people decided about this principal goes first: no space whose broker does not answer
+    // holds it up. The spaces follow whatever became of it, since a journal may stay unreadable.
+    let published = publish_with(endpoint, client, authority).await;
     // A change of a space whose answer never came holds up everything else there, the removals below
-    // among it. It goes first, so that no journal that cannot be read now holds it up in turn.
+    // among it.
     if let Err(error) = endpoint.finish_native_changes(client).await {
         tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
     }
-    let published = publish_with(endpoint, client, authority).await;
+    // A member that the journals say was revoked leaves the spaces this device may remove it from
+    // (§4.7). What stops that now is tried again next round.
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
+    }
     let _ = endpoint.finish_device_rotation(client).await;
     // A space whose state only one member has vouched for to this device is asked for a second
     // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.
@@ -308,11 +315,6 @@ async fn publish_with(
         .sync_member_identities(client)
         .await
         .map_err(domain)?;
-    // A member that those journals say was revoked leaves the spaces this device may remove it from
-    // (§4.7). What stops that now is tried again next round.
-    if let Err(error) = endpoint.remove_departed(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
-    }
     let Some(authority) = authority else {
         return journaled.map(|()| None);
     };
