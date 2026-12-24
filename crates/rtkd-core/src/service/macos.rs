@@ -48,8 +48,8 @@ const ACCOUNT: Duration = Duration::from_secs(30);
 const CUSTODIAN: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(200);
 
-/// The identifiers a new account is given, as both its user's and its group's. Apple's own end
-/// below 400, and people's accounts begin at 501.
+/// The identifiers a new account is given, as both its user's and its group's: the highest that is
+/// free. Nearly all of Apple's own are below 400, and people's accounts begin at 501.
 const IDENTIFIERS: std::ops::Range<u32> = 420..500;
 
 const LAUNCHCTL: &str = "/bin/launchctl";
@@ -415,6 +415,13 @@ fn process(described: &str) -> Option<i32> {
         .lines()
         .find_map(|line| line.trim().strip_prefix("pid = "))
         .and_then(|pid| pid.parse().ok())
+}
+
+/// What this construction does not stop, and only the person at this Mac can.
+pub(super) fn say_what_still_reaches_the_keys() {
+    eprintln!(
+        "rtkd: the services keep their keys under accounts of their own. Two things still open them to a program of your account: Full Disk Access, with which it reads them out of a snapshot of the disk, and an administrator's password. So give neither to your agents, nor to the terminal or app they run in (System Settings, Privacy & Security, Full Disk Access)"
+    );
 }
 
 /// Ask `services` to stop, if they can be.
