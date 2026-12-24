@@ -334,10 +334,12 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
     .await;
 
     for (daemon, text) in [(&guest, "hello from outside"), (&host, "welcome in")] {
-        let (_, sent) = daemon
+        // Sequenced at once or queued: what counts is that it arrives, below.
+        let (status, sent) = daemon
             .cli(&["send", "--space", &id, "--text", text], None)
             .await;
-        assert_eq!(sent["reply"]["outcome"], "durably-queued", "{sent}");
+        let queued = sent["reply"]["outcome"] == "durably-queued";
+        assert!(status.success() || queued, "{sent}");
     }
     inbox_has(&host, space, "hello from outside").await;
     inbox_has(&guest, space, "welcome in").await;
