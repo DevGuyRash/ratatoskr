@@ -175,6 +175,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             certificate: Some(*certificate),
         },
     };
+    let redeems = redeemed.is_some();
     let answered = dispatch(
         service,
         sessions,
@@ -202,10 +203,11 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
         }
         (Err(error), None) => return Err(error.into()),
     };
-    let (AuthorityResponse::DeviceCodeResult(Some(result)) | AuthorityResponse::Enrolled(result)) =
-        response
-    else {
-        return Ok((response, secret));
+    let result = match response {
+        AuthorityResponse::DeviceCodeResult(Some(result)) => result,
+        AuthorityResponse::Enrolled(result) if redeems => result,
+        // Whoever approved a device code hears that it is done, and takes on no identity.
+        response => return Ok((response, secret)),
     };
     // The archived approval survives restarts and can outlive the device's membership.
     let cert = &result.certificate.statement;
