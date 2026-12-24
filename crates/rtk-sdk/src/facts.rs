@@ -1275,23 +1275,14 @@ pub(crate) fn verify_tombstone_with(
         statement.signed_header.statement.retention_class,
     )?;
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
-    burners.extend(
-        record
-            .policy
-            .rights
-            .keys()
-            // The right counts when the burn was decided, whenever this endpoint learns of it.
-            .filter(|principal| {
-                let header = &statement.signed_header.statement;
-                crate::reporting::burns_as_reader(
-                    &record.policy,
-                    header,
-                    **principal,
-                    statement.time,
-                )
-            })
-            .copied(),
-    );
+    burners.extend(burners_at(&record.policy, statement));
+    // Whoever held the right where the log has the burn, when it could not be judged there yet.
+    if let Some(held) = ctx
+        .tx
+        .get::<BTreeSet<PrincipalId>>(BURNERS, &proof_digest)?
+    {
+        burners.extend(held);
+    }
     if verified_generation.is_some()
         && let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
         && let Some(requester) = roster.get(&request.statement.requester)
@@ -1447,6 +1438,36 @@ pub(crate) fn verify_tombstone_with(
         &envelope.generation,
     )?;
     Ok(Some(verified))
+}
+
+/// Who held the right to burn a message where the log has a burn of it that had to wait.
+const BURNERS: &str = "burn-burners";
+
+/// Who besides its author could burn the message of `tombstone` by `policy` when it was decided,
+/// whenever this endpoint learns of it.
+fn burners_at(policy: &crate::SpacePolicy, tombstone: &Tombstone) -> BTreeSet<PrincipalId> {
+    let header = &tombstone.signed_header.statement;
+    policy
+        .rights
+        .keys()
+        .filter(|principal| {
+            crate::reporting::burns_as_reader(policy, header, **principal, tombstone.time)
+        })
+        .copied()
+        .collect()
+}
+
+/// A burn that cannot be judged at its own position in the log is judged later, when who asked for
+/// it may have lost the right since. Keep who holds it here: that is what decides (PRD §8.6).
+pub(crate) fn keep_burners(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<()> {
+    let key = generation_key(tombstone)?;
+    if ctx.tx.exists(BURNERS, &key)? {
+        return Ok(());
+    }
+    let space = tombstone.statement.signed_header.statement.space;
+    let policy = crate::space::load(ctx.tx, space)?.policy;
+    ctx.tx
+        .put(BURNERS, &key, &burners_at(&policy, &tombstone.statement))
 }
 
 /// The key `device` signed `signed` with, among those its certificates and rotations ever named (§4.5).

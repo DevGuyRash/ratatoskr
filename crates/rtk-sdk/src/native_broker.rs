@@ -161,6 +161,13 @@ pub(crate) fn apply_notice(
             }
             let outcome = error.outcome();
             if outcome == Outcome::PolicyInputStale
+                && matches!(notice.notice, rtk_broker::wire::Notice::Burn(_))
+                && let Some((tombstone, _)) = notice.burn_proof.as_deref()
+                && tombstone.statement.message_ref()?.space == annotation.space
+            {
+                crate::facts::keep_burners(ctx, tombstone)?;
+            }
+            if outcome == Outcome::PolicyInputStale
                 && matches!(
                     notice.notice,
                     rtk_broker::wire::Notice::JoinRequest { .. }
