@@ -364,7 +364,7 @@ impl Installation {
                 .files
                 .keys()
                 .cloned()
-                .chain([super::custody_root()])
+                .chain([RECEIPT.into(), super::custody_root()])
                 .chain(self.receipt.services()?.into_iter().map(Service::state)),
         )?;
         Ok(())
