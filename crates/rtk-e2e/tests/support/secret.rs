@@ -155,6 +155,8 @@ impl Fixture {
         .await
         .unwrap();
         let ca = env.ca.cert_der().to_vec();
+        let log = rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&broker_state).unwrap());
+        let log = log.unwrap();
         let mut owner = Some((env, broker));
         let mut ready = Vec::new();
         for ((canary, anchor), (state, importing_device)) in
@@ -184,6 +186,9 @@ impl Fixture {
                 rtk_codec::to_vec(&remote).unwrap(),
             )
             .unwrap();
+            // `rtk connect` pins the broker's log with the broker. Without it the daemon believes only
+            // its own broker's log, and nobody is introduced to it.
+            std::fs::write(state.path().join("kt-trust.rce"), &log).unwrap();
             let postgres = if let Some(pg) = &env.pg {
                 let db = pg.cluster.create_database().await;
                 Some(pg.conninfo(&db))

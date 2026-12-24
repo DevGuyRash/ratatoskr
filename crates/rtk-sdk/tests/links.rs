@@ -1814,10 +1814,10 @@ async fn a_role_lets_a_member_create_links() {
         bob.endpoint.space_info(space).await.unwrap().cursor >= taken_back
     })
     .await;
-    assert_eq!(
-        prepare().await.unwrap_err().outcome(),
-        Outcome::PolicyDenied
-    );
+    // The same request again is the link that was made with it; another one is refused.
+    let another = drop_input(space, LinkLevel::L1, 3, &world);
+    let refused = bob.endpoint.prepare_link(another, world.origin(), None);
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
