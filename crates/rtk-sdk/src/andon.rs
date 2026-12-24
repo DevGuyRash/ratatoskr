@@ -133,6 +133,11 @@ pub(crate) fn apply(
         }
         (scope, andon)
     };
+    // Read in the log, a stop or its end is no longer one member's word.
+    let mut kept = kept(tx, record.space)?;
+    if kept.remove(&scope).is_some() {
+        keep(tx, record.space, &kept)?;
+    }
     let key = key(record.space, scope);
     // Only a member's work can be stopped: one for anybody else would stay in the state for good.
     if let AndonScope::Principal(principal) = scope
@@ -166,19 +171,50 @@ pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> R
     Ok(combined)
 }
 
+/// The stops this device knew when it came back to a space, by space. One member handed it the state,
+/// and nobody signs that a stop was lifted.
+const KEPT: &str = "andon-kept";
+/// Keep to `stops` in `space`, whatever the shared state says, until this is called again.
+pub(crate) fn keep(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    stops: &BTreeMap<AndonScope, Andon>,
+) -> Result<()> {
+    if stops.is_empty() {
+        tx.delete(KEPT, space.as_bytes())
+    } else {
+        tx.put(KEPT, space.as_bytes(), stops)
+    }
+}
+fn kept(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<AndonScope, Andon>> {
+    Ok(tx.get(KEPT, space.as_bytes())?.unwrap_or_default())
+}
+
 /// The andon on what this device itself starts or carries out in `space`: the one in force for its
-/// principal, and both controls while the device may be behind. What it never read may have been a
-/// stop, or have taken a right. Until another member was seen to hold the same state, its agents
-/// start nothing there. It says nothing about anybody else's work, and no shared event is judged
-/// by it.
+/// principal with the stops it keeps to, and both controls while the device may be behind. What it
+/// never read may have been a stop, or have taken a right. It says nothing about anybody else's work,
+/// and no shared event is judged by it.
 pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
-    if crate::missed::unsettled(ctx.tx, space)?.is_some() {
+    if crate::missed::hole(ctx.tx, space)?.is_some() {
         return Ok(Andon {
             pause_dispatch: true,
             stop_execution: true,
         });
     }
-    in_force(ctx.tx, space, ctx.principal()?)
+    let me = ctx.principal()?;
+    let mut combined = in_force(ctx.tx, space, me)?;
+    for (scope, stop) in kept(ctx.tx, space)? {
+        if [AndonScope::Space, AndonScope::Principal(me)].contains(&scope) {
+            combined.pause_dispatch |= stop.pause_dispatch;
+            combined.stop_execution |= stop.stop_execution;
+        }
+    }
+    Ok(combined)
+}
+/// Whether this device's agents are held in `space` by what only this device knows: it may be behind,
+/// or keeps to a stop that the member who let it in again does not know.
+pub(crate) fn held_here(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(crate::missed::hole(tx, space)?.is_some() || !kept(tx, space)?.is_empty())
 }
 
 impl Endpoint {

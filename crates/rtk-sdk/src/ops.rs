@@ -482,6 +482,20 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::missed::QUESTION if !own && !history_only => {
+                let device = header.statement.sender_device;
+                if let Err(error) =
+                    crate::missed::asked(ctx, record.space, (sender, device), bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::missed::COPY if !own => {
+                let device = header.statement.sender_device;
+                if let Err(error) = crate::missed::given(ctx, record.space, device, bytes) {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::acceptance::CONTROL if !history_only => {
                 if let Err(error) = crate::acceptance::receive(
                     ctx,

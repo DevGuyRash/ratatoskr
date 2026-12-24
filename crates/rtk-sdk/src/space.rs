@@ -581,6 +581,15 @@ impl SpacePolicy {
             && self.permitted(principal, right)
     }
 
+    /// Whether `principal` holds anything at `now` that not every member holds. What a control of
+    /// anybody else can take away is only what its sender gave.
+    pub(crate) fn exceeds_a_member(&self, principal: PrincipalId, now: Timestamp) -> bool {
+        self.live_issuances(principal, now).next().is_some()
+            || self.rights_at(principal, now).iter().any(|right| {
+                right.as_str() != "report" && !MEMBER_RIGHTS.contains(&right.as_str())
+            })
+    }
+
     /// When `principal` stops holding `right`, which it holds at `now`, if nothing changes: the
     /// role or grant that confers it runs out and none that lasts longer does.
     pub(crate) fn runs_out(
@@ -2735,7 +2744,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text,
         auditor: record.policy.auditor,
         confirmation: crate::newcomer::confirmation(ctx, space)?,
-        agents_held: crate::missed::unsettled(ctx.tx, space)?.is_some(),
+        agents_held: crate::andon::held_here(ctx.tx, space)?,
         verification: if epoch == 0 && roster.is_empty() {
             rtk_kt::VerificationState::Unchecked
         } else {
@@ -4415,6 +4424,7 @@ pub(crate) fn link_grant(
         &staged.introduced,
     )?;
     crate::state_control::require_room(ctx, staged.record.space)?;
+    crate::missed::require_no_hole(ctx.tx, staged.record.space)?;
     let policy = admission_policy(&staged.record, &members, ctx.now);
     check_admission(
         ctx.tx,
@@ -4744,8 +4754,6 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let consented = authorized(&pending);
     let expected = statement.group.clone();
     let space = statement.space;
-    let disputed =
-        crate::contradiction::disputed(ctx.tx, space, None)?.contains(&statement.inviter);
     if behind.is_some() {
         end_stay(ctx, space)?;
     }
@@ -4897,7 +4905,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         (statement.inviter_device, statement.inviter),
         &inviter_key,
         &welcome.state,
-        behind.as_ref().map(|record| (record, disputed)),
+        behind.as_ref(),
     );
     ctx.now = local_now;
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());

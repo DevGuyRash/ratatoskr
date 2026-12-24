@@ -2241,6 +2241,10 @@ pub(crate) fn derivative_narrowing_gate(
     author: PrincipalId,
     thread: rtk_types::ThreadId,
 ) -> Result<()> {
+    // The author may have narrowed it, and this device never read that.
+    if crate::missed::may_have_taken_back(ctx.tx, record.space, author)? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(
         NARROWING_PROJECTION,
         &rtk_codec::to_vec(&(record.space, author))?,

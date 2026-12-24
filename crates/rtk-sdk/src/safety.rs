@@ -316,6 +316,27 @@ pub(crate) fn constraints(
     }
     Err(Outcome::PolicyDenied.into())
 }
+/// Whether somebody who asked for the request in `message`, or for one it comes from, may have narrowed
+/// it without this device having read that.
+pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    if !crate::missed::any(ctx.tx, message.space)? {
+        return Ok(false);
+    }
+    let mut current = crate::receive::message(ctx.tx, message.space, message.seq)?;
+    for _ in 0..=crate::receive::MAX_HOPS {
+        let Some(held) = current else {
+            break;
+        };
+        if crate::missed::may_have_taken_back(ctx.tx, message.space, held.sender)? {
+            return Ok(true);
+        }
+        current = match held.header.statement.parent_request {
+            Some(parent) => header_record(ctx, message.space, parent)?,
+            None => None,
+        };
+    }
+    Ok(false)
+}
 pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
     if crate::request::load(ctx.tx, space, request)?.is_some()
         || ctx

@@ -629,6 +629,8 @@ fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::admission_key::KEY_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
                     crate::space_close::CONTROL,
+                    crate::missed::QUESTION,
+                    crate::missed::COPY,
                 ]
                 .contains(&name.as_str()))
         }
@@ -1107,20 +1109,13 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     send_gate(ctx, entry.space)
 }
 
-/// The op class a non-request message carries in its header. A control that stops work or changes
-/// who may do what in the space says that it is one, and the sequencer orders commits against those
-/// ([`commit_rests_on`]). What members tell each other to keep the space going informs.
+/// The op class a non-request message carries in its header. A control that takes something away says
+/// that it is one ([`crate::state_control::takes_away`]), and the sequencer orders commits against
+/// those of whoever may change authority ([`commit_rests_on`]). What members tell each other to keep the space going informs.
 fn default_op_class(payload: &Payload) -> OpClass {
     match (payload.kind(), payload) {
-        (Kind::Control, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }))
-            if !crate::state_control::changes_authority(name)
-                && ![
-                    crate::andon::ANDON_CONTROL,
-                    crate::andon::LEGACY_ANDON_CONTROL,
-                    crate::safety::CONTROL,
-                    crate::space_close::CONTROL,
-                ]
-                .contains(&name.as_str()) =>
+        (Kind::Control, Payload::Control(rtk_proto::ControlPayload::Domain { .. }))
+            if !crate::state_control::takes_away(payload) =>
         {
             OpClass::Inform
         }
@@ -1154,7 +1149,7 @@ pub(crate) fn commit_rests_on(
 /// the right away is on its way ahead of it. The sequencer leaves that one to its author. It is
 /// refused too while this device may have lost the right without hearing of it.
 pub(crate) fn require_lasting(ctx: &Ctx<'_>, record: &SpaceRecord, right: &str) -> Result<()> {
-    crate::missed::require_none_absent(ctx.tx, record.space)?;
+    crate::missed::require_rights_known(ctx.tx, record.space)?;
     let me = ctx.principal()?;
     let mut policy = record.policy.clone();
     for payload in open_changes(ctx.tx, record.space)? {

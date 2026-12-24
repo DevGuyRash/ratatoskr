@@ -507,6 +507,9 @@ pub(crate) fn revalidate_execution(
     if !crate::coordination::wait_gate(ctx, message)? {
         return Ok(Err(Outcome::DependencyMissing));
     }
+    if crate::safety::may_be_constrained(ctx, message)? {
+        return Ok(Err(Outcome::PolicyInputStale));
+    }
     revalidate_at(ctx, record, message, true)
 }
 fn revalidate_at(

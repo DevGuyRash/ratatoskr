@@ -203,6 +203,17 @@ pub(crate) fn record_revocation(
     Ok(())
 }
 
+/// This device comes back to `space` with the state of a member. An approval is no part of that, and
+/// whether one was revoked meanwhile nobody tells it: what was not used yet has to be given again.
+pub(crate) fn forget_unused(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    for (key, held) in tx.scan::<HeldApproval>(kind::APPROVAL, space.as_bytes())? {
+        if !consumed(tx, &held.approval.digest()?)? {
+            tx.delete(kind::APPROVAL, &key)?;
+        }
+    }
+    Ok(())
+}
+
 /// An approval as this endpoint holds it: the signed statement and the device that sent it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HeldApproval {
@@ -451,6 +462,10 @@ pub(crate) fn held_for(
         let Ok(digest) = approval.approval.digest() else {
             continue;
         };
+        // Its approver may have revoked it, and this device never read that.
+        if crate::missed::may_have_taken_back(ctx.tx, space, approval.principal)? {
+            continue;
+        }
         if ctx.tx.exists(kind::APPROVAL_REVOKED, &digest.0)? {
             continue;
         }

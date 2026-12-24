@@ -105,7 +105,7 @@ pub(crate) fn reject_commit(
     }
     // One that missed a control may be judging without what the commit rests on. The lock is in the
     // group's own state.
-    if !breaks_lock && crate::missed::unsettled(ctx.tx, space)?.is_some() {
+    if !breaks_lock && crate::missed::any(ctx.tx, space)? {
         return space::contradict_with(ctx, space, crate::missed::BEHIND);
     }
     space::contradict_with(ctx, space, "invalid-commit")

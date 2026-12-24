@@ -74,6 +74,50 @@ pub(crate) fn changes_authority(name: &str) -> bool {
     ]
     .contains(&name)
 }
+/// Whether `payload` may take something from somebody: a right, a permission, or work that was going
+/// on. Its header says so (`op_class: control`), because whoever never reads it has to know that it
+/// may lack that ([`crate::missed`]). Of the space's own state, one that does not say it is void.
+///
+/// The space's host learns by it which controls take something away, and not what.
+pub(crate) fn takes_away(payload: &Payload) -> bool {
+    let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
+        return false;
+    };
+    changes_authority(name)
+        || [
+            crate::andon::ANDON_CONTROL,
+            crate::andon::LEGACY_ANDON_CONTROL,
+            crate::approval::REVOKE_CONTROL,
+            crate::bridge_approval::DETACHED,
+            crate::derivation::CONSENT_CONTROL,
+            crate::governance::NARROWING_CONTROL,
+            crate::join_link::ENDED_CONTROL,
+            crate::links::REVOKED_CONTROL,
+            crate::reporting::CONTROL,
+            crate::safety::CONTROL,
+            crate::safety::CONSTRAINT_CONTROL,
+            crate::space_close::CONTROL,
+        ]
+        .contains(&name.as_str())
+        || is_call_control(name) && call_takes_away(body)
+}
+/// Whether the state control `name` says only who confirms whose admission. No other one is judged by
+/// that, so one that is read late counts wherever it is read.
+pub(crate) fn stands_alone(name: &str) -> bool {
+    [
+        crate::newcomer::ANCHOR_CONTROL,
+        crate::newcomer::REQUEST_CONTROL,
+    ]
+    .contains(&name)
+}
+#[cfg(feature = "calls")]
+fn call_takes_away(body: &[u8]) -> bool {
+    crate::calls::takes_away(body)
+}
+#[cfg(not(feature = "calls"))]
+fn call_takes_away(_: &[u8]) -> bool {
+    false
+}
 #[cfg(feature = "calls")]
 fn is_call_control(name: &str) -> bool {
     name == crate::calls::CONTROL
@@ -184,8 +228,9 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
-    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`).
-    if changes_authority(name) && header.statement.op_class != rtk_types::OpClass::Control {
+    // The sequencer orders commits against these by their headers (`rtk_broker::wire::CommitBasis`), and
+    // a member that never reads one learns from its header that it lacks it.
+    if takes_away(&body.payload) && header.statement.op_class != rtk_types::OpClass::Control {
         return Err(Outcome::HeaderMismatch.into());
     }
     let author = Author::of(&roster, header.statement.sender_device)?;
@@ -203,7 +248,7 @@ pub(crate) fn apply(
             return crate::newcomer::receive_anchor(ctx, space, &author, bytes);
         }
         crate::newcomer::REQUEST_CONTROL => {
-            return crate::newcomer::receive_request(ctx, space, author.device, bytes);
+            return crate::newcomer::receive_request(ctx, space, author.device);
         }
         crate::permission::ENDED_CONTROL => {
             return crate::permission::apply_ended(ctx, space, &author, bytes);

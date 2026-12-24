@@ -124,6 +124,36 @@ impl CallCommand {
 pub(crate) fn without_content(name: &str, body: &[u8]) -> bool {
     name == CONTROL && decode(body).is_ok_and(|command| command.without_content())
 }
+/// Whether the call control in `body` ends the call, silences somebody or changes how anybody may
+/// speak.
+pub(crate) fn takes_away(body: &[u8]) -> bool {
+    decode(body).is_ok_and(|command| {
+        matches!(
+            command,
+            CallCommand::End { .. } | CallCommand::Mute { .. } | CallCommand::SpeakingMode { .. }
+        )
+    })
+}
+/// The call and the speaking policy of `space` as this device holds them, its media negotiation
+/// included, to go back to ([`restore`]).
+pub(crate) type Kept = (Option<CallSession>, Option<SpeakingPolicy>);
+pub(crate) fn kept(tx: &Tx<'_>, space: SpaceId) -> Result<Kept> {
+    Ok((
+        tx.get(STATE, space.as_bytes())?,
+        tx.get(MODE, space.as_bytes())?,
+    ))
+}
+pub(crate) fn restore(tx: &Tx<'_>, space: SpaceId, (call, mode): &Kept) -> Result<()> {
+    match call {
+        Some(call) => save(tx, call)?,
+        None => tx.delete(STATE, space.as_bytes())?,
+    }
+    match mode {
+        Some(mode) => tx.put(MODE, space.as_bytes(), mode)?,
+        None => tx.delete(MODE, space.as_bytes())?,
+    }
+    tx.delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
+}
 fn decode(bytes: &[u8]) -> Result<CallCommand> {
     Ok(rtk_codec::from_slice_with_limits(
         bytes,

@@ -1637,14 +1637,14 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let annotation = deliver.annotation.clone();
             let header = deliver.header.clone();
             let mls = deliver.mls.clone();
-            // Whether the item came as the broker describes it, content included, and in its order.
-            let received = !mls.is_empty()
-                && statement.space == header.statement.space
+            // Whether the item came as the broker describes it and in its order, and with its content.
+            let as_described = statement.space == header.statement.space
                 && header
                     .digest()
                     .is_ok_and(|digest| digest == statement.header_digest)
                 && facts::sequencer_generation(ctx.tx, statement.space)?
                     .is_none_or(|high| statement.generation >= high);
+            let received = as_described && !mls.is_empty();
             // A commit is signed with the key its sender's leaf holds before it, also when the
             // commit installs a rotated key there (§4.5).
             let before = (header.statement.op_class == OpClass::Membership)
@@ -1703,7 +1703,14 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 }
             };
             if ctx.unjudged.take() {
-                crate::missed::note(ctx, message.space, message.seq, received)?;
+                let device = header.statement.sender_device;
+                let signed = as_described
+                    && match facts::principal_of(ctx.tx, device)? {
+                        Some(sender) => sender_signed(ctx, &header, sender, device, before)?,
+                        None => false,
+                    };
+                let at = (message.space, message.seq, statement.delivered_at);
+                crate::missed::note(ctx, at, &header, (signed, received))?;
                 crate::secret_word::unread(ctx, &header.statement)?;
             }
             queue_report(ctx, &report)?;
@@ -2505,6 +2512,22 @@ fn foreign_delivery(
             )?));
         }
     };
+    take_opened(ctx, record, opened, &sender, mls, &plaintext, history_only)
+}
+
+/// Steps 2–5 for an opened message, and its effects: it joins the history, or is refused.
+fn take_opened(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    opened: Opened,
+    sender: &DeviceCertificate,
+    mls: Vec<u8>,
+    plaintext: &[u8],
+    history_only: bool,
+) -> Result<Processed> {
+    let annotation = opened.annotation().clone();
+    let header = opened.header().clone();
+    let message = annotation.statement.message_ref();
     let mut receipts = vec![device_receipt(
         ctx,
         ReceiptKind::DeliveredToEndpoint,
@@ -2557,9 +2580,9 @@ fn foreign_delivery(
             if name == space::ADMISSION_CONTROL);
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
-        judge_item(ctx, record, opened, &sender, Boundary::Dispatch)
+        judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
-    let validated = match judged.and_then(|judged| apply_consent(ctx, record, &sender, judged)) {
+    let validated = match judged.and_then(|judged| apply_consent(ctx, record, sender, judged)) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
         Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
@@ -2610,7 +2633,7 @@ fn foreign_delivery(
             superseded_by: None,
             refused_at: None,
         },
-        Some(&plaintext),
+        Some(plaintext),
     )?;
     let refused = at_sequenced_time(ctx, &annotation, validated.body(), |ctx| {
         crate::ops::apply_sequenced(
@@ -2629,7 +2652,7 @@ fn foreign_delivery(
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
         crate::derivation::generation_seen(ctx, record.space, sender.principal, validated.body())?;
-        return Ok(Processed::Done(deny(
+        let refused = deny(
             ctx,
             &annotation,
             &header,
@@ -2638,7 +2661,18 @@ fn foreign_delivery(
             4,
             outcome,
             receipts,
-        )?));
+        )?;
+        // A change of the space's state that was void keeps its content, as long as any message does:
+        // a member that lacks it learns only from a copy that it changed nothing, and it is judged
+        // once more where one before it turns up ([`crate::missed`]).
+        if crate::state_control::of(&validated.body().payload).is_some() {
+            let key = seq_key(message.space, message.seq);
+            if let Some(held) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
+                ctx.tx
+                    .put_with_secret(kind::MESSAGE, &key, &held, Some(plaintext))?;
+            }
+        }
+        return Ok(Processed::Done(refused));
     }
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
     ctx.unjudged.set(false);
@@ -2649,6 +2683,89 @@ fn foreign_delivery(
         receipts,
         denial: None,
     }))
+}
+
+/// A copy of a control this device went on without, checked against what it holds of it. Only
+/// [`open_copy`] makes one.
+pub(crate) struct HeldCopy {
+    opened: Opened,
+    sender: DeviceCertificate,
+    plaintext: Zeroizing<Vec<u8>>,
+}
+impl HeldCopy {
+    pub(crate) fn payload(&self) -> &Payload {
+        &self.opened.body().payload
+    }
+}
+/// Open `body` as what the item `annotation` names carried: its sender signed `header`, which commits
+/// to the body (§9.4), so it is the sender's whoever hands it over.
+pub(crate) fn open_copy(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    body: &[u8],
+) -> Result<HeldCopy> {
+    let statement = &header.statement;
+    let plaintext = as_sent(statement, body).ok_or(Outcome::HeaderMismatch)?;
+    // The key its leaf holds, or one it held before, also of a member that left since.
+    let mut signers = space::roster(ctx, statement.space)?;
+    if let Some(principal) = facts::principal_of(ctx.tx, statement.sender_device)?
+        && let Some(facts) = facts::load(ctx.tx, principal)?
+    {
+        let chain = facts.chain.into_iter();
+        signers.extend(chain.map(|entry| entry.certificate.statement));
+    }
+    let sender = signers
+        .into_iter()
+        .filter(|signer| signer.device == statement.sender_device)
+        .find(|signer| header.verify(&signer.device_key).is_ok())
+        .ok_or(Outcome::SignatureInvalid)?;
+    let copy = Deliver {
+        annotation: annotation.clone(),
+        header: header.clone(),
+        mls: Vec::new(),
+    };
+    let opened = UnvalidatedMessage::from(copy).open(
+        &crate::sequencer::key(ctx, statement.space)?,
+        &sender.device_key,
+        &header.aad()?,
+        &plaintext,
+    )?;
+    Ok(HeldCopy {
+        opened,
+        sender,
+        plaintext,
+    })
+}
+/// Take what `copy` carries as if it had come in its place. False if this device cannot judge it, or
+/// not yet.
+pub(crate) fn take_copy(ctx: &mut Ctx<'_>, copy: HeldCopy) -> Result<bool> {
+    let record = space::load(ctx.tx, copy.opened.header().statement.space)?;
+    let (sender, plaintext) = (&copy.sender, &copy.plaintext);
+    ctx.unjudged.set(false);
+    let taken = take_opened(ctx, &record, copy.opened, sender, Vec::new(), plaintext, false)?;
+    let Processed::Done(report) = taken else {
+        return Ok(false);
+    };
+    queue_report(ctx, &report)?;
+    Ok(!ctx.unjudged.take())
+}
+/// Judge a control of the space's state that this device holds once more on the state as it is now.
+pub(crate) fn judge_again(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    body: &SealedBody,
+) -> Result<std::result::Result<(), Outcome>> {
+    ctx.tx.raw().execute_batch("SAVEPOINT judged_again")?;
+    let judged = at_time(ctx, annotation.statement.delivered_at, |ctx| {
+        crate::state_control::apply(ctx, annotation, header, body)
+    });
+    if judged.is_err() {
+        ctx.tx.raw().execute_batch("ROLLBACK TO judged_again")?;
+    }
+    ctx.tx.raw().execute_batch("RELEASE judged_again")?;
+    verdict(judged)
 }
 
 /// Burn a held copy: its plaintext, its ciphertext, every flag and everything derived from its

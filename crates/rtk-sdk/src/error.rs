@@ -79,7 +79,7 @@ pub enum SdkError {
     Withheld(Withheld),
 }
 
-const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members and needs an answer from one who read it. Try again when one of them has been online.";
+const MAY_BE_BEHIND: &str = "This device missed something in the space that may have changed what it may do there. It asks the other members for a copy, or to let it in again. Try again when one who read it has been online.";
 
 /// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

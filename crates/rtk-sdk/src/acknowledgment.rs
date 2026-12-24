@@ -72,6 +72,11 @@ pub(crate) fn members_changed(
     Ok(())
 }
 
+/// Where `device` came into `space`, if this device was there then.
+pub(crate) fn member_since(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
+    tx.get(MEMBER_SINCE, &member_key(space, device))
+}
+
 /// Take what the sequencer published about a message this endpoint holds.
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
