@@ -2126,7 +2126,10 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                 .await?;
             endpoint
                 .run_changed(move |ctx| {
-                    if let Some(mut entry) = outbox::load(ctx.tx, id)? {
+                    // One that was delivered meanwhile is settled, whatever the broker says after.
+                    if let Some(mut entry) =
+                        outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits)
+                    {
                         if other == Outcome::PolicyInputStale
                             && outbox::signed_before_change(ctx, &entry)?
                         {
