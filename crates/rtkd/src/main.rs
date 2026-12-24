@@ -28,7 +28,8 @@ enum DeviceStep {
     Enroll {
         #[arg(long)]
         state_dir: PathBuf,
-        /// A file holding the invitation. Whoever has it can use it once, so delete it afterwards.
+        /// A file holding the invitation, or the enrollment link you were sent. Whoever has it can
+        /// use it once, so delete it afterwards.
         #[arg(long)]
         invitation: PathBuf,
     },

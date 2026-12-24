@@ -290,6 +290,15 @@ async fn deployment(
         let text = std::fs::read_to_string(&broker_config).unwrap();
         std::fs::write(&broker_config, text.replace("[operator]\n", &named)).unwrap();
     }
+    // Strangers know each other by the broker's own log alone, which its operator hands out with the
+    // broker's address, as for a shipped server.
+    let log = (!introduced).then(|| {
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
+        assert_ne!(text, own);
+        std::fs::write(&broker_config, own).unwrap();
+        rtk_sdk::local_broker::kt_trust(&broker_state).unwrap()
+    });
     let (broker, address, mode) =
         Process::broker(&broker_config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
@@ -317,6 +326,10 @@ async fn deployment(
         .unwrap();
         if !known.is_empty() {
             static_kt::pin(state.path());
+        }
+        if let Some(log) = &log {
+            let log = rtk_codec::to_vec(log).unwrap();
+            std::fs::write(state.path().join("kt-trust.rce"), log).unwrap();
         }
         drop(keys(state.path()).await);
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();

@@ -136,6 +136,39 @@ impl RemoteRoute {
             .as_str()
             .replacen("wss://", "https://", 1))
     }
+
+    /// A network that reaches the broker at `origin` over its pinned trust, and no other.
+    fn network(self, origin: &rtk_net::Destination) -> Result<rtk_net::Network> {
+        pinned_network(origin, self.ca, self.addresses, self.identity.as_deref())
+    }
+}
+
+/// How the provisioned broker is reached now: at the operator's addresses, or where it is found on
+/// the LAN (§5.1).
+async fn provisioned_route(
+    provision: RemoteBrokerProvision,
+    lan: Option<&crate::lan::Lan>,
+) -> Result<RemoteRoute> {
+    let destination = rtk_net::Destination::parse(&provision.endpoint).map_err(domain)?;
+    let mut route = RemoteRoute {
+        endpoint: provision.endpoint,
+        ca: provision.ca,
+        addresses: provision.addresses,
+        identity: lan.and_then(crate::lan::Lan::identity),
+    };
+    // One found on the LAN is known by the operator's own authority alone.
+    if let Some(lan) = lan
+        && !route.ca.is_empty()
+    {
+        match lan.find(&destination, &route.ca).await {
+            Ok(Some(addresses)) => route.addresses = addresses,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
+            }
+        }
+    }
+    Ok(route)
 }
 
 /// The broker of this installation: its directory and the loopback port it listens on.
@@ -1022,27 +1055,37 @@ impl EndpointRuntime {
     /// A network that reaches the attached broker's origin, over its pinned trust, and no other.
     pub(crate) async fn broker_network(&self) -> Result<rtk_net::Network> {
         let (origin, route) = self.broker_route().await?;
-        pinned_network(
-            &rtk_net::Destination::parse(&origin).map_err(domain)?,
-            route.ca,
-            route.addresses,
-            route.identity.as_deref(),
-        )
+        route.network(&rtk_net::Destination::parse(&origin).map_err(domain)?)
     }
 
-    /// A network that reaches a link's origin (§13.4): the attached broker's own origin over its
-    /// pinned certificate, any other `https` origin over the public roots. It reaches that origin
-    /// and no other.
+    /// A network that reaches a link's origin (§13.4): the origin of this device's own broker over
+    /// its pinned certificate, any other `https` origin over the public roots. It reaches that
+    /// origin and no other.
     pub(crate) async fn link_network(&self, origin: &str) -> Result<rtk_net::Network> {
         let destination = rtk_net::Destination::parse(origin).map_err(domain)?;
         if destination.protocol() != rtk_net::Protocol::Https {
             return Err(Error::malformed("link origin"));
         }
-        if self.broker_origin().await.is_ok_and(|broker| {
-            rtk_net::Destination::parse(&broker)
+        let serves = |broker: &str| {
+            rtk_net::Destination::parse(broker)
                 .is_ok_and(|broker| broker.origin() == destination.origin())
-        }) {
-            return self.broker_network().await;
+        };
+        let own = match self.broker_route().await {
+            Ok((origin, route)) => serves(&origin).then_some(route),
+            // A device that is still to be enrolled has no session. Its operator's files say how its
+            // broker is reached, and the link that enrolls it is there (§4.2, §13.5).
+            Err(_) => match load_remote_provision(&self.state_dir)? {
+                Some(provision)
+                    if serves(&provision.endpoint.replacen("wss://", "https://", 1)) =>
+                {
+                    let lan = crate::lan::Lan::load(&self.state_dir)?;
+                    Some(provisioned_route(provision, lan.as_ref()).await?)
+                }
+                _ => None,
+            },
+        };
+        if let Some(route) = own {
+            return route.network(&destination);
         }
         let mut policy = rtk_net::NetworkPolicy::default();
         policy.allowed_origins.insert(destination.origin().clone());
@@ -1580,25 +1623,7 @@ impl EndpointRuntime {
                 let _ = session.client.stop().await;
             }
         }
-        let destination = rtk_net::Destination::parse(endpoint).map_err(domain)?;
-        let mut route = RemoteRoute {
-            endpoint: endpoint.to_owned(),
-            ca: provision.ca,
-            addresses: provision.addresses,
-            identity: lan.as_ref().and_then(crate::lan::Lan::identity),
-        };
-        // One found on the LAN is known by the operator's own authority alone.
-        if let Some(lan) = &lan
-            && !route.ca.is_empty()
-        {
-            match lan.find(&destination, &route.ca).await {
-                Ok(Some(addresses)) => route.addresses = addresses,
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
-                }
-            }
-        }
+        let route = provisioned_route(provision, lan.as_ref()).await?;
         // The broker refuses a lapsed credential, so a due one is asked for before.
         if let Err(error) = crate::renewal::ask(self).await {
             tracing::warn!(outcome = %error.outcome(), "the organization's authority gave no renewed credential");

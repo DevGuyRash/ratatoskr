@@ -1311,6 +1311,104 @@ fn a_team_space_spans_two_machines() {
     running.stop();
 }
 
+/// The operator lets people in by links alone (§13.5, §13.8): a new agent and a new person become
+/// somebody of the organization, and the agent then comes into a team space as a guest. Each time
+/// the operator compares a code and says yes on a device their agents cannot reach.
+#[test]
+fn a_link_brings_an_agent_a_person_and_a_guest_onto_a_server() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let operator = &server.machine;
+    let phone = second_device::SecondDevice::new(&operator.disk.path().join("phone"), None);
+    let invitation = operator.done(&["enroll", "--add-device"]);
+    let admit = phone.join(&rtkd(), &invitation);
+    let admitted = operator.done(&admit.each_ref().map(String::as_str));
+    phone.finish(&rtkd(), &admitted);
+    let create = ["space", "create", "--name", "Team"];
+    let team = operator.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
+
+    // What the creator does with whoever redeemed `link`: the code is the one that they were told.
+    let say_yes = |link: &str, who: &str, code: &str| {
+        let waiting = operator.wait_for(&["link", "get", link], |view| {
+            let waiting = view.pointer(who)?;
+            waiting["proposal"].is_string().then(|| waiting.clone())
+        });
+        assert_eq!(waiting["code"], code, "both sides show one code");
+        let ask = json!({"proposal": waiting["proposal"]}).to_string();
+        let proposal = operator.done(&["proposal", "get", "--args", &ask]);
+        let (_, confirmation) = phone.confirm(&rtkd(), "confirm", &proposal.to_string());
+        let confirmed = operator.rtk(&["confirm", "--args", &confirmation]);
+        assert_eq!(
+            confirmed["reply"]["outcome"], "durably-queued",
+            "{confirmed}"
+        );
+    };
+    let link = |terms: &[&str]| {
+        let made = operator.done(&[&["invite", team.as_str(), "--link"], terms].concat());
+        let text = |field: &str| made[field].as_str().unwrap().to_owned();
+        (text("link"), text("share_url"))
+    };
+
+    // An agent. Its machine redeems the link, and does so again once the operator said yes.
+    let (made, url) = link(&["--enroll", "agent"]);
+    let ada = server.join();
+    std::fs::write(ada.invitation(), &url).unwrap();
+    let at = format!("@{}", ada.invitation().display());
+    let enroll = ["--start-daemon", "enroll", "--link", &at];
+    let seen = ada.done(&enroll);
+    assert!(seen["credential"].is_null(), "nobody decided yet: {seen}");
+    say_yes(&made, "/enrolling", seen["code"].as_str().unwrap());
+    ada.wait_for(&enroll, |seen| seen["credential"].is_string().then_some(()));
+    let (ada_daemon, ada_id) = ada.up();
+    // It is good once.
+    let late = server.join();
+    std::fs::write(late.invitation(), &url).unwrap();
+    let at = format!("@{}", late.invitation().display());
+    let refused = late.rtk(&["--start-daemon", "enroll", "--link", &at]);
+    assert_eq!(refused["reply"]["outcome"], "not-found", "{refused}");
+
+    // A person, on a computer of theirs, with their passkey and their recovery code.
+    let (made, url) = link(&["--enroll", "person"]);
+    let petra = server.join();
+    std::fs::write(petra.invitation(), url).unwrap();
+    let mut client = Enrolling::start(&petra);
+    client.confirm();
+    let (_, code) = client.line_with("Code ");
+    say_yes(&made, "/enrolling", &code);
+    let written = client.finish();
+    assert_eq!(written.split('-').count(), 7, "{written}");
+    let (petra_daemon, _) = petra.up();
+
+    // Nobody came into the space by that. A join link brings the agent in, as a guest.
+    let ask = json!({ "space": team }).to_string();
+    let space = operator.done(&["space", "get", "--args", &ask]).to_string();
+    assert!(!space.contains(&ada_id), "{space}");
+    let (made, url) = link(&[]);
+    std::fs::write(ada.invitation(), url).unwrap();
+    let at = format!("@{}", ada.invitation().display());
+    let joining = ada.done(&["join", &at]);
+    assert_eq!(joining["guest_of"]["space_name"], "Team", "{joining}");
+    say_yes(
+        &made,
+        "/join/redeemers/0",
+        joining["code"].as_str().unwrap(),
+    );
+    ada.wait_for(&["space", "get", "--args", &ask], |space| {
+        space["space"].is_string().then_some(())
+    });
+    say(&ada, &team, "hello from a guest");
+    hears(operator, "hello from a guest");
+    say(operator, &team, "welcome in");
+    hears(&ada, "welcome in");
+    operator.done(&["link", "revoke", &made, "--remove-guests"]);
+    operator.wait_for(&["link", "get", &made], |view| {
+        (view["join"]["guests"] == json!([])).then_some(())
+    });
+    ada_daemon.stop();
+    petra_daemon.stop();
+    running.stop();
+}
+
 /// Two independent parties watch the server's log on machines of their own (§7.6). Members who
 /// connect with the new file require both of them.
 #[test]

@@ -59,6 +59,13 @@ impl IdentityCard {
         Ok(Self::of(ctx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?)
     }
 
+    /// This endpoint's own card for a stranger that judges it once. `policy-input-stale` until the log
+    /// shows this device.
+    pub(crate) fn own_proven(ctx: &Ctx<'_>) -> Result<Self> {
+        let device = ctx.identity()?.certificate.statement;
+        Self::provable(ctx, device.principal, std::slice::from_ref(&device))
+    }
+
     /// Whether a stranger can believe this endpoint's own card: the log shows this device.
     pub(crate) fn own_in_log(ctx: &Ctx<'_>) -> Result<bool> {
         let device = ctx.identity()?.certificate.statement;

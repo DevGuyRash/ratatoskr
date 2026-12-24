@@ -273,6 +273,7 @@ fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy)
         ctx.tx.delete(FALLEN, link.as_bytes())?;
     }
     crate::link_enroll::ended(ctx, link)?;
+    crate::link_join::ended(ctx, link)?;
     note_ended(ctx, space, link)?;
     crate::egress::end_link_path(ctx, space, link)
 }
@@ -1287,6 +1288,11 @@ impl Endpoint {
             if input.level == LinkLevel::L2 {
                 passphrase(pass.as_ref().map(|b| Zeroizing::new(b.to_vec())))?
                     .ok_or(Outcome::PolicyDenied)?;
+            }
+            // Whoever redeems a ticket may know nobody here, and believes the creator only by the
+            // log's word on this device: without it nobody could ever use the link.
+            if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+                crate::IdentityCard::own_proven(ctx)?;
             }
             let link = LinkId::from_bytes(ctx.random());
             let request = RequestId::from_bytes(ctx.random());

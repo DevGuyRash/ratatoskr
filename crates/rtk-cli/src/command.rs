@@ -941,7 +941,8 @@ pub struct InviteArgs {
     /// Withdraw the invitation instead, by the principal's ID.
     #[arg(long, conflicts_with = "link")]
     pub withdraw: bool,
-    /// Make a join link for the space and print it, with what to do when somebody redeems it.
+    /// Make a join link for the space and print it, with what to do when somebody redeems it. With
+    /// `--enroll`, a link that makes a new agent or person of your organization.
     #[arg(long)]
     pub link: bool,
     #[command(flatten)]
