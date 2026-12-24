@@ -380,6 +380,8 @@ Append `,address=IP` or `,authority=FILE` to a record when the witness has no pu
 
 ## Share spaces with another organization's server
 
+**This version does not offer it:** the commands below answer `capability-absent`, because the test across two servers has not passed ([what is open](FOLLOWUPS.md#spaces-and-members)). The steps are for a version that does.
+
 People of two organizations can share spaces once their servers peer and each organization lists the other as a partner (PRD §18.1). Both operators do the same steps. Each server needs [independent witnesses](#add-independent-witnesses) first: servers peer only over a log that somebody else watches too.
 
 1. Choose a port for the partner's server, and an address it reaches yours at:
@@ -449,6 +451,6 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 
 - **A lost disk ends the server.** Then you set up a new one and invite everybody again. A space cannot move to another server either.
 - **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
-- **A space holds people of at most two organizations,** and nothing tells its members that another organization's server runs it.
+- **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.

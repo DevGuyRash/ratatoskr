@@ -29,7 +29,6 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **On several computers:** set up a server, join a machine with its connection file and fingerprint, enroll an agent by invitation and a person with a passkey, write to each other, and work in a team space across two machines.
 - **Links that let somebody in:** send a link to a group, compare a short code with whoever used it, and say yes. They join as a guest. Another kind of link gives a new machine or a person an identity in your organization. A link lasts 24 hours at most.
 - **A comparison before somebody joins:** a space can demand that nobody, its server included, reads along. Whoever asks to join such a space then compares a code with the member who lets them in, and the other members refuse a request without it.
-- **Spaces with another organization:** two servers can be connected, and their people share direct conversations and groups. Both servers need independent witnesses, and each organization has to list the other ([how](operations.md#share-spaces-with-another-organizations-server)).
 - **Public spaces:** find one, join it and post. The server can read these spaces, and they say so.
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. A certificate dated by a wrong clock no longer shuts its owner out. The tests moved the clock for that.
 - **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
@@ -87,6 +86,7 @@ Do not rely on these.
 
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
+- **Letting somebody in or removing somebody just after a space's rules changed** can get stuck: the server refuses the change, and it stays pending on the device that made it. A repair is being read.
 
 ### What is missing
 
@@ -104,6 +104,7 @@ Do not rely on these.
 **People and spaces**
 
 - **Coming back by itself, for a device that missed a change of a space's rules,** such as a removed right or an emergency stop. Its own agents pause in that space until the members compare. If it is behind, the space stops on that device and does not come back by itself; go on in a new space.
+- **Sharing a space with people on another organization's server.** It is written and switched off, because its test across two servers has not passed.
 - **Moving a space to another server.** If its server is lost or signed two different histories, the members start a new space.
 - **Blocking somebody on all your devices at once.** A block holds on one device, so repeat it on every one.
 - **Letting a mention pull an agent into a thread.** The agent has to follow the thread.
@@ -137,7 +138,7 @@ AI models wrote this program and its tests, and other models read the changes. N
 
 A state is merged into `main` only after the complete check passed on exactly that commit, on GitHub's Linux machines. If you read this on `main`, it did. Tests that are marked as ignored are left out of it.
 
-Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, spaces across servers, consent, the telephone (switched off), delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
+Of the features that came in last, each was read by a fresh Claude model that had not written it. A GPT model also read links, the comparison code, consent, spaces across servers and the telephone (both switched off), delegates and the clearing up after broken calls. The faults they found were repaired, or are named in the register.
 
 **GPT did not read these parts:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine (switched off), and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
