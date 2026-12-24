@@ -447,7 +447,24 @@ impl Custodian {
         device_key: &rtk_crypto::VerifyingKey,
         grants: &[Signed<ControllerGrant>],
     ) -> IngestAnswer {
-        self.activate_inner(creator, handle, confirmation, device_key, grants)
+        self.activate_named(creator, handle, confirmation, device_key, grants, &[])
+            .await
+    }
+
+    /// [`Self::activate`] with evidence for the keys it rests on, which a custodian apart from its
+    /// endpoint needs before it seals an import to another custodian: whose key the confirming
+    /// device's is and whose each recipient custodian's. The person then confirmed exactly those
+    /// recipients on a device no agent reaches.
+    pub async fn activate_named(
+        &self,
+        creator: &CreatorContext,
+        handle: SecretHandleId,
+        confirmation: &Signed<CeremonyConfirmation>,
+        device_key: &rtk_crypto::VerifyingKey,
+        grants: &[Signed<ControllerGrant>],
+        evidence: &[crate::KeyEvidence],
+    ) -> IngestAnswer {
+        self.activate_inner(creator, handle, confirmation, device_key, grants, evidence)
             .await
             .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
@@ -459,6 +476,7 @@ impl Custodian {
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
         grants: &[Signed<ControllerGrant>],
+        evidence: &[crate::KeyEvidence],
     ) -> Result<IngestAnswer> {
         let pending = self
             .read(|state, _| {
@@ -474,6 +492,27 @@ impl Custodian {
             .map_err(|_| Error::new(Outcome::CeremonyRequired, "confirmation signature"))?;
         let ceremony = activates(statement, &pending.bundle.policy, grants)
             && pending.principal == creator.principal;
+        if !self.takes_named_keys() && self.names_others(&pending.recipients) {
+            if !ceremony
+                || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
+                || statement.rendered != activation_grant_digest(&pending.bundle.policy, grants)
+            {
+                return Err(Error::new(
+                    Outcome::CeremonyRequired,
+                    "sealing to another custodian needs its confirmation by name",
+                ));
+            }
+            let confirming = evidence
+                .iter()
+                .find(|evidence| evidence.named.statement.device == statement.device);
+            self.deciding_device(creator.principal, statement.device, device_key, confirming)
+                .await?;
+            for recipient in &pending.recipients {
+                if self.names_others(std::slice::from_ref(recipient)) {
+                    self.named_recipient(recipient, evidence).await?;
+                }
+            }
+        }
         if pending.origin == IngestOrigin::ImportFromDevice {
             // Registered where it will be used, never here.
             if !ceremony {
@@ -540,6 +579,10 @@ impl Custodian {
                 .await?;
             if pending.principal != creator.principal || bundle.policy.handle != handle {
                 return Err(Error::policy("finalize binding"));
+            }
+            if self.names_others(&pending.recipients) {
+                // The person confirmed another policy than the one brought now.
+                self.releases_to_named_keys()?;
             }
             let registered = self
                 .read(|state, _| {
@@ -749,6 +792,16 @@ impl Custodian {
         Ok(())
     }
 
+    /// Whether `recipients` name a custodian other than this one. A policy may name this one by a
+    /// key it has rotated since.
+    fn names_others(&self, recipients: &[CustodianRecipient]) -> bool {
+        let mut own = self.inner.keys.earlier_keys();
+        own.push(self.inner.keys.custodian_key());
+        recipients
+            .iter()
+            .any(|recipient| !own.contains(&recipient.custodian_key))
+    }
+
     /// Validate, register and seal one value (all creation paths).
     #[allow(clippy::too_many_arguments)]
     async fn create_from(
@@ -772,11 +825,17 @@ impl Custodian {
         };
         let value = value.with_entropy(entropy);
         self.check_creation(creator, &request, &bundle, &value)?;
-        // A policy may name this custodian by a key it has rotated since.
-        let mut own = self.inner.keys.earlier_keys();
-        own.push(self.inner.keys.custodian_key());
-        if (request.recipients.iter()).any(|r| !own.contains(&r.custodian_key)) {
-            self.releases_to_named_keys()?;
+        if self.names_others(&request.recipients) {
+            // An import waits here, sealed to this custodian, for the ceremony that shows whose the
+            // keys are. A value made here leaves at once.
+            match request.origin {
+                IngestOrigin::Import | IngestOrigin::ImportFromDevice => {
+                    self.can_check_named_keys()?;
+                }
+                IngestOrigin::Generate | IngestOrigin::Exchange => {
+                    self.releases_to_named_keys()?;
+                }
+            }
         }
         let version = version_id(policy.handle, policy.generation);
         let pending = |staged| PendingImport {

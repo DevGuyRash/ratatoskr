@@ -497,7 +497,15 @@ async fn prepare_put(
         crate::secret_sharing::with_others()?;
     }
     if !others.is_empty() {
-        peer(&context)?.releases_to_named_keys()?;
+        match metadata.origin {
+            // It waits at this custodian until its creator confirms whom it goes to.
+            IngestOrigin::Import | IngestOrigin::ImportFromDevice => {
+                peer(&context)?.checks_named_keys()?;
+            }
+            IngestOrigin::Generate | IngestOrigin::Exchange => {
+                peer(&context)?.releases_to_named_keys()?;
+            }
+        }
     }
     let others = recipients::custodians(&endpoint, metadata.space, &others).await?;
     // The slot this put fills: a new handle, or the next generation of an active secret the
@@ -1965,13 +1973,22 @@ async fn ceremony_inner(
     let answer = match creation::activation_decision(&record.proposal.decision)?.1 {
         // An import becomes usable only through the custodian's own check of this ceremony.
         None => {
-            peer(&context)?
+            let custodian = peer(&context)?;
+            let evidence = recipients::activation_evidence(
+                &endpoint,
+                custodian,
+                &record.policy,
+                confirmation.statement.device,
+            )
+            .await?;
+            custodian
                 .activate(
                     record.creator.clone(),
                     record.policy.handle,
                     confirmation.clone(),
                     key,
                     grants.clone(),
+                    evidence,
                 )
                 .await?
         }
@@ -2270,11 +2287,7 @@ async fn reveal(
             "secret reveal recipient",
         ));
     }
-    if peer(&context)?.releases_to_named_keys().is_err() {
-        return Err(Error::absent(
-            "this custodian stands apart from the daemon and cannot verify whose key a reveal goes to; read the value at its source, where it was issued",
-        ));
-    }
+    peer(&context)?.checks_named_keys()?;
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     endpoint
@@ -2539,6 +2552,12 @@ async fn confirm_reveal(
         holder,
         now,
     )?;
+    let evidence = if peer(context)?.stands_apart() {
+        let found = recipients::evidence(&endpoint, decision.recipient, confirmed.device).await?;
+        Some(Box::new(found))
+    } else {
+        None
+    };
     let answer = peer(context)?
         .gate(rtk_custodian::protocol::GateCall::Reveal(Box::new(
             rtk_custodian::protocol::RevealCall {
@@ -2574,6 +2593,7 @@ async fn confirm_reveal(
                 grants: granted,
                 confirmation: confirmation.clone(),
                 device_key: key,
+                evidence,
             },
         )))
         .await?;

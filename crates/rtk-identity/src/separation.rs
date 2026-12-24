@@ -42,6 +42,12 @@ pub const ORG_CONTROLLER_CUSTODY: StatementClass = StatementClass::new(
     KeyClass::IdentityAuthority,
 );
 
+/// The identity authority's word on whose key a device's key is.
+pub const NAMED_DEVICE: StatementClass = StatementClass::new(
+    "ratatoskr.identity.named-device",
+    KeyClass::IdentityAuthority,
+);
+
 /// A device's statement of its custodian and the conformance that earns its class.
 pub const DEVICE_CUSTODIAN: StatementClass =
     StatementClass::new("ratatoskr.identity.device-custodian", KeyClass::Device);
@@ -282,6 +288,67 @@ pub struct DeviceCustodian {
 impl Statement for DeviceCustodian {
     fn statement_class(&self) -> StatementClass {
         DEVICE_CUSTODIAN
+    }
+}
+
+/// Whose key a device's key is, as the org's identity authority says it from the principal's own
+/// journal (§7.6, §7.11, §17.5). A person's first device certifies itself, so no signature in the
+/// device-set chain or the log ties its key to the person; this one does, for whoever pins the org's
+/// root and reads no journal: a custodian that must not take the word of its endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedDevice {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// Its device.
+    pub device: DeviceId,
+    /// The device's key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// The controller keys in force that this device holds where no agent of the principal reaches
+    /// them ([`CustodyRecords::decides`]). With one, what it signs is its person's decision.
+    pub controllers: Vec<KeyMaterial>,
+    /// The device's own certificate of its custodian.
+    pub custodian: Option<Signed<rtk_proto::CustodianKeyCertificate>>,
+    /// When it was said.
+    pub at: Timestamp,
+    /// Until when it counts.
+    pub expires: Timestamp,
+}
+
+impl Statement for NamedDevice {
+    fn statement_class(&self) -> StatementClass {
+        NAMED_DEVICE
+    }
+}
+
+impl NamedDevice {
+    /// Check who said it against the pinned root of the org, and that it counts at `now`. The
+    /// custodian certificate, where there is one, is the named device's own.
+    pub fn verify<'a>(
+        signed: &'a Signed<Self>,
+        authority: &IdentityAuthorityKeyCertificate,
+        root: &crate::org::OrgRoot,
+        now: Timestamp,
+    ) -> Result<&'a Self, IdentityError> {
+        let named = &signed.statement;
+        root.certified(authority).verify(root, named.at)?;
+        signed
+            .verify(&authority.key)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        if now < named.at || now >= named.expires {
+            return Err(IdentityError::PolicyInputStale);
+        }
+        if named.controllers.len() > MAX_KEYS {
+            return Err(IdentityError::PolicyDenied);
+        }
+        if let Some(custodian) = &named.custodian {
+            let certificate = custodian
+                .verify(&named.key)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+            if certificate.device != named.device {
+                return Err(IdentityError::PolicyDenied);
+            }
+        }
+        Ok(named)
     }
 }
 

@@ -545,6 +545,7 @@ enum Command {
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
+        evidence: Vec<rtk_custodian::KeyEvidence>,
     },
     Generate {
         creator: rtk_custodian::protocol::CreatorContext,
@@ -704,23 +705,43 @@ impl CustodianPeer {
             Self::Remote(remote) => remote.shortfall(),
         }
     }
-    /// Refuse what this custodian will: to let a value out to a key this daemon names, by sealing
-    /// to somebody else's custodian or by a reveal, where it stands apart from this daemon
-    /// (`Custodian::releases_to_named_keys`). It decides; this says so before anybody is asked.
-    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
-        let apart = match self {
+    /// Whether this custodian stands apart from this daemon and so takes no key on its word
+    /// (`Custodian::takes_named_keys`).
+    pub(crate) fn stands_apart(&self) -> bool {
+        match self {
             Self::Local(_) => false,
             #[cfg(target_os = "linux")]
             Self::Service(_) => true,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) => !remote.vouched,
-        };
-        if apart {
+        }
+    }
+    /// Refuse what this custodian will: to let a value out to a key this daemon names without
+    /// evidence, by a relay or by sealing a value it makes to somebody else's custodian. It decides;
+    /// this says so before anybody is asked.
+    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+        if self.stands_apart() {
             return Err(Error::absent(
-                "a custodian apart from this daemon cannot verify whose key it is named, so it seals to no other and reveals nothing",
+                "a custodian apart from this daemon seals only an imported value to another custodian, once you confirm it on your other device; it makes none for one and passes none on",
             ));
         }
         Ok(())
+    }
+    /// Refuse what this custodian will even with evidence ([`rtk_custodian::KeyEvidence`]): one
+    /// apart from this daemon for which root pinned no organization and log checks no key.
+    pub(crate) fn checks_named_keys(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Self::Service(peer) = self
+            && peer.checks_keys()
+        {
+            return Ok(());
+        }
+        if !self.stands_apart() {
+            return Ok(());
+        }
+        Err(Error::absent(
+            "this custodian stands apart from the daemon and was given no organization and log to check whose key it is named, so it seals to no other and reveals nothing; read the value at its source, where it was issued",
+        ))
     }
     /// One command to the custodian on this host, for what only it can do: ingest from a local
     /// creator, confined cells and the egress proxy. A remote custodian takes gate calls only.
@@ -751,6 +772,7 @@ impl CustodianPeer {
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
+        evidence: Vec<rtk_custodian::KeyEvidence>,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
@@ -760,6 +782,7 @@ impl CustodianPeer {
                     confirmation,
                     device_key,
                     grants,
+                    evidence,
                 })?)
                 .await?,
         )? {
@@ -1599,9 +1622,17 @@ impl Calls {
                 confirmation,
                 device_key,
                 grants,
+                evidence,
             }) => Answer::Ingest(Box::new(
                 self.custodian
-                    .activate(&creator, handle, &confirmation, &device_key, &grants)
+                    .activate_named(
+                        &creator,
+                        handle,
+                        &confirmation,
+                        &device_key,
+                        &grants,
+                        &evidence,
+                    )
                     .await,
             )),
             Ok(Command::DropBoxRecipient { drop_box }) => {

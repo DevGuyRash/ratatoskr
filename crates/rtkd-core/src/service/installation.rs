@@ -432,6 +432,37 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What root pinned for the custodian of `service` to check a named key with (§7.6, §17.5): the root
+/// of its org, from the broker's connection, and the log, each as the installer put it here. `None`
+/// where the installation was given no such connection. One that runs its own broker is its own
+/// authority and log, and has nothing independent to pin.
+pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins>> {
+    let configured = |kind: &str| match read_root_owned(&service.configured(kind, "rce"), MAX_FILE)
+    {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (Some(broker), Some(log)) = (configured("broker")?, configured("kt-trust")?) else {
+        return Ok(None);
+    };
+    let broker: crate::endpoint::RemoteBrokerProvision =
+        rtk_codec::from_slice(&broker).map_err(|_| Error::malformed("remote broker"))?;
+    let root = broker
+        .anchor
+        .org_root()
+        .map_err(|_| Error::malformed("pinned org root"))?;
+    let log =
+        crate::decode_trust_bundle(&log).map_err(|outcome| Error::refused(outcome, "log trust"))?;
+    Ok(Some(rtk_custodian::KeyPins {
+        root,
+        origin: log.origin,
+        log_key: log.log_key,
+        vrf: log.vrf,
+        witnesses: log.witnesses,
+    }))
+}
+
 /// The installed service whose state is `state` and whose remote broker the administrator set:
 /// [`adopt`] writes that over the service's own at every start.
 pub fn administered(state: &Path) -> Result<Option<Service>> {

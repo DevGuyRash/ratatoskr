@@ -1320,6 +1320,7 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
         )
         .unwrap(),
         device_key: device.verifying_key(),
+        evidence: None,
     };
     let digest = |grants: &[_]| {
         rtk_custodian::reveal::reveal_digest(

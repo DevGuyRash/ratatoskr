@@ -62,6 +62,7 @@ rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-proto.workspace = true
+rtk-identity.workspace = true
 rtk-policy.workspace = true
 rtk-secrets.workspace = true
 rtk-delivery.workspace = true
@@ -69,6 +70,7 @@ rtk-net.workspace = true
 rtk-links.workspace = true
 rtk-webhooks = { workspace = true, optional = true }
 rtk-ipc.workspace = true
+rtk-kt.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
