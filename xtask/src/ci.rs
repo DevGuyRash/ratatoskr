@@ -87,8 +87,8 @@ pub fn shared() -> Vec<Part> {
     for (kind, of) in [
         (Part::Lint as fn(Share) -> Part, 2),
         (Part::Programs, 3),
-        (Part::Tests, 12),
-        (Part::AllFeatures, 4),
+        (Part::Tests, 15),
+        (Part::AllFeatures, 5),
     ] {
         parts.extend((1..=of).map(|number| kind(Share { number, of })));
     }

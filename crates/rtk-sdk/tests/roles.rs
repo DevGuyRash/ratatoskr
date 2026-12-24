@@ -32,10 +32,22 @@ struct Team {
 }
 
 async fn team(seed: u64) -> Team {
-    let pki = common::system_pki();
+    team_of(seed, false).await
+}
+
+/// Alice's space with Bob in it, who is of the same org or of another.
+async fn team_of(seed: u64, two_orgs: bool) -> Team {
+    let mut pki = common::system_pki();
+    let other = two_orgs.then(|| {
+        let mut other = pki.peer_org(9);
+        // One broker serves both.
+        other.broker = pki.broker.clone();
+        other
+    });
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    let home = other.as_ref().unwrap_or(&pki);
+    let bob = Member::enroll(home, seed + 1, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -1347,4 +1359,33 @@ async fn a_member_mints_nothing_from_a_right_it_holds_through_a_grant() {
     assert_eq!(alice_serves(&t, request).await, Ok(()));
     t.a.close().await;
     t.b.close().await;
+}
+
+/// §18.6: Bob may write roles in Alice's space. Of her org, he hands on what the space lets a role
+/// carry; of another org, only what the space's policy gave him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_from_another_org_reaches_no_further_than_its_issuers_rights() {
+    for (seed, two_orgs) in [(9701, false), (9711, true)] {
+        let t = team_of(seed, two_orgs).await;
+        t.role(
+            RoleMutation::Create,
+            write("author", 0, &["role:create"], &[t.bob.principal]),
+        )
+        .await;
+        let hands_on = async |role: &str, right: &str| {
+            let write = write(role, 0, &[right], &[t.alice.principal, t.bob.principal]);
+            let endpoint = &t.bob.endpoint;
+            endpoint
+                .write_role(t.space, write, RoleMutation::Create)
+                .await
+        };
+        let wider = hands_on("wider", "invite").await;
+        if two_orgs {
+            assert_eq!(wider.unwrap_err().outcome(), Outcome::PolicyDenied);
+        } else {
+            t.b.wait_accepted(wider.unwrap(), WAIT).await.unwrap();
+        }
+        let held = hands_on("readers", "read").await.unwrap();
+        t.b.wait_accepted(held, WAIT).await.unwrap();
+    }
 }

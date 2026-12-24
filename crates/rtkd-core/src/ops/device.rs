@@ -89,6 +89,11 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::DeviceRevoke, Request::DeviceRevoke(input)) => {
+            let made = endpoint
+                .secrets_made_on(input.device)
+                .await
+                .map_err(domain)?;
+            let left = left_by_removal(&made);
             // Root on an installed service is the person who installed it, and nobody's agent.
             if crate::api::by_administrator() {
                 endpoint
@@ -100,19 +105,26 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
             {
-                return prepare(
-                    operation,
-                    endpoint,
-                    IdentityDecision::RemoveDevice {
+                let proposal = endpoint
+                    .prepare_identity_decision(IdentityDecision::RemoveDevice {
                         device: input.device,
-                    },
-                )
-                .await;
+                    })
+                    .await
+                    .map_err(domain)?;
+                return crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(left.as_deref().unwrap_or(CONFIRM)),
+                );
             }
             let committed =
                 crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
                     .await?;
-            crate::api::completed(operation, committed)
+            match left {
+                Some(left) => crate::api::done_but(operation, committed, &left),
+                None => crate::api::completed(operation, committed),
+            }
         }
         (OperationId::DeviceRotate, Request::DeviceRotate(input)) => {
             prepare(
@@ -208,6 +220,20 @@ fn view(
     })
 }
 
+/// What a person has to know when they remove a device that `made` secrets others hold (§7.11). The
+/// removal ends them, and nothing that device says can show that a server passed it on.
+fn left_by_removal(made: &[rtk_sdk::SecretGift]) -> Option<String> {
+    let until = made.iter().map(|gift| gift.expires).max()?;
+    let handles: Vec<_> = made.iter().map(|gift| gift.handle.to_string()).collect();
+    Some(format!(
+        "Removing this device ends the secrets it made and shared: {}. A server that hides the removal could let others go on using them until {}. To be certain, change these credentials at the services that issued them.",
+        handles.join(", "),
+        until.rfc3339()
+    ))
+}
+
+const CONFIRM: &str = "PRD §20.1: separated identity confirmation required";
+
 pub(super) async fn prepare(
     operation: OperationId,
     endpoint: &rtk_sdk::Endpoint,
@@ -221,6 +247,6 @@ pub(super) async fn prepare(
         operation,
         Outcome::CeremonyRequired,
         Some(proposal),
-        Some("PRD §20.1: separated identity confirmation required"),
+        Some(CONFIRM),
     )
 }

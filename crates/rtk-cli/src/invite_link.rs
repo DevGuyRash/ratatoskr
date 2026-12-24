@@ -1,11 +1,11 @@
-//! `rtk invite SPACE --link`: a join link from a few words, what its creator is told, and the
-//! short forms that show and end it (PRD §13.5, §13.8). The terms are those of `rtk link create`,
-//! which stays the way to every other choice.
+//! `rtk invite SPACE --link`: a join or enrollment link from a few words, what its creator is told,
+//! and the short forms that show and end it (PRD §13.5, §13.8). The terms are those of `rtk link
+//! create`, which stays the way to every other choice.
 
 use crate::{Invocation, SurfaceError};
 use rtk_api::{
     OperationId,
-    dto::{LinkCreateRequest, LinkJoinInput},
+    dto::{LinkCreateRequest, LinkEnrollInput, LinkJoinInput, TicketPrincipal},
 };
 use rtk_types::{LinkId, LinkLevel, SpaceId, ThreadId, Timestamp};
 
@@ -28,8 +28,20 @@ pub struct Terms {
     /// With `--link`: admit whoever redeems it without comparing codes first. Anybody who gets
     /// the link then joins, your server's host included, and the space is open-sealed while the
     /// link works.
-    #[arg(long, requires = "link")]
+    #[arg(long, requires = "link", conflicts_with = "enroll")]
     pub no_approval: bool,
+    /// With `--link`: make somebody new of your organization instead of a guest: the machine that
+    /// redeems the link gets an identity, and joins no space by it. You compare a code with it first.
+    #[arg(long, value_name = "KIND", requires = "link", conflicts_with_all = ["uses", "threads"])]
+    pub enroll: Option<Newcomer>,
+}
+
+/// Whom an enrollment link makes.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Newcomer {
+    Agent,
+    /// A person, whose first device redeems it.
+    Person,
 }
 
 /// What the creator was asked for, to be told again with the URL.
@@ -39,9 +51,10 @@ pub struct Told {
     uses: u32,
     threads: usize,
     approval: bool,
+    enroll: Option<Newcomer>,
 }
 
-/// The `link.create` of a join link into `space`.
+/// The `link.create` of a link into `space`, or of an enrollment link that `space` knows of.
 pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceError> {
     let lifetime = terms.expires.clone().unwrap_or_else(|| LONGEST.to_owned());
     let length = crate::link::parse_expiry(&lifetime).ok_or(SurfaceError::Malformed)?;
@@ -58,11 +71,14 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
     let uses = terms.uses.unwrap_or(1);
     let request = LinkCreateRequest {
         passphrase_transfer: None,
-        uses: Some(uses),
+        uses: terms.enroll.is_none().then_some(uses),
         shortener: None,
         space,
         level: LinkLevel::L1,
-        verb: rtk_policy::LinkVerb::JoinGuest,
+        verb: match terms.enroll {
+            None => rtk_policy::LinkVerb::JoinGuest,
+            Some(_) => rtk_policy::LinkVerb::Enroll,
+        },
         mode: if uses == 1 {
             rtk_policy::RetrievalMode::Once
         } else {
@@ -75,12 +91,19 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         approval: None,
         gateway_endpoint: None,
         secret_intake: None,
-        join: Some(LinkJoinInput {
+        join: terms.enroll.is_none().then(|| LinkJoinInput {
             threads: terms.threads.clone(),
             approve_on_redeem: !terms.no_approval,
             projection: None,
         }),
-        enroll: None,
+        enroll: terms.enroll.map(|who| LinkEnrollInput {
+            principal: match who {
+                Newcomer::Agent => TicketPrincipal::Agent,
+                Newcomer::Person => TicketPrincipal::Human,
+            },
+            approve_on_redeem: true,
+            org_ticket: None,
+        }),
     };
     let mut invocation = Invocation::new(
         OperationId::LinkCreate,
@@ -91,6 +114,7 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         uses,
         threads: terms.threads.len(),
         approval: !terms.no_approval,
+        enroll: terms.enroll,
     });
     Ok(invocation)
 }
@@ -98,25 +122,33 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
 impl Told {
     /// What the creator of link `link`, shared as `url`, reads.
     pub fn text(&self, link: &str, url: &str) -> String {
-        let who = if self.uses == 1 {
-            "one person".to_owned()
-        } else {
-            format!("up to {} people", self.uses)
+        let lifetime = &self.lifetime;
+        let mut text = match self.enroll {
+            None => self.guests(link, url),
+            Some(who) => {
+                let (who, run) = match who {
+                    Newcomer::Agent => (
+                        "a new agent",
+                        "On its machine, connected to your server (`rtk connect`) and without an \
+                         identity: `rtk --start-daemon enroll --link '<the link>'`, and the same \
+                         again once you said yes.",
+                    ),
+                    Newcomer::Person => (
+                        "a new person",
+                        "On a computer of theirs where no agent runs, connected to your server \
+                         (`rtk connect`), with the link in a file: `rtkd device enroll --state-dir \
+                         DIRECTORY --invitation FILE`.",
+                    ),
+                };
+                format!(
+                    "{url}\n\n\
+                     Whom it makes: {who} of your organization, on the one machine that uses it \
+                     first. They join no space by it: invite them afterwards.\n\
+                     Until: {lifetime} from now. `rtk link revoke {link}` ends it sooner.\n\n\
+                     {run}"
+                )
+            }
         };
-        let threads = match self.threads {
-            0 => "the main thread",
-            1 => "the thread you named",
-            _ => "the threads you named",
-        };
-        let mut text = format!(
-            "{url}\n\n\
-             Who can join: {who} with this link and an identity on your server.\n\
-             As what: a guest, who reads every thread from then on and writes in {threads} only.\n\
-             Until: {lifetime} from now. `rtk link revoke {link}` ends it sooner, and \
-             `--remove-guests` also removes who came by it.\n\n\
-             They run `rtk join '<the link>'`.",
-            lifetime = self.lifetime,
-        );
         if self.approval {
             text.push_str(&format!(
                 " It shows them a code, and nothing happens until you say yes:\n\
@@ -135,6 +167,29 @@ impl Told {
             );
         }
         text
+    }
+
+    fn guests(&self, link: &str, url: &str) -> String {
+        let who = if self.uses == 1 {
+            "one person".to_owned()
+        } else {
+            format!("up to {} people", self.uses)
+        };
+        let threads = match self.threads {
+            0 => "the main thread",
+            1 => "the thread you named",
+            _ => "the threads you named",
+        };
+        format!(
+            "{url}\n\n\
+             Who can join: {who} with this link and an identity on your server.\n\
+             As what: a guest, who reads every thread from then on and writes in {threads} only.\n\
+             Until: {lifetime} from now. `rtk link revoke {link}` ends it sooner, and \
+             `--remove-guests` also removes who came by it.\n\n\
+             They run `rtk join '<the link>'`. A person then accepts the space in \
+             `rtk airlock list`.",
+            lifetime = self.lifetime,
+        )
     }
 }
 

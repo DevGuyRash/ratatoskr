@@ -336,11 +336,12 @@ async fn binary_backs_up_restores_and_reads_history() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         (output.status.code(), value)
     };
-    let seed = [83; 32];
-    let key = rtk_custodian::backup::recovery_key(&seed).public_key();
-    let key: String = key.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::write(path("seed"), seed).unwrap();
+    std::fs::write(path("phrase"), "lantern orbit canyon velvet harbor").unwrap();
     std::fs::write(path("wrong"), [84; 32]).unwrap();
+    // Nobody wrote this installation's recovery code down, so it opens no backup.
+    let (code, unwritten) = rtk(&["backup", "create", "--output-dir", &path("none")]).await;
+    assert_ne!(code, Some(0));
+    assert_eq!(unwritten["reply"]["outcome"], "capability-absent");
     // The message is in the backup once the daemon's own broker sequenced it.
     let file = tokio::time::timeout(Duration::from_secs(60), async {
         for attempt in 0.. {
@@ -348,8 +349,8 @@ async fn binary_backs_up_restores_and_reads_history() {
             let (code, made) = rtk(&[
                 "backup",
                 "create",
-                "--recovery-key",
-                &key,
+                "--passphrase-file",
+                &path("phrase"),
                 "--with-history",
                 "--output-dir",
                 &directory,
@@ -357,6 +358,10 @@ async fn binary_backs_up_restores_and_reads_history() {
             .await;
             assert_eq!(code, Some(0), "{made}");
             assert_eq!(made["schema"], "cli.json.backup.create/1");
+            assert!(
+                made.to_string()
+                    .contains("Only the passphrase opens this backup")
+            );
             let mut entries = std::fs::read_dir(&directory).unwrap();
             let file = entries.next().unwrap().unwrap().path();
             let file = file.to_str().unwrap().to_owned();
@@ -365,8 +370,8 @@ async fn binary_backs_up_restores_and_reads_history() {
                 "restore",
                 "--backup",
                 &file,
-                "--recovery-key-file",
-                &path("seed"),
+                "--passphrase-file",
+                &path("phrase"),
             ])
             .await;
             assert_eq!(code, Some(0), "{restored}");
@@ -391,7 +396,7 @@ async fn binary_backs_up_restores_and_reads_history() {
         "restore",
         "--backup",
         &file,
-        "--recovery-key-file",
+        "--key-file",
         &path("wrong"),
     ])
     .await;

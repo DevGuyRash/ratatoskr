@@ -10,7 +10,7 @@ use rtk_kt::{KtEntry, LookupIdentifier, TransparencySigningKey};
 use rtk_proto::Signed;
 use rtk_sdk::{MemberPosture, PrincipalFacts};
 use rtk_types::{DurationMs, Generation, Timestamp};
-use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
+use rtkd_core::endpoint::{EndpointRuntime, EnrollAs, RemoteBrokerProvision};
 use std::path::Path;
 #[path = "../../../rtkd-core/tests/support/static_kt.rs"]
 mod static_kt;
@@ -198,9 +198,17 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
     (daemons.remove(0), broker, remote)
 }
 
+/// [`provisioned`], where the daemon is a person's and not an agent's. Their org declares that they
+/// are `separated`: they may create a group, and decide on another device than this one.
+pub async fn provisioned_person(env: &Env, separated: bool) -> (Daemon, Process, String) {
+    let person = (EnrollAs::Person, separated);
+    let (mut daemons, broker, remote) = deployment(env, &[""], true, None, &person).await;
+    (daemons.remove(0), broker, remote)
+}
+
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, true, None).await
+    deployment(env, configs, true, None, &(EnrollAs::Agent, true)).await
 }
 
 /// As [`team`], where the broker's operator names one of them, by index, as its moderator (§13.1).
@@ -209,12 +217,19 @@ pub async fn moderated_team(
     configs: &[&str],
     moderator: usize,
 ) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, true, Some(moderator)).await
+    deployment(
+        env,
+        configs,
+        true,
+        Some(moderator),
+        &(EnrollAs::Agent, true),
+    )
+    .await
 }
 
 /// As [`team`], but no daemon was told who the others are.
 pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, false, None).await
+    deployment(env, configs, false, None, &(EnrollAs::Agent, true)).await
 }
 
 /// The key of the device `daemon` runs on, with which its human answers a ceremony elsewhere. The
@@ -235,6 +250,7 @@ async fn deployment(
     configs: &[&str],
     introduced: bool,
     moderator: Option<usize>,
+    (who, separated): &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -255,7 +271,7 @@ async fn deployment(
             )
             .unwrap();
         }
-        let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+        let runtime = EndpointRuntime::open_as(state.path(), who).await.unwrap();
         now = runtime.endpoint().now();
         identities.push(runtime.endpoint().identity().await.unwrap());
         if anchor.is_none() {
@@ -290,6 +306,15 @@ async fn deployment(
         let text = std::fs::read_to_string(&broker_config).unwrap();
         std::fs::write(&broker_config, text.replace("[operator]\n", &named)).unwrap();
     }
+    // Strangers know each other by the broker's own log alone, which its operator hands out with the
+    // broker's address, as for a shipped server.
+    let log = (!introduced).then(|| {
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
+        assert_ne!(text, own);
+        std::fs::write(&broker_config, own).unwrap();
+        rtk_sdk::local_broker::kt_trust(&broker_state).unwrap()
+    });
     let (broker, address, mode) =
         Process::broker(&broker_config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
@@ -318,14 +343,18 @@ async fn deployment(
         if !known.is_empty() {
             static_kt::pin(state.path());
         }
+        if let Some(log) = &log {
+            let log = rtk_codec::to_vec(log).unwrap();
+            std::fs::write(state.path().join("kt-trust.rce"), log).unwrap();
+        }
         drop(keys(state.path()).await);
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();
         let endpoint = runtime.endpoint();
-        if known.is_empty() {
+        if known.is_empty() && *separated {
             let posture = declared(&identities[index], &root, now);
             endpoint.record_posture(posture).await.unwrap();
-        } else {
+        } else if !known.is_empty() {
             for (facts, identity) in known.iter().zip(&identities) {
                 endpoint.record_principal(facts.clone()).await.unwrap();
                 let posture = declared(identity, &root, now);

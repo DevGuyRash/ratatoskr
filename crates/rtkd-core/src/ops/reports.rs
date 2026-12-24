@@ -172,6 +172,7 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                             endpoint.archived_view(rtk_sdk::HistoricalMessage {
                                 message: proved.entry.message,
                                 author: proved.entry.sender,
+                                on_behalf_of: proved.on_behalf_of,
                                 thread: proved.entry.thread,
                                 kind: proved.entry.kind,
                                 at: proved.entry.at,

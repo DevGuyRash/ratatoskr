@@ -59,6 +59,13 @@ impl IdentityCard {
         Ok(Self::of(ctx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?)
     }
 
+    /// This endpoint's own card for a stranger that judges it once. `policy-input-stale` until the log
+    /// shows this device.
+    pub(crate) fn own_proven(ctx: &Ctx<'_>) -> Result<Self> {
+        let device = ctx.identity()?.certificate.statement;
+        Self::provable(ctx, device.principal, std::slice::from_ref(&device))
+    }
+
     /// Whether a stranger can believe this endpoint's own card: the log shows this device.
     pub(crate) fn own_in_log(ctx: &Ctx<'_>) -> Result<bool> {
         let device = ctx.identity()?.certificate.statement;
@@ -174,7 +181,11 @@ impl IdentityCard {
         record: impl FnOnce(PrincipalFacts) -> Result<()>,
     ) -> Result<()> {
         let principal = self.principal();
-        let held = facts::load(ctx.tx, principal)?;
+        // What another org claimed of this person is no part of their history, and its log says
+        // nothing about this one. Which of the two stands is for the record to decide.
+        let org = self.facts.credential.statement.org;
+        let held =
+            facts::load(ctx.tx, principal)?.filter(|held| held.credential.statement.org == org);
         if !self
             .facts
             .in_log(ctx.tx, held.as_ref(), ctx.now, &ctx.inner.trust)?
@@ -474,7 +485,21 @@ impl Endpoint {
             return Ok(());
         };
         let (inviter, device) = (invitation.inviter, invitation.inviter_device);
-        if !self.refresh_aged_lookup(kt, inviter).await? {
+        let answered = match self.refresh_aged_lookup(kt, inviter).await {
+            // Whoever answers for the log is not trusted. What the log did not sign is no word of it,
+            // so it ends nothing either.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::SignatureInvalid | Outcome::Malformed
+                ) =>
+            {
+                tracing::debug!(%inviter, outcome = %error.outcome(), "answer is not the log's");
+                false
+            }
+            answered => answered?,
+        };
+        if !answered {
             return Err(Outcome::PolicyInputStale.into());
         }
         self.run(move |ctx| {

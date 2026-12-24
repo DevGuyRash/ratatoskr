@@ -655,6 +655,46 @@ fn an_operator_reviews_what_their_agents_accept() {
     machine.stop_daemon();
 }
 
+/// Who once kept what they write in a space opens it again, for themselves and for their agent: the
+/// code names exactly the decision that was shown (§12.9 `consent:loosen`).
+#[test]
+fn a_person_opens_their_messages_again_after_they_kept_them_in_the_space() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up", "--person"]);
+    let agent = machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", text(&agent, "principal")]);
+    let space = text(&space, "space");
+    machine.done(None, &["send", "--space", space, "--text", "hello"]);
+    machine.receives(Some("bob"), "hello");
+    let decide = |value: &str| json!({"space": space, "value": value}).to_string();
+    let (closed, opened) = (decide("deny"), decide("allow"));
+    fn publish(args: &str) -> [&str; 4] {
+        ["consent", "publish-derivatives", "--args", args]
+    }
+    let widen = ["consent", "widen", space];
+    for who in [None, Some("bob")] {
+        machine.done(who, &publish(&closed));
+        assert_eq!(machine.refused(who, &publish(&opened)), "policy-denied");
+        let shown = machine.rtk(who, &widen);
+        assert_eq!(shown["outcome"], "ceremony-required", "{shown}");
+        let said = text(&shown, "reason");
+        assert!(said.contains(space), "{said}");
+        let code = said.rsplit_once("Code: ").unwrap().1;
+        let with = |code| ["consent", "widen", space, "--code", code];
+        assert_eq!(machine.refused(who, &with("aaaaaaaa")), "policy-denied");
+        assert_eq!(machine.refused(who, &publish(&opened)), "policy-denied");
+        assert_eq!(machine.refused(who, &with(code)), "durably-queued");
+        // It is open, so the ordinary command says so too.
+        machine.done(who, &publish(&opened));
+        // The code belonged to that decision, and does not open what is closed after it.
+        machine.done(who, &publish(&closed));
+        assert_eq!(machine.refused(who, &with(code)), "policy-denied");
+        assert_eq!(machine.refused(who, &publish(&opened)), "policy-denied");
+    }
+    machine.stop_daemon();
+}
+
 #[test]
 fn a_person_reaches_their_agent_without_waiting_for_it() {
     let mut machine = Installation::new();

@@ -427,7 +427,7 @@ pub fn validate_event_id(id: &str) -> Result<()> {
 }
 
 /// Singleton headers cannot be joined: accepting duplicates creates proxy/verifier ambiguity.
-pub(crate) fn header<'a>(headers: &'a http::HeaderMap, name: &str) -> Result<&'a str> {
+pub fn header<'a>(headers: &'a http::HeaderMap, name: &str) -> Result<&'a str> {
     let mut values = headers.get_all(name).iter();
     let first = values
         .next()

@@ -872,7 +872,18 @@ async fn an_unanswered_message_goes_again_into_a_later_epoch() {
     common::join(&stopped.pki, &stopped.bob, &b, &carol, stopped.space).await;
 
     let a = stopped.connect(&stopped.alice);
-    stopped.arrives().await;
+    // The broker refuses the old epoch, and the next try waits for its time, which passes here only
+    // by hand: far less than the minute after which a try is given up.
+    let endpoint = &stopped.alice.endpoint;
+    tokio::time::timeout(WAIT, async {
+        while endpoint.sent_ref(stopped.unanswered).await.is_err() {
+            stopped.clock.advance(DurationMs::from_millis(250));
+            a.flush();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the message goes again into the new epoch");
     let sequenced = stopped.sequenced().await;
     assert_eq!(sequenced[1], stopped.sent.header.digest().unwrap());
     stopped

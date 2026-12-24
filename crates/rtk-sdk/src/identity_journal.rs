@@ -106,8 +106,9 @@ pub fn proposal_id(digest: &[u8; 32]) -> ProposalId {
 }
 
 /// The key of the broker that sequences `principal`'s identity journal, its home broker: this
-/// endpoint's own broker, unless the peer directory that broker signed names a peer homing the
-/// principal's org, whose key then signs every receipt of that journal (§18.1).
+/// endpoint's own broker, unless the principal's org is a partner, whose broker the installed list
+/// names, or one that the peer directory this endpoint's broker signed says a peer homes. That
+/// broker's key then signs every receipt of that journal (§18.1).
 fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::VerifyingKey> {
     let home = ctx.inner.trust.broker;
     if principal == ctx.principal()? {
@@ -118,6 +119,9 @@ fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::Veri
     else {
         return Ok(home);
     };
+    if let Some(partner) = crate::partner::find(ctx.tx, org)? {
+        return Ok(partner.broker.broker);
+    }
     Ok(ctx
         .tx
         .get::<Signed<PeerDirectory>>(kind::SINGLETON, PEER_DIRECTORY)?
@@ -1535,6 +1539,21 @@ impl Endpoint {
         self.submit_record(client, record, None).await
     }
 
+    /// Journal `record` and read this principal's journal then, so that what stands before it there
+    /// counts before it here as well. [`Self::submit_identity_record`] goes by its own entry at once.
+    pub(crate) async fn submit_in_order(
+        &self,
+        client: &BrokerClient,
+        record: IdentityRecord,
+    ) -> Result<()> {
+        let event = IdentityEvent::Record(record).to_authority()?;
+        let authority = None;
+        let _: IdentityReceipt = client
+            .request(&IdentitySubmit { event, authority }, SUBMIT_TIMEOUT)
+            .await?;
+        self.sync_identity(client).await.map(|_| ())
+    }
+
     async fn submit_record(
         &self,
         client: &BrokerClient,
@@ -1873,7 +1892,7 @@ impl Endpoint {
                             org: identity.credential.statement.org,
                             device: ctx.inner.device,
                             space: record.space,
-                            sequencer: rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+                            sequencer: crate::sequencer::id(ctx, record.space)?,
                             expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
                             consent: None,
                         },
@@ -1890,7 +1909,7 @@ impl Endpoint {
                 client.request(&upgrade, SUBMIT_TIMEOUT).await;
             self.run(move |ctx| {
                 if let Ok(accepted) = &result
-                    && accepted.receipt.verify(&ctx.inner.trust.broker).is_ok()
+                    && accepted.receipt.verify(&crate::sequencer::key(ctx, space)?).is_ok()
                     && accepted.receipt.statement.validation.statement.permission == upgrade.permission
                 {
                     ctx.tx.put("identity-membership-upgraded", space.as_bytes(), &accepted.receipt)?;

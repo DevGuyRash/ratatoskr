@@ -619,6 +619,10 @@ impl JoinPending {
     }
 }
 
+/// How long a join-consent is good for (§4.3): an Add under one can come that much later than the
+/// answer that carried it.
+const CONSENT: DurationMs = DurationMs::from_hours(1);
+
 /// A member device's open request to be readmitted (§4.6).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Readmission {
@@ -4080,13 +4084,18 @@ where
             if caller.probationary {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            if !shared.limiter.allow_identity(
-                "card-creation",
-                &caller,
-                shared.rates.card_creation,
-                &shared.rates,
-                now,
-            ) {
+            // What a published card says follows the space's policy and its label. Only a card
+            // that is new, or shown to others than before, counts as created (§13.3).
+            let created = current.card.is_none() || current.visibility != policy.visibility;
+            if created
+                && !shared.limiter.allow_identity(
+                    "card-creation",
+                    &caller,
+                    shared.rates.card_creation,
+                    &shared.rates,
+                    now,
+                )
+            {
                 return Err(BrokerError::Overloaded {
                     retry_after: DurationMs::from_millis(shared.rates.card_creation.per_ms),
                 });
@@ -4589,6 +4598,29 @@ where
         Ok(())
     }
 
+    /// Whether `exchange` still goes on at `now`. Its deadline is for being let in. What follows an
+    /// Add is only its delivery, which waits for a requester that is away, while it is a member:
+    /// whoever was removed meanwhile gets nothing any more.
+    fn exchange_open(&self, exchange: &JoinPending, now: Timestamp) -> bool {
+        let deadline = exchange.expires;
+        if now < deadline {
+            return true;
+        }
+        let member = exchange.requester_device.is_some_and(|device| {
+            let held = self.roster.members.get(&device);
+            held.is_some_and(|held| held.principal == exchange.requester)
+        });
+        let delivers = match exchange.phase {
+            JoinPhase::Complete => member,
+            // A device that asks to be readmitted was in the roster all the time.
+            JoinPhase::AwaitWelcome => {
+                now < deadline.saturating_add(CONSENT) || member && !exchange.readmission
+            }
+            JoinPhase::AwaitApproval | JoinPhase::AwaitOffer | JoinPhase::Declined => false,
+        };
+        delivers && now < deadline.saturating_add(crate::wire::WELCOME_KEPT)
+    }
+
     /// Enter a new exchange in the space's index, making room by dropping lapsed ones, and the
     /// one it `replaces`. A member device has one request open here, so the roster bounds those,
     /// and strangers' requests cannot keep a member out.
@@ -4607,19 +4639,27 @@ where
             .map(|bytes| decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes))
             .transpose()?
             .unwrap_or_default();
-        let expired: Vec<_> = active
-            .iter()
-            .filter(|(_, (expires, _))| *expires <= now)
-            .map(|(request, _)| *request)
-            .chain(replaces)
-            .collect();
-        for old in expired {
+        let mut over = Vec::from_iter(replaces);
+        for (old, _) in active.iter().filter(|(_, (expires, _))| *expires <= now) {
+            let held = txn
+                .get(StateTable::Registers, join_pending_key(*old))
+                .await?
+                .map(|bytes| decode::<JoinPending>(&bytes))
+                .transpose()?;
+            if held.is_none_or(|held| !self.exchange_open(&held, now)) {
+                over.push(*old);
+            }
+        }
+        for old in over {
             txn.delete(StateTable::Registers, join_pending_key(old))
                 .await?;
             active.remove(&old);
         }
         let limit = self.shared.limits.space_mailbox.min(1024);
-        if !pending.readmission && active.values().filter(|(_, live)| *live).count() >= limit {
+        let live = active
+            .values()
+            .filter(|(expires, live)| *live && now < *expires);
+        if !pending.readmission && live.count() >= limit {
             return Err(BrokerError::refused(Outcome::Overloaded));
         }
         active.insert(request, (pending.expires, true));
@@ -4770,7 +4810,7 @@ where
         if hidden
             && open
                 .as_ref()
-                .is_none_or(|open| !open.asked_by(&caller) || open.expires <= now)
+                .is_none_or(|open| !open.asked_by(&caller) || !self.exchange_open(open, now))
         {
             return Err(BrokerError::not_found());
         }
@@ -4782,12 +4822,9 @@ where
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            let Some(value) = open else {
+            let Some(value) = open.filter(|open| self.exchange_open(open, now)) else {
                 return Err(BrokerError::not_found());
             };
-            if value.expires <= now {
-                return Err(BrokerError::not_found());
-            }
             if !value.asked_by(&caller) && !value.approved_by(&caller) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
@@ -4799,16 +4836,12 @@ where
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let mut pending = txn
+        let pending = txn
             .get(StateTable::Registers, key)
             .await?
             .map(|bytes| decode::<JoinPending>(&bytes))
-            .transpose()?;
-        if let Some(value) = &pending
-            && value.expires <= now
-        {
-            pending = None;
-        }
+            .transpose()?
+            .filter(|held| self.exchange_open(held, now));
         if let Some(response) = response {
             // The frame that carries it is bounded already; it has to fit the one that answers
             // the recipient's poll, too.

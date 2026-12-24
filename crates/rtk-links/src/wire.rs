@@ -45,6 +45,20 @@ impl CreateRequest {
         ledger: &rtk_labels::DisclosureLedger,
         now: Timestamp,
     ) -> Result<(NewLink, Vec<u8>)> {
+        let (link, sealed) = Self::verify_created(signed, certificate, ledger, now)?;
+        let d = link.declaration();
+        crate::machine::check_ledger(ledger, d, rtk_proto::DisclosurePath::Link(d.level), now)?;
+        Ok((link, sealed))
+    }
+
+    /// The same for a link the broker has, whose creator may have recorded that it was made: what
+    /// the gateway that serves it checks before it takes the link over.
+    pub fn verify_created(
+        signed: Signed<Self>,
+        certificate: &DeviceCertificate,
+        ledger: &rtk_labels::DisclosureLedger,
+        now: Timestamp,
+    ) -> Result<(NewLink, Vec<u8>)> {
         let request = signed.verify(&certificate.device_key)?;
         let d = &request.record.declaration;
         if certificate.principal != d.creator
@@ -56,7 +70,7 @@ impl CreateRequest {
         {
             return Err(Error::denied());
         }
-        crate::machine::check_ledger(ledger, d, rtk_proto::DisclosurePath::Link(d.level), now)?;
+        crate::machine::check_disclosed(ledger, d, rtk_proto::DisclosurePath::Link(d.level), now)?;
         let entry = ledger.entry(d.ledger).ok_or_else(Error::denied)?;
         let attempt = request.attempt.record().verify(&certificate.device_key)?;
         let intent = request

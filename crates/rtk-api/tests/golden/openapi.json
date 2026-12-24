@@ -1358,15 +1358,19 @@
               }
             ],
             "default": null,
-            "description": "A completed private transfer holding a passphrase that opens it. One of the two is needed."
+            "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
           },
           "recovery_key": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "default": null,
-            "description": "A recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits. No command\nmakes one yet, so a passphrase is how a backup is opened.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
           },
           "space": {
             "anyOf": [
@@ -1471,7 +1475,7 @@
         "oneOf": [
           {
             "additionalProperties": false,
-            "description": "A completed transfer holding the 32-byte recovery key seed.",
+            "description": "A completed transfer holding the backup's own 32-byte key, which the recovery code unwraps\non a device of the person's own (`rtkd recovery open-backup`).",
             "properties": {
               "kind": {
                 "const": "recovery",
@@ -2813,6 +2817,29 @@
         ],
         "type": "object"
       },
+      "CallPhone": {
+        "description": "Somebody on a telephone in a call, carried by a bridge member.",
+        "properties": {
+          "caller": {
+            "description": "The telephone as the bridge asserts it. Only the bridge vouches for who that is.",
+            "type": "string"
+          },
+          "device": {
+            "$ref": "#/components/schemas/DeviceId",
+            "description": "The bridge's device: its voice in the call is this person's."
+          },
+          "heard_by": {
+            "description": "Who hears the call on the way: the provider, the carriers and any speech service.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device",
+          "caller",
+          "heard_by"
+        ],
+        "type": "object"
+      },
       "CallRecordRequest": {
         "additionalProperties": false,
         "description": "Propose recording/transcription as declared plaintext reception.",
@@ -2962,6 +2989,13 @@
             },
             "type": "array"
           },
+          "phones": {
+            "description": "Participants whose voice is somebody's on a telephone.",
+            "items": {
+              "$ref": "#/components/schemas/CallPhone"
+            },
+            "type": "array"
+          },
           "recorders": {
             "description": "Participants recording the call, each to a declared and ledgered plaintext destination.",
             "items": {
@@ -2984,6 +3018,7 @@
           "participants",
           "muted",
           "recorders",
+          "phones",
           "active",
           "hidden_speaking",
           "assurance"
@@ -4992,6 +5027,24 @@
             },
             "type": "array"
           },
+          "partners": {
+            "description": "The organizations of other servers whose people may share spaces with those of this one, as\nthe administrator's installed list names them (PRD §18.1). Absent while there are none.",
+            "items": {
+              "$ref": "#/components/schemas/PartnerOrganization"
+            },
+            "type": "array"
+          },
+          "partners_refused": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PartnersRefused"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the installed list of partners does not count, so that nobody of another organization is\ntrusted. Absent while it counts, or none is installed."
+          },
           "rejoining": {
             "description": "Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).\nUntil each took it back, no E2/E3 work and no secret use starts in any space. A space where\nnobody readmits it, because it was removed there meanwhile or no member it knew is left, is\ngiven up with `space.leave`; its members may invite the device again.",
             "items": {
@@ -5243,7 +5296,7 @@
           },
           "secrets": {
             "default": [],
-            "description": "Handles the delegate may have used for it. Refused in this build: a secret's journal and\nledger cannot name a delegate yet.",
+            "description": "Handles of secrets of this space that the delegate may have used for it, with\n`secret.use` or `run`. The caller holds `secret:use` itself. The delegate is\nnot given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.",
             "items": {
               "$ref": "#/components/schemas/SecretHandleId"
             },
@@ -6417,6 +6470,39 @@
             "required": [
               "step",
               "proof"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On a device of the principal: the text to carry to the person's recovery client\n(`rtkd recovery change`), which hands over from the recovery code in force to a fresh one\n(§4.6, §4.11).",
+            "properties": {
+              "step": {
+                "const": "ask-code-change",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On that device: put the fresh code in force with what the recovery client signed.",
+            "properties": {
+              "rotation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code. Its signature is checked against the recovery signer in force."
+              },
+              "step": {
+                "const": "change-code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "rotation"
             ],
             "type": "object"
           },
@@ -9708,6 +9794,13 @@
           "client_class": {
             "$ref": "#/components/schemas/ClientClass"
           },
+          "comparison_code": {
+            "description": "Both sides see this code. Into a host-confidential space, the approver compares it with\nthe requester over a channel the host does not control before it approves. Missing while\nthe requester's device key cannot be vouched for here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "destinations": {
             "description": "Where the device declares that it sends what it reads, such as a gateway.",
             "items": {
@@ -9731,6 +9824,17 @@
           },
           "principal_kind": {
             "$ref": "#/components/schemas/RequesterKind"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ceremony that confirms the comparison and approves the request, while it waits."
           },
           "request": {
             "$ref": "#/components/schemas/RequestId"
@@ -9774,7 +9878,7 @@
             "type": "boolean"
           },
           "code": {
-            "description": "For a redeemed link: what to compare with its creator, over a channel the host does not\ncontrol, before they admit this device.",
+            "description": "What to compare with whoever admits this device, over a channel the host does not control.\nThe creator of a link compares it where the link asks for that, and whoever approves a\nrequest where the space is host-confidential.",
             "type": [
               "string",
               "null"
@@ -12215,12 +12319,12 @@
           },
           {
             "const": "archived",
-            "description": "Read from this endpoint's archive or a restored backup (§7.3, §7.9): history, never\nexecutable, and nothing about it was checked again. It does not say whether a delegate of\nthe author wrote it.",
+            "description": "Read from this endpoint's archive or a restored backup (§7.3, §7.9): history, never\nexecutable, and nothing about it was checked again. A delegate that wrote it for\nits author is named where this endpoint knows of one.",
             "type": "string"
           },
           {
             "const": "link-snapshot",
-            "description": "From a link's snapshot: the link's creator vouches for it, this endpoint did not validate\nthe original (§13.4). It does not say whether a delegate of the author wrote it.",
+            "description": "From a link's snapshot: the link's creator vouches for it, this endpoint did not validate\nthe original (§13.4). A delegate that wrote it for its author is named\nwhere the link's creator knew of one.",
             "type": "string"
           },
           {
@@ -13595,6 +13699,54 @@
           "bundle-reassembly-timeout"
         ],
         "type": "string"
+      },
+      "PartnerOrganization": {
+        "description": "An organization of another server that the administrator trusts (PRD §18.1).",
+        "properties": {
+          "contradicted": {
+            "description": "Its log contradicted itself, so nobody of it is admitted to a space any more.",
+            "type": "boolean"
+          },
+          "domain": {
+            "description": "The domain of its handles.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "witnesses": {
+            "description": "How many independent witnesses watch its log. 0: only its operator does.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "org",
+          "witnesses"
+        ],
+        "type": "object"
+      },
+      "PartnersRefused": {
+        "description": "An installed list of partners that does not count.",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "remedy": {
+            "description": "Who has to do what, in words for a person.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "remedy"
+        ],
+        "type": "object"
       },
       "PasteRequest": {
         "additionalProperties": false,
@@ -29501,19 +29653,26 @@
       },
       "SecretBackupRequest": {
         "additionalProperties": false,
-        "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+        "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed for the user's recovery code. No secret with a partitioned budget slice is included.",
         "properties": {
           "declaration": {
             "description": "The opt-in declaration, word for word.",
             "type": "string"
           },
           "recovery_key": {
-            "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
-            "type": "string"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
           }
         },
         "required": [
-          "recovery_key",
           "declaration"
         ],
         "type": "object"
@@ -29722,6 +29881,13 @@
           "redirect_uri": {
             "description": "The redirect URI the code was issued for.",
             "type": "string"
+          },
+          "settlement_url": {
+            "description": "The issuer's own endpoint that closes an exchange nobody knows the end of, if it offers\none: an HTTPS URL at the origin of `token_url` (docs/operations.md, \"When an exchange ends\nwithout an answer\"). The daemon then settles such an exchange by itself.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "token_url": {
             "description": "The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.",
@@ -30318,7 +30484,7 @@
       },
       "SecretRestoreRequest": {
         "additionalProperties": false,
-        "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+        "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the backup's own key goes from the CLI\nstraight to the custodian through the handoff this returns.",
         "properties": {
           "backup": {
             "$ref": "#/components/schemas/Rce",
@@ -40334,7 +40500,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.end/6"
+                          "const": "cli.json.call.end/7"
                         }
                       }
                     }
@@ -40359,7 +40525,7 @@
         },
         "summary": "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.end/6",
+        "x-rtk-json-capability": "cli.json.call.end/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40486,7 +40652,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.join/6"
+                          "const": "cli.json.call.join/7"
                         }
                       }
                     }
@@ -40511,7 +40677,7 @@
         },
         "summary": "Join the announced call as an authorized participant; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.join/6",
+        "x-rtk-json-capability": "cli.json.call.join/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40638,7 +40804,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.leave/6"
+                          "const": "cli.json.call.leave/7"
                         }
                       }
                     }
@@ -40663,7 +40829,7 @@
         },
         "summary": "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.leave/6",
+        "x-rtk-json-capability": "cli.json.call.leave/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40790,7 +40956,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.list/1"
+                          "const": "cli.json.call.list/2"
                         }
                       }
                     }
@@ -40815,7 +40981,7 @@
         },
         "summary": "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.list/1",
+        "x-rtk-json-capability": "cli.json.call.list/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40934,7 +41100,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.media_status/1"
+                          "const": "cli.json.call.media_status/2"
                         }
                       }
                     }
@@ -40959,7 +41125,7 @@
         },
         "summary": "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.media_status/1",
+        "x-rtk-json-capability": "cli.json.call.media_status/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41078,7 +41244,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.mute/6"
+                          "const": "cli.json.call.mute/7"
                         }
                       }
                     }
@@ -41103,7 +41269,7 @@
         },
         "summary": "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.mute/6",
+        "x-rtk-json-capability": "cli.json.call.mute/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41531,7 +41697,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.start/6"
+                          "const": "cli.json.call.start/7"
                         }
                       }
                     }
@@ -41556,7 +41722,7 @@
         },
         "summary": "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.start/6",
+        "x-rtk-json-capability": "cli.json.call.start/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -44254,7 +44420,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.",
+        "summary": "Publish a monotone in-group derivative-consent projection; widening it needs the controllers (`rtk consent widen`, or consent.loosen with their statement).",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.consent.publish-derivatives/1",
         "x-rtk-outcome-families": [
@@ -47922,6 +48088,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -67620,6 +67787,7 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "secret-use-denied",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
@@ -68522,7 +68690,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.",
+        "summary": "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.secret.restore/1",
         "x-rtk-outcome-families": [
@@ -68849,6 +69017,7 @@
           "cell-would-seal",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "durably-queued",
           "failed",
           "fenced",
           "imported, pending-activation",

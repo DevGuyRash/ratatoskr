@@ -45,6 +45,16 @@ impl World {
     }
 }
 
+/// What every shipped program lets a broker send at once. The default is for the answer to an
+/// ordinary request, and a deposit in a drop box can be ten times as large.
+fn frame_limits() -> Limits {
+    Limits {
+        request_bytes: rtk_proto::MAX_FRAME_LEN,
+        response_bytes: rtk_proto::MAX_FRAME_LEN,
+        ..Default::default()
+    }
+}
+
 pub async fn world() -> World {
     broker_world(PrincipalKind::Human, rtk_types::KeyCustody::PrincipalHeld).await
 }
@@ -147,7 +157,7 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
         WssConnector::new(
             loopback_network(&ca, pki.clock.clone(), &[port]),
             Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            Limits::default(),
+            frame_limits(),
         ),
     );
     client.connected(WAIT).await.unwrap();
@@ -217,7 +227,7 @@ pub fn connect(world: &World, member: &Member) -> BrokerClient {
         WssConnector::new(
             loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
             Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            Limits::default(),
+            frame_limits(),
         ),
     );
     // As every program does once it is attached: from here on it reads and sends.

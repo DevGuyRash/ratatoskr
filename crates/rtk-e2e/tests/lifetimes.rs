@@ -694,28 +694,29 @@ impl Person {
         assert_eq!(self.decided_by(device, &daemon), "separation-required");
     }
 
-    /// Put another device in the phone's place with the code `written`.
-    fn recover(&self, name: &str, written: &str) -> Returned {
-        let ask = self.home.done(None, &["enroll", "--recover-device"]);
-        let device =
-            SecondDevice::new(&self.place.path().join(name), None).under(self.home.clock.starter());
-        let state = device.state.to_str().unwrap();
-        let mut client =
-            Client::start(device.command(&self.rtkd, &["recovery", "use", "--state-dir", state]));
+    /// What the daemon answers once the code `written` handed over to another, and that one.
+    fn changes_code(&self, written: &str) -> (Value, String) {
+        let ask = self.home.done(None, &["enroll", "--change-code"]);
+        let mut client = Client::start(self.phone.command(&self.rtkd, &["recovery", "change"]));
         client.say(text(&ask, "handover"));
         let rendered = client.next();
         assert!(
             text(&rendered, "rendered").contains(&self.principal),
             "{rendered}"
         );
-        let (sheet, admission) = client.spend(written);
-        assert_ne!(text(&sheet, "code"), written, "a code works once");
-        let mut returned = Returned {
-            device,
-            admission: text(&admission, "handover").to_owned(),
-            written: text(&sheet, "code").to_owned(),
-            waiting: Value::Null,
-        };
+        let (sheet, proof) = client.spend(written);
+        let changed = ["enroll", "--changed-code", text(&proof, "handover")];
+        let (reply, _) = self.home.rtk(None, &changed);
+        (reply, text(&sheet, "code").to_owned())
+    }
+
+    /// Put another device in the phone's place with the code `written`.
+    fn recover(&self, name: &str, written: &str) -> Returned {
+        self.waits(self.takes(name, written))
+    }
+
+    /// The daemon admits `returned`, which then waits for whoever may object.
+    fn waits(&self, mut returned: Returned) -> Returned {
         let (admitted, waiting) = self.ask(&returned);
         assert!(
             text(&admitted, "note").contains("can object until"),
@@ -725,6 +726,42 @@ impl Person {
         assert!(waiting["objection_until"].is_string(), "{waiting}");
         returned.waiting = waiting;
         returned
+    }
+
+    /// Another device takes the code `written` for a recovery that nobody admitted yet.
+    fn takes(&self, name: &str, written: &str) -> Returned {
+        let returned = self.takes_from(name, |client| client.spend(written), |command| command);
+        assert_ne!(returned.written, written, "a code works once");
+        returned
+    }
+
+    /// The same with a code that comes from `person`, in a program that `prepared` starts.
+    fn takes_from(
+        &self,
+        name: &str,
+        person: impl FnOnce(&mut Client) -> (Value, Value),
+        prepared: impl FnOnce(Command) -> Command,
+    ) -> Returned {
+        let ask = self.home.done(None, &["enroll", "--recover-device"]);
+        let device =
+            SecondDevice::new(&self.place.path().join(name), None).under(self.home.clock.starter());
+        let state = device.state.to_str().unwrap();
+        let mut client = Client::start(prepared(
+            device.command(&self.rtkd, &["recovery", "use", "--state-dir", state]),
+        ));
+        client.say(text(&ask, "handover"));
+        let rendered = client.next();
+        assert!(
+            text(&rendered, "rendered").contains(&self.principal),
+            "{rendered}"
+        );
+        let (sheet, admission) = person(&mut client);
+        Returned {
+            device,
+            admission: text(&admission, "handover").to_owned(),
+            written: text(&sheet, "code").to_owned(),
+            waiting: Value::Null,
+        }
     }
 
     /// What the daemon says of `returned`, and what the device makes of it.
@@ -796,6 +833,130 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
         .rtk(None, &["device", "revoke", "--args", &taken]);
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
     person.removes(&person.phone_id, &next.device);
+    person.home.stop();
+}
+
+/// Somebody thinks that another person saw their recovery code, and still has it and their devices:
+/// they replace it. From then on the old one brings nobody back, and the new one does (PRD §4.6,
+/// §4.11).
+#[test]
+fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
+    let mut person = Person::new();
+    let (changed, written) = person.changes_code(&person.written);
+    assert_eq!(changed["status"], "completed", "{changed}");
+    assert_ne!(written, person.written);
+
+    // Whoever types the old one is told before anything new is shown.
+    let ask = person.home.done(None, &["enroll", "--change-code"]);
+    let mut client = Client::start(person.phone.command(&person.rtkd, &["recovery", "change"]));
+    client.say(text(&ask, "handover"));
+    client.next();
+    client.say(&person.written);
+    let refused = client.refusal();
+    assert!(
+        refused.contains("not the code that counts now"),
+        "{refused}"
+    );
+    let stolen = person.takes("stolen", &person.written);
+    let admit = ["enroll", "--admit-recovery", stolen.admission.as_str()];
+    let (refused, _) = person.home.rtk(None, &admit);
+    assert_ne!(refused["status"], "completed", "{refused}");
+
+    let next = person.recover("next", &written);
+    person.home.clock.pass(73 * HOUR);
+    person.decides(&next.device);
+    person.home.stop();
+}
+
+/// A FIDO2 key as libfido2's programs show it: what it derives depends on itself, the credential and
+/// the salt. They check what they are asked, and answer in the lines of `fido2-cred(1)` and
+/// `fido2-assert(1)`.
+struct SecurityKey {
+    programs: PathBuf,
+}
+
+impl SecurityKey {
+    fn new(programs: PathBuf, secret: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        const LIST: &str = r#"[ "$*" = -L ] || exit 1
+echo '/dev/hidraw7: vendor=0x1050, product=0x0407 (a key)'
+"#;
+        const CREDENTIAL: &str = r#"[ "$*" = "-M -h -v /dev/hidraw7" ] || exit 1
+read -r hash; read -r party; read -r name; read -r user
+printf '%s\n' "$hash" "$party" packed AAAA
+printf %s "SECRET$user" | sha256sum | cut -c1-32 | tr -d '\n' | base64 -w0
+printf '\nAAAA\n'
+"#;
+        const ASSERTION: &str = r#"[ "$*" = "-G -h -v /dev/hidraw7" ] || exit 1
+read -r hash; read -r party; read -r credential; read -r salt
+printf '%s\n' "$hash" "$party" AAAA AAAA
+printf %s "SECRET$party$credential$salt" | sha256sum | cut -c1-32 | tr -d '\n' | base64 -w0
+echo
+"#;
+        std::fs::create_dir(&programs).unwrap();
+        for (name, script) in [
+            ("fido2-token", LIST),
+            ("fido2-cred", CREDENTIAL),
+            ("fido2-assert", ASSERTION),
+        ] {
+            let path = programs.join(name);
+            let script = script.replace("SECRET", secret);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self { programs }
+    }
+
+    /// `command` on a machine that this key is plugged into.
+    fn plugged_in(&self, mut command: Command) -> Command {
+        command.env("PATH", format!("{}:/usr/bin", self.programs.display()));
+        command
+    }
+}
+
+/// Somebody keeps their recovery code under a security key as well. When the device that decides for
+/// them is lost, the key and the file bring another in its place without the paper; another key does
+/// not open the file (PRD §4.6, §4.11).
+#[test]
+fn a_person_recovers_with_the_code_their_security_key_keeps() {
+    let mut person = Person::new();
+    let place = person.place.path();
+    let key = SecurityKey::new(place.join("key"), "one");
+    let another = SecurityKey::new(place.join("another-key"), "two");
+    let file = place.join("code.sealed").to_str().unwrap().to_owned();
+    let seal = [
+        "recovery",
+        "seal",
+        "--principal",
+        &person.principal,
+        "--out",
+        &file,
+    ];
+    let mut client = Client::start(key.plugged_in(person.phone.command(&person.rtkd, &seal)));
+    client.next();
+    client.say(&person.written);
+    let confirm = client.next();
+    let rendered = text(&confirm, "rendered");
+    assert!(rendered.contains("unrecoverable: identity"), "{confirm}");
+    client.say(&format!("CONFIRM {}", text(&confirm, "code")));
+    assert_eq!(client.next()["sealed"], file);
+    client.finished();
+    let sealed = std::fs::read_to_string(&file).unwrap();
+    assert!(sealed.contains(&person.principal) && !sealed.contains(&person.written));
+
+    let with = |key: &SecurityKey, mut command: Command| {
+        command.args(["--sealed", &file]);
+        key.plugged_in(command)
+    };
+    let open = person.phone.command(&person.rtkd, &["recovery", "use"]);
+    let refused = Client::start(with(&another, open)).refusal();
+    assert!(refused.contains("does not open this file"), "{refused}");
+
+    let next =
+        person.waits(person.takes_from("next", Client::writes_down, |command| with(&key, command)));
+    person.home.clock.pass(73 * HOUR);
+    person.decides(&next.device);
+    person.does_not_decide(&person.phone);
     person.home.stop();
 }
 

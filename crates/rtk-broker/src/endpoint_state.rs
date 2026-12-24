@@ -124,6 +124,9 @@ where
         let generation = match registered {
             Some(prior) => prior.statement.generation.max(sent.unwrap_or(0)),
             None if local.epochs.is_empty() && local.generation == 0 => sent.unwrap_or(0),
+            // A device registers with its home broker alone. A peer's device is told what it sent
+            // here, which is all this broker knows of it (§18.1).
+            None if homed_elsewhere(shared, caller) => sent.unwrap_or(0),
             None => return Err(BrokerError::refused(Outcome::PolicyInputStale)),
         };
         drop(tx);
@@ -152,6 +155,18 @@ where
         corr: frame.corr,
         body,
     })
+}
+
+/// Whether a peer homes the caller's org.
+fn homed_elsewhere<P, J>(shared: &Shared<P, J>, caller: &crate::Caller) -> bool
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared
+        .federation
+        .as_ref()
+        .is_some_and(|federation| federation.home_of(caller.org).is_some())
 }
 
 /// Remember the sender's committed ratchet generation before acknowledging an application

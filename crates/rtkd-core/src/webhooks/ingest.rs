@@ -349,7 +349,9 @@ async fn accept<G: Gate + 'static>(
             Secrets::Standard(serving.uses.clone())
         }
         Some(ProviderKeyKind::Secret(handle)) => {
-            let record = crate::bound_use::usable(context, *handle).map_err(failed)?;
+            let record = crate::bound_use::usable(context, *handle)
+                .await
+                .map_err(failed)?;
             let (profile, origin) = profile(&record, "verify").map_err(failed)?;
             Secrets::Github(GithubSecret(CustodianPlatform::with_gate(
                 serving.gate.clone(),

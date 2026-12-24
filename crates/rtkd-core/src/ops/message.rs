@@ -439,9 +439,21 @@ pub(super) async fn dispatch(
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
-            crate::secret_ends::burning(&context, &endpoint, input.message).await?;
+            let unconfirmed =
+                crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
+            if let Some(gift) = unconfirmed {
+                return crate::api::reported(
+                    operation,
+                    Outcome::DurablyQueued,
+                    None,
+                    Some(&format!(
+                        "The message is burned, and the secret it gave is over on this device. {}",
+                        crate::secret_ends::unconfirmed(&gift)
+                    )),
+                );
+            }
             crate::api::completed(
                 operation,
                 rtk_api::dto::BurnResult {

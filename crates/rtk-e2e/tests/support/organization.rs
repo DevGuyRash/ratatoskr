@@ -287,7 +287,7 @@ impl Organization {
         let request = crate::gateway_service::request_id();
         let deadline =
             rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(20));
-        self.answer(&arguments(
+        let answer = self.answer(&arguments(
             "request.submit",
             &json!({
                 "space": space, "thread": thread, "request": request, "operation": "send",
@@ -297,6 +297,11 @@ impl Organization {
             })
             .to_string(),
         ));
+        let reply = &answer["reply"];
+        assert!(
+            reply["status"] == "completed" || reply["outcome"] == "durably-queued",
+            "{answer}"
+        );
         request
     }
 

@@ -103,13 +103,17 @@ pub struct AdmissionApproval {
     pub confirmation: Signed<CeremonyConfirmation>,
 }
 impl AdmissionApproval {
-    /// The ceremony this proves, for `context` and a human whose devices are `devices`.
+    /// The ceremony this proves, for `context` and a human whose devices are `devices`. A device
+    /// of theirs that is not known here yet is an input to wait for: they may have linked it since.
     pub(crate) fn verify(
         &self,
         devices: &DeviceSet,
         context: &rtk_links::admission::AdmissionContext,
         now: Timestamp,
     ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        if devices.device(self.confirmation.statement.device).is_none() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         rtk_links::admission::verify_ceremony(
             &self.proposal,
             Some(&self.confirmation),
@@ -404,6 +408,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str(&render_sources(sources));
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
             text.push_str(&transparent_notice(policy));
+        }
+        // Whole as well: the broker compares exactly this text before it takes the removal.
+        TypedDecision::Identity(
+            decision @ crate::identity_ops::IdentityDecision::RemoveDevice { .. },
+        ) => {
+            return decision.render(proposal.principal);
         }
         TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {

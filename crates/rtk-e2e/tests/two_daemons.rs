@@ -195,7 +195,8 @@ impl Pair {
         };
         match who.call::<ops::MessageSend>(&message).await.reply {
             Reply::Reported { outcome, .. } => outcome,
-            reply => panic!("a message is queued: {reply:?}"),
+            // The broker took it before the daemon stopped waiting: it was queued all the same.
+            Reply::Completed { .. } => Outcome::DurablyQueued,
         }
     }
 
@@ -645,7 +646,8 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         "space": pair.space,
         "role": "boxes",
         "if_generation": 0,
-        "rights": ["link:create:L1", "secret:create"],
+        // PRD §13.8: a link at L1 takes `declassify` as well.
+        "rights": ["link:create:L1", "declassify", "secret:create"],
         "constraints": [],
         "holders": [bob],
         "parents": [],
@@ -669,7 +671,9 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
     up(&pair.bob, &pair.remote).await;
     let url = secret_box(&pair, &pair.bob, bob).await;
 
-    let secret = b"a credential for Bob".as_slice();
+    // As strong as the box declares: a weaker value is refused.
+    let secret = rtk_testkit::canary::Canary::generate(&mut rand_core::OsRng);
+    let secret = secret.value();
     let args = ["link", "post", &url];
     let post = pair.alice.cli(&args, Some(secret));
     let removal = async {

@@ -22,7 +22,7 @@ teams = ["rtk-custodian/adapter-platform-teams", "custodian-http", "dep:rsa"]
 custodian-http = ["dep:rtk-custodian", "dep:rtk-ipc"]
 matrix = ["rtk-custodian/adapter-platform-matrix", "custodian-http"]
 telegram = ["rtk-custodian/adapter-platform-telegram", "custodian-http"]
-voice = []
+voice = ["rtk-custodian/adapter-platform-voice", "custodian-http"]
 
 [dependencies]
 rtk-types.workspace = true

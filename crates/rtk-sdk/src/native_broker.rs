@@ -99,7 +99,7 @@ pub(crate) fn apply_notice(
     ctx: &mut crate::endpoint::Ctx<'_>,
     notice: rtk_broker::wire::NoticeDeliver,
 ) -> Result<()> {
-    let annotation = notice.annotation.verify(&ctx.inner.trust.broker)?;
+    let annotation = crate::sequencer::verify_item(ctx, &notice.annotation)?;
     if notice
         .notice
         .digest()
@@ -114,7 +114,7 @@ pub(crate) fn apply_notice(
         .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
     {
         old.annotation
-            .verify(&ctx.inner.trust.broker)
+            .verify(&crate::sequencer::key(ctx, annotation.space)?)
             .map_err(|_| crate::store::corrupt("broker notice"))?;
         if old
             .notice
@@ -184,7 +184,10 @@ pub(crate) fn apply_notice(
                     )? {
                         parked
                             .annotation
-                            .verify(&ctx.inner.trust.broker)
+                            .verify(&crate::sequencer::key(
+                                ctx,
+                                parked.annotation.statement.space,
+                            )?)
                             .map_err(|_| crate::store::corrupt("pending broker notice"))?;
                         if parked
                             .notice
@@ -259,7 +262,10 @@ fn apply_notice_payload(
 ) -> Result<()> {
     notice
         .annotation
-        .verify(&ctx.inner.trust.broker)
+        .verify(&crate::sequencer::key(
+            ctx,
+            notice.annotation.statement.space,
+        )?)
         .map_err(|_| crate::store::corrupt("broker notice payload"))?;
     if notice
         .notice

@@ -320,7 +320,7 @@ impl Endpoint {
         self.run(move |ctx| {
             use rtk_types::Param;
             let policy = space::load(ctx.tx, space)?.policy;
-            let marks = crate::facts::marks(ctx.tx)?;
+            let marks = crate::facts::marks_in(ctx, space)?;
             let fresh = |at: Option<rtk_types::Timestamp>, bound| {
                 at.is_some_and(|at| at <= ctx.now && ctx.now.saturating_since(at) <= bound)
             };

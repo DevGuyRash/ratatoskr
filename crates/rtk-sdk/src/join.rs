@@ -1,13 +1,17 @@
 //! Request-to-join admission handoffs carried over an authenticated broker session.
 
+use crate::ceremony::{AdmissionApproval, TypedDecision};
 use crate::endpoint::{Ctx, Endpoint, with_mls};
 use crate::join_flow::Decision;
 use crate::space::{Invitation, JoinDecision, JoinOffer, PendingAdmission, Welcome};
 use crate::store::kind;
 use crate::{Result, SdkError};
+use rtk_links::admission::AdmissionContext;
 use rtk_mls::KeyPackage;
 use rtk_proto::Signed;
-use rtk_types::{DeviceId, Discoverability, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, Discoverability, Outcome, PrincipalId, ProposalId, RequestId, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 /// Requester-signed admission intent. It carries no note or private consent rule.
@@ -103,6 +107,124 @@ pub(crate) fn find(
     Ok(found)
 }
 
+/// The ceremony in which this device compares a code with a requester (§13.9 step 4), by space and
+/// request.
+const COMPARISON: &str = "join-request-comparison";
+#[derive(Clone, Serialize, Deserialize)]
+struct Comparison {
+    proposal: ProposalId,
+    /// Its confirmation, once the human said that the codes are the same.
+    approval: Option<AdmissionApproval>,
+}
+fn comparison(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Comparison>> {
+    ctx.tx.get(COMPARISON, &request_key(space, request))
+}
+
+/// What the code of a request covers. Every member builds it from the Add and finds the same.
+pub(crate) fn comparison_context(
+    intent: &JoinIntent,
+    key: &rtk_crypto::VerifyingKey,
+    key_package: rtk_proto::KeyPackageRef,
+) -> AdmissionContext {
+    AdmissionContext::Request {
+        request: intent.request,
+        space: intent.space,
+        requester: intent.requester,
+        key: key.to_bytes(),
+        key_package,
+    }
+}
+fn context_of(ctx: &Ctx<'_>, asked: &PendingJoinRequest) -> Result<AdmissionContext> {
+    let key = crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        asked.requester,
+        asked.device,
+    )?;
+    Ok(comparison_context(
+        &asked.intent.statement,
+        &key,
+        asked.key_package,
+    ))
+}
+
+/// Ask this device's human to compare codes with whoever sent `asked`, unless that is done. The
+/// ceremony that waits stays as it was shown, unless the requester's device has another key since:
+/// then the codes differ, and what was asked or answered before says nothing.
+pub(crate) fn require_comparison(
+    ctx: &Ctx<'_>,
+    asked: &PendingJoinRequest,
+) -> Result<Option<ProposalId>> {
+    let decision = TypedDecision::Admission(context_of(ctx, asked)?);
+    let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, asked.expires)?;
+    if let Some(held) = comparison(ctx, asked.space, asked.request)? {
+        if held.proposal == proposal.id && held.approval.is_some() {
+            return Ok(None);
+        }
+        if held.proposal == proposal.id && crate::link_join::answerable(ctx, held.proposal)? {
+            return Ok(Some(held.proposal));
+        }
+        forget_comparison(ctx, asked.space, asked.request)?;
+    }
+    crate::ceremony::keep(ctx.tx, &proposal)?;
+    ctx.tx.put(
+        COMPARISON,
+        &request_key(asked.space, asked.request),
+        &Comparison {
+            proposal: proposal.id,
+            approval: None,
+        },
+    )?;
+    Ok(Some(proposal.id))
+}
+
+/// Keep the human's word that the codes of `asked` are the same.
+pub(crate) fn compared(
+    ctx: &Ctx<'_>,
+    asked: &PendingJoinRequest,
+    approval: AdmissionApproval,
+) -> Result<()> {
+    let id = approval.proposal.id;
+    if comparison(ctx, asked.space, asked.request)?.is_none_or(|held| held.proposal != id) {
+        return Err(Outcome::NotFound.into());
+    }
+    ctx.tx.delete(kind::PROPOSAL, id.as_bytes())?;
+    ctx.tx.put(
+        COMPARISON,
+        &request_key(asked.space, asked.request),
+        &Comparison {
+            proposal: id,
+            approval: Some(approval),
+        },
+    )
+}
+
+/// The proof that this device's human compared codes with whoever sent `request`, checked as the
+/// members will check it.
+pub(crate) fn comparison_proof(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<AdmissionApproval> {
+    let asked = pending_request(ctx, Some(space), request)?;
+    let approval = comparison(ctx, space, request)?
+        .and_then(|held| held.approval)
+        .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
+    let devices = crate::facts::load(ctx.tx, ctx.principal()?)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    approval.verify(&devices, &context_of(ctx, &asked)?, ctx.now)?;
+    Ok(approval)
+}
+
+pub(crate) fn forget_comparison(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    if let Some(held) = comparison(ctx, space, request)? {
+        ctx.tx.delete(kind::PROPOSAL, held.proposal.as_bytes())?;
+    }
+    ctx.tx.delete(COMPARISON, &request_key(space, request))
+}
+
 pub(crate) fn pending_request(
     ctx: &Ctx<'_>,
     space: Option<SpaceId>,
@@ -155,6 +277,12 @@ pub struct JoinRequestInfo {
     /// Whose device approved it, this one or another. That device takes it back at once; its owner's
     /// other devices and a holder of `space:admin` do so through the space.
     pub approved_by: Option<(PrincipalId, DeviceId)>,
+    /// What both sides compare over a channel the host does not control, where the space is
+    /// host-confidential (§13.9 step 4). The requester sees the same one. `None` while this
+    /// endpoint does not vouch for the requester's device key.
+    pub code: Option<String>,
+    /// The ceremony in which the approver confirms that, while it waits.
+    pub proposal: Option<ProposalId>,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
     let facts = crate::facts::load(ctx.tx, pending.requester)?
@@ -163,6 +291,11 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         .entry(pending.device)
         .ok_or_else(|| crate::store::missing("join requester's device"))?;
     let credential = &facts.credential.statement;
+    let code = crate::receive::verdict(context_of(ctx, &pending))?
+        .ok()
+        .map(|context| rtk_links::admission::comparison_code(&context))
+        .transpose()
+        .map_err(crate::links::mapped)?;
     let approved_by = match crate::join_flow::decision(ctx, pending.space, pending.request)? {
         Decision::Approved | Decision::Admitting => Some((ctx.principal()?, ctx.inner.device)),
         Decision::Elsewhere(principal, device) => Some((principal, device)),
@@ -197,6 +330,10 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         expires: pending.expires,
         approved: approved_by.is_some(),
         approved_by,
+        code,
+        proposal: comparison(ctx, pending.space, pending.request)?
+            .filter(|held| held.approval.is_none() && approved_by.is_none())
+            .map(|held| held.proposal),
     })
 }
 
@@ -244,7 +381,8 @@ impl Endpoint {
             .run_changed(move |ctx| {
                 let identity = ctx.identity()?;
                 let certificate = identity.certificate.statement.clone();
-                let window = ctx.operational()?.airlock_window;
+                // The signed intent and the sealed request say the same, or the approver refuses them.
+                let expires = crate::admission_key::request_expiry(ctx)?;
                 let (encoded, key_package) = with_mls(ctx, |provider, validation| {
                     let key_package = KeyPackage::generate(
                         provider,
@@ -266,7 +404,7 @@ impl Endpoint {
                         space,
                         requester: ctx.principal()?,
                         device: ctx.inner.device,
-                        expires: ctx.now.saturating_add(window),
+                        expires,
                     },
                     ctx.inner.keys().signing(),
                 )?;
@@ -286,8 +424,13 @@ impl Endpoint {
                         egress: ctx.tx.get("prepared-join-egress", space.as_bytes())?,
                     },
                 )?;
-                let sealed =
-                    crate::admission_key::seal_join_request_ctx(ctx, key, key_package, note)?;
+                let sealed = crate::admission_key::seal_join_request_ctx(
+                    ctx,
+                    key,
+                    key_package,
+                    note,
+                    expires,
+                )?;
                 Ok(SealedJoinRequest {
                     request,
                     sealed,
@@ -375,6 +518,7 @@ impl Endpoint {
             let Some(asked) = find(ctx, None, request)? else {
                 return Ok(());
             };
+            forget_comparison(ctx, asked.space, request)?;
             ctx.tx
                 .delete(kind::JOIN_REQUEST, &request_key(asked.space, request))
         })
@@ -445,11 +589,15 @@ pub(crate) fn store_join_request(
     if crate::join_flow::decision(ctx, data.space, request)? != Decision::None {
         return Ok(());
     }
-    // Nor does an ID that somebody else's request holds here name another one.
-    if find(ctx, Some(data.space), request)?
-        .is_some_and(|held| (held.requester, held.device) != (data.requester, data.device))
-    {
-        return Err(Outcome::NotAdmitted.into());
+    if let Some(held) = find(ctx, Some(data.space), request)? {
+        // Nor does an ID that somebody else's request holds here name another one.
+        if (held.requester, held.device) != (data.requester, data.device) {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        // Another KeyPackage has another code.
+        if held.key_package != data.key_package {
+            forget_comparison(ctx, data.space, request)?;
+        }
     }
     ctx.tx.put(
         kind::JOIN_REQUEST,
@@ -551,10 +699,9 @@ impl crate::BrokerClient {
         };
         let genuine = match (met, kt) {
             (Err(SdkError::Outcome(Outcome::TargetUnavailable)), Some(kt)) => {
-                let proof =
-                    crate::transparency::fetch_proof(&kt.network, &kt.broker, owner).await?;
+                let (log, proof) = endpoint.proof_of_stranger(kt, owner).await?;
                 endpoint
-                    .run(move |ctx| verify_card_by_kt(ctx, &card, false, &proof))
+                    .run(move |ctx| verify_card_by_kt(ctx, &card, false, &log, &proof))
                     .await?
             }
             (Err(SdkError::Outcome(Outcome::TargetUnavailable)), None) => {
@@ -673,9 +820,10 @@ fn verify_card_by_kt(
     ctx: &Ctx<'_>,
     card: &Signed<rtk_proto::Card>,
     listed: bool,
+    log: &crate::partner::OrgLog,
     proof: &crate::KtProof,
 ) -> Result<bool> {
-    let trust = &ctx.inner.trust.kt;
+    let trust = &log.kt;
     let freshness = rtk_kt::evaluate_freshness(
         &proof.checkpoint,
         None,
@@ -755,7 +903,9 @@ impl Endpoint {
         proof: crate::KtProof,
     ) -> Result<Option<rtk_proto::Card>> {
         self.run(move |ctx| {
-            if !verify_card_by_kt(ctx, &card, true, &proof)? {
+            // The directory lists what this endpoint's own broker serves.
+            let own = crate::partner::OrgLog::own(&ctx.inner.trust);
+            if !verify_card_by_kt(ctx, &card, true, &own, &proof)? {
                 return Ok(None);
             }
             let held = crate::facts::handles_of(&proof.lookup.entry).collect::<Vec<_>>();
