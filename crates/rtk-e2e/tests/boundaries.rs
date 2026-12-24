@@ -2087,7 +2087,7 @@ async fn an_exchange_redeems_its_code_once_in_custody_after_activation_postgres(
 async fn unknown_effects(daemon: &Daemon) -> Vec<rtk_labels::ux::UnknownEffect> {
     let answer = completed(
         daemon
-            .call::<ops::SecurityAnswer>(&rtk_labels::ux::SecurityQuestion::OutcomeUnknown {
+            .call::<ops::SecurityAnswer>(&rtk_api::dto::SecurityQuestion::OutcomeUnknown {
                 space: None,
             })
             .await,
