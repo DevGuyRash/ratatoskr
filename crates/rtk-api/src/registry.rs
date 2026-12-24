@@ -828,7 +828,7 @@ catalogue! {
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
     SecretBackup: "secret.backup", 1, SecretBackupRequest => SecretBackupView, Secret, false, "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.";
-    SecretRestore: "secret.restore", 1, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.";
+    SecretRestore: "secret.restore", 1, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.";
     SecretReveal: "secret.reveal", 3, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
     WebhookRegister: "webhook.register", 5, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
     WebhookGet: "webhook.get", 5, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";

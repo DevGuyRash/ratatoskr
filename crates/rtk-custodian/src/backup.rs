@@ -1,7 +1,8 @@
 //! Opt-in custody backup and restore (PRD §7.9 "Endpoint backups", §7.11 "Backups"; spec 07).
 //!
 //! Custodian keys are backed up only when the user opts in with the exact declaration, and then
-//! only sealed to the user's recovery key. With them go the secrets this custodian holds, each
+//! only sealed to the user's recovery key: each backup has a key of its own, which that key wraps,
+//! so what a restoring machine is given opens that one backup. With them go the secrets this custodian holds, each
 //! as its `secret` message payload (the envelope sealed to this custodian's key and the
 //! creator-signed policy), also sealed to the recovery key: a backup is only ciphertext. A
 //! secret with a partitioned budget slice is never backed up, so a restore cannot re-spend uses:
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 const HELD_INFO: &[u8] = b"ratatoskr.custodian.custody-backup";
 /// What every operation of a custodian stopped for a restore answers until it restarts.
 const REPLACED: Outcome = Outcome::TargetUnavailable;
+const KEY_INFO: &[u8] = b"ratatoskr.custodian.backup-key";
 const RESTORE_AAD: &[u8] = b"ratatoskr.custodian.restored-secrets";
 
 /// One held secret in a backup: its `secret` message payload, and what accepting it needs.
@@ -45,13 +47,32 @@ struct Contents {
     retired: Vec<SecretHandleId>,
 }
 
-/// The recovery key a 32-byte recovery seed names (§7.9): the X25519 key a ChaCha20 stream
-/// keyed by the seed yields. Only the recovery-key holder can derive it.
-pub fn recovery_key(seed: &[u8; 32]) -> X25519Secret {
+/// The key of one backup, from its 32-byte seed: the X25519 key a ChaCha20 stream keyed by the
+/// seed yields.
+fn backup_key(seed: &[u8; 32]) -> X25519Secret {
     X25519Secret::generate(&mut rtk_crypto::SeededRng::from_seed(*seed))
 }
 
-/// A backup opened with the recovery key, ready for a fresh custodian to adopt: the seeds
+/// The seed of `backup`'s own key, unwrapped with the key of the recovery code it was sealed to
+/// (§7.9). Refused (`decrypt-failed`) with the key of any other code.
+pub fn unwrap_key(
+    backup: &CustodyBackup,
+    recovery: &X25519Secret,
+) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    let refused = || Error::new(Outcome::DecryptFailed, "custody backup does not open");
+    let seed = rtk_crypto::hpke_open(
+        recovery,
+        KEY_INFO,
+        &aad(backup.custodian, &backup.declaration),
+        &backup.backup_key,
+    )
+    .map_err(|_| refused())?;
+    Ok(zeroize::Zeroizing::new(
+        seed.as_slice().try_into().map_err(|_| refused())?,
+    ))
+}
+
+/// A backup opened with its own key, ready for a fresh custodian to adopt: the seeds
 /// wrapped under this host's key store, and the held secrets sealed under the restored state key.
 #[derive(Serialize, Deserialize)]
 pub struct RestoredCustody {
@@ -68,28 +89,27 @@ impl RestoredCustody {
         self.custodian
     }
 
-    /// Open `backup` with the recovery key `seed` names. Refused (`decrypt-failed`) under any
-    /// other key; nothing of the backup is trusted before it opens.
+    /// Open `backup` with its own key, as [`unwrap_key`] gives its seed. Refused
+    /// (`decrypt-failed`) under any other key; nothing of the backup is trusted before it opens.
     pub fn open(
         backup: &CustodyBackup,
         seed: &[u8; 32],
         store: &dyn KeyStore,
         rng: &mut dyn Rng,
     ) -> Result<Self> {
-        let recovery = recovery_key(seed);
+        let own = backup_key(seed);
         let (keys, wrapped) = CustodianKeys::restore_backup(
             &KeyBackup {
                 custodian: backup.custodian,
-                recovery_key: backup.recovery_key,
                 declaration: backup.declaration.clone(),
                 envelope: backup.keys.clone(),
             },
-            &recovery,
+            &own,
             store,
             rng,
         )?;
         let held = rtk_crypto::hpke_open(
-            &recovery,
+            &own,
             HELD_INFO,
             &aad(backup.custodian, &backup.declaration),
             &backup.secrets,
@@ -118,7 +138,7 @@ fn aad(custodian: X25519Public, declaration: &str) -> Vec<u8> {
 }
 
 impl Custodian {
-    /// Back up this custodian's keys and the secrets it holds, sealed to `recovery`, on the
+    /// Back up this custodian's keys and the secrets it holds, for the holder of `recovery`, on the
     /// user's opt-in with the exact declaration (`ceremony-required` otherwise). A revoked,
     /// burned or expired secret, any with a partitioned budget slice, and any not named in
     /// `standing` with its generation is left out: only the endpoint knows whether an end, or a
@@ -130,7 +150,9 @@ impl Custodian {
         declaration: &str,
         standing: &std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
     ) -> Result<(CustodyBackup, Vec<(SecretHandleId, SpaceId)>)> {
-        let keys = self.inner.keys.backup(recovery, declaration)?;
+        let seed = zeroize::Zeroizing::new(self.random::<32>());
+        let own = backup_key(&seed).public_key();
+        let keys = self.inner.keys.backup(own, declaration)?;
         let now = self.now();
         let (records, retired) = self
             .read(|state, _| {
@@ -180,16 +202,19 @@ impl Custodian {
         }
         let held = Contents { held, retired };
         let plain = zeroize::Zeroizing::new(rtk_codec::to_vec(&held)?);
-        let secrets = rtk_crypto::hpke_seal(
+        let backup_key = rtk_crypto::hpke_seal(
             &recovery,
-            HELD_INFO,
+            KEY_INFO,
             &aad(keys.custodian, declaration),
-            &plain,
+            seed.as_ref(),
         )?;
+        let secrets =
+            rtk_crypto::hpke_seal(&own, HELD_INFO, &aad(keys.custodian, declaration), &plain)?;
         Ok((
             CustodyBackup {
                 custodian: keys.custodian,
-                recovery_key: keys.recovery_key,
+                recovery_key: recovery,
+                backup_key,
                 declaration: keys.declaration,
                 keys: keys.envelope,
                 secrets,

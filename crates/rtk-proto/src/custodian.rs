@@ -304,16 +304,19 @@ pub enum ReserveResult {
 }
 
 /// An opt-in custody backup (§7.9 "Endpoint backups", §7.11 "Backups"): a custodian's keys and
-/// the `secret` messages it holds, each part sealed (HPKE) to the user's recovery key, with the
-/// declaration the user opted in with. It is only ciphertext; whoever holds the recovery key can
+/// the `secret` messages it holds, each part sealed (HPKE) to this backup's own key, which is
+/// sealed to the key of the user's recovery code, with the declaration the user opted in with. It is only ciphertext; whoever holds the recovery key can
 /// open every secret sealed to the custodian. No secret with a partitioned budget slice is in
 /// it, so a restore cannot re-spend uses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyBackup {
     /// The custodian whose keys these are.
     pub custodian: X25519Public,
-    /// The recovery key both parts are sealed to.
+    /// The key of the recovery code this backup's own key is sealed to.
     pub recovery_key: X25519Public,
+    /// The 32-byte seed of this backup's own key, to which both parts are sealed. It opens this
+    /// backup and no other.
+    pub backup_key: HpkeEnvelope,
     /// The declaration the user opted in with, word for word.
     pub declaration: String,
     /// The custodian's key seeds.

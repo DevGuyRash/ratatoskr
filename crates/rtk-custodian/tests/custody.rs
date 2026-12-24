@@ -1505,8 +1505,8 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
             .unwrap();
     }
     custodian.revoke(revoked.handle).await.unwrap();
-    let seed = [42u8; 32];
-    let recovery = rtk_custodian::backup::recovery_key(&seed).public_key();
+    let code = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let recovery = code.public_key();
     assert_eq!(
         custodian
             .backup_custody(recovery, "back up my keys", &Default::default())
@@ -1544,7 +1544,22 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
     );
     let elsewhere = Env::new();
     let other = rtk_crypto::MemoryKeyStore::new();
-    // Another recovery key opens nothing.
+    // Another recovery key opens nothing, and what opens one backup opens no other.
+    let stranger = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    assert_eq!(
+        rtk_custodian::backup::unwrap_key(&backup, &stranger)
+            .unwrap_err()
+            .outcome,
+        Outcome::DecryptFailed
+    );
+    let seed = rtk_custodian::backup::unwrap_key(&backup, &code).unwrap();
+    let (later, _) = custodian
+        .backup_custody(recovery, BACKUP_DECLARATION, &standing)
+        .await
+        .unwrap();
+    assert!(
+        rtk_custodian::backup::RestoredCustody::open(&later, &seed, &other, &mut OsRng).is_err()
+    );
     assert!(
         rtk_custodian::backup::RestoredCustody::open(&backup, &[7; 32], &other, &mut OsRng)
             .is_err()

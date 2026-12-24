@@ -199,8 +199,8 @@ async fn forward(
 }
 
 /// `secret.backup` (§7.9 "Endpoint backups", §7.11 "Backups"): on the user's opt-in, the
-/// custodian seals its keys and the secrets it holds, never a partitioned slice, to the recovery
-/// key; only that ciphertext crosses the API. The backup then appears in this device's plaintext
+/// custodian seals its keys and the secrets it holds, never a partitioned slice, for the recovery
+/// code; only that ciphertext crosses the API. The backup then appears in this device's plaintext
 /// declaration, as "secret custody backup", in every space whose secrets it holds.
 async fn backup(
     input: rtk_api::dto::SecretBackupRequest,
@@ -214,21 +214,12 @@ async fn backup(
             "a custody backup needs the opt-in declaration, word for word",
         ));
     }
-    peer(&context)?.exports_custody()?;
-    let recovery: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
-        .decode(input.recovery_key.as_bytes())
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| Error::malformed("recovery key"))?;
-    // Sealed to the recovery key, a value is out of every later end's reach: only what stands now
+    let recovery = super::backup::recipient(&endpoint, input.recovery_key).await??;
+    // Sealed for the recovery code, a value is out of every later end's reach: only what stands now
     // goes in.
     let standing = crate::secret_ends::standing_here(&context, &endpoint, peer(&context)?).await?;
     let (backup, included) = peer(&context)?
-        .backup(
-            rtk_crypto::X25519Public::from_bytes(recovery),
-            input.declaration,
-            standing,
-        )
+        .backup(recovery, input.declaration, standing)
         .await?;
     // The backup reaches the caller only after it is recorded and declared: every space of a
     // backed-up secret journals the backup in its disclosure ledger before the exposure
@@ -368,14 +359,14 @@ async fn disclose_backup(
 }
 
 /// `secret.restore` (§7.9, §7.11 "Backups"): the sealed backup goes to the custodian, and the
-/// CLI then streams the recovery key straight to the custodian through the returned handoff,
+/// CLI then streams the backup's own key straight to the custodian through the returned handoff,
 /// never through the endpoint. Only a custodian that holds no secret is restored.
 async fn restore(
     input: rtk_api::dto::SecretRestoreRequest,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let endpoint = context.endpoint()?;
-    peer(&context)?.exports_custody()?;
+    peer(&context)?.replaces_custody()?;
     let backup = input
         .backup
         .decode()
@@ -388,7 +379,7 @@ async fn restore(
     )
 }
 
-/// The handoff the CLI streams a value or recovery key through, straight to the custodian:
+/// The handoff the CLI streams a value or a backup's key through, straight to the custodian:
 /// its socket and request, with the creator channel's token beside the socket, readable only
 /// by this user. A system install's custodian, in whose directory the socket is, put it there.
 fn handoff(

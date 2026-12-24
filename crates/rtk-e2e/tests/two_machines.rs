@@ -192,6 +192,28 @@ impl Machine {
         // Asked again, it finishes what might have been cut off.
         self.done(&expel)
     }
+    /// `rtkd recovery ARGUMENTS`, whose person types `code` once they read what it is for. Returns
+    /// what it answers, or what it said when it refused.
+    fn with_code(&self, args: &[&str], code: &str) -> Result<Value, String> {
+        let mut client = self
+            .command(rtkd())
+            .arg("recovery")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(client.stdin.take().unwrap(), "{code}").unwrap();
+        let output = client.wait_with_output().unwrap();
+        if !output.status.success() {
+            return Err(String::from_utf8(output.stderr).unwrap());
+        }
+        let said = String::from_utf8(output.stdout).unwrap();
+        let (asked, answer) = said.trim().split_once('\n').unwrap();
+        assert!(asked.contains("Type the recovery code"), "{asked}");
+        Ok(serde_json::from_str(answer).unwrap())
+    }
     /// Where this machine's owner keeps the invitation they were sent.
     fn invitation(&self) -> PathBuf {
         self.disk.path().join("invitation")
@@ -1110,9 +1132,10 @@ fn a_person_whose_code_was_stolen_objects_from_the_computer_that_was_removed() {
     running.stop();
 }
 
-/// §7.9: a person backs up with a passphrase, loses their computer and reads the history again on
-/// another one. What a burn class keeps out of a backup is named, when it is made and when it is
-/// restored.
+/// §7.9: a person backs up, loses their computer and reads the history again on another one, with
+/// the passphrase they chose or with the recovery code they wrote down. What a burn class keeps out
+/// of a backup is named, when it is made and when it is restored. The code that replaced the old one
+/// opens what is made from then on.
 #[test]
 fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
     let server = Server::set_up(rtk_testkit::free_port());
@@ -1133,19 +1156,6 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
         "burn": {"triggers": ["view-once"]},
     });
     petra.done(&["send", "--args", &once.to_string()]);
-
-    // Nothing makes a recovery key, so the command asks for none and names what does work.
-    let demanded = petra
-        .command(rtk())
-        .arg("--state-dir")
-        .arg(&petra.state)
-        .args(["backup", "create", "--with-history", "--output-dir", "none"])
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&demanded.stderr).into_owned()
-        + &String::from_utf8_lossy(&demanded.stdout);
-    assert!(!demanded.status.success(), "{said}");
-    assert!(said.contains("--passphrase-file"), "{said}");
 
     let phrase = |machine: &Machine| {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1176,16 +1186,27 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
             .clone()
     };
     let burnt = json!([{ "reason": "burn-class", "messages": 1 }]);
+    // The recovery code opens a backup without anything else being asked for.
+    let coded = petra.done(&[
+        "backup",
+        "create",
+        "--with-history",
+        "--output-dir",
+        "../../coded",
+    ]);
+    assert_eq!(of(&coded, &kept)["messages"], 2, "{coded}");
     assert_eq!(of(&made, &kept)["messages"], 2, "{made}");
     assert_eq!(of(&made, &burning)["messages"], 0, "{made}");
     assert_eq!(of(&made, &burning)["omitted"], burnt, "{made}");
 
     let carried = petra.disk.path().join("backup").join("000001.rtk");
+    let coded = petra.disk.path().join("coded").join("000001.rtk");
     petra_daemon.stop();
-    let new = server.recover(&petra_id, &written);
+    let (new, next) = server.recovered(&petra_id, &written);
     // What `create` wrote is a directory, and the person carries all of it.
     std::fs::create_dir(new.disk.path().join("carried")).unwrap();
     std::fs::copy(carried, new.disk.path().join("carried").join("000001.rtk")).unwrap();
+    let coded = new.receive(&coded, "coded.rtk");
     phrase(&new);
     drop(petra);
     let (new_daemon, principal) = new.up();
@@ -1207,6 +1228,47 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
         .to_string();
     assert!(read.contains("worth keeping too"), "{read}");
     assert!(!read.contains("one pair of eyes"), "{read}");
+
+    // The code that was in force when the other backup was made opens it, though it is used up. The
+    // one that replaced it does not.
+    let open = |code: &str, key: &str| {
+        let args = ["open-backup", "--backup", &coded, "--key-file", key];
+        new.with_code(&args, code)
+    };
+    let refused = open(&next, "wrong").unwrap_err();
+    assert!(refused.contains("made under another code"), "{refused}");
+    assert!(!new.disk.path().join("wrong").exists());
+    open(&written, "key").unwrap();
+    let again = new.done(&[
+        "backup",
+        "restore",
+        "--backup",
+        &coded,
+        "--key-file",
+        "../../key",
+    ]);
+    assert_eq!(of(&again, &kept)["messages"], 2, "{again}");
+
+    // The new computer never saw the new code, so it asks what that seals to. Another code cannot
+    // answer in its place.
+    let create = |more: &[&str]| {
+        let args = ["backup", "create", "--output-dir", "../../newer"];
+        new.rtk(&[&args[..], more].concat())
+    };
+    let asked = create(&[]);
+    assert_eq!(asked["reply"]["outcome"], "capability-absent", "{asked}");
+    assert!(asked.to_string().contains("rtkd recovery backup-key"));
+    let named = |code: &str| {
+        let said = new.with_code(&["backup-key", "--principal", &petra_id], code);
+        said.unwrap()["recovery_key"].as_str().unwrap().to_owned()
+    };
+    let stale = create(&["--recovery-key", &named(&written)]);
+    assert_eq!(stale["reply"]["outcome"], "signature-invalid", "{stale}");
+    let newer = create(&["--recovery-key", &named(&next)]);
+    assert_eq!(newer["reply"]["status"], "completed", "{newer}");
+    let args = ["--backup", "newer", "--key-file", "newer-key"];
+    new.with_code(&[&["open-backup"][..], &args].concat(), &next)
+        .unwrap();
 
     for daemon in [new_daemon, ada_daemon, cleo_daemon] {
         daemon.stop();

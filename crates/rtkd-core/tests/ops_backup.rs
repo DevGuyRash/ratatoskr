@@ -9,6 +9,7 @@ mod governance;
 mod restore;
 
 use rtk_api::{dto::*, ops};
+use rtk_identity::RecoveryCode;
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject, HeaderBurnClass,
     Payload, TextPayload,
@@ -17,11 +18,15 @@ use rtk_sdk::Compose;
 use rtk_types::{BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, SpaceId, Timestamp};
 use rtkd_core::endpoint::EndpointRuntime;
 
-const SEED: [u8; 32] = [61; 32];
-
-fn recovery_key() -> String {
-    let key = rtk_custodian::backup::recovery_key(&SEED).public_key();
-    data_encoding::HEXLOWER.encode(&key.to_bytes())
+/// The backup's own key, as the holder of `code` unwraps it on a device of their own.
+fn unwrapped(backup: &[u8], code: &RecoveryCode) -> Vec<u8> {
+    let limits = rtk_codec::Limits {
+        max_size: backup.len(),
+        ..rtk_codec::Limits::DEFAULT
+    };
+    let envelope: rtk_sdk::BackupEnvelope =
+        rtk_codec::from_slice_with_limits(backup, limits).unwrap();
+    envelope.unwrap_key(&code.backup_key()).unwrap().to_vec()
 }
 
 async fn upload(api: &api::Api, id: u8, bytes: &[u8]) -> TransferId {
@@ -136,10 +141,34 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
     let create = |history, passphrase, expires: Timestamp| BackupCreateRequest {
         space: Some(space),
         history,
-        recovery_key: Some(recovery_key()),
+        recovery_key: None,
         passphrase,
         expires,
     };
+
+    // A code that is still on this device and nowhere else would be lost with it, so nothing is
+    // sealed to it alone.
+    bob.endpoint().prepare_recovery_handoff().await.unwrap();
+    let refused = b
+        .call::<ops::BackupCreate>(&create(BackupHistory::None, None, expires))
+        .await;
+    assert_eq!(outcome(refused.reply), Outcome::PolicyDenied);
+    let code = bob.endpoint().unsaved_recovery_code().await.unwrap();
+    let code = RecoveryCode::from_bytes(&code.unwrap()).unwrap();
+    bob.endpoint().recovery_code_saved().await.unwrap();
+
+    // Whoever asks cannot have it sealed to a code of their own, or to what Bob's code said of
+    // somebody else.
+    let stranger = RecoveryCode::from_bytes(&[61; 16]).unwrap();
+    for forged in [
+        stranger.bind_backup_key(bob.principal()).unwrap(),
+        code.bind_backup_key(alice.principal()).unwrap(),
+    ] {
+        let mut request = create(BackupHistory::Recent, None, expires);
+        request.recovery_key = Some(Rce::new(&forged).unwrap());
+        let refused = b.call::<ops::BackupCreate>(&request).await;
+        assert_eq!(outcome(refused.reply), Outcome::SignatureInvalid);
+    }
 
     // Without the opt-in, no content leaves in it and the space's declaration is unchanged.
     let bare = api::completed(
@@ -207,11 +236,11 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
         .await;
     assert_eq!(outcome(refused.reply), Outcome::DecryptFailed);
 
-    let seed = upload(&b, 4, &SEED).await;
+    let key = upload(&b, 4, &unwrapped(&full, &code)).await;
     let restored = api::completed(
         b.call::<ops::BackupRestore>(&BackupRestoreRequest {
             backup,
-            key: BackupKey::Recovery { upload: seed },
+            key: BackupKey::Recovery { upload: key },
         })
         .await,
     );
@@ -258,21 +287,26 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
         .await;
     assert_eq!(api::completed(again).messages, restored.messages);
     let backup = upload(&b, 6, &bare).await;
-    let bare = b
-        .call::<ops::BackupRestore>(&BackupRestoreRequest {
+    let restore = async |key| {
+        b.call::<ops::BackupRestore>(&BackupRestoreRequest {
             backup,
-            key: BackupKey::Recovery { upload: seed },
+            key: BackupKey::Recovery { upload: key },
         })
-        .await;
-    assert_eq!(api::completed(bare).messages, 0);
+        .await
+    };
+    // What opened one backup opens no other, and Bob's code opens each.
+    assert_eq!(outcome(restore(key).await.reply), Outcome::DecryptFailed);
+    let own = upload(&b, 7, &unwrapped(&bare, &code)).await;
+    assert_eq!(api::completed(restore(own).await).messages, 0);
 
     // Another principal cannot take over what the backup says of Bob.
     let a = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
-    let (backup, seed) = (upload(&a, 1, &full).await, upload(&a, 2, &SEED).await);
+    let backup = upload(&a, 1, &full).await;
+    let key = upload(&a, 2, &unwrapped(&full, &code)).await;
     let foreign = a
         .call::<ops::BackupRestore>(&BackupRestoreRequest {
             backup,
-            key: BackupKey::Recovery { upload: seed },
+            key: BackupKey::Recovery { upload: key },
         })
         .await;
     assert_eq!(outcome(foreign.reply), Outcome::PolicyDenied);

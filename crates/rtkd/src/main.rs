@@ -140,6 +140,25 @@ enum RecoveryStep {
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
     Settle,
+    /// Type the code to say what backups are sealed to, so that it opens them: `rtk backup create
+    /// --recovery-key` takes what this prints, once for each code.
+    BackupKey {
+        /// Your identity, as the sheet with the code names it.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+    },
+    /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
+    /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
+    /// made, and it may have been replaced since.
+    OpenBackup {
+        /// What `rtk backup create` wrote, or a file with the `backup` that `rtk secret backup`
+        /// printed.
+        #[arg(long)]
+        backup: PathBuf,
+        /// Where the key goes: a new file.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     /// On the device that takes the place of a lost one: take on what `rtk enroll
     /// --admit-recovery` printed. Repeat it with a newer answer to see whether it decides yet.
     Finish {
@@ -668,6 +687,10 @@ struct InstallArgs {
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
     #[arg(long = "partner-orgs", value_name = "SERVICE=FILE")]
     partner_orgs: Vec<String>,
+    /// What `rtkd recovery backup-key` printed: the only key a service's custodian seals a backup of
+    /// its secrets to.
+    #[arg(long = "backup-key", value_name = "SERVICE=FILE")]
+    backup_keys: Vec<String>,
 }
 fn main() {
     // This MUST precede argument libraries, threads and every asynchronous runtime.
@@ -848,6 +871,12 @@ fn entry() -> Result<()> {
                 }
                 RecoveryStep::Change => rtkd_core::recovery::change().await,
                 RecoveryStep::Settle => rtkd_core::recovery::settle().await,
+                RecoveryStep::BackupKey { principal } => {
+                    rtkd_core::recovery::backup_key(principal).await
+                }
+                RecoveryStep::OpenBackup { backup, key_file } => {
+                    rtkd_core::recovery::open_backup(&backup, &key_file).await
+                }
                 RecoveryStep::Finish { state_dir } => rtkd_core::recovery::finish(&state_dir).await,
             }
         }),
@@ -1564,6 +1593,7 @@ fn install(args: InstallArgs) -> Result<()> {
             brokers: named(args.brokers, Service::parse)?,
             kt_trust: named(args.kt_trust, Service::parse)?,
             partner_orgs: named(args.partner_orgs, Service::parse)?,
+            backup_keys: named(args.backup_keys, Service::parse)?,
         }
         .apply()
     }
