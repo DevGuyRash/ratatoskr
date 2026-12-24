@@ -43,16 +43,17 @@ pub enum DelegateCommand {
     Revoke { principal: PrincipalId },
 }
 
+// `create --args` conflicts with the required ones and so stands in for them; `run` has no `--args`.
 /// What a delegate may do. All of it has to be your own.
 #[derive(Args, Debug)]
 pub struct ScopeArgs {
-    #[arg(long, required_unless_present = "args")]
+    #[arg(long, required = true)]
     space: Option<SpaceId>,
     /// A thread it may act in. Repeat for more.
-    #[arg(long, required_unless_present = "args")]
+    #[arg(long, required = true)]
     thread: Vec<ThreadId>,
     /// A right it gets there, such as read, send or claim. Repeat for more.
-    #[arg(long, required_unless_present = "args")]
+    #[arg(long, required = true)]
     allow: Vec<String>,
     /// How long it lasts: a number with s, m, h or d, at most 24 hours.
     #[arg(long, default_value = "1h", value_parser = duration)]
