@@ -169,7 +169,7 @@ async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_s
     let cancelled = alice.cancel_enrollment_ticket(issued).await;
     assert_eq!(refused(cancelled), Outcome::CasConflict);
 
-    world.client.stop().await.unwrap();
+    common::stopped(&world.client).await;
     world.alice.reopen(&world.pki).await;
     clock.advance(DurationMs::from_mins(31));
     world.client = connect(&world, &world.alice);

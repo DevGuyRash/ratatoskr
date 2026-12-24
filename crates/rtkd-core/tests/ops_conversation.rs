@@ -210,6 +210,27 @@ fn mention(role: &str, text: &str) -> RoleMention {
     }
 }
 
+/// Nobody waits at each message for a server the daemon knows to be away. The message is saved and
+/// goes out later. The two seconds are what a send waits for the answer of one that is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_does_not_wait_for_a_server_that_is_away() {
+    let p = Pair::new().await;
+    let message = p.message(p.main, "written on the train");
+    let sender = p.fixture.members[0].clone();
+    p.fixture.broker.shutdown().await;
+    eventually(async || {
+        let status = sender.broker_status().await.unwrap();
+        (!status.in_session()).then_some(())
+    })
+    .await;
+    let begun = std::time::Instant::now();
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&message).await),
+        Outcome::DurablyQueued
+    );
+    assert!(begun.elapsed() < Duration::from_secs(2));
+}
+
 /// §6.8: a role mention addresses the holders of the role's current version; a holder that does
 /// not follow the thread is `valid, not delivered`, and the sender is handed the subscription to
 /// offer; the member sees the offer and settles it.

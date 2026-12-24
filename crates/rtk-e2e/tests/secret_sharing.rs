@@ -504,7 +504,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
                 outcome: Outcome::LeavePending,
                 reason: Some(reason),
                 ..
-            } if reason.contains("2 secrets you shared")
+            } if reason.contains("3 secrets you shared")
         ),
         "{leaving:?}"
     );

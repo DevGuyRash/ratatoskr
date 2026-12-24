@@ -330,6 +330,7 @@ impl Endpoint {
                 })
             })
             .await?;
+        let first = request.policy.generation;
         // A broker cluster electing a leader refuses with `fenced` before it writes anything
         // (§18.3). Creating the same space again is idempotent, so wait for the election.
         let electing = tokio::time::Instant::now() + ELECTION_WAIT;
@@ -349,8 +350,18 @@ impl Endpoint {
                 }
             }
         }
-        self.activate_published_space(space).await?;
-        Ok(())
+        // Whoever is invited before the broker's first notice is here has to learn from the
+        // invitation that this sequencer counts its policies itself: a newcomer who does not goes
+        // on by the sealed policy's number, and is refused for good once that one changes.
+        self.run_changed(move |ctx| {
+            if crate::space::broker_generation(ctx.tx, space)?.is_some() {
+                return Ok(());
+            }
+            let sealed = crate::space::load(ctx.tx, space)?.policy.generation;
+            crate::space::begin_broker_generation(ctx.tx, space, first, sealed)
+        })
+        .await?;
+        self.activate_published_space(space).await
     }
 }
 

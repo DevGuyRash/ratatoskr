@@ -31322,7 +31322,7 @@
       "$defs": {
         "IdentityAlertsAcceptRequest": {
           "additionalProperties": false,
-          "description": "Say that the named alerts are about the principal's own additions. A separated confirmation\ndecides; the others stay raised.",
+          "description": "Say that the named alerts are about the principal's own additions. A separated confirmation\ndecides; a person who has no separated device accepts a first recovery code of theirs, and nothing\nelse with it, in the shell of their machine. The others stay raised.",
           "properties": {
             "alerts": {
               "items": {
@@ -31340,7 +31340,7 @@
       "$id": "urn:ratatoskr:cli.json.device.accept-alerts/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Say that the named alerts are about the principal's own additions. A separated confirmation\ndecides; the others stay raised.",
+      "description": "Say that the named alerts are about the principal's own additions. A separated confirmation\ndecides; a person who has no separated device accepts a first recovery code of theirs, and nothing\nelse with it, in the shell of their machine. The others stay raised.",
       "properties": {
         "alerts": {
           "items": {

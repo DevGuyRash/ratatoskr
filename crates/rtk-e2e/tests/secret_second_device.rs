@@ -11,7 +11,7 @@ mod own_devices;
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
-use own_devices::{eventually, joins, provision, puts_on_the_laptop, rtk};
+use own_devices::{eventually, joins, provision, puts_on_the_laptop, restarted, rtk};
 use rtk_testkit::canary::Canary;
 use rtk_types::SecretHandleId;
 use serde_json::{Value, json};
@@ -40,10 +40,9 @@ async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known fault: a person's second computer is not let into their own space by an invitation; cause unknown (docs/FOLLOWUPS.md)"]
 async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_revoked() {
     let canary = Canary::generate(&mut rand_core::OsRng);
-    let mut desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
     let origin = desk.api.origin();
 
     // ---- The laptop joins the principal ----
@@ -113,7 +112,7 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     drop(laptop.process.take());
     let revoked = rtk(&desk.daemon, &["secret", "revoke", "--args", &get]).await;
     assert_eq!(revoked["status"], "completed", "published: {revoked}");
-    laptop.restart().await;
+    restarted(&desk, &mut laptop).await;
     eventually("the end of the credential on the laptop", async || {
         let reply = uses(&laptop, handle, &origin).await;
         if reply["outcome"] == "secret-use-denied" {

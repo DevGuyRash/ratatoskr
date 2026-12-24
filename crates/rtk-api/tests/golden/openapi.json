@@ -5009,6 +5009,13 @@
             },
             "type": "array"
           },
+          "foreign_codes": {
+            "description": "First recovery codes that the identity journal of an agent of this installation names and\nthat were not made here (PRD §4.6, §7.6). `device.alerts` lists them too. Absent while there\nare none.",
+            "items": {
+              "$ref": "#/components/schemas/ForeignRecoveryCode"
+            },
+            "type": "array"
+          },
           "held": {
             "anyOf": [
               {
@@ -8472,6 +8479,28 @@
         ],
         "type": "object"
       },
+      "ForeignRecoveryCode": {
+        "description": "A first recovery code that this installation did not make for its identity `principal`.",
+        "properties": {
+          "alert": {
+            "description": "The name `device.accept-alerts` approves it by.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What it is and who can do what, in words for a person.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          }
+        },
+        "required": [
+          "principal",
+          "alert",
+          "description"
+        ],
+        "type": "object"
+      },
       "ForkFault": {
         "description": "Whose own signature shows that it conflicted (§7.7).",
         "oneOf": [
@@ -9265,7 +9294,7 @@
       },
       "IdentityAlertsAcceptRequest": {
         "additionalProperties": false,
-        "description": "Say that the named alerts are about the principal's own additions. A separated confirmation\ndecides; the others stay raised.",
+        "description": "Say that the named alerts are about the principal's own additions. A separated confirmation\ndecides; a person who has no separated device accepts a first recovery code of theirs, and nothing\nelse with it, in the shell of their machine. The others stay raised.",
         "properties": {
           "alerts": {
             "items": {

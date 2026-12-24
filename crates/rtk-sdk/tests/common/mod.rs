@@ -937,7 +937,7 @@ impl Member {
 
 /// The enrollment consent manifest: everyone is allowed every inbound action for 30 days, and an
 /// agent's operator policy names its own org.
-async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
+pub async fn configure_default_consent(pki: &Pki, endpoint: &Endpoint, principal: PrincipalId) {
     configure_first_consent(pki, endpoint, principal, None).await;
 }
 
@@ -1195,6 +1195,15 @@ pub fn false_anchor(epoch: u64) -> Vec<u8> {
         missed,
     })
     .unwrap()
+}
+
+/// Stop `client` and wait until its session has ended. The broker takes two living sessions of one
+/// device for a copied key and ends both, so nobody connects that device again before.
+pub async fn stopped(client: &BrokerClient) {
+    let mut status = client.status();
+    client.stop().await.unwrap();
+    let closed = status.wait_for(|status| matches!(status, rtk_sdk::ClientStatus::Closed));
+    tokio::time::timeout(WAIT, closed).await.unwrap().unwrap();
 }
 
 /// Create a direct space from `a` to `b` through the consent-gated join flow and return it once

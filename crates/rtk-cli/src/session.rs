@@ -94,11 +94,15 @@ fn held(state: &Path) -> bool {
 }
 
 /// Start a daemon, or join the one another program started, which may still be on its way. A
-/// daemon also fails to start while the one before it is still stopping.
+/// daemon also fails to start while the one before it is still stopping. Whoever interrupts this
+/// ends it at every point, between two starts too.
 async fn start_or_join(
     state: &Path,
     start: Start,
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+    // A daemon that is starting is stopped and waited for where it is started, so what is
+    // interrupted here is only the waiting.
+    let mut stop = crate::Stop::listen().map_err(|_| SurfaceError::Startup)?;
     let mut starts = 0;
     let begun = std::time::Instant::now();
     loop {
@@ -125,8 +129,11 @@ async fn start_or_join(
                 }
                 Ok(None)
             };
-            let other = crate::patiently("Another daemon has this installation", other).await;
-            if let Some(client) = other? {
+            let other = tokio::select! {
+                other = crate::patiently("Another daemon has this installation", other) => other?,
+                () = stop.asked() => return Err(SurfaceError::Startup),
+            };
+            if let Some(client) = other {
                 return Ok((client, None));
             }
         }
@@ -136,7 +143,7 @@ async fn start_or_join(
             Err(error) => return Err(error),
         }
         // Another one may have come first and not hold the installation yet.
-        let joined = tokio::time::timeout(HANDOVER, async {
+        let joining = tokio::time::timeout(HANDOVER, async {
             loop {
                 if let Some(client) = running(state).await {
                     return Some(client);
@@ -146,8 +153,11 @@ async fn start_or_join(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        })
-        .await;
+        });
+        let joined = tokio::select! {
+            joined = joining => joined,
+            () = stop.asked() => return Err(SurfaceError::Startup),
+        };
         match joined {
             Ok(Some(client)) => return Ok((client, None)),
             Ok(None) if begun.elapsed() < START_PATIENCE => {}
@@ -175,12 +185,14 @@ pub(crate) async fn unanswered(
         let ended = tokio::time::timeout(Duration::from_secs(1), lease.ended()).await;
         return ended.map_or(error, |()| SurfaceError::DaemonDied);
     }
-    // Where nobody took the request, nothing of it was carried out.
-    if matches!(error, SurfaceError::OutcomeUnknown)
-        && let Ok((socket, _)) = client.socket()
+    if let Ok((socket, _)) = client.socket()
         && rtk_ipc::connect_stream(socket).await.is_err()
     {
-        return SurfaceError::DaemonStopped;
+        // Where nobody took the request, nothing of it was carried out.
+        return match error {
+            SurfaceError::OutcomeUnknown => SurfaceError::DaemonStopped,
+            _ => SurfaceError::DaemonAway,
+        };
     }
     error
 }
@@ -243,6 +255,8 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
             _ if agent.ticket.is_some() => SurfaceError::Unanswered,
             // It goes on where it stopped when it is asked again.
             Outcome::TimedOut => SurfaceError::TimedOut,
+            // The daemon took it and was gone before it answered.
+            Outcome::OutcomeUnknown { .. } => SurfaceError::OutcomeUnknown,
             _ => SurfaceError::TargetUnavailable,
         },
     })?;

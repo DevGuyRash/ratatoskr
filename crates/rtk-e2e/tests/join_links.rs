@@ -14,7 +14,7 @@ mod provisioned;
 mod support;
 
 use common::{Backend, Env};
-use provisioned::{device_key, strangers};
+use provisioned::{confirmed, device_key, strangers};
 use rtk_api::{dto::*, ops};
 use rtk_types::*;
 use serde_json::{Value, json};
@@ -378,40 +378,6 @@ async fn confirm(host: &Daemon, key: &rtk_crypto::SigningKey, device: DeviceId, 
     let confirm = serde_json::to_string(&confirm).unwrap();
     let (_, reply) = host.cli(&["confirm", "--args", &confirm], None).await;
     assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
-}
-
-/// What a human sees of `proposal` at `daemon`, and their confirmation of it, signed elsewhere
-/// with the key of `device`.
-async fn confirmed(
-    daemon: &Daemon,
-    key: &rtk_crypto::SigningKey,
-    device: DeviceId,
-    proposal: ProposalId,
-) -> (
-    rtk_proto::Proposal,
-    String,
-    Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
-) {
-    let request = ProposalRequest { proposal };
-    let view = completed(daemon.call::<ops::ProposalGet>(&request).await)
-        .proposal
-        .decode()
-        .unwrap();
-    let rendered = rtk_sdk::render_proposal(&view).unwrap();
-    let confirmation = rtk_proto::Signed::sign(
-        rtk_proto::CeremonyConfirmation {
-            proposal,
-            class: view.class,
-            decision: rtk_proto::CeremonyDecision::Confirm,
-            rendered: rendered.digest,
-            channel: rtk_proto::CeremonyChannel::SeparateDevice,
-            device,
-            confirmed_at: host_time(),
-        },
-        key,
-    )
-    .unwrap();
-    (view, rendered.text, Rce::new(&confirmation).unwrap())
 }
 
 /// An enrollment link of `host`'s for one `principal`, which asks to compare a code.

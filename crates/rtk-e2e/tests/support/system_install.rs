@@ -619,22 +619,15 @@ pub fn guest() {
 
 /// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
 /// left, so that they can run beside one another and one's failure costs no other.
-pub const PARTS: [&str; 4] = ["custody", "upgrades", "organization", "removal"];
+pub const PARTS: [&str; 5] = ["custody", "veiled", "upgrades", "organization", "removal"];
 
 /// What does not pass yet: the part that tries it, what it would show, and what is known. They run
 /// only when they are named, and the proof says that it does not cover them.
-pub const OPEN: [(&str, &str, &str); 2] = [
-    (
-        "veiled",
-        "a veiled use runs its program in a fresh KVM cell the installed custodian starts",
-        "the custodian starts no hardware cell in this guest and answers capability-absent; its log says why",
-    ),
-    (
-        "journey",
-        "the installed `rtkd run` and `rtkd bridge slack` post by themselves",
-        "two installed services join an organization and earn SC-2 there; nobody has seen a post yet",
-    ),
-];
+pub const OPEN: [(&str, &str, &str); 1] = [(
+    "journey",
+    "the installed `rtkd run` and `rtkd bridge slack` post by themselves",
+    "two installed services join an organization and earn SC-2 there; nobody has seen a post yet",
+)];
 
 async fn part(name: &str, report: &mut Report) {
     // Everything in the journey is made by the people in it, from an empty machine on.
@@ -651,12 +644,22 @@ async fn part(name: &str, report: &mut Report) {
         }
         "removal" => Box::pin(removal(&world, report)).await,
         "veiled" => {
+            // A cell that fails answers one fixed symbol. The custodian logs why, which an installed
+            // service leaves out. It logs nothing when the run budget ended or the program failed.
+            systemctl(&[
+                "set-environment",
+                "RUST_LOG=off,rtk_service=warn,rtk_custodian=warn",
+            ]);
+            systemctl(&["restart", "rtkd-custodian.service"]);
+            earns_sc2("endpoint");
             veiled(&world.api, &world.value);
             // Only now: whoever signs for this build names the cell init from here (§7.11).
             report.cell_init = Some(hex(&rtk_crypto::sha256(
                 &fs::read(program("rtk-cell-init")).unwrap(),
             )));
-            report.step(OPEN[0].1);
+            report.step(
+                "a veiled use runs its program in a fresh KVM cell the installed custodian starts",
+            );
         }
         _ => panic!("no such part"),
     }
@@ -1229,6 +1232,8 @@ async fn custody(world: &World, report: &mut Report) {
     );
 
     // ---- Restarts ----
+    // The starts above came one after another, and systemd refuses a sixth within a minute.
+    systemctl(&["reset-failed", "rtkd-run.service"]);
     must(Command::new("/usr/bin/kill").args(["-KILL", &pid("rtkd-custodian.service")]));
     eventually("systemd to restart the custodian", || {
         let (status, state, _) =

@@ -626,7 +626,7 @@ async fn an_answer_waits_for_the_givers_own_change_and_is_refused_after_it() {
     let invitation = alice.invite(space, asking.carol.principal).await.unwrap();
     let held = asking.offer(&invitation).await;
     let before = rights_of(alice, space, me).await;
-    asking.world.client.stop().await.unwrap();
+    common::stopped(&asking.world.client).await;
     let id = alice
         .publish_authority(space, me, without(&before, "invite"))
         .await
@@ -738,6 +738,37 @@ async fn the_owner_and_the_givers_other_device_end_what_he_permitted() {
             client.stop().await.ok();
         }
         shutdown(world).await;
+    }
+}
+
+/// §13.9: whoever became an administrator after the key for requests was shared has not read it.
+/// That says nothing against the card, which goes on naming the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_administrator_leaves_the_key_that_requests_are_sealed_to() {
+    let world = world().await;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let alice = &world.alice.endpoint;
+    let carol = Member::enroll(&world.pki, 9811, PrincipalKind::Human).await;
+    let client = session(&world, &carol).await;
+    common::introduce(&world.alice, &carol).await;
+    let asks = async || client.space_join_key(&carol.endpoint, space, None).await;
+    eventually(alice, || async {
+        alice.maintain_admission_keys(&world.client).await.is_ok() && asks().await.is_ok()
+    })
+    .await;
+
+    let (bob, theirs) = second_member(&world, space, 9812).await;
+    give_role(&world, space, &bob, &["space:admin"]).await;
+    eventually(&bob.endpoint, || async {
+        let held = rights_of(&bob.endpoint, space, bob.principal).await.rights;
+        held.unwrap().contains(&Right::new("space:admin").unwrap())
+    })
+    .await;
+    for _ in 0..20 {
+        let upkeep = bob.endpoint.maintain_admission_keys(&theirs).await;
+        upkeep.unwrap();
+        asks().await.expect("the space can be asked");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -880,6 +911,23 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
             [world.alice.principal, carol.principal].into()
         );
     }
+    // Its terms change without a word from the broker, and Carol still writes there.
+    let changed = alice
+        .publish_authority(destination, world.alice.principal, Default::default())
+        .await
+        .unwrap();
+    world.client.wait_accepted(changed, WAIT).await.unwrap();
+    let terms = alice.space_info(destination).await.unwrap();
+    eventually(endpoint, || async {
+        let held = endpoint.space_info(destination).await.unwrap();
+        held.policy_generation == terms.policy_generation
+    })
+    .await;
+    let written = endpoint
+        .send_text(destination, terms.main_thread, "still here".into())
+        .await
+        .unwrap();
+    carol_client.wait_accepted(written, WAIT).await.unwrap();
     for client in [bob_client, carol_client] {
         client.stop().await.ok();
     }

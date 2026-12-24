@@ -866,6 +866,18 @@ pub(crate) fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Ge
     Ok(policy.map(|p| p.generation).into_iter().chain(joined).max())
 }
 
+/// The sequencer's policy stands at `generation` where this device's part in `space` begins, under
+/// the `sealed` one. The sequencer's later changes come as notices.
+pub(crate) fn begin_broker_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+    sealed: Generation,
+) -> Result<()> {
+    tx.put(BROKER_GENERATION, space.as_bytes(), &generation)?;
+    note_sealed_generation(tx, space, generation, sealed)
+}
+
 /// Which sealed policy was in force at each generation of the sequencer's, whose number rises
 /// alone when only rights change. A ceiling burn names the sequencer's (PRD §8.3, §8.6).
 const SEALED_GENERATION: &str = "sealed-policy-generation";
@@ -1965,6 +1977,23 @@ impl Endpoint {
     /// principals.
     pub async fn invite(&self, space: SpaceId, invitee: PrincipalId) -> Result<Signed<Invitation>> {
         self.run(move |ctx| invite(ctx, space, invitee, None)).await
+    }
+
+    /// [`invite`](Self::invite) into a space this endpoint made and publishes next. The invitation
+    /// names the number the space is published with, from which its sequencer counts on by itself.
+    pub async fn invite_before_publishing(
+        &self,
+        space: SpaceId,
+        invitee: PrincipalId,
+    ) -> Result<Signed<Invitation>> {
+        self.run(move |ctx| {
+            if broker_generation(ctx.tx, space)?.is_none() {
+                let first = load(ctx.tx, space)?.policy.generation;
+                begin_broker_generation(ctx.tx, space, first, first)?;
+            }
+            invite(ctx, space, invitee, None)
+        })
+        .await
     }
 
     /// Evaluate an invitation under this principal's consent manifest (§4.3, §12.9). On `allow`
@@ -3091,7 +3120,8 @@ pub(crate) fn invite_planned(
         policy_statement: planned.statement.clone(),
         revoked_grants: Vec::new(),
         sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
-        broker_generation: None,
+        // The space is published with this policy, and its sequencer counts on from there itself.
+        broker_generation: Some(planned.policy.generation),
         join_intent: None,
         link: None,
     };
@@ -3110,7 +3140,7 @@ fn check_note(note: Option<&str>) -> Result<()> {
 }
 /// Verify an invitation's signature under its inviter device's recorded key.
 pub(crate) fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
-    verify_invitation_signature(ctx, invitation)?;
+    verify_invitation_signature(ctx, invitation, ctx.now)?;
     if invitation.statement.expires <= ctx.now {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
@@ -3120,9 +3150,13 @@ pub(crate) fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) 
 /// Returns the right the inviter invites under. A restored device also takes an invitation from
 /// a member that stands in for its own principal, the only holder of `invite` (§4.6 step 4); it
 /// checks that against the roster once it can read one.
+///
+/// The request it answers and the inviter's right have to stand `at` that time: now, or when the
+/// Add was sequenced, for a device that was away since.
 fn verify_invitation_signature(
     ctx: &Ctx<'_>,
     invitation: &Signed<Invitation>,
+    at: Timestamp,
 ) -> Result<AdmissionRight> {
     let statement = &invitation.statement;
     // Said before anything of the invitation is taken up, so that nobody consents to a space whose
@@ -3166,7 +3200,7 @@ fn verify_invitation_signature(
     if let Some(intent) = &statement.join_intent {
         crate::join::verify_intent(
             ctx.tx,
-            ctx.now,
+            at,
             &ctx.inner.trust,
             intent,
             statement.space,
@@ -3186,23 +3220,20 @@ fn verify_invitation_signature(
         }
         _ => false,
     };
-    let right = match authentic.invitation_right(
-        statement.inviter,
-        statement.join_intent.is_some(),
-        ctx.now,
-    ) {
-        // A link's invitation shows no rights. The redeemer checked above that it answers its own
-        // redemption, and every member checks that the link's creator may admit it.
-        Err(_) if statement.link.is_some() => AdmissionRight::Invite,
-        Err(_)
-            if statement.invitee == ctx.principal()?
-                && authentic.holds_at(statement.invitee, "invite", ctx.now)
-                && returning =>
-        {
-            AdmissionRight::StandIn
-        }
-        right => right?,
-    };
+    let right =
+        match authentic.invitation_right(statement.inviter, statement.join_intent.is_some(), at) {
+            // A link's invitation shows no rights. The redeemer checked above that it answers its own
+            // redemption, and every member checks that the link's creator may admit it.
+            Err(_) if statement.link.is_some() => AdmissionRight::Invite,
+            Err(_)
+                if statement.invitee == ctx.principal()?
+                    && authentic.holds_at(statement.invitee, "invite", at)
+                    && returning =>
+            {
+                AdmissionRight::StandIn
+            }
+            right => right?,
+        };
     if statement.policy.kind == SpaceKind::Group && right != AdmissionRight::StandIn {
         crate::posture::floor(
             ctx.tx,
@@ -3289,6 +3320,17 @@ fn admission_consent(
     ctx: &mut Ctx<'_>,
     invitation: &Invitation,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
+    let now = ctx.now;
+    admission_consent_at(ctx, invitation, now)
+}
+
+/// [`admission_consent`] where a request of this device's own has to stand `at` that time, as in
+/// [`verify_invitation_signature`].
+fn admission_consent_at(
+    ctx: &mut Ctx<'_>,
+    invitation: &Invitation,
+    at: Timestamp,
+) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let identity = ctx.identity()?;
     // A restored device returns to the space it was in under the consent given when it joined.
     if let Some(record) = find(ctx.tx, invitation.space)?
@@ -3366,7 +3408,7 @@ fn admission_consent(
             Some(intent) if intent.statement.device == ctx.inner.device => {
                 crate::receive::verdict(crate::join::verify_intent(
                     ctx.tx,
-                    ctx.now,
+                    at,
                     &ctx.inner.trust,
                     intent,
                     invitation.space,
@@ -3993,6 +4035,18 @@ pub(crate) fn check_admission(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    // Nor does such a device get into the note-to-self of its principal (§6.11).
+    if matches!(record.group.membership, MembershipLock::Solo(_))
+        && crate::identity_journal::withheld_from(
+            tx,
+            trust,
+            at,
+            candidate.principal,
+            candidate.device,
+        )?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     // An org whose root is compromised has its admissions treated as stale until it is
     // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
     for facts in [&candidate_facts, &committer_facts] {
@@ -4613,7 +4667,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let invitation = welcome.invitation.clone();
     // Only invitation expiry may be ignored here; signature/admission/policy failures never
     // become an expiry exception. The pending join-consent still bounds this Welcome.
-    let right = verify_invitation_signature(ctx, &invitation)?;
+    // What the invitation rests on had to stand when the Add was sequenced, like the consent below.
+    // The broker's signature on that time is checked before anything is kept.
+    let added_at = welcome.commit.statement.delivered_at;
+    let right = verify_invitation_signature(ctx, &invitation, added_at)?;
     let statement = invitation.statement.clone();
     let sequencer = crate::sequencer::named(ctx, statement.sequencer)?;
     let known = find(ctx.tx, statement.space)?;
@@ -4682,7 +4739,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     crate::withdrawal::require_usable(ctx.tx, &statement.group.required)?;
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
-    let (decision, _) = admission_consent(ctx, &statement)?;
+    let (decision, _) = admission_consent_at(ctx, &statement, added_at)?;
     // A space this restored device is to return to takes a stranger to it only on its controller's
     // word. One that removed it invites it like anybody else.
     let stranger = match &previous {
@@ -4771,12 +4828,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         if commit_header.policy_generation < minimum {
             return Err(Outcome::HeaderMismatch.into());
         }
-        ctx.tx.put(
-            BROKER_GENERATION,
-            space.as_bytes(),
-            &commit_header.policy_generation,
-        )?;
-        note_sealed_generation(
+        begin_broker_generation(
             ctx.tx,
             space,
             commit_header.policy_generation,

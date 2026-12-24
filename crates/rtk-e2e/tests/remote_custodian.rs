@@ -79,7 +79,7 @@ async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleI
 /// One on another machine is SC-1 once the person's KT entry carries its statement, and only then
 /// takes the key and signs. What the desk takes back ends there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "switched off (rtkd_core::custody::remote_custodian_offered): the person's second computer does not get their invitation"]
+#[ignore = "switched off (rtkd_core::custody::remote_custodian_offered)"]
 async fn a_person_keeps_a_signing_key_on_another_machine() {
     if let Some(reason) = guest::unavailable() {
         assert!(
@@ -90,7 +90,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
         return;
     }
     let canary = Canary::generate(&mut rand_core::OsRng);
-    let mut desk = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
     let rtkd = desk.binary.clone();
 
     // ---- On the laptop's own machine: every key and statement is right, and it is SC-3 ----

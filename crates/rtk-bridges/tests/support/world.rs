@@ -362,8 +362,11 @@ impl Base {
         Fresh(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_mins(1)).await;
-                // An endpoint that is closing takes none.
-                let _ = deployment::serve_feeds(&endpoints, &*clock).await;
+                for endpoint in &endpoints {
+                    // One that is closing takes none, nor does one whose daemon read the broker's
+                    // own: it reads them again when they are due.
+                    let _ = deployment::serve_feeds(std::slice::from_ref(endpoint), &*clock).await;
+                }
             }
         }))
     }
@@ -445,17 +448,7 @@ impl Base {
     }
     /// Alice admits one more human, whom everyone knows and has accepted: a new epoch.
     pub async fn admits_another(&self) -> (sdk::Member, Arc<BrokerClient>) {
-        let member = self
-            .world
-            .member(9205, PrincipalKind::Human, KeyCustody::PrincipalHeld)
-            .await;
-        for known in [&self.alice, &self.bob, &self.carol, &self.member] {
-            sdk::introduce(known, &member).await;
-        }
-        let client = self.world.client(&member).await;
-        self.world
-            .join(&self.alice, &self.a, &member, self.space)
-            .await;
+        let (member, client) = self.late_member(self.space).await;
         for human in [&self.bob, &self.carol] {
             acknowledge_growth(human, self.space, member.principal).await;
         }

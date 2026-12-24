@@ -8,7 +8,7 @@ use rtk_types::{Outcome, PrincipalId, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
-use crate::error::{Result, SdkError};
+use crate::error::{NotifyRefused, Result, SdkError};
 use crate::facts;
 use crate::space::SpaceRecord;
 use crate::store::kind;
@@ -48,15 +48,22 @@ impl crate::Endpoint {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.policy.notify_allowed {
-                return Err(Outcome::PolicyDenied.into());
+                return Err(SdkError::NotifyRefused(NotifyRefused::Space));
             }
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
-                return Err(Outcome::PolicyDenied.into());
+                return Err(SdkError::NotifyRefused(NotifyRefused::Unreadable));
             }
             let mut world = world(ctx, &record, ctx.principal()?, None)?;
-            world.destination = Some(platform);
+            let accepted = evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow();
+            world.destination = Some(platform.clone());
             if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
-                return Err(Outcome::PolicyDenied.into());
+                let agent =
+                    ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
+                return Err(SdkError::NotifyRefused(match (accepted, agent) {
+                    (false, _) => NotifyRefused::Posture,
+                    (true, true) => NotifyRefused::AgentDestination(platform),
+                    (true, false) => NotifyRefused::Destination(platform),
+                }));
             }
             Ok(())
         })

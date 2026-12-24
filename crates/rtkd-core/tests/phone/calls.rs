@@ -5,7 +5,7 @@
 use super::*;
 use rtk_api::dto::{
     CallAudioInput, CallMediaView, CallRecordRequest, CallRequest, CallStartRequest, CallView,
-    SpaceRequest,
+    EgressPublishRequest, SpaceRequest,
 };
 use rtk_testkit::provider::telephone::{Telephone, loudness, opens};
 use rtk_types::DeviceId;
@@ -196,12 +196,27 @@ impl Line {
     /// The person dials the bridge's number, is turned away and is called back.
     async fn calls_back(&self, event: &str) -> String {
         let before = self.placed().len();
-        let dialed = self.r.fake.dials(event, PHONE, seconds());
-        assert_eq!(self.r.delivers(&dialed).await, 200);
-        awaited("the telephone to ring", || async {
-            self.placed().len() > before
-        })
-        .await;
+        // Whoever dials while the bridge still ends the call before is only turned away, and dials
+        // again.
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        let mut dials = 0;
+        while self.placed().len() == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the telephone never rang, and its number was dialed {dials} times"
+            );
+            dials += 1;
+            let dial = match dials {
+                1 => event.to_owned(),
+                more => format!("{event}-{more}"),
+            };
+            let dialed = self.r.fake.dials(&dial, PHONE, seconds());
+            assert_eq!(self.r.delivers(&dialed).await, 200);
+            let again = tokio::time::Instant::now() + Duration::from_secs(5);
+            while self.placed().len() == before && tokio::time::Instant::now() < again {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
         assert_eq!(
             self.r.fake.leg(&format!("v3:{event}")).ended.as_deref(),
             Some("reject"),
@@ -232,14 +247,41 @@ impl Line {
         self.carried(true).await;
         telephone
     }
-    /// Bob records the call.
+    /// Bob records the call. A device that records says first what leaves it: a recording is one more
+    /// destination in a declaration the space already holds (PRD §7.5, §6.14).
     async fn records(&self) {
         let r = &self.r;
+        let bob = &r.base.bob;
+        let info = bob.endpoint.space_info(r.base.space).await.unwrap();
+        let declaration = rtk_labels::inventory::EgressDeclaration {
+            space: r.base.space,
+            member: bob.principal,
+            device: bob.device,
+            policy_generation: info.policy_generation,
+            issued_at: bob.endpoint.now(),
+            refresh_interval: rtk_types::DurationMs::from_days(1),
+            destinations: vec![],
+            persists_plaintext_to_disk: false,
+            user_backup: false,
+            backup_includes_custodian_keys: false,
+            unmediated_paths: vec![],
+            unknown_paths: vec![],
+        };
+        completed(
+            r.bob
+                .call::<ops::EgressPublish>(&EgressPublishRequest {
+                    space: r.base.space,
+                    declaration: Rce::new(&declaration).unwrap(),
+                    org_attestation: None,
+                })
+                .await
+                .reply,
+        );
         let proposal = completed(
             r.bob
                 .call::<ops::CallRecord>(&CallRecordRequest {
                     announcement: self.call.announcement,
-                    recorder: r.base.bob.principal,
+                    recorder: bob.principal,
                     transcribe: false,
                     approval: None,
                 })
@@ -249,7 +291,11 @@ impl Line {
         .proposal
         .decode()
         .unwrap();
-        confirm(&r.bob, &r.base.bob, proposal.id).await;
+        confirm(&r.bob, bob, proposal.id).await;
+        awaited("the call to show that Bob records", || async {
+            self.seen_by(&r.bob).await.recorders.contains(&bob.device)
+        })
+        .await;
     }
     /// Whatever rings goes on ringing until the provider gives up.
     async fn nobody_answers(&self) {
@@ -605,16 +651,31 @@ async fn faults() {
     line.let_go(&telephone, "hangup").await;
 
     // Callers who give up at once are no fault of the provider's: it is still trusted with the
-    // person's call.
-    for stranger in ["hasty-1", "hasty-2", "hasty-3"] {
-        let dialed = r.fake.dials(stranger, "+15550100042", seconds());
+    // person's call. The bridge turns away few at once and lets the others ring, so on a slow
+    // machine more than three have to call before three were turned away too late.
+    let mut callers: Vec<String> = Vec::new();
+    while callers
+        .iter()
+        .filter(|leg| r.fake.leg(leg).late > 0)
+        .count()
+        < 3
+    {
+        assert!(
+            callers.len() < 12,
+            "three hasty callers to be turned away too late"
+        );
+        let stranger = format!("hasty-{}", callers.len());
+        let dialed = r.fake.dials(&stranger, "+15550100042", seconds());
         let leg = format!("v3:{stranger}");
         r.fake.hangs_up(&leg);
         assert_eq!(r.delivers(&dialed).await, 200);
-        awaited("the hasty caller to be turned away too late", || async {
-            r.fake.leg(&leg).late > 0
+        let _ = tokio::time::timeout(ROUND, async {
+            while r.fake.leg(&leg).late == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         })
         .await;
+        callers.push(leg);
     }
 
     // A provider that only talks nonsense is not listened to for long.
@@ -651,6 +712,7 @@ async fn faults() {
 
     // The call ends for everyone. The first hangup's answer is lost, and it is told again.
     let telephone = line.joins("ended").await;
+    line.told(&telephone.leg, "being recorded").await;
     r.fake.fail_next(Fault::RateLimited);
     completed(r.alice.call::<ops::CallEnd>(&line.call).await.reply);
     line.let_go(&telephone, "hangup").await;

@@ -35,6 +35,10 @@ pub const ALL_FEATURES_PACKAGES: &[&str] = &[
     "rtkd-core",
 ];
 
+/// The test program that installs the services in virtual machines, by its id. It is a part of its
+/// own, so that it can run where virtual machines start fast enough inside others.
+const INSTALLED: &str = "rtk-e2e.test.system_install";
+
 /// One of `of` equal shares, counted from 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Share {
@@ -64,8 +68,10 @@ pub enum Part {
     Lint(Share),
     /// `cargo deny`, then the auditable build of the shipped programs.
     Programs(Share),
-    /// Test programs with the features of the whole workspace.
+    /// Test programs with the features of the whole workspace, without [`Part::Installed`].
     Tests(Share),
+    /// The services installed in a virtual machine.
+    Installed,
     /// Test programs of [`ALL_FEATURES_PACKAGES`], each package with every feature.
     AllFeatures(Share),
 }
@@ -77,13 +83,14 @@ pub fn whole() -> Vec<Part> {
         Part::Lint(Share::ALL),
         Part::Programs(Share::ALL),
         Part::Tests(Share::ALL),
+        Part::Installed,
         Part::AllFeatures(Share::ALL),
     ]
 }
 
 /// Every part, for machines that run side by side. GitHub runs twenty jobs at once.
 pub fn shared() -> Vec<Part> {
-    let mut parts = vec![Part::Gates];
+    let mut parts = vec![Part::Gates, Part::Installed];
     for (kind, of) in [
         (Part::Lint as fn(Share) -> Part, 2),
         (Part::Programs, 3),
@@ -99,6 +106,7 @@ impl std::fmt::Display for Part {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (name, share) = match self {
             Self::Gates => return f.write_str("gates"),
+            Self::Installed => return f.write_str("installed"),
             Self::Lint(share) => ("lint", share),
             Self::Programs(share) => ("programs", share),
             Self::Tests(share) => ("tests", share),
@@ -313,6 +321,18 @@ fn weights(root: &Path) -> Result<BTreeMap<String, u64>, String> {
     let path = root.join("xtask/ci-seconds.toml");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The invocations of one part over `all` test programs.
+pub fn part_batches(part: Part, all: &[Program], weights: &BTreeMap<String, u64>) -> Vec<Batch> {
+    let (installed, others): (Vec<Program>, Vec<Program>) =
+        all.iter().cloned().partition(|p| p.id() == INSTALLED);
+    match part {
+        Part::Gates | Part::Lint(_) | Part::Programs(_) => Vec::new(),
+        Part::Tests(share) => batches(&others, Features::Workspace, share, weights),
+        Part::Installed => batches(&installed, Features::Workspace, Share::ALL, weights),
+        Part::AllFeatures(share) => batches(&others, Features::All, share, weights),
+    }
 }
 
 /// The invocations of `share` over the programs with `features`. Cargo selects a test by its name
@@ -863,15 +883,10 @@ fn failed_tests(output: &str) -> String {
         .join("<br>")
 }
 
-/// What `cargo xtask ci` runs of `share` over the programs with `features`.
-pub fn run_tests(
-    features: Features,
-    share: Share,
-    results: &Path,
-    runner: &Path,
-) -> Result<(), String> {
+/// Run the test programs of `part`.
+pub fn run_tests(part: Part, results: &Path, runner: &Path) -> Result<(), String> {
     let weights = weights(&workspace::root())?;
-    let failures: Vec<String> = batches(&programs()?, features, share, &weights)
+    let failures: Vec<String> = part_batches(part, &programs()?, &weights)
         .into_iter()
         .filter_map(|batch| run_batch(batch, results, runner).err())
         .collect();

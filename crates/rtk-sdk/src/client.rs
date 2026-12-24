@@ -217,7 +217,7 @@ impl ClientStatus {
     /// of the broker's record of this device itself does not show here: the requests that bring the
     /// two together again need the session, and until a person takes that loss the outbox holds
     /// every message.
-    fn in_session(&self) -> bool {
+    pub fn in_session(&self) -> bool {
         matches!(
             self,
             ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. }

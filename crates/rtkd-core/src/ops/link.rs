@@ -739,7 +739,7 @@ async fn create_native(
         }
         None => endpoint.endpoint().prepare_link(native, origin, pass).await,
     }
-    .map_err(domain)?;
+    .map_err(uncopied)?;
     // Deposits are imported under this from the moment the box serves.
     if let Some(intake) = &intake {
         crate::link_duties::save_intake(context, prepared.link, intake)?;
@@ -754,7 +754,7 @@ async fn create_native(
                 None,
             );
         }
-        Err(error) => return Err(domain(error)),
+        Err(error) => return Err(uncopied(error)),
     };
     // The creation is durable; what follows only hands the creator its factor, and its failure
     // is never reported as a failed creation.
@@ -794,6 +794,22 @@ async fn create_native(
             "link created; local continuation unavailable",
         )
     })
+}
+
+/// Why no link was made, for a person who did not decide yet, or not in time for this message, that
+/// what they write may leave its space (§12.9).
+fn uncopied(error: rtk_sdk::SdkError) -> Error {
+    let outcome = error.outcome();
+    let reason = match outcome {
+        Outcome::PolicyStaleSyncRequired => {
+            "a link copies a message out of its space, and there is no decision in force of whoever wrote it that this is allowed. For what you write yourself, run `rtk consent publish-derivatives --args '{\"space\": \"SPACE\", \"value\": \"allow\"}'`. It counts for what you send there from then on, so send the message again and make the link of that one. Somebody else decides for their own messages, and that counts while their daemon is connected"
+        }
+        Outcome::DeclinedByRecipientPolicy => {
+            "whoever wrote this message does not allow that it leaves its space, or wrote it before they allowed that. If it is yours and you allow it now, send it again and make the link of that one"
+        }
+        _ => return domain(error),
+    };
+    Error::refused(outcome, reason)
 }
 
 /// What a new L3 link's creator hands the gateway operator and its readers.

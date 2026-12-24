@@ -470,7 +470,9 @@ async fn stop_requested() {
 /// at its next turn. It never makes old inputs look fresh: the SDK's gates close first.
 async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToken) -> Result<()> {
     let mut feeds = tokio::time::interval(FEEDS);
-    let mut log = tokio::time::interval(LOG);
+    // `session::attach` has just read the log. A second check at once could fail, and take the
+    // log's head away from the first request.
+    let mut log = tokio::time::interval_at(tokio::time::Instant::now() + LOG, LOG);
     for interval in [&mut feeds, &mut log] {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
@@ -486,6 +488,10 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
             }
         }
     };
+    note(
+        "member identities were not refreshed",
+        session::identities(&gateway.endpoint, &gateway.broker).await,
+    );
     loop {
         tokio::select! {
             () = stop.cancelled() => return Ok(()),

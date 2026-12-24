@@ -162,6 +162,43 @@ async fn a_lost_reply_costs_neither_side_the_space() {
     pair.close().await;
 }
 
+/// The space's terms change, and nothing of that concerns the broker, which says nothing to anybody:
+/// Bob still writes under the number the broker gives its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_other_person_still_writes_after_the_terms_of_the_space_changed() {
+    let _serial = FAILPOINTS.lock().await;
+    let pair = pair(7211, ConsentDecision::Ask).await;
+    let _ = pair.settle().await;
+    let confirmation = sdk::confirm_airlock(&pair.bob, pair.space).await;
+    pair.bob
+        .endpoint
+        .accept_from_airlock(pair.space, confirmation)
+        .await
+        .unwrap();
+    assert_eq!(pair.settle().await, IntroductionStatus::Accepted);
+    // As every program does once it is attached: from here on both read and send.
+    pair.a.flush();
+    pair.b.flush();
+    let (alice, bob) = (&pair.alice.endpoint, &pair.bob.endpoint);
+    let changed = alice
+        .publish_authority(pair.space, pair.alice.principal, Default::default())
+        .await
+        .unwrap();
+    pair.a.wait_accepted(changed, WAIT).await.unwrap();
+    let terms = alice.space_info(pair.space).await.unwrap();
+    sdk::eventually(bob, || async {
+        let held = bob.space_info(pair.space).await.unwrap();
+        held.policy_generation == terms.policy_generation
+    })
+    .await;
+    let written = bob
+        .send_text(pair.space, terms.main_thread, "still here".into())
+        .await
+        .unwrap();
+    pair.b.wait_accepted(written, WAIT).await.unwrap();
+    pair.close().await;
+}
+
 /// Alice's Welcome arrived and Bob is done with it before she hears that it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_welcome_taken_before_its_reply_arrives_is_not_reported_as_refused() {

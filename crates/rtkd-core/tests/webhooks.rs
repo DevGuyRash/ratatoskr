@@ -1086,6 +1086,18 @@ async fn local_use() {
             vec![deliveries(&origin, "/hook"), verdicts(&origin)],
         )
         .await;
+    // Before the daemon opens its key store, which then is its own.
+    let token = data_encoding::HEXLOWER.encode(&random());
+    let forge = custody
+        .secret(
+            &r.alice.context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::Token,
+            token.as_bytes(),
+            vec![cancellations(&origin)],
+        )
+        .await;
     let mut context = (*r.alice.context).clone();
     let peer = |remote| Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(remote)));
     context.custodian = peer(custody.remote(&context.state_dir, false).await);
@@ -1198,41 +1210,54 @@ async fn local_use() {
         panic!("the same call again: {answer:?}")
     };
     assert_eq!(again.output, first.output);
-    // What it returned is the caller's. Bob, another member, reads that the use was made and how it
-    // ended, and nothing of the answer or derived from it.
-    let told =
-        async || {
-            let bob = &r.base.bob.endpoint;
-            let (mut details, mut results) = (Vec::new(), Vec::new());
-            for row in bob.history(r.base.space).await.unwrap() {
-                match bob.body(row.message).await.map(|body| body.payload) {
-                    Ok(rtk_proto::Payload::Result(result)) => {
-                        results.push((result.status, result.output));
+    // What it returned is the caller's. Bob, another member, is outside the audience of the call, so
+    // its request and its result are not for him (§6.3). He reads that each attempt ended, the refused
+    // one's too, with nothing of an answer, and in the secret's use ledger how this one did (§7.11).
+    let told = async || {
+        let bob = &r.base.bob.endpoint;
+        let (mut details, mut results, mut uses) = (Vec::new(), 0, Vec::new());
+        for row in bob.history(r.base.space).await.unwrap() {
+            match bob.body(row.message).await.map(|body| body.payload) {
+                Ok(rtk_proto::Payload::Result(_)) => results += 1,
+                Ok(rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails {
+                    attempt_id,
+                    details: told,
+                })) => details.push((
+                    attempt_id,
+                    rtk_codec::from_slice::<rtk_sdk::ExternalResponse>(&told).unwrap(),
+                )),
+                Ok(rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name,
+                    body,
+                })) if name == "rtk.secret.use-ledger/1" => {
+                    let entry: rtk_proto::Signed<rtk_custodian::UseLedgerEntry> =
+                        rtk_codec::from_slice(&body).unwrap();
+                    if entry.statement.attempt == first.attempt {
+                        uses.push((entry.statement.handle, entry.statement.outcome));
                     }
-                    Ok(rtk_proto::Payload::Control(
-                        rtk_proto::ControlPayload::OutcomeDetails { details: told, .. },
-                    )) => details
-                        .push(rtk_codec::from_slice::<rtk_sdk::ExternalResponse>(&told).unwrap()),
-                    _ => {}
                 }
+                _ => {}
             }
-            (details, results)
-        };
+        }
+        (details, results, uses)
+    };
     let deadline = tokio::time::Instant::now() + PATIENCE;
-    while told().await.1.is_empty() && tokio::time::Instant::now() < deadline {
+    while told().await.0.len() < 2 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let nothing = rtk_sdk::ExternalResponse {
         status: None,
         body: Vec::new(),
     };
-    assert_eq!(
-        told().await,
-        (
-            vec![nothing],
-            vec![(rtk_proto::ResultStatus::Completed, Vec::new())]
-        )
-    );
+    let (details, results, uses) = told().await;
+    let [(refused, of_refused), (made, of_made)] = &details[..] else {
+        panic!("one report for each attempt: {details:?}");
+    };
+    assert_ne!(Some(*refused), first.attempt);
+    assert_eq!(Some(*made), first.attempt);
+    assert_eq!((of_refused, of_made), (&nothing, &nothing));
+    assert_eq!(results, 0, "the result is not for another member");
+    assert_eq!(uses, [(handle, None)], "the use was made, once");
     // Its deadline cannot make it a use that did not happen.
     let late = within(
         rtk_types::Timestamp::from_millis(1),
@@ -1336,17 +1361,6 @@ async fn local_use() {
     }
 
     // The forge took a request and its answer is not the one the adapter knows; it refused another.
-    let token = data_encoding::HEXLOWER.encode(&random());
-    let forge = custody
-        .secret(
-            &context.state_dir,
-            &r.base.alice,
-            r.base.space,
-            rtk_types::SecretKind::Token,
-            token.as_bytes(),
-            vec![cancellations(&origin)],
-        )
-        .await;
     let cancel = async |id: u8, run: u8| {
         let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
             space: r.base.space,

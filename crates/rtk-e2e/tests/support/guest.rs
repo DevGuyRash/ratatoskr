@@ -52,7 +52,9 @@ ln -s usr/lib /new/lib64
 cp /etc/ld.so.cache /new/etc/ld.so.cache
 echo 5af3a1d2c4b64e0f9a7b8c6d5e4f3a21 > /new/etc/machine-id
 echo 'root:x:0:0:root:/root:/usr/bin/bash' > /new/etc/passwd
-echo 'root:x:0:' > /new/etc/group
+# A distribution's own list (systemd's basic.conf) has the group that udev gives /dev/kvm to; udev
+# reads it once, when it starts.
+printf 'root:x:0:\nkvm:x:992:\n' > /new/etc/group
 echo 'root::::::::' > /new/etc/shadow
 chmod 600 /new/etc/shadow
 echo 'ID=rtk-guest' > /new/etc/os-release

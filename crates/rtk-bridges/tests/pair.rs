@@ -125,6 +125,21 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
             .outcome(),
         Outcome::NotAdmitted
     );
+    // The pair's terms change, and nothing of that concerns the broker, which says nothing to
+    // anybody: what the counterpart sends below still goes under the number the broker gives its own.
+    let changed = s
+        .member
+        .endpoint
+        .publish_authority(pair, bridge, Default::default())
+        .await
+        .unwrap();
+    s.m.wait_accepted(changed, sdk::WAIT).await.unwrap();
+    let terms = s.member.endpoint.space_info(pair).await.unwrap();
+    until(&s.bob.endpoint, || async {
+        let held = s.bob.endpoint.space_info(pair).await.unwrap();
+        (held.policy_generation == terms.policy_generation).then_some(())
+    })
+    .await;
     // The platform user's reply enters the pair as bridge-asserted data, and the counterpart's
     // opted-in message reaches the platform user: the conversation runs both ways.
     let pair_registration = s.bridge.registration(pair_registration).await.unwrap();

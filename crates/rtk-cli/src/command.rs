@@ -4857,16 +4857,22 @@ where
             }
         };
     }
+    // What this client opens itself it checks against the log its installation trusts, which a
+    // socket names as well as `--state-dir` does.
+    let trusting = cli
+        .state_dir
+        .clone()
+        .or_else(|| daemon_state_for_socket(&socket, None, explicit_socket).ok());
     if let Some(deposit) = invocation.deposit.take()
         && let Err((outcome, reason)) =
-            seal_deposit(&mut invocation, deposit, cli.state_dir.as_deref()).await
+            seal_deposit(&mut invocation, deposit, trusting.as_deref()).await
     {
         let value = reported(operation, outcome, Some(&reason));
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
     if let Some(native) = invocation.native_open.take() {
-        return match native_open(native, cli.state_dir.as_deref()).await {
+        return match native_open(native, trusting.as_deref()).await {
             Ok(opened) => emit_native_open(operation, opened, cli.json),
             Err((outcome, reason)) => {
                 let value = reported(operation, outcome, Some(&reason));
@@ -5385,6 +5391,10 @@ async fn run_daemon(cli: &Cli) -> i32 {
         .state_dir
         .clone()
         .unwrap_or_else(crate::default_state_dir);
+    let Ok(mut stop) = crate::Stop::listen() else {
+        eprintln!("this system does not tell the daemon when to stop, so it does not start");
+        return 4;
+    };
     let mut lease = match crate::session::connect(
         &state,
         None,
@@ -5414,20 +5424,8 @@ async fn run_daemon(cli: &Cli) -> i32 {
         "the daemon for {} is running; stop it with Ctrl-C",
         state.display()
     );
-    #[cfg(unix)]
-    let terminated = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminated = std::future::pending::<()>();
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = terminated => {}
+        () = stop.asked() => {}
         () = lease.ended() => {
             eprintln!("the daemon ended by itself; what it wrote is above. Start it again with `rtk daemon run`");
             return 4;
