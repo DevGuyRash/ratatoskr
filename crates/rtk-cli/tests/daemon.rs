@@ -141,7 +141,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
     use support::{Daemon, completed, outcome};
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
-    outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space: up.solo.space,
@@ -161,9 +161,14 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 burn: None,
                 derivative_policy: None,
             })
-            .await,
-        rtk_types::Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let delivered = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let found = completed(
@@ -286,7 +291,7 @@ async fn binary_backs_up_restores_and_reads_history() {
     use support::{Daemon, outcome};
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
-    outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space: up.solo.space,
@@ -306,9 +311,14 @@ async fn binary_backs_up_restores_and_reads_history() {
                 automatic: None,
                 role_mentions: Vec::new(),
             })
-            .await,
-        rtk_types::Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let files = rtk_testkit::private_tempdir().unwrap();
     let path = |name: &str| files.path().join(name).to_str().unwrap().to_owned();
     let rtk = async |args: &[&str]| {

@@ -16,9 +16,14 @@ async fn send(daemon: &Daemon, space: SpaceId, text: &str, more: &[&str]) -> Val
     daemon.cli(&args, None).await.1["reply"].clone()
 }
 
-/// The message that `reply` says is queued, once it is sequenced. Each says something else.
+/// Whether the message is out, or saved and on its way.
+fn taken(reply: &Value) -> bool {
+    reply["status"] == "completed" || reply["outcome"] == "durably-queued"
+}
+
+/// The message that `reply` says was taken, once it is sequenced. Each says something else.
 async fn sent(daemon: &Daemon, space: SpaceId, text: &str, reply: &Value) -> MessageRef {
-    assert_eq!(reply["outcome"], "durably-queued", "{reply}");
+    assert!(taken(reply), "{reply}");
     let search = SearchRequest {
         space: Some(space),
         query: text.into(),
@@ -122,7 +127,7 @@ async fn a_member_manages_its_conversation_from_the_command_line() {
             // The role holds from its sequenced position on.
             let text = "@keeper and @all are told";
             let reply = send(&daemon, space, text, &mentions).await;
-            if reply["outcome"] == "durably-queued" {
+            if taken(&reply) {
                 break sent(&daemon, space, text, &reply).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

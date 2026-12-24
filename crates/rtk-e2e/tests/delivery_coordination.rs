@@ -612,7 +612,7 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
     )
     .solo
     .space;
-    outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space,
@@ -632,9 +632,14 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
                 burn: None,
                 derivative_policy: None,
             })
-            .await,
-        Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let source = tokio::time::timeout(support::WAIT, async {
         loop {
             let found = completed(

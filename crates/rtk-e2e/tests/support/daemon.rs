@@ -368,10 +368,11 @@ async fn canonical(backend: super::common::Backend) {
         .await;
     assert!(matches!(
         sent.reply,
-        Reply::Reported {
-            outcome: Outcome::DurablyQueued,
-            ..
-        }
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
     ));
     let message = wait_message(&a, space, "canonical remote message").await;
     assert_eq!(message.text.as_deref(), Some("canonical remote message"));
@@ -413,10 +414,11 @@ async fn canonical(backend: super::common::Backend) {
     };
     assert!(matches!(
         a.call::<ops::MessageSend>(&reply).await.reply,
-        Reply::Reported {
-            outcome: Outcome::DurablyQueued,
-            ..
-        }
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
     ));
     let replied = wait_message(&a, space, "canonical remote reply").await;
     assert_eq!(replied.reply_to, Some(message.message));

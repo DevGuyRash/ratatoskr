@@ -120,7 +120,8 @@ impl Member {
     }
     async fn say(&self, space: SpaceId, text: &str) {
         let reply = self.send(space, text).await;
-        assert_eq!(reply["outcome"], "durably-queued", "{text}: {reply}");
+        let taken = reply["status"] == "completed" || reply["outcome"] == "durably-queued";
+        assert!(taken, "{text}: {reply}");
     }
     /// Wait until this member finds `text` in `space`.
     async fn hears(&self, space: SpaceId, text: &str) -> MessageRef {

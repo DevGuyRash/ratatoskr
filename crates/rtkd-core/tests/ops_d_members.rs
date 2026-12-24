@@ -756,10 +756,14 @@ async fn a_mention_pulls_its_target_in_only_with_a_confirmed_allowance() {
             start: 4,
             end: 7,
         }];
-        refused(
-            a.call::<ops::MessageSend>(&request).await,
-            Outcome::DurablyQueued,
-        );
+        assert!(matches!(
+            a.call::<ops::MessageSend>(&request).await.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+        ));
         let search = SearchRequest {
             space: Some(team.space),
             query: request.text.clone(),

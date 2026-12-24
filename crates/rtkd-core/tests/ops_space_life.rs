@@ -68,10 +68,17 @@ impl Life {
     }
     /// `from` sends the message; returns once every other member of the space reads it.
     async fn send(&self, from: usize, request: MessageSendRequest) -> MessageRef {
-        assert_outcome(
-            &self.api[from].call::<ops::MessageSend>(&request).await,
-            Outcome::DurablyQueued,
-        );
+        assert!(matches!(
+            self.api[from]
+                .call::<ops::MessageSend>(&request)
+                .await
+                .reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+        ));
         let mut found = None;
         until(async || {
             found = self.find(from, &request.text).await;

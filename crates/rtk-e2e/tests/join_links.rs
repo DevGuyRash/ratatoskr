@@ -195,10 +195,11 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     assert!(
         matches!(
             &sent.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ),
         "{sent:?}"
     );
@@ -234,10 +235,11 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     assert!(
         matches!(
             &staying.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ),
         "{staying:?}"
     );

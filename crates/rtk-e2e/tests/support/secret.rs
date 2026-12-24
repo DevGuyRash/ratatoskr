@@ -836,10 +836,11 @@ impl Fixture {
             .await;
         assert!(matches!(
             queued.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ));
         let sent = tokio::time::timeout(WAIT, async {
             loop {

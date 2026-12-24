@@ -137,16 +137,18 @@ pub(super) async fn dispatch(
             }
             // A one-command client shuts its daemon down as soon as we reply. Let the
             // resumed local sequencer acknowledge the message while it is still running. Whoever
-            // asks to wake somebody waits for a remote one too: only its answer says whether it
-            // did (§11.2).
-            if (context.embedded_broker || input.wake != rtk_types::WakeLevel::None)
-                && let Ok(id) = &queued_send
+            // asks to wake somebody waits as long for a remote one: only its answer says whether it
+            // did (§11.2). A remote one that is reached answers any other message at once, and only
+            // what it did not answer is reported as still to go out.
+            let patience = match context.embedded_broker || input.wake != rtk_types::WakeLevel::None
+            {
+                true => std::time::Duration::from_secs(10),
+                false => std::time::Duration::from_secs(2),
+            };
+            if let Ok(id) = &queued_send
                 && let Ok(client) = endpoint.sequencer().await
             {
-                match client
-                    .wait_accepted(*id, std::time::Duration::from_secs(10))
-                    .await
-                {
+                match client.wait_accepted(*id, patience).await {
                     Ok(_) => {
                         let sent = endpoint.endpoint();
                         let message = sent.sent_ref(*id).await.map_err(domain)?;
