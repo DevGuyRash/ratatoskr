@@ -86,7 +86,7 @@ mod local {
     use super::*;
     use crate::{Error, Result};
     use rand_core::{CryptoRng, RngCore};
-    use rtk_env::Clock;
+    use rtk_env::{Clock, failpoints::ENV_VAR as FAILPOINTS};
     use rtk_ipc::{
         AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization, PeerRequired,
         TokenRegistry,
@@ -628,6 +628,8 @@ mod local {
             .args(role.argv())
             .env_clear()
             .envs(crate::process::child_environment())
+            // What stops or fails this daemon at a chosen step does so in its roles as well.
+            .envs(std::env::var_os(FAILPOINTS).map(|spec| (FAILPOINTS, spec)))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

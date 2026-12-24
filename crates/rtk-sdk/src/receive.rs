@@ -575,7 +575,7 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
                         max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
                         devices: &roster,
-                        broker_key: &ctx.inner.trust.broker,
+                        broker_key: &crate::sequencer::key(ctx, held.header.statement.space)?,
                     },
                     ctx.now,
                 )?;
@@ -605,14 +605,13 @@ pub(crate) fn dispatch_consent(
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a
     // notice or a link it creates, is its own act: authority, approvals and its executor's checks
     // decide it, and a rule it published that denies the operation still does. What its gateway
-    // sends for a delegate is the delegate's request, whoever signs the message.
-    let delegated = crate::delegate::recorded_attribution(
-        ctx,
-        record.space,
-        header.sender_device,
-        header.idempotency_key,
-    )?
-    .is_some();
+    // sends for a delegate is the delegate's request, whoever signs the message. A use of a secret
+    // it handed to a delegate on its own machine is its own act: its gate carries that out.
+    let delegated = match crate::delegate::writer(ctx, header)? {
+        None => false,
+        Some(_) if header.sender_device != ctx.inner.device => true,
+        Some(delegate) => !crate::local_delegate::may_use_secrets(ctx, delegate, op)?,
+    };
     if sender == ctx.principal()? && !delegated {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
@@ -828,7 +827,7 @@ pub(crate) fn operation_authority_constraints(
         )?;
     }
     let token = CapabilityToken::from_bytes(capability.0.clone())?;
-    let marks = facts::marks(ctx.tx)?;
+    let marks = facts::marks_in(ctx, record.space)?;
     let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     // What is known up to a later moment covers an earlier one: a device that was away has read the
     // feeds up to now before it reads what was sent meanwhile. A mark ahead of this device's own
@@ -1104,7 +1103,7 @@ enum Processed {
 /// applied, an item past a gap is held until the gap closes, and an item at or below the cursor
 /// was already applied. The cursor only ever names a prefix of the log this endpoint holds.
 pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
-    let statement = item.annotation().verify(&ctx.inner.trust.broker)?.clone();
+    let statement = crate::sequencer::verify_item(ctx, item.annotation())?.clone();
     let Some(record) = space::find(ctx.tx, statement.space)? else {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
@@ -1159,7 +1158,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
 /// whatever kind that was, with the time it had then: two broker-signed items at one position, or
 /// two times of one item, are sequencer equivocation, detected here, not prevented (§18.5, §7.7).
 pub(crate) fn again(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<()> {
-    let statement = annotation.verify(&ctx.inner.trust.broker)?;
+    let statement = crate::sequencer::verify_item(ctx, annotation)?;
     if let Some(held) = shown(ctx.tx, statement.space, statement.seq)?
         && !held.statement.same_item(statement)
     {
@@ -1195,7 +1194,7 @@ pub(crate) fn burned_item(
     };
     if let Some((_, annotation)) = notice.burn_proof.as_deref()
         && annotation
-            .verify(&ctx.inner.trust.broker)
+            .verify(&crate::sequencer::key(ctx, burn.space)?)
             .is_ok_and(|statement| {
                 statement.message_ref() == named && !held.statement.same_item(statement)
             })
@@ -1265,7 +1264,7 @@ fn equivocation(
         return Ok(());
     }
     first
-        .verify(&ctx.inner.trust.broker)
+        .verify(&crate::sequencer::key(ctx, statement.space)?)
         .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
@@ -1368,10 +1367,9 @@ fn burned_ahead(
     let Some((tombstone, annotation)) = notice.burn_proof.as_deref() else {
         return Ok(Some(Err(Outcome::SignatureInvalid)));
     };
-    let (Ok(burned), Ok(annotated)) = (
-        tombstone.verify(&ctx.inner.trust.broker),
-        annotation.verify(&ctx.inner.trust.broker),
-    ) else {
+    let sequencer = crate::sequencer::key(ctx, space)?;
+    let (Ok(burned), Ok(annotated)) = (tombstone.verify(&sequencer), annotation.verify(&sequencer))
+    else {
         return Ok(Some(Err(Outcome::SignatureInvalid)));
     };
     let named = burned.message_ref()?;
@@ -1695,6 +1693,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             };
             if ctx.unjudged.take() {
                 crate::newcomer::missed(ctx, message.space, message.seq)?;
+                crate::secret_word::unread(ctx, &header.statement)?;
             }
             queue_report(ctx, &report)?;
             reports.push(report);
@@ -1884,6 +1883,7 @@ fn header_only(
     if header.statement.op_class == OpClass::Membership {
         return Ok(Processed::Wait);
     }
+    crate::secret_word::unread(ctx, &header.statement)?;
     // The space's state is sent without a burn trigger, so what carries one and burned was none.
     let burned = facts::proven(ctx.tx, message)?;
     // A notice counts here only with the proof that names this very message: anybody at the
@@ -2022,7 +2022,7 @@ fn settle_own(
     entry: outbox::OutboxEntry,
     annotation: SignedAnnotation,
 ) -> Result<()> {
-    let seq = annotation.verify(&ctx.inner.trust.broker)?.seq;
+    let seq = crate::sequencer::verify_item(ctx, &annotation)?.seq;
     ctx.tx.raw().execute_batch("SAVEPOINT rtk_settle")?;
     let refused = entry.clone();
     let sequenced = annotation.clone();
@@ -2104,7 +2104,7 @@ pub(crate) fn accept_entry(
     mut entry: outbox::OutboxEntry,
     annotation: SignedAnnotation,
 ) -> Result<()> {
-    let statement = annotation.verify(&ctx.inner.trust.broker)?.clone();
+    let statement = crate::sequencer::verify_item(ctx, &annotation)?.clone();
     let (header, generation) = match &entry.state {
         EntryState::Prepared {
             header, generation, ..
@@ -2178,6 +2178,7 @@ pub(crate) fn accept_entry(
                 if let Payload::Secret(secret) = &body.payload {
                     let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
+                    crate::secret_word::give(ctx, message.space)?;
                 }
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
@@ -2193,6 +2194,8 @@ pub(crate) fn accept_entry(
                     )
                 })?;
                 if let Some(outcome) = outcome {
+                    let me = identity.certificate.statement.principal;
+                    crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
                     return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }
@@ -2249,6 +2252,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::coordination::CONTROL,
             crate::delegate::CONTROL,
             crate::derivation::CONSENT_CONTROL,
+            crate::derivation::WIDENING_CONTROL,
             crate::effect::DISCLOSURE_CONTROL,
             crate::effect::RECONCILIATION_CONTROL,
             crate::egress::LINK_CREATED,
@@ -2465,7 +2469,7 @@ fn foreign_delivery(
     let mls = deliver.mls.clone();
     let unvalidated = UnvalidatedMessage::from(deliver);
     let opened = match unvalidated.open(
-        &ctx.inner.trust.broker,
+        &crate::sequencer::key(ctx, message.space)?,
         &sender.device_key,
         &aad,
         &plaintext,
@@ -2496,9 +2500,42 @@ fn foreign_delivery(
         message,
     )?];
     // Before this member's own rules judge the message: a generation they refuse still ends the
-    // one before it.
-    if let Payload::Secret(secret) = &opened.body().payload {
-        crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
+    // one before it, and a creator they refuse still takes its secret back.
+    match &opened.body().payload {
+        Payload::Secret(secret) => {
+            crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
+        }
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::secret_word::CONTROL && sender.device != ctx.inner.device =>
+        {
+            let (from, at) = (
+                (sender.principal, sender.device),
+                annotation.statement.delivered_at,
+            );
+            let heard = crate::secret_word::receive(ctx, message.space, from, at, body);
+            if let Err(outcome) = verdict(heard)? {
+                tracing::info!(target: "rtk_sdk", outcome = %outcome, "ignored a word on secrets");
+            }
+        }
+        _ => {}
+    }
+    // Whoever belongs to an org that is a partner no longer is a stranger again, in a space this
+    // endpoint's own broker sequences as well (§18.1). What changes the space itself applies all the
+    // same: it has to be one space for every member, and others may trust that org still.
+    if !matches!(&opened.body().payload, Payload::Control(_))
+        && crate::state_control::of(&opened.body().payload).is_none()
+        && crate::partner::parted(ctx, sender.principal)?
+    {
+        return Ok(Processed::Done(deny(
+            ctx,
+            &annotation,
+            &header,
+            &mls,
+            sender.principal,
+            2,
+            Outcome::NotAdmitted,
+            receipts,
+        )?));
     }
     let deadline = match &opened.body().payload {
         Payload::Request(request) => Some(request.deadline),
@@ -2580,6 +2617,7 @@ fn foreign_delivery(
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
+        crate::derivation::generation_seen(ctx, record.space, sender.principal, validated.body())?;
         return Ok(Processed::Done(deny(
             ctx,
             &annotation,

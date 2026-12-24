@@ -9,8 +9,8 @@
 //! statement's digest in the custodian key's KT entry. Each side checks again on every call, so
 //! damage to an installation withdraws the class at the next use, and S2 is refused.
 use super::{
-    Answer, Calls, Command, Conformance, ConformanceInput, CustodianClass, CustodianInfo, Opened,
-    decode, domain, encode, open_role,
+    Answer, Calls, Command, CustodianClass, CustodianInfo, Opened, decode, domain, encode,
+    open_role, recorded,
 };
 use crate::{
     Error, Result,
@@ -42,42 +42,6 @@ const DIGEST: usize = 32;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The class statement an installed custodian makes: the same document at every start of the
-/// same build, so that its digest stays the published one.
-fn stated(installation: &Installation) -> impl FnOnce([u8; 32]) -> ConformanceInput {
-    let record = installation.conformance();
-    if let Err(error) = &record {
-        tracing::warn!(target: "rtk_service", %error, "this custodian states SC-3");
-    }
-    move |build_digest| {
-        let issued_at = record
-            .as_ref()
-            .map(|record| record.conformance.issued_at)
-            .unwrap_or_default();
-        ConformanceInput {
-            issued_at,
-            facts: Conformance {
-                claimed: if record.is_ok() {
-                    CustodianClass::Sc2
-                } else {
-                    CustodianClass::Sc3
-                },
-                signed_build_statement: record.is_ok(),
-                // The statement is of the class once it is published. Until the client reports that
-                // it is, the custodian withholds the class (`establish_conformance`).
-                kt_digest_bound: true,
-                every_construction_listed: true,
-                reproducible_harness_pass: record.is_ok(),
-                pinned_vendor_attestation: false,
-                key_build_binding: false,
-                attested_until: None,
-            },
-            build_digest,
-            constructions: vec![if record.is_ok() { CONSTRUCTION } else { "none" }.into()],
-        }
-    }
 }
 
 /// Whether this process is the custodian the installation describes: under the dedicated user,
@@ -127,6 +91,22 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
     }
 }
 
+/// The service whose custodian this is, as root configured it.
+pub(super) struct Administered(Service);
+impl Administered {
+    /// Whether root gave this custodian `key` as the one the person's recovery code opens (§7.9).
+    /// Read at every use, so that a replaced code counts as soon as root says so.
+    pub(super) fn seals_to(&self, key: rtk_crypto::X25519Public) -> bool {
+        match crate::service::backup_key(self.0) {
+            Ok(given) => given.is_some_and(|given| given.statement.key == key),
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %error, "the backup key root gave is unreadable");
+                false
+            }
+        }
+    }
+}
+
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
     let installation = Arc::new(Installation::for_service()?);
@@ -147,12 +127,27 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     } = open_role(
         &state,
         Some(cells(&installation)),
-        stated(&installation),
+        |build| {
+            recorded(
+                installation.conformance(),
+                CustodianClass::Sc2,
+                CONSTRUCTION,
+                build,
+            )
+        },
         cancellation.clone(),
     )
     .await?;
     restores.replaceable = false;
     custodian.stand_apart();
+    match crate::service::key_pins(service) {
+        Ok(Some(pins)) => custodian.pin_keys(pins),
+        Ok(None) => {}
+        // It serves on, and lets nothing out to a key somebody names.
+        Err(error) => {
+            tracing::warn!(target: "rtk_service", %error, "this custodian cannot check named keys");
+        }
+    }
     custodian.establish_conformance(false);
     let socket = service.custodian_socket();
     let (tokens, token) = token_from_entropy(credential("link")?)?;
@@ -172,7 +167,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         creator_uid: installation.operator_uid(),
         tokens,
         token,
-        installed: true,
+        installed: Some(Administered(service)),
         cancellation: cancellation.clone(),
         sessions: TaskTracker::new(),
         failed,
@@ -274,6 +269,8 @@ pub struct ServicePeer {
     token: ClientToken,
     /// Whether this host is a container, where the §17.5 system row does not apply.
     container: bool,
+    /// Whether root pinned what the custodian checks a named key with.
+    checks_keys: bool,
     /// The digest of the conformance statement this client verified for the installed build.
     accepted: Mutex<Option<[u8; 32]>>,
     /// The digest the principal's KT entry was last seen to publish.
@@ -300,6 +297,7 @@ impl ServicePeer {
             installation: Arc::new(installation),
             token,
             container: crate::platform::container_detected(),
+            checks_keys: crate::service::key_pins(service).is_ok_and(|pins| pins.is_some()),
             accepted: Mutex::new(None),
             published: Mutex::new(None),
             certified: Mutex::new(None),
@@ -307,6 +305,9 @@ impl ServicePeer {
     }
     pub fn installation(&self) -> &Installation {
         &self.installation
+    }
+    pub(super) fn checks_keys(&self) -> bool {
+        self.checks_keys
     }
     pub(super) fn custodian_uid(&self) -> u32 {
         self.installation.custodian_uid()

@@ -53,7 +53,11 @@ impl crate::BrokerClient {
                 rtk_codec::from_slice(&frame.body)?;
             let proof: Signed<EvidenceHead> =
                 rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
-            let statement = proof.verify(&self.endpoint.inner.trust.broker)?;
+            let sequencer = self
+                .endpoint
+                .run(move |ctx| crate::sequencer::key(ctx, space))
+                .await?;
+            let statement = proof.verify(&sequencer)?;
             if statement.space != space || statement.nonce != nonce {
                 return Err(Outcome::SignatureInvalid.into());
             }
@@ -158,6 +162,12 @@ pub(crate) fn resume(tx: &crate::store::Tx<'_>) -> Result<()> {
     tx.delete_prefix(COMPLETE, &[])?;
     tx.delete_prefix(NONCE, &[])?;
     tx.delete_prefix(PENDING, &[])
+}
+/// The same for one space.
+pub(crate) fn resume_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete(COMPLETE, space.as_bytes())?;
+    tx.delete(NONCE, space.as_bytes())?;
+    tx.delete_prefix(PENDING, space.as_bytes())
 }
 pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
@@ -279,7 +289,8 @@ impl Endpoint {
     ) -> Result<()> {
         let value = self
             .run(move |ctx| {
-                let value = signed.verify(&ctx.inner.trust.broker)?;
+                let sequencer = crate::sequencer::key(ctx, signed.statement.space)?;
+                let value = signed.verify(&sequencer)?;
                 let nonce: Option<[u8; 32]> = ctx.tx.get(NONCE, value.space.as_bytes())?;
                 let cursor: JournalHead = ctx
                     .tx
@@ -307,7 +318,14 @@ impl Endpoint {
                     return Err(gap());
                 }
                 if let Some(witnessed) = witnessed {
-                    let trust = &ctx.inner.trust.kt;
+                    // A journal is witnessed by the witnesses of its own broker's log.
+                    let log = match crate::sequencer::partner(ctx.tx, value.space)? {
+                        Some(partner) => {
+                            crate::partner::log_of(ctx.tx, &ctx.inner.trust, partner.org)?
+                        }
+                        None => crate::partner::OrgLog::own(&ctx.inner.trust),
+                    };
+                    let trust = &log.kt;
                     rtk_kt::check_journal_mirror(
                         &witnessed,
                         &value.head,

@@ -4,7 +4,7 @@ use crate::PolicyError;
 use rtk_proto::{
     BindingRole, BridgeTarget, ConsentAction, ConsentDecision, ConsentManifest, ConsentRule,
     ConsentScope, ConsentSubject, ControllerSetChange, ControllerStatement,
-    ControllerStatementBody, DerivativePolicy, KeyMaterial,
+    ControllerStatementBody, DerivativePolicy, DerivativeValue, KeyMaterial,
 };
 use std::fmt::Write;
 
@@ -47,12 +47,15 @@ pub fn files_after_burn(platform: &str) -> Option<&'static str> {
         "teams" => {
             "A burn does not remove files: Microsoft Teams gives a bridge no request for that, so they stay there."
         }
+        "matrix" => {
+            "A burn removes a file from the conversation, and the Matrix homeserver may keep the uploaded file."
+        }
         _ => return None,
     })
 }
 fn files_note(target: &BridgeTarget) -> String {
     let BridgeTarget::Platform { platform, .. } = target else {
-        return " Files it carries to GitHub or Microsoft Teams stay there after a burn.".into();
+        return " Files it carries to GitHub or Microsoft Teams stay there after a burn, and a Matrix homeserver may keep them.".into();
     };
     files_after_burn(platform).map_or_else(String::new, |note| format!(" {note}"))
 }
@@ -189,6 +192,18 @@ pub fn render_statement(statement: &ControllerStatement) -> Result<String, Polic
             hex(target.header_digest.as_bytes()),
             derivatives(policy)
         ),
+        ControllerStatementBody::DerivativeLoosen { space, base, value } => {
+            let opened = match value {
+                DerivativeValue::Allow => {
+                    "leave it: agents may read it through a gateway, and members may quote, cross-post and snapshot it elsewhere and pass it to webhooks. That also holds again for what was sent there while an earlier decision allowed it. Bridges still need an opt-in of their own"
+                }
+                DerivativeValue::WithinSpace => "be quoted there, and not leave it",
+                DerivativeValue::Deny => return Err(PolicyError::PolicyDenied),
+            };
+            format!(
+                "Take back decision {base} of this principal about its messages in space {space}. What it sends there from now on may {opened}. If anything was decided after decision {base}, this does nothing.\n"
+            )
+        }
         ControllerStatementBody::BridgeOptIn {
             target,
             space,

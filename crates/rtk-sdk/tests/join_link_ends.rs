@@ -27,7 +27,6 @@ const HOLD: &str = "outbox.before_commit";
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nobody() {
     let _turn = ONE_AT_A_TIME.lock().await;
     for expires in [false, true] {
@@ -72,8 +71,19 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
             bob_client.revoke_link(space, link).await.unwrap();
         }
 
-        let client = connect(&world, &world.alice);
-        client.connected(WAIT).await.unwrap();
+        // The session that broke off may still stand at the broker for a moment.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let client = loop {
+            let client = connect(&world, &world.alice);
+            let connected = client.connected(WAIT).await;
+            if connected.is_ok() {
+                break client;
+            }
+            assert_eq!(refused(connected), Outcome::DeviceDuplicate);
+            assert!(tokio::time::Instant::now() < deadline, "the old session");
+            client.stop().await.ok();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
         let parties = [(&carol.endpoint, &carol_client), (alice, &client)];
         drive(&parties, "the guest is turned away", || async {
             status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
@@ -107,7 +117,6 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_goes_on_after_the_brokers_yes_was_lost_and_the_endpoint_stopped() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let clock = ManualClock::new(SystemClock.now());

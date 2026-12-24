@@ -42,7 +42,7 @@ fn commit_refusal<T>(result: Result<T>) -> Result<Result<T>> {
 
 fn verify(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedRequest> {
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let held = crate::request::require(ctx.tx, space, request)?;
     if held.history_only || held.result.is_some() || ctx.now >= held.deadline {
         return Err(Outcome::PolicyDenied.into());

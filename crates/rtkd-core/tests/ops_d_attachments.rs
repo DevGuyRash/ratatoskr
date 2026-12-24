@@ -98,14 +98,16 @@ async fn production_blob_transport_seals_uploads_and_the_router_reads_authentica
     server.shutdown().await;
 }
 
+/// A send that arrived while the daemon waited for its broker, or one that is still on its way.
 fn queued<T: std::fmt::Debug>(response: Response<T>) {
     assert!(
         matches!(
             response.reply,
-            Reply::Reported {
-                outcome: rtk_types::Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
         ),
         "{:?}",
         response.reply

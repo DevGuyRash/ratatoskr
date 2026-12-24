@@ -100,6 +100,7 @@ pub fn statement_risk(statement: &rtk_proto::ControllerStatement) -> StatementRi
         | ControllerStatementBody::ConsentReplace(_)
         | ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::DerivativeRelax { .. }
+        | ControllerStatementBody::DerivativeLoosen { .. }
         | ControllerStatementBody::BridgeOptIn { .. }
         | ControllerStatementBody::Reveal { .. }
         | ControllerStatementBody::RoleBinding(_) => StatementRisk::HighRisk,

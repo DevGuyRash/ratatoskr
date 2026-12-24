@@ -70,7 +70,7 @@ impl Platform {
         }
     }
     pub fn require(self, credential: Option<SecretHandleId>) -> Result<SecretHandleId> {
-        if !self.compiled() || matches!(self, Self::Voice) {
+        if !self.compiled() {
             return Err(Outcome::CapabilityAbsent.into());
         }
         credential.ok_or(Error(Outcome::CapabilityAbsent))
@@ -84,7 +84,13 @@ impl Platform {
     pub const fn reaches_accounts(self) -> bool {
         matches!(
             self,
-            Self::Email | Self::Slack | Self::Discord | Self::Sms | Self::Teams
+            Self::Email
+                | Self::Slack
+                | Self::Discord
+                | Self::Sms
+                | Self::Teams
+                | Self::Matrix
+                | Self::Telegram
         )
     }
     /// Whether the platform's API can take back a post. A text message is on the recipient's phone
@@ -150,8 +156,10 @@ impl Milestones {
         // Notify milestones ship first and never wait on an ingest/mirror milestone; ingest/mirror
         // follows in the same order (PRD §25 E3). So no ingest/mirror record is accepted until
         // the first wave's whole notify stream has shipped.
+        // A telephone call carries no notice, so voice has no notify milestone: SMS serves phones.
         if record.stage == Stage::IngestMirror
-            && (!self.has(record.platform, Stage::NotifyEgress)
+            && ((record.platform != Platform::Voice
+                && !self.has(record.platform, Stage::NotifyEgress))
                 || Platform::FIRST_WAVE
                     .iter()
                     .any(|platform| !self.has(*platform, Stage::NotifyEgress)))

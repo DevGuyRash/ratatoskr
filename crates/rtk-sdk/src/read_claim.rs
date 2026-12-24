@@ -80,7 +80,8 @@ impl Endpoint {
     pub async fn apply_read_claim(&self, signed: Signed<ReadClaimGrant>) -> Result<()> {
         self.run_changed(move |ctx| {
             crate::recovery_evidence::require_ready(ctx)?;
-            let grant = signed.verify(&ctx.inner.trust.broker)?.clone();
+            let space = signed.statement.prior.target().space;
+            let grant = signed.verify(&crate::sequencer::key(ctx, space)?)?.clone();
             let message = grant.prior.target();
             let key = seq_key(message.space, message.seq);
             let intent: Option<Signed<Receipt>> = ctx.tx.get(INTENT, &key)?;

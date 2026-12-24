@@ -1,0 +1,198 @@
+//! What this custodian can say about a call whose outcome its endpoint does not know (PRD §10.2,
+//! §10.6). It keeps how each journaled call under an external key ended, so an endpoint that lost
+//! the answer asks for it here, and nothing is called again. For an `exchange` that ended
+//! ambiguously here too, it asks an issuer that offers it to close the key: to revoke what it issued
+//! under the key and to issue nothing under it later.
+use crate::custodian::{Custodian, Inner};
+use crate::error::{Error, Result};
+use crate::protocol::{AttemptReport, ExchangeEnd};
+use crate::state::AttemptStage;
+use rtk_proto::ExtKey;
+use rtk_types::{Outcome, PrincipalId};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+/// The use name an `exchange` is bound under.
+pub(crate) const EXCHANGE: &str = "exchange";
+
+/// A same-process retry cannot overtake the owner between admission and the Calling write.
+/// The owned use task releases this guard on completion; the persisted stage governs later retries.
+pub(crate) struct InFlight {
+    inner: Arc<Inner>,
+    key: [u8; 32],
+}
+impl InFlight {
+    /// Hold `key` while its call runs.
+    pub(crate) fn hold(inner: &Arc<Inner>, key: [u8; 32]) -> std::result::Result<Self, Busy> {
+        let mut active = inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains(&key) {
+            return Err(Busy::Running);
+        }
+        if active.len() >= crate::serve::MAX_CONNECTIONS {
+            return Err(Busy::Full);
+        }
+        active.insert(key);
+        Ok(Self {
+            inner: inner.clone(),
+            key,
+        })
+    }
+}
+/// Why a call's key cannot be held.
+pub(crate) enum Busy {
+    /// The call runs already.
+    Running,
+    /// Too many calls run.
+    Full,
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+/// The external key as the outside sees it: the `Idempotency-Key` of a request.
+pub(crate) fn external(key: &ExtKey) -> String {
+    data_encoding::HEXLOWER.encode(&key.0)
+}
+
+/// Whether `url` is an HTTPS endpoint of the issuer at `token_url`: the key goes to nobody else.
+pub fn closes_at_issuer(url: &str, token_url: &str) -> bool {
+    let (Ok(close), Ok(token)) = (
+        rtk_net::Destination::parse(url),
+        rtk_net::Destination::parse(token_url),
+    ) else {
+        return false;
+    };
+    close.protocol() == rtk_net::Protocol::Https
+        && close.url() == url
+        && close.origin() == token.origin()
+}
+
+#[derive(serde::Deserialize)]
+struct Closed {
+    idempotency_key: String,
+    credential: Credential,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Credential {
+    Revoked,
+    NeverIssued,
+}
+
+impl Custodian {
+    /// How the call `principal` made under `ext_key` ended, by this custodian's own record. It
+    /// calls nobody, spends nothing and returns nothing of what a use released.
+    ///
+    /// A refusal of a use is reported as unknown: its record does not tell an answer that shows
+    /// that nothing happened from one, such as a 500, that does not.
+    pub async fn attempt_report(
+        &self,
+        principal: PrincipalId,
+        ext_key: ExtKey,
+    ) -> Result<AttemptReport> {
+        self.read(|state, _| {
+            let Some(binding) = state
+                .attempts
+                .get(&ext_key.0)
+                .filter(|binding| binding.caller == principal)
+            else {
+                return Ok(AttemptReport::Unknown);
+            };
+            let exchange = binding.use_name == EXCHANGE;
+            Ok(match &binding.stage {
+                AttemptStage::Done { output, .. } => AttemptReport::Done {
+                    created: exchange
+                        .then(|| rtk_codec::from_slice(output).ok().map(Box::new))
+                        .flatten(),
+                },
+                AttemptStage::FailedDefinite { outcome } if exchange => {
+                    AttemptReport::Refused(outcome.clone())
+                }
+                _ => AttemptReport::Unknown,
+            })
+        })
+        .await
+    }
+
+    /// Have the issuer close `ext_key` at `settlement_url` (docs/operations.md, "When an exchange
+    /// ends without an answer"). Only an exchange of `principal` that is not running here and
+    /// whose end this custodian does not know is closed, and only the issuer's own word about this
+    /// very key settles it. Asking again is safe.
+    pub async fn close_exchange(
+        &self,
+        principal: PrincipalId,
+        ext_key: ExtKey,
+        settlement_url: &str,
+        client_id: &str,
+    ) -> Result<ExchangeEnd> {
+        let Ok(_in_flight) = InFlight::hold(&self.inner, ext_key.0) else {
+            return Ok(ExchangeEnd::Unknown);
+        };
+        let open = self
+            .read(|state, _| {
+                Ok(state.attempts.get(&ext_key.0).is_some_and(|binding| {
+                    binding.caller == principal
+                        && binding.use_name == EXCHANGE
+                        && binding.settlement_url.as_deref() == Some(settlement_url)
+                        && matches!(
+                            binding.stage,
+                            AttemptStage::Calling | AttemptStage::OutcomeUnknown
+                        )
+                }))
+            })
+            .await?;
+        if !open {
+            return Ok(ExchangeEnd::Unknown);
+        }
+        let network = self
+            .network(None)
+            .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "no network configured"))?;
+        let key = external(&ext_key);
+        let form = format!(
+            "idempotency_key={key}&client_id={}",
+            crate::ingest::form_encode(client_id)
+        );
+        let mut request = rtk_net::HttpRequest::new(
+            http::Method::POST,
+            rtk_net::Destination::parse(settlement_url)?,
+            Zeroizing::new(form.into_bytes()),
+        );
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        request.headers.insert(
+            http::header::ACCEPT,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let limits = rtk_net::Limits {
+            response_bytes: 4096,
+            ..rtk_net::Limits::default()
+        };
+        let Ok(response) = network
+            .send(request, limits, rtk_net::SendProgress::default())
+            .await
+        else {
+            return Ok(ExchangeEnd::Unknown);
+        };
+        if response.status != http::StatusCode::OK {
+            return Ok(ExchangeEnd::Unknown);
+        }
+        Ok(match serde_json::from_slice::<Closed>(&response.body) {
+            Ok(closed) if closed.idempotency_key == key => match closed.credential {
+                Credential::Revoked => ExchangeEnd::Revoked,
+                Credential::NeverIssued => ExchangeEnd::NeverIssued,
+            },
+            _ => ExchangeEnd::Unknown,
+        })
+    }
+}

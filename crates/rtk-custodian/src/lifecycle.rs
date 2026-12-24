@@ -132,6 +132,7 @@ impl Custodian {
                     reveal_equivalent: false,
                     echo_detected: false,
                     attempt: None,
+                    on_behalf_of: None,
                 },
             )?;
             Ok(())
@@ -172,6 +173,7 @@ impl Custodian {
                         reveal_equivalent: false,
                         echo_detected: false,
                         attempt: None,
+                        on_behalf_of: None,
                     },
                 )?;
                 return Ok(());
@@ -208,6 +210,7 @@ impl Custodian {
                     reveal_equivalent: false,
                     echo_detected: false,
                     attempt: None,
+                    on_behalf_of: None,
                 },
             )?;
             Ok(())

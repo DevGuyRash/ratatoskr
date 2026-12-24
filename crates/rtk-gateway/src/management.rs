@@ -196,6 +196,7 @@ async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::
         .endpoint
         .prepare_join_request_with_key(space, request, key, input.note)
         .await?;
+    let code = gateway.endpoint.join_request(request).await?.code;
     let progress = gateway.endpoint.queue_join_submission(sealed).await?;
     let view = join_view(progress);
     serde_json::to_value(dto::JoinView {
@@ -205,7 +206,7 @@ async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::
         deadline: view.deadline,
         outcome: view.outcome,
         accepted: view.accepted,
-        code: None,
+        code,
         guest_of: None,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
@@ -306,7 +307,8 @@ async fn closed_authors(
         authors: authors.into_iter().collect(),
         explanation: "These members have not allowed what they write to leave the space, so a \
                       delegate gets `not-found` for it. Each of them can allow it with `rtk \
-                      consent publish-derivatives`; it holds for what they send afterwards."
+                      consent publish-derivatives`, or `rtk consent widen` if they once allowed less; \
+                      it holds for what they send afterwards."
             .into(),
     }))
 }

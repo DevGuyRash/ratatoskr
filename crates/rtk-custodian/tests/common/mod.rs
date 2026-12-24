@@ -581,6 +581,7 @@ impl Cell {
                 nonce: random32(),
                 cell_key: self.key.verifying_key(),
                 attestation: self.attestation.clone(),
+                on_behalf_of: None,
             },
             &self.key,
         )

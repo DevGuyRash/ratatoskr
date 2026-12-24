@@ -743,6 +743,14 @@ pub fn controller_bodies() -> Vec<(&'static str, ControllerStatementBody)> {
             },
         ),
         (
+            "derivative-loosen",
+            ControllerStatementBody::DerivativeLoosen {
+                space: space(),
+                base: 7,
+                value: DerivativeValue::Allow,
+            },
+        ),
+        (
             "bridge-opt-in",
             ControllerStatementBody::BridgeOptIn {
                 target: BridgeTarget::Attachment(RegistrationId::from_bytes([36; 16])),
@@ -1154,6 +1162,7 @@ pub fn use_request(keys: &Keys) -> UseRequest {
         nonce: [61; 32],
         cell_key: keys.session.verifying_key(),
         attestation: vec![62],
+        on_behalf_of: None,
     }
 }
 

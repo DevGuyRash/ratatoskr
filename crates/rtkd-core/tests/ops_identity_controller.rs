@@ -4187,6 +4187,20 @@ async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
     let (principal, device) = (f.members[0].principal(), f.members[0].device());
     let bob = f.members[1].endpoint();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    // Carol stays connected and writes the file: Bob knows her key, and not yet the new one of Alice.
+    let carol = f.members[2].endpoint();
+    admit(
+        &f.members[0],
+        &f.members[2],
+        f.space,
+        f.members[2].principal(),
+    )
+    .await;
+    until(async || {
+        let known = bob.space_info(f.space).await.unwrap().epoch;
+        known == alice.space_info(f.space).await.unwrap().epoch
+    })
+    .await;
     f.members[1]
         .sequencer()
         .await
@@ -4230,8 +4244,9 @@ async fn a_stale_bundle_carries_a_member_across_a_key_rotation() {
         .unwrap();
     client.wait_accepted(role, WAIT).await.unwrap();
     assert!(bob.device_rotations(principal).await.unwrap().is_empty());
+    until(async || carol.role_record(f.space, "caller".into()).await.is_ok()).await;
 
-    let bundles = alice
+    let bundles = carol
         .export_bundle(
             f.space,
             rtk_types::Seq(0),
@@ -5780,6 +5795,9 @@ async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
     let before = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
     // The daemon asked the log once, and none of its witnesses answers here.
     assert_eq!(before.state, SelfMonitorState::Stale);
+    // The log grew with the other members since, and this device has seen that: only an answer from
+    // where the log stands now is no replay.
+    f.list(&f.members[0]).await;
 
     let proof = endpoint
         .identity_facts(f.members[0].principal())

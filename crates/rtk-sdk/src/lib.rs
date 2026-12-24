@@ -172,7 +172,7 @@ mod identity_card;
 mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
-pub use identity_kt::{MailEncryptionBinding, MailSigningBinding};
+pub use identity_kt::{MailEncryptionBinding, MailSigningBinding, NamedKey};
 mod contact;
 mod identity_link;
 mod identity_recovery;
@@ -201,7 +201,10 @@ mod mention;
 mod monetary;
 mod native_broker;
 mod newcomer;
+mod partner;
 pub mod provision;
+mod sequencer;
+pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;
@@ -228,7 +231,7 @@ mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
 pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
-pub use recovery_handoff::{RECOVERY_CODE_CONTEXT, ReleasedCode};
+pub use recovery_handoff::{BackupRecipient, RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;
 mod rejoin;
@@ -253,6 +256,7 @@ mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
 mod secret_standing;
+mod secret_word;
 mod space;
 mod space_close;
 pub use space_close::SpaceClosure;
@@ -297,7 +301,7 @@ pub use client::{
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
-pub use declaration::IssuedPosture;
+pub use declaration::{DeviceKeys, IssuedPosture};
 pub use delegate::{
     DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,
 };
@@ -309,7 +313,7 @@ pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimit
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
     EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,
-    ExternalSystem, HttpSystem, LookupAnswer,
+    ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError, Withheld};
@@ -377,6 +381,7 @@ pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use secret_gate::SecretGateState;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
+pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{
     AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,

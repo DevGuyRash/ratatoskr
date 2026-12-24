@@ -488,6 +488,9 @@ async fn a_member_is_not_readmitted_into_an_epoch_it_was_in() {
         rtk_sdk::StartupState::Normal
     );
     let broker = pki.sqlite_broker();
+    // Every start reads the evidence again before anybody is admitted. This broker has none.
+    broker.replay_evidence(&alice.endpoint, space).await;
+    alice.endpoint.complete_resync().await.unwrap();
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     // The Add comes after everything Bob applied, so its position alone does not tell.

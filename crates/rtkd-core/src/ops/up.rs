@@ -22,7 +22,11 @@ pub(super) async fn dispatch(
     let host = owner.as_ref().unwrap_or(&endpoint);
     let broker = match input.broker {
         Some(broker) => Some(broker),
-        None => host.remote_broker(&config)?,
+        // One it is attached to already stands, whether its configuration names it or not.
+        None => match host.attached_remote().await.filter(|_| owner.is_some()) {
+            Some(attached) => Some(attached),
+            None => host.remote_broker(&config)?,
+        },
     };
     let embedded_broker = if let Some(broker) = broker {
         if let Err(error) = host.start_remote_broker(&broker).await {

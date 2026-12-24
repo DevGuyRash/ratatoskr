@@ -135,6 +135,35 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             )
         },
     );
+    let partners = super::peering::partners(layout)?;
+    if !partners.is_empty() {
+        let names: Vec<_> = partners
+            .iter()
+            .map(|(_, partner)| {
+                partner
+                    .domain()
+                    .unwrap_or("an organization without a domain")
+            })
+            .collect();
+        let chain = layout.broker().join("peering/tls.pem");
+        let der = rtk_sdk::provision::certificate_from_pem(&std::fs::read_to_string(chain)?)
+            .map_err(domain)?;
+        let until = rtk_net::tls::certificate_expiry(&der).map_err(domain)?;
+        let good = until.saturating_since(now) > rtk_types::DurationMs::from_days(30);
+        found(
+            State::broken_unless(good),
+            format!(
+                "It peers with the servers of {}. Its certificate for them is valid until {}{}",
+                names.join(", "),
+                day(until),
+                if good {
+                    "."
+                } else {
+                    ": renew it with `rtkd server certificate`."
+                }
+            ),
+        );
+    }
     let undeclared = std::fs::read_to_string(layout.broker_configuration())?
         .matches(super::UNDECLARED)
         .count();
@@ -188,7 +217,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
 }
 
 /// Read the log's head the way a member's machine does: its address, its certificate, its key.
-async fn reach(connection: &Connection) -> Result<rtk_kt::CheckpointNote> {
+pub(super) async fn reach(connection: &Connection) -> Result<rtk_kt::CheckpointNote> {
     let destination =
         rtk_net::Destination::parse(&format!("{}/v1/kt/checkpoint", connection.broker.origin()))
             .map_err(domain)?;
@@ -227,7 +256,11 @@ async fn reach(connection: &Connection) -> Result<rtk_kt::CheckpointNote> {
 /// authority, so nothing has to be handed out again.
 pub fn renew_certificate(layout: &Layout) -> Result<()> {
     let connection = layout.read_connection()?;
+    let peers = super::peering::renew(layout)?;
     if !layout.broker().join("ca-key.pem").try_exists()? {
+        if peers {
+            return Ok(());
+        }
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "this server's certificate is not from an authority of its own: renew it where it comes from",

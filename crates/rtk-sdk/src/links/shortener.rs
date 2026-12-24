@@ -152,6 +152,31 @@ struct State {
     deleted: bool,
 }
 
+/// A call to a shortener whose end this endpoint has not recorded: what to ask about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenShortening {
+    pub space: SpaceId,
+    pub request: RequestId,
+    /// The arguments the short URL was created with.
+    pub args: ShortenArgs,
+    /// For a deletion, the short URL it deletes.
+    pub deletes: Option<ShortUrl>,
+}
+
+impl OpenShortening {
+    /// The short URL the call of `permit` is about. A shortener is asked for the name derived from
+    /// the call's own external key, so a creation can have made only this one.
+    pub fn short_url(&self, permit: &EffectPermit) -> ShortUrl {
+        self.deletes.clone().unwrap_or_else(|| {
+            ShortUrl(format!(
+                "{}/{}",
+                self.args.origin,
+                rtk_links::shortener::custody_alias(&permit.ext_key)
+            ))
+        })
+    }
+}
+
 /// Wraps the caller's system so that only a result bound to this effect's journaled key is
 /// released. A mismatch is ambiguous, never done: the write may have happened.
 struct Bound<'a, S> {
@@ -240,6 +265,65 @@ impl Endpoint {
                 .get::<State>(STATE, link.as_bytes())?
                 .filter(|state| !state.deleted)
                 .and_then(|state| state.short))
+        })
+        .await
+    }
+
+    /// The calls to shorteners that ended without a record here, or have not run yet.
+    pub async fn open_shortenings(&self) -> Result<Vec<OpenShortening>> {
+        self.run(|ctx| {
+            let mut open = Vec::new();
+            for (_, state) in ctx.tx.scan::<State>(STATE, &[])? {
+                let request = match (&state.short, state.delete) {
+                    (None, _) => state.create,
+                    (Some(_), Some((delete, _))) if !state.deleted => delete,
+                    _ => continue,
+                };
+                if let Some(saved) = ctx
+                    .tx
+                    .get::<Saved>(super::RECORD, state.args.link.as_bytes())?
+                {
+                    open.push(OpenShortening {
+                        space: saved.input.space,
+                        request,
+                        args: state.args,
+                        deletes: state.short,
+                    });
+                }
+            }
+            Ok(open)
+        })
+        .await
+    }
+
+    /// Take in what became of a call that is settled as done: a short URL is then shown with its
+    /// link and removed when the link ends, and a removed one is not removed again. Says whether
+    /// the call was settled so.
+    pub async fn keep_settled_shortening(&self, call: &OpenShortening) -> Result<bool> {
+        let (space, request, link) = (call.space, call.request, call.args.link);
+        let runner = EffectRunner::new(self.clone());
+        if runner.standing(space, request).await? != crate::EffectStanding::Done {
+            return Ok(false);
+        }
+        let response = runner.done_response(space, request).await?;
+        self.run_changed(move |ctx| {
+            let mut state: State = ctx
+                .tx
+                .get(STATE, link.as_bytes())?
+                .ok_or(Outcome::NotFound)?;
+            if state.create == request {
+                // A person may have confirmed it without knowing the short URL.
+                let Some((short, _)) =
+                    response.and_then(|response| parse_short(&response, &state.args.origin))
+                else {
+                    return Ok(false);
+                };
+                state.short = Some(short);
+            } else if state.delete.is_some_and(|(delete, _)| delete == request) {
+                state.deleted = true;
+            }
+            ctx.tx.put(STATE, link.as_bytes(), &state)?;
+            Ok(true)
         })
         .await
     }
