@@ -124,6 +124,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Independent review** (PRD §22.4). None has been made. The code was written by AI models and read by other AI models. GPT has not read these parts, only Claude has: secrets and giving them to others, getting an identity back and changing its code, personal backups, a custodian on another machine, and the check whose key a custodian seals to ([what was read](RELEASE-NOTES.md#how-it-was-checked)). A reading of these by GPT is still to come. The protocols of our own design need an outside review first: enrollment and its confirmation in the log, recovery, the state a newcomer is handed, and the separation of devices. Whether people can use the confirmations safely has not been studied either.
 - **A distributed authority.** The authority service was tested as one process. Several, and a verifier handed over between parties, were tested in the library only.
 - **A patch release under time pressure.** The [rehearsal](../SECURITY.md#rehearsal) changed one dependency and ran the gates, but did not compile, test or release the result.
+- **Agents where something is mounted below `/usr` or their workspace,** for example `/usr/local` on a partition of its own (by reading; `bind` in `rtkd-core/src/sandbox.rs`). The kernel probably refuses the confinement there, and agents would not start.
+- **Which number a policy carries at a real broker.** Most tests of `rtk-sdk` run against a stand-in that takes the number of the sealed policy. The real broker counts its policies itself, so a fault there shows only in tests against it.
 
 ## Windows and macOS
 
@@ -305,6 +307,15 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Who a newcomer believes** ([every case](notes/newcomer-state.md)). These limits stay: the only existing holder defines the state; colluders have a false state confirmed until an honest member speaks; two principals of one person count as two; an admitter can put a newcomer into a private fork, which is detected; and any member can stop a space with a false statement.
 - **Reputation signals** (PRD §13.3; `rtk-sdk/src/reputation.rs`) are held by the device that saw the event and by its subject. The observer's other devices do not list them.
 - **No test removes somebody by hand while the removal their new invitation ordered is under way** (`Permission::ordered`). A model covers it. A test needs a failpoint between queuing and sequencing a change of members.
+- **One device of another person cannot be removed by itself** (PRD §4.7). `rtk space remove` takes out all of them. If the first of several gets no answer, the daemon finishes that one and not the others; the answer asks to look at the space again.
+- **What `rtk confirm` leaves out about a lost device:** in how many spaces it still is, and in which. *By hand:* `rtk space get` lists it under `leaving`.
+- **The card of an unlisted space can keep an old key** (PRD §13.9; `rtk-sdk/src/admission_key.rs`). If somebody who may admit people is removed while everybody else who may is offline, it stays until one of them is back.
+- **Part of a policy change can stay behind at the broker** (by reading, not tried). Maintenance sends a change again whose answer was lost, but its settings for retention and webhooks reach the broker only with the next change, and nobody is told.
+- **Members can judge a device by different places of a key rotation** (PRD §4.6; by reading, not tried; `known_at` in `rtk-sdk/src/facts.rs`). One heard of the rotation in a space, another read it in the journal. They could then disagree on whether a device that was removed since was still active. A card refused for that shows only in the debug log.
+- **What a member declares about where its device sends what it reads** (PRD §7.5):
+  - A declaration that waits while the space's policy changes is refused by everybody afterwards (`policy-input-stale`), and nobody is told. Until the next one the members see the old list, marked as stale. Nothing goes to a destination that was not declared by the steps that wait for acceptance. To do: sign it again when it is sealed, if the new policy allows it.
+  - It counts as stale after a day. Gateways renew theirs every 12 hours and an ordinary device only by `rtk egress refresh`, so most members will usually be shown as stale. *To decide:* whether devices renew it by themselves; the PRD does not ask for it.
+  - A newcomer whom a person invites gets the declarations as they stood at the invitation, not at the admission, and their own device lacks the one it had prepared itself. The next declaration mends it.
 
 ## Messages, burning and retention
 
@@ -326,6 +337,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **A sender that is away misses a refusal** (PRD §6.4; `rtk-broker/src/session.rs`). A refusal by a recipient's device reaches the sender only while it is online. One that was away sees its request run into its deadline.
 - **Receipts for a sender that is away** (PRD §9.2) are kept by the broker, and nothing reads them back later.
 - **Counted views** (PRD §8.4): the broker keeps the count in its primary store and not in the authority journal, so restoring an older primary can forget a view. An app that embeds the library cannot receive view-once messages yet.
+- **The result of a request for the caller alone goes to the whole space** (PRD §6.4; seen in a run). The devices of other members refuse it (`policy-denied`). *To examine before the first release:* whether such a device holds what it needs to read the result if somebody changed its program.
 
 ## Consent, wakes and mentions
 
@@ -373,6 +385,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 ## Secrets and custodians
 
 - **A use beyond a secret's rate does not say so** (PRD §7.11; `rtk-secrets/src/budget.rs`). It answers `secret-use-denied` without a reason, like a use the policy never allowed. *By hand:* wait as long as the rate's period and try again.
+- **Nothing keeps a shared secret from being addressed to a bridge** (PRD §17.5, which wants none there; `recipients.rs`, `secret_reception.rs` and `secret_consent.rs`). They do not ask whether the recipient is one. A bridge can use a secret only as a bound use.
 - **Limits of giving a secret to somebody else** (PRD §7.11; `rtkd-core/src/ops/secret/recipients.rs`, `rtkd-core/src/secret_reception.rs`). Each has a typed refusal. *By hand:* give each person or agent a credential of its own.
   - **Two people with ordinary installs cannot share yet.** The custodian of an ordinary install runs under the same account as the agents (SC-3), and the PRD lets no secret that agents must not read go there (`unsupported-for-recipient`). Whoever receives one needs a custodian apart from their agents, today the system install on Linux. The tests take a remote custodian as standing on another machine. None has a recipient with an installed one.
   - A custodian that stands apart from its endpoint lets a value out only to a key it can check itself, and one on another machine (SC-1) checks none ([below](#secrets-and-custodians)).
@@ -432,6 +445,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 Open:
 
 - **Installed bridges to anything but Slack,** and a conversation that somebody on the platform starts, were not tried. The latter cannot work yet ([why](#bridges)).
+- **Revealing a secret that waits for a person** is not part of the proof.
 - **A real host.** The guest is one kernel and one systemd version, without a security module, package manager, desktop or network.
 - **A bridge that is an organization of its own** cannot enter its operator's spaces. With a custodian on another machine the workers of bridges and notices have no path either.
 - **Two versions with different stores.** No two released versions exist, so going back was shown with files in place of a store.
@@ -455,6 +469,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **The shortener needs a separated custodian** (PRD §13.7, §25 E5). It uses the creator's shlink key, an S2 use, so an ordinary install answers `unsupported-for-recipient`. Its policy has to declare `hosting`, `long_url`, `expiry_ms`, `max_visits` and `tags_json` for `bound:shlink:create`, and `hosting` and `short_url` for `bound:shlink:delete`. With `bound:shlink:lookup` as well (`hosting`, `slug`, `long_url`, `expiry_ms`, `max_visits`) the daemon finds out by itself what became of a call whose answer was lost. The hand-over to the custodian is not tested. Whether a shlink version may be shared between users (`probe_isolation`) is checked by no program.
 - **How long a refusal takes** (PRD §13.9; `uniform` in `rtk-links/src/serving.rs`). Every "not found" of the server leaves after 28 milliseconds. A lookup that takes longer than 25, on a loaded server or a slow PostgreSQL, still shows how long it took. The server holds 72 such answers at once on threads of their own; what goes past that leaves by an ordinary timer, whose fraction of a millisecond could again tell an unknown space from a private one. Whether any of this can be measured from outside has not been tested.
 - **A device that joined after a link was made** does not list it, and can end it only as its creator.
+- **An invitation link asked for again with exactly the same end** returns the earlier one, also when that was revoked (seen in a run, not examined). *By hand:* choose another end.
 
 ## Webhooks
 
@@ -478,6 +493,11 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **The preflight of a use by a tool in a bridge** does not foretell that the use is refused (by reading, not tried; `rtkd-core/src/ops/diagnostics.rs`). The refusal itself comes before anybody is asked to confirm.
 - **The ID of a space does not say whose it is** (PRD §6.1, §17.6; `spaces` in `bridge.toml`). A bridge joins the spaces whose IDs its operator named. An ID is 16 random bytes and names nobody. An honest broker refuses a second space with the same one. A broker together with somebody the organization's log knows could present another group under it, have the bridge join, and post with the bridge's account on the platform. Once a second person approves an attachment there, the members of that false group also read what the bridge carries in from the platform. The bridge then never joins the real space, because it already holds one with that ID. They learn nothing of what is said in the real space. To do, to be decided before the first release: the operator names the space's creator beside the ID, and the bridge compares it with the signed policy.
 - **`talk name@org` finds nobody on a real bridge** (PRD §17.6; `counterpart` in `rtk-bridges/src/start.rs`). The bridge knows a handle only from the log's proof, and nothing fetches one for it. The tests hand it over.
+- **Asking somebody again through a bridge** (PRD §17.6; `start_talking` in `rtk-bridges/src/dialogue.rs`). After an invitation from a platform lapsed without an answer, asking for the same person again invites nobody. After they declined, it shows only the opening words.
+- **Who is let into a conversation from a platform** does not see what the platform user wrote before they were in. Somebody who is removed from the shared space while they are being let in counts as a member of the conversation and cannot read it, and nobody is told.
+- **A conversation that a crash cut off as it began leaves an empty space behind** (by reading; `start_talking` in `rtk-bridges/src/dialogue.rs`). If the bridge stops after it published the space and before it noted the conversation, the next attempt makes another one, and nobody is invited into the first.
+- **A bridge whose own consent rules ask** (`ask` in its manifest; PRD §12.9). Declining its question does not end it: the question comes again in every round until the invitation leaves the server after 24 hours. With two attachments made by one device each round replaces the question, so the answer is usually refused. No installed bridge has such a rule by itself. *By hand:* use a `deny` rule, or take the space out of `bridge.toml`.
+- **An agent's answer to the question about a bridge does not count,** because a person has to approve one (PRD §17.6). An agent that holds `approval:sign` can answer all the same and is told that it is completed. In a space where every other member is an agent no bridge can be attached, and the refusal does not say why. *By hand:* ask a person in that space.
 - **GitHub App tokens are not minted.** The operator creates a token.
 - **A Teams message is as sure as the connection that carried it** (PRD §17.3), because the token does not sign what comes with it.
 - **What a burn leaves on a platform.** GitHub's history keeps files, and Teams offers no request that removes them. The burn's result says so. The approval of such a bridge does not. On Slack and GitHub files go up before the text; if the answer is lost, a burn cannot name what that attempt left.
@@ -488,6 +508,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **Ten minutes from approval to announcement.** If the bridge is off meanwhile, the attachment lapses. `rtk bridge list` says so; ask again.
 - **In a space that somebody else made public,** the end of an attachment waits until its author has decided about what waits (`lift_urgent` in `rtk-sdk/src/outbox.rs`). The bridge itself stops at once.
 - **Notices to a platform** (PRD §17.6) reached stand-ins of Discord, Telegram and Matrix in tests with the shipped code. No provider has been tried. A registration begins at the present and tells nothing from before.
+- **A person may not be able to have notices sent to their own Slack or mail** (PRD §12.9; by reading, not tried). The program applies the default of agents to them and refuses `rtk notify add`, and no command sets another rule.
 - **How fast a revoked attacher stops counting.** A member learns of it when it next reads the attacher's identity journal, and until then a message can still carry the bridge's word. A revocation that only the server states stops the posts and does not change who is named as author.
 - **A bridge stays a member after its attachment ended,** and holds the space's keys. What the label says then (PRD §3.4 to §3.7) was not checked. *By hand:* `rtk space remove`.
 - **Matrix and Telegram** pass their journeys against stand-ins for a homeserver and the Bot API (23 December 2026; `rtkd-core/tests/bridge_platforms.rs`), with the shipped bridge worker inside the test.

@@ -17,6 +17,8 @@ pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
 const PENDING: &str = "space-policy-pending";
 const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
+/// The admissions that [`Endpoint::admit_native`] began, by the digest of their invitation.
+const NATIVE_ADMISSION: &str = "native-admission";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct NativeCommit {
     carrier: Option<OutboxId>,
@@ -1462,6 +1464,27 @@ impl Endpoint {
     /// connecting a transport driver. Consent and admission were checked by `admit` already.
     pub async fn bind_native_admission(&self, pending: crate::PendingAdmission) -> Result<()> {
         self.run(move |ctx| bind_admission(ctx, pending)).await
+    }
+    /// [`admit`](Self::admit) and [`bind_native_admission`](Self::bind_native_admission) in one step,
+    /// kept by the invitation: whoever stops right after it finds the admission again.
+    pub async fn admit_native(&self, offer: crate::JoinOffer) -> Result<crate::PendingAdmission> {
+        self.run_changed(move |ctx| {
+            let invitation = space::invitation_digest(&offer.invitation)?;
+            let pending = space::admit(ctx, offer)?;
+            bind_admission(ctx, pending)?;
+            ctx.tx.put(NATIVE_ADMISSION, &invitation, &pending)?;
+            Ok(pending)
+        })
+        .await
+    }
+    /// The last admission that [`admit_native`](Self::admit_native) began by `invitation`.
+    pub async fn native_admission(
+        &self,
+        invitation: &Signed<crate::Invitation>,
+    ) -> Result<Option<crate::PendingAdmission>> {
+        let invitation = space::invitation_digest(invitation)?;
+        self.run(move |ctx| ctx.tx.get(NATIVE_ADMISSION, &invitation))
+            .await
     }
 }
 

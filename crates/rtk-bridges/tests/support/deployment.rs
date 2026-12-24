@@ -20,6 +20,95 @@ pub struct Deployment {
     /// The one address inside this host the broker may send a webhook to.
     pub hook_port: u16,
     pub dir: tempfile::TempDir,
+    /// The spaces the members' clients hear nothing new of for now ([`Holding`]).
+    pub held: tokio::sync::watch::Sender<Held>,
+}
+/// What a client does not hear for now.
+#[derive(Clone, Default)]
+pub struct Held {
+    /// What the broker has sequenced in these spaces.
+    pub spaces: Vec<rtk_types::SpaceId>,
+    /// Only from the client's own next change of the space's group on.
+    pub from_commit: bool,
+}
+/// A client's connection that hears everything but what the broker has sequenced in a held space.
+/// That waits, in order, until the space is let go, so a test decides when a member learns what
+/// became of its own change.
+pub struct Holding<C> {
+    inner: C,
+    held: tokio::sync::watch::Sender<Held>,
+}
+impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Holding<C> {
+    type Transport = HoldingTransport<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (inner, exporter) = self.inner.connect().await?;
+        let transport = HoldingTransport {
+            inner,
+            held: self.held.subscribe(),
+            committed: Default::default(),
+            waiting: Default::default(),
+        };
+        Ok((transport, exporter))
+    }
+}
+pub struct HoldingTransport<T> {
+    inner: T,
+    held: tokio::sync::watch::Receiver<Held>,
+    /// The spaces whose group the client changed since anything was held.
+    committed: std::collections::BTreeSet<rtk_types::SpaceId>,
+    waiting: std::collections::VecDeque<rtk_proto::Frame>,
+}
+/// The space `frame` tells of something sequenced in.
+fn sequenced_in(frame: &rtk_proto::Frame) -> Option<rtk_types::SpaceId> {
+    let accepted = frame.open::<rtk_proto::SendAccepted>();
+    let annotation = accepted.map(|accepted| accepted.annotation).or_else(|_| {
+        frame
+            .open::<rtk_proto::Deliver>()
+            .map(|sent| sent.annotation)
+    });
+    annotation.ok().map(|annotation| annotation.statement.space)
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for HoldingTransport<T> {
+    fn max_frame_len(&self) -> usize {
+        self.inner.max_frame_len()
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        let batch = rtk_sdk::SessionBatch::open(&frame);
+        for sent in batch.iter().flat_map(|batch| &batch.statement.frames) {
+            if let Ok(commit) = sent.open::<rtk_broker::wire::MembershipCommit>() {
+                self.committed.insert(commit.header.statement.space);
+            }
+        }
+        self.inner.send(frame).await
+    }
+    // Cancellation-safe: a frame is returned or waits in `waiting`.
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        loop {
+            let held = self.held.borrow_and_update().clone();
+            if held.spaces.is_empty() {
+                self.committed.clear();
+            }
+            if held.spaces.is_empty()
+                && let Some(frame) = self.waiting.pop_front()
+            {
+                return Ok(frame);
+            }
+            tokio::select! {
+                frame = self.inner.recv() => {
+                    let frame = frame?;
+                    let waits = sequenced_in(&frame).is_some_and(|space| {
+                        held.spaces.contains(&space)
+                            && (!held.from_commit || self.committed.contains(&space))
+                    });
+                    if !waits {
+                        return Ok(frame);
+                    }
+                    self.waiting.push_back(frame);
+                }
+                Ok(()) = self.held.changed() => {}
+            }
+        }
+    }
 }
 /// The key the broker of `seed` signs with.
 fn broker_signer(seed: &[u8; 32]) -> SigningKey {
@@ -103,6 +192,7 @@ impl Deployment {
             port,
             hook_port,
             dir,
+            held: tokio::sync::watch::channel(Held::default()).0,
         }
     }
     /// Enroll a member and publish its identity in the broker's key-transparency log.
@@ -150,7 +240,10 @@ impl Deployment {
     pub async fn client(&self, member: &sdk::Member) -> Arc<BrokerClient> {
         let client = Arc::new(BrokerClient::start_bootstrap(
             member.endpoint.clone(),
-            self.connector(),
+            Holding {
+                inner: self.connector(),
+                held: self.held.clone(),
+            },
         ));
         client.connected(sdk::WAIT).await.unwrap();
         client
