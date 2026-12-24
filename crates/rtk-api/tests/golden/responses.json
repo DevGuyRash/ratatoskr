@@ -7963,7 +7963,9 @@
               "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
             },
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           },
           {
             "at": 1000,
@@ -8002,7 +8004,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           },
           {
             "at": 1000,
@@ -8027,7 +8031,9 @@
             "supersedes": null,
             "superseded_by": null,
             "host_readable": false,
-            "provenance": null
+            "provenance": null,
+            "burn_label": null,
+            "shared": null
           }
         ],
         "next_cursor": "page-2"
