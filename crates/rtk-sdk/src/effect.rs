@@ -576,7 +576,7 @@ pub(crate) fn verify_local_permit(
     }
     crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
-        || crate::andon::in_force(ctx.tx, permit.space, ctx.principal()?)?.stop_execution
+        || crate::andon::on_own_work(ctx, permit.space)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -955,8 +955,7 @@ impl EffectRunner {
                 // Space warnings pause automation. Stop-execution holds running effects;
                 // pause-dispatch is checked when starting claims or dispatch (§20, §14.5).
                 let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
-                    || crate::andon::in_force(ctx.tx, message.space, ctx.principal()?)?
-                        .stop_execution;
+                    || crate::andon::on_own_work(ctx, message.space)?.stop_execution;
                 let resync = crate::rejoin::rejoin_state(ctx.tx)?.resync_pending;
                 let request = crate::request::load(ctx.tx, message.space, request_id)?
                     .ok_or_else(|| crate::store::missing("request record"))?;

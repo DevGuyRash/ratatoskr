@@ -56,7 +56,7 @@ pub(crate) fn gate_state(
     // A closed space starts nothing, a use of its secrets included (§8.4).
     let authority_allowed = record.state != crate::SpaceState::Closed
         && record.policy.holds_at(principal, right, ctx.now);
-    let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
+    let andon_clear = !crate::andon::on_own_work(ctx, space)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
     let (_, revocation_as_of) = marks
