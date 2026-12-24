@@ -4009,11 +4009,21 @@ async fn restored(p: Pair, snapshot: &[u8]) -> Pair {
 
 /// §§4.6, 10.6. The disk goes back to where an attempt was logged and its append not acknowledged.
 /// The device had journaled it and called since. The journal shows the attempt, so the restored
-/// device does not take its old log for one that never got as far as the call.
+/// device does not take its old log for one that never got as far as the call. Nor does it miss what
+/// the journal shows because the broker's clock is a little ahead of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_log_never_repeats_the_call_the_journal_shows() {
     let _serial = FAILPOINTS.lock().await;
-    let mut p = pair(NOTIFY_E3, 4221).await;
+    for (seed, ahead) in [(4221, 0), (4223, 50_000)] {
+        let mut pki = common::system_pki();
+        let right = std::mem::replace(&mut pki.clock, Arc::new(common::OffClock::new(ahead)));
+        let broker = pki.sqlite_broker();
+        pki.clock = right;
+        restored_log(pair_at(pki, broker, NOTIFY_E3, seed).await).await;
+    }
+}
+
+async fn restored_log(mut p: Pair) {
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
     let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
