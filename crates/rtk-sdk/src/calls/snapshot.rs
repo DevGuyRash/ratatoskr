@@ -24,6 +24,7 @@ struct Standing {
     announcement: MessageRef,
     call: Call,
     forwarder: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     forwarded_by: Option<OperatingParty>,
     thread: ThreadId,
     muted: BTreeSet<DeviceId>,

@@ -52,6 +52,7 @@ pub enum CallCommand {
     Start {
         id: CallId,
         forwarder: SocketAddr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         forwarded_by: Option<OperatingParty>,
         bandwidth: Bandwidth,
         mode: SpeakingMode,
@@ -207,6 +208,7 @@ pub struct CallSession {
     pub forwarder: SocketAddr,
     /// Who runs the forwarder, by the starter's word, if the starter's own daemon does not. They
     /// see who connects, from where and when packets flow (§3.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded_by: Option<OperatingParty>,
     pub thread: ThreadId,
     pub offers: BTreeMap<DeviceId, Sdp>,
