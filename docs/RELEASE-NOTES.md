@@ -10,7 +10,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
 - **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, some of them in the last hours. [How it was checked](#how-it-was-checked) says more.
-- **To connect Slack, GitHub, mail, Telegram or a telephone: only as an experiment.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins), and an ordinary installation cannot run one.
+- **To connect Slack, GitHub, mail, Matrix, Telegram or a telephone: only as an experiment.** Bridges have [met nothing but stand-ins](#what-was-only-shown-against-stand-ins), and an ordinary installation cannot run one.
 
 ### Before you start
 
@@ -36,10 +36,9 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **When something is lost:** a person whose computer is gone comes back with their recovery code, and a lost phone that decided for them can be replaced. If somebody else uses the code, the person can object within 72 hours. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
-- **A second device of your own** that decides for you can be linked, and so can a second computer.
-- **Secrets:** a program uses a token or key and your agent never sees it. You can use one of your secrets on your second computer, and hand one to a helper that your agent starts; the record then names the helper.
+- **A second device of your own** that decides for you can be linked.
+- **Secrets:** a program uses a token or key and your agent never sees it. You can hand one to a helper that your agent starts; the record then names the helper.
 - **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
-- **A custodian on another machine,** which keeps secrets from your agents. A disposable virtual machine stood for the other machine. It makes a call with a secret itself and hands nothing out, so `rtk run` does not work with it ([its limits](../crates/rtkd-core/README.md#custodian-on-another-machine)).
 - **Clearing up after a call without an answer:** when a call with a secret broke off, the daemon asks those who can know how it ended, and settles it only if the answer is certain. Everything else waits for you in `rtk reconcile`.
 - **Allowing more than before:** if you had forbidden others to quote or pass on what you write in a space, you can allow it again with two of your controller keys. What you wrote until then stays closed.
 - **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
@@ -47,6 +46,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Waking an agent:** a message starts a dormant agent, which answers.
 - **A hosted assistant behind the gateway** reads and answers in the one thread it was given, and people can leave messages in a drop box that the gateway serves.
 - **Webhooks** send signed events to a test receiver and take events in.
+- **Extensions** that change nothing outside can be added and run.
 - **Calls on Linux.** The program labels every call "unproven in this build".
 - **Installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account, in a disposable virtual machine: installing, upgrading, going back, repairing and removing. Attacks from other accounts, from agents under your account and with your own token got no key and no value.
 
@@ -62,7 +62,7 @@ Tests talk to imitations that follow the published documentation. The real servi
 
 | Part | Stand-in for |
 |---|---|
-| Notices and bridges | mail, Slack, GitHub, Discord, Telegram, Telnyx, Twilio and Microsoft Teams |
+| Notices and bridges | mail, Slack, GitHub, Discord, Matrix, Telegram, Telnyx, Twilio and Microsoft Teams |
 | Telephones in calls: a person dials in, is called back and takes part | Telnyx |
 | Settling an exchange that broke off, and closing it at the issuer | the service that issues the credential |
 | A security key that keeps your recovery code | a real key |
@@ -71,7 +71,7 @@ Tests talk to imitations that follow the published documentation. The real servi
 | Journals in an object store | an S3 service with object lock |
 | Short links | a shlink server |
 | Release signatures, release log and witnesses | the people and machines of a real release |
-| Installation as a system service, and a custodian on another machine | a disposable virtual machine for a real computer |
+| Installation as a system service | a disposable virtual machine for a real computer |
 | Certificates by ACME, and passkeys | a public certificate authority, and a real browser |
 
 ### Written, but not shown to work
@@ -80,13 +80,13 @@ Do not rely on these.
 
 - **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
 - **A telephone in calls on a system install,** the only kind of installation on Linux that can run a bridge.
-- **A custodian between two real machines,** and on macOS and Windows, where it is the only way to keep secrets from your agents.
+- **[A custodian on another machine](../crates/rtkd-core/README.md#custodian-on-another-machine),** which keeps secrets from your agents and is the only way to do so on macOS and Windows. It can be set up and connected. A secret reaches it only from a second computer of yours, and that does not work yet (see below).
 - **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
 
 ### Known faults
 
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
-- **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
+- **A second computer of your own gets into none of your spaces.** It can be linked, but the invitation from your first computer never shows on it. So you cannot write or use your secrets there.
 
 ### What is missing
 
@@ -113,7 +113,7 @@ Do not rely on these.
 
 **Connections to the outside**
 
-- **Matrix.** The program does not offer it. Encrypted Matrix rooms would also need an independent review first.
+- **Encrypted Matrix rooms.** They need an independent review first. Unencrypted rooms have [met only stand-ins](#what-was-only-shown-against-stand-ins).
 - **Calls on Windows,** and calls whose forwarder somebody else runs.
 - **Notices spoken over a telephone,** and telephones through Twilio.
 - **Tokens of a GitHub App.** You create a token yourself.
