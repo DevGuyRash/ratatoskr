@@ -127,6 +127,12 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::DeviceRotate, Request::DeviceRotate(input)) => {
+            // Another device's key is refused for whose it is, and not for who decides here.
+            if input.device == runtime.device()
+                && let Some(refusal) = super::needs_device(operation, &runtime).await?
+            {
+                return Ok(refusal);
+            }
             prepare(
                 operation,
                 endpoint,

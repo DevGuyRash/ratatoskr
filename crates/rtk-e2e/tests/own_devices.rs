@@ -19,11 +19,28 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     let alice = Daemon::start().await;
     done(&alice, &["up"]).await;
     let place = tempfile::tempdir().unwrap();
-    let (bob, endpoint, _) = enrolled(&alice).await;
+    let (bob, endpoint, up) = enrolled(&alice).await;
+    // Nobody can confirm a change of the device's key before there is a device that decides, and
+    // then a proposal is of no use (§20.1).
+    let rotate = json!({ "device": up.device }).to_string();
+    let rotate = ["device", "rotate", "--args", &rotate];
+    let refused = reply(&bob, &rotate).await;
+    assert_eq!(refused["outcome"], "separation-required", "{refused}");
+    assert!(refused["proposal_id"].is_null(), "{refused}");
+    let reason = refused["reason"].as_str().unwrap();
+    assert!(reason.contains("rtk enroll --add-device"), "{refused}");
     // A space for several people needs its creator's controllers out of their agents' reach.
     let phone = phone_of(&bob, &place.path().join("bob")).await;
     // The org, which is Alice's, declares where each device is once it has read of it.
     done(&alice, &["up"]).await;
+    eventually("the phone decides on the key", async || {
+        let proposed = reply(&bob, &rotate).await;
+        match proposed["outcome"] == "ceremony-required" && proposed["proposal_id"].is_string() {
+            true => Ok(()),
+            false => Err(proposed),
+        }
+    })
+    .await;
     let laptop = another_daemon(&alice, &bob, &phone, &endpoint).await;
 
     let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
