@@ -2272,6 +2272,29 @@ mod person {
             let _ = rtkd_core::identity::maintain_with(&other.endpoint, client, None).await;
         }
     }
+    /// The root of the test world's org says that everybody's controllers are elsewhere, and what a
+    /// root says stands above what a daemon states. A person who enrolled on one machine has them
+    /// there, with their agents.
+    async fn enrolled_on_one_machine(base: &Base, member: &sdk::Member) {
+        let here = rtk_types::ControllerSeparation::Cc3;
+        let pki = &base.world.pki;
+        let enforcement = rtk_types::EnforcementClass::X0;
+        let signed = pki.posture(&member.endpoint, 2, enforcement).await;
+        let mut posture = signed.statement;
+        posture.declaration.controller_separation = here;
+        for controller in &mut posture.controllers {
+            controller.separation = here;
+            controller.on_agent_host = true;
+        }
+        let posture = Signed::sign(posture, &pki.root).unwrap();
+        for reader in [&base.alice, &base.bob, &base.carol, &base.member] {
+            reader
+                .endpoint
+                .record_posture(posture.clone())
+                .await
+                .unwrap();
+        }
+    }
     /// Until `reader` knows whether `member` has a device to decide on.
     async fn declared(
         base: &Base,
@@ -2302,6 +2325,7 @@ mod person {
             let state = directory.path().join("daemon");
             rtk_ipc::ensure_secure_socket_dir(&state).unwrap();
             remote_broker(base, member, &state);
+            enrolled_on_one_machine(base, member).await;
             let keys = keys(member, &state);
             let daemon =
                 Daemon::start_in(base, member, client.clone(), state, false, Some(keys)).await;
