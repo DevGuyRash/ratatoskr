@@ -54,6 +54,7 @@ impl Fixture {
         Self::with_failpoints(backend, canary, None).await
     }
     /// A fixture whose daemon serves a person, whose computers join no space unasked.
+    #[allow(dead_code)] // Only the programs about a second computer need it.
     pub async fn of_person(backend: Backend, canary: &Canary) -> Self {
         let canaries = [std::slice::from_ref(canary)];
         let mut fleet = Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[]).await;
