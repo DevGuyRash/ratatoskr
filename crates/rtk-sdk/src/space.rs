@@ -4718,6 +4718,33 @@ pub(crate) fn remove_device(
     Ok(id)
 }
 
+/// Whether the rules of this device's controller do not allow the join by `welcome` any more, although
+/// it consented (§4.3). Rules and roles end on a date and this device's clock may be wrong, so they
+/// have to say so of the time as well at which the sequencer took the Add: that stays true.
+pub(crate) fn rules_out(ctx: &mut Ctx<'_>, welcome: &Welcome) -> Result<bool> {
+    let package = Group::welcome_recipient(&welcome.welcome)?;
+    let consented = ctx.tx.get::<PendingJoin>(kind::JOIN, &package.0)?;
+    let by_rule = consented.is_some_and(|consented| !consented.accepted_in_ceremony);
+    let added_at = welcome.commit.statement.delivered_at;
+    let now = ctx.now;
+    for at in [added_at, now] {
+        ctx.now = at;
+        let decision =
+            admission_consent_at(ctx, &welcome.invitation.statement, added_at, Asked::Anyhow);
+        ctx.now = now;
+        let out = match decision?.0 {
+            rtk_proto::ConsentDecision::Deny => true,
+            // The rule that consented for the controller is gone.
+            rtk_proto::ConsentDecision::Ask => by_rule,
+            rtk_proto::ConsentDecision::Allow => false,
+        };
+        if !out {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
     accept_welcome_by(ctx, welcome, Asked::Anyhow)
 }

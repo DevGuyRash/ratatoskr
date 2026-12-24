@@ -396,6 +396,7 @@ fn accept_card(
     if card.principal.principal() != principal || key.principal != principal {
         return Err(Outcome::NotAdmitted.into());
     }
+    card.principal.begun(ctx.now)?;
     card.principal.learn(ctx)?;
     card.key.verify(&facts::device_key(
         ctx.tx,
@@ -1130,7 +1131,11 @@ impl Endpoint {
         })
         .await?;
         for summary in listed.introductions {
-            if let Err(error) = self.receive_introduction(client, kt, summary).await {
+            if let Err(mut error) = self.receive_introduction(client, kt, summary).await {
+                // What a clock that is wrong makes of it ends nothing.
+                if !waits(&error) && self.clock_difference().is_some() {
+                    error = SdkError::ClocksApart;
+                }
                 if !waits(&error)
                     && let Err(error) = self
                         .drop_introduction(client, summary, error.outcome() == Outcome::Malformed)
@@ -1347,39 +1352,13 @@ impl Endpoint {
                 let Some(bytes) = read().await?.welcome else {
                     return settle(Received::Done).await;
                 };
-                let joined = async {
-                    // It joined, and its word of that was lost. Nothing that fails from here on makes
-                    // it say that it did not.
-                    if self.run(move |ctx| is_member(ctx, asked.space)).await? {
-                        return Ok(());
-                    }
-                    let (_, _, handoff) = self
-                        .run_changed(move |ctx| open(ctx, id, sender, &bytes, None))
-                        .await?;
-                    let JoinHandoff::Welcome(welcome) = handoff else {
-                        return Err(Outcome::Malformed.into());
-                    };
-                    if space::invitation_digest(&welcome.invitation)? != asked.invitation {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    self.meet_members(&welcome, client, kt).await?;
-                    self.run_changed(move |ctx| {
-                        // Somebody else may have brought it in meanwhile.
-                        if !is_member(ctx, asked.space)? {
-                            space::accept_welcome(ctx, welcome)?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                }
-                .await;
+                let joined = self.join_by(client, kt, (id, sender), asked, bytes).await?;
                 match joined {
-                    Ok(()) => submit(IntroductionStep::Joined).await?,
-                    Err(error) if waits(&error) => return Err(error),
-                    // The manifest no longer allows it, or it does not hold: it was discarded
-                    // unprocessed, and the inviter is asked to remove this device (§4.3).
-                    Err(error) => {
-                        tracing::info!(introduction = %id, outcome = %error.outcome(), "Welcome refused");
+                    true => submit(IntroductionStep::Joined).await?,
+                    // It was discarded unprocessed, and the inviter is asked to remove this device
+                    // (§4.3).
+                    false => {
+                        tracing::info!(introduction = %id, "Welcome refused");
                         let refusal = self
                             .run(move |ctx| {
                                 let to = [(asked.device, asked.key)].into();
@@ -1418,6 +1397,67 @@ impl Endpoint {
                 }
             }
         }
+    }
+
+    /// Join by the Welcome that `sender` answered `asked` with. `false` where the rules of this
+    /// device's controller do not allow that any more: this is all the device signs a refusal for, by
+    /// which it is removed (§4.3). Whatever else stands against the Welcome can be this machine's
+    /// clock, the log or somebody's card, and may pass. The device then tries again until the exchange
+    /// lapses, and its inviter is told that it is not known to have joined.
+    async fn join_by(
+        &self,
+        client: &BrokerClient,
+        kt: Option<&crate::KtSource>,
+        (id, sender): (IntroductionId, PrincipalId),
+        asked: Asked,
+        bytes: ByteBuf,
+    ) -> Result<bool> {
+        // It joined, and its word of that was lost.
+        if self.run(move |ctx| is_member(ctx, asked.space)).await? {
+            return Ok(true);
+        }
+        let mut clocks_apart = self.clock_difference().is_some();
+        let joined = async {
+            let (_, _, handoff) = self
+                .run_changed(move |ctx| open(ctx, id, sender, &bytes, None))
+                .await?;
+            let JoinHandoff::Welcome(welcome) = handoff else {
+                return Err(Outcome::Malformed.into());
+            };
+            clocks_apart |= (welcome.commit.statement.delivered_at).is_ahead_of(self.now());
+            if space::invitation_digest(&welcome.invitation)? != asked.invitation {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let (welcome, ruled_out) = self
+                .run_changed(move |ctx| {
+                    let ruled_out = space::rules_out(ctx, &welcome)?;
+                    Ok((welcome, ruled_out))
+                })
+                .await?;
+            if ruled_out && !clocks_apart {
+                return Ok(false);
+            }
+            self.meet_members(&welcome, client, kt).await?;
+            self.run_changed(move |ctx| {
+                // Somebody else may have brought it in meanwhile.
+                if !is_member(ctx, asked.space)? {
+                    space::accept_welcome(ctx, welcome)?;
+                }
+                Ok(true)
+            })
+            .await
+        }
+        .await;
+        joined.map_err(|error| {
+            if waits(&error) {
+                return error;
+            }
+            tracing::debug!(introduction = %id, outcome = %error.outcome(), "a Welcome cannot be taken now");
+            match clocks_apart {
+                true => SdkError::ClocksApart,
+                false => Outcome::PolicyInputStale.into(),
+            }
+        })
     }
 
     /// Take the next step of what this device sent. Returns what it is now when that lets another

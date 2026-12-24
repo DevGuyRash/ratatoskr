@@ -210,13 +210,14 @@ impl DispatchContext {
             };
             let kt = match runtime.kt_reader().await {
                 Ok(kt) => kt,
-                Err(error) => return Some(error.outcome()),
+                Err(error) => return Some((error.outcome(), None)),
             };
             let endpoint = runtime.endpoint();
             let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
-            let outcome = pass.err()?.outcome();
+            let error = pass.err()?;
+            let outcome = error.outcome();
             tracing::debug!(%outcome, "an introduction waits for the next pass");
-            Some(outcome)
+            Some((outcome, error.explanation()))
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
         // does when a controller decides; what another principal did is looked for less often.
@@ -247,7 +248,7 @@ impl DispatchContext {
                     () = stop.cancelled() => return,
                     failed = pass(runtime) => failed,
                 };
-                let Some(outcome) = failed else {
+                let Some((outcome, reason)) = failed else {
                     failing.remove(&device);
                     continue;
                 };
@@ -256,7 +257,7 @@ impl DispatchContext {
                     .or_insert_with(|| Some(std::time::Instant::now()));
                 if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
                     *since = None;
-                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, "an invitation or introduction makes no progress");
+                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, reason, "an invitation or introduction makes no progress");
                 }
             }
         }

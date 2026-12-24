@@ -93,6 +93,16 @@ async fn connect(world: &Deployment, member: &Member) -> Arc<BrokerClient> {
     client.flush();
     client
 }
+/// Somebody who shares no space with anybody yet.
+async fn enter(world: &Deployment, seed: u64) -> (Member, Arc<BrokerClient>) {
+    let (human, held) = (PrincipalKind::Human, KeyCustody::PrincipalHeld);
+    let member = world.member(seed, human, held).await;
+    let client = connect(world, &member).await;
+    // Everybody publishes how a stranger reaches it.
+    let first = member.endpoint.drive_introductions(&client, None).await;
+    first.unwrap();
+    (member, client)
+}
 impl Team {
     async fn new(seed: u64, people: u64) -> Self {
         Self::new_on(Arc::new(SystemClock), seed, people).await
@@ -102,17 +112,7 @@ impl Team {
         let mut members = Vec::new();
         let mut clients = Vec::new();
         for index in 0..people {
-            let member = world
-                .member(
-                    seed + index,
-                    PrincipalKind::Human,
-                    KeyCustody::PrincipalHeld,
-                )
-                .await;
-            let client = connect(&world, &member).await;
-            // Everybody publishes how a stranger reaches it.
-            let first = member.endpoint.drive_introductions(&client, None).await;
-            first.unwrap();
+            let (member, client) = enter(&world, seed + index).await;
             members.push(member);
             clients.push(client);
         }
@@ -128,6 +128,25 @@ impl Team {
             clients,
             space,
         }
+    }
+    /// Alice and Bob, whose machine goes by `clock`.
+    async fn with_bob_on(clock: &sdk::OffClock, seed: u64) -> Self {
+        let mut team = Self::new(seed, 1).await;
+        let right = std::mem::replace(&mut team.world.pki.clock, Arc::new(clock.clone()));
+        let (bob, client) = enter(&team.world, seed + 1).await;
+        team.world.pki.clock = right;
+        team.members.push(bob);
+        team.clients.push(client);
+        team
+    }
+    /// Bob is invited and consents, and Alice's device adds his: his Welcome waits for him.
+    async fn let_bob_in(&self) {
+        self.invite(ALICE, BOB).await;
+        self.pass(ALICE).await.unwrap();
+        self.pass(BOB).await.unwrap();
+        self.until_alone(ALICE, async || self.size(ALICE).await == 2)
+            .await;
+        self.pass(ALICE).await.unwrap();
     }
     /// From here on it is about the note-to-self that `owner` makes.
     async fn note_to_self(&mut self, owner: usize) -> SpaceId {
@@ -744,6 +763,95 @@ async fn a_refused_welcome_takes_the_device_out_again() {
             ))
     })
     .await;
+    team.close().await;
+}
+
+/// How far the clock of a machine is behind for which Alice's credential, made some seconds ago, is
+/// not valid yet.
+const BEHIND: i64 = -30_000;
+
+/// Bob's clock is behind by less than the minute that holds everywhere, so what he is handed is dated
+/// ahead of it. He waits for that time and comes in: when he is invited, and when he is welcomed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_whose_clock_is_a_little_behind_waits_and_joins() {
+    let _serial = FAILPOINTS.lock().await;
+    for (seed, at_the_welcome) in [(7701, false), (7711, true)] {
+        let clock = sdk::OffClock::new(0);
+        let team = Team::with_bob_on(&clock, seed).await;
+        match at_the_welcome {
+            true => team.let_bob_in().await,
+            false => {
+                team.invite(ALICE, BOB).await;
+                team.pass(ALICE).await.unwrap();
+            }
+        }
+        clock.set(BEHIND);
+        for _ in 0..3 {
+            let waits = team.pass(BOB).await;
+            assert!(
+                matches!(waits, Err(rtk_sdk::SdkError::DatedAhead)),
+                "{waits:?}"
+            );
+        }
+        // As far behind as before, once that time has come by it.
+        clock.set(-1_000);
+        team.until("Bob's join", async || team.is_in(BOB).await)
+            .await;
+        assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+        team.close().await;
+    }
+}
+
+/// Bob's clock is behind by more than that. He is told that the clocks are apart, and nothing he sees
+/// by such a clock says that he does not want to join: Alice is told that he is not known to have
+/// joined, nobody removes him, and he comes in once his clock is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_whose_clock_is_wrong_is_told_and_not_removed() {
+    let _serial = FAILPOINTS.lock().await;
+    for (seed, behind) in [(7721, -300_000), (7731, -7_200_000)] {
+        let clock = sdk::OffClock::new(0);
+        let team = Team::with_bob_on(&clock, seed).await;
+        team.let_bob_in().await;
+        clock.set(behind);
+        for _ in 0..3 {
+            let told = team.pass(BOB).await.unwrap_err();
+            assert!(matches!(told, rtk_sdk::SdkError::ClocksApart), "{told:?}");
+        }
+        team.nobody_goes().await;
+        let accepted = Some((IntroductionStatus::Accepted, false));
+        assert_eq!(team.told(ALICE, BOB).await, accepted);
+        assert_eq!(team.unheard(ALICE, BOB).await, [team.members[BOB].device]);
+        clock.set(0);
+        team.until("Bob's join", async || team.is_in(BOB).await)
+            .await;
+        team.until("his word", async || {
+            team.unheard(ALICE, BOB).await.is_empty()
+        })
+        .await;
+        team.close().await;
+    }
+}
+
+/// Bob's rules allow others to add him until a day next month, and his clock jumps past it while he is
+/// online. By that clock his rules forbid it, and when he was added they did not: nobody removes him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_whose_clock_jumps_past_the_end_of_a_rule_is_not_removed() {
+    let _serial = FAILPOINTS.lock().await;
+    let clock = sdk::OffClock::new(0);
+    let team = Team::with_bob_on(&clock, 7741).await;
+    team.let_bob_in().await;
+    let bob = &team.members[BOB];
+    let held = bob.endpoint.consent_manifest(bob.principal).await;
+    let rules = held.unwrap().unwrap().statement.rules;
+    let ends = rules.iter().filter_map(ConsentRule::expiry).max().unwrap();
+    let past = ends.saturating_since(SystemClock.now()).as_millis() + 1_000;
+    clock.set(i64::try_from(past).unwrap());
+    let _ = team.pass(BOB).await.unwrap_err();
+    team.nobody_goes().await;
+    assert_eq!(team.unheard(ALICE, BOB).await, [bob.device]);
+    clock.set(0);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
     team.close().await;
 }
 
