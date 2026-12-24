@@ -111,6 +111,9 @@ async fn a_use_applies_a_burn_this_device_was_never_told_of() {
         gone.outcome() == Outcome::TargetBurned
     })
     .await;
+    // The notice does not say that it is the last one: the burn stays open until the whole feed was
+    // read, as it is before the next use.
+    b.synchronize_burns().await.unwrap();
     assert_eq!(count(&records(&bob), PENDING), 0);
     close_broker_client(a).await;
     close_broker_client(b).await;
