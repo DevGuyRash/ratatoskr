@@ -922,6 +922,49 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
     assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
 }
 
+/// PRD §11.5: the broker joins a second wake within two seconds to the first. An agent that has
+/// been given the first by then is woken once more, for everything that came since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_wake_right_after_the_first_reaches_a_running_agent() {
+    let mut w = World::new().await;
+    w.start("[agent]\nwake_tier = \"B\"\nwake = \"normal\"\n", None)
+        .await;
+    let directory = w.file("claude-code");
+    std::fs::create_dir(&directory).unwrap();
+    let installed = w
+        .cli(&[
+            "adapter",
+            "hooks",
+            "install",
+            "claude-code",
+            "--directory",
+            directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let agent = Harness {
+        world: &w,
+        settings: directory.join("settings.json"),
+    };
+    let reason = || {
+        let (status, output) = agent.fire("Stop", json!({}));
+        assert_eq!(status, Some(0));
+        let answer: Value = serde_json::from_str(&output).expect("the agent is told to go on");
+        answer["reason"].as_str().unwrap().to_owned()
+    };
+    let first = w.send("first", WakeLevel::Normal).await;
+    until(async || !w.not_arrived(first).await).await;
+    assert!(reason().contains("  | first\n"));
+    let second = w.send("second", WakeLevel::Normal).await;
+    let third = w.send("third", WakeLevel::Normal).await;
+    until(async || !w.not_arrived(second).await && !w.not_arrived(third).await).await;
+    let told = reason();
+    assert!(told.contains("  | second\n"), "{told}");
+    assert!(told.contains("  | third\n"), "{told}");
+    assert_eq!(agent.fire("Stop", json!({})), (Some(0), String::new()));
+}
+
 /// A command that never looks at its briefing did not take it: the wake is tried again and its
 /// sender is not told that it reached the agent (PRD §9.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

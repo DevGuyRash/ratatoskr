@@ -134,6 +134,7 @@ struct Inner<P, J> {
     /// Whether receipts reach the sender of the message they are about, as a real broker has it.
     forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
+    ungranted_wakes: AtomicU64,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
@@ -231,6 +232,7 @@ where
                 receipts: AtomicU64::new(0),
                 forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
+                ungranted_wakes: AtomicU64::new(0),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
                 refuse_after_acceptance: AtomicBool::new(false),
@@ -441,6 +443,12 @@ where
         answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
     ) {
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
+    }
+
+    /// Sequence the next `count` messages that ask for a wake without granting one, as a broker
+    /// does for a wake that joins an earlier one (§11.5) and for one it refuses.
+    pub fn grant_no_wake(&self, count: u64) {
+        self.inner.ungranted_wakes.store(count, Ordering::SeqCst);
     }
 
     pub fn overload_sends(&self, count: u64, hold: bool) {
@@ -1785,13 +1793,23 @@ where
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
+        let withheld = header.wake_requested != WakeLevel::None
+            && self
+                .inner
+                .ungranted_wakes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,
                 delivered_at: now,
-                wake_granted: header.wake_requested.min(WakeLevel::Urgent),
+                wake_granted: if withheld {
+                    WakeLevel::None
+                } else {
+                    header.wake_requested.min(WakeLevel::Urgent)
+                },
                 header_digest: digest,
                 epoch,
                 franking_tag: rtk_crypto::broker_tag(

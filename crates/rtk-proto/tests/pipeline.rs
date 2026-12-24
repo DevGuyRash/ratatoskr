@@ -118,6 +118,57 @@ fn a_forged_or_misplaced_annotation_is_rejected() {
     assert_eq!(gates.level(), WakeLevel::Normal);
 }
 
+/// PRD §11.5: a wake within the window of a granted one is given no grant of its own, and the one
+/// it joined caps its level. Nothing else stands in for a missing grant.
+#[test]
+fn only_a_grant_within_the_window_stands_in_for_a_missing_one() {
+    let keys = keys();
+    let sent = send(
+        &keys,
+        header(Kind::Text, OpClass::Inform),
+        &text_body("x"),
+        &[],
+    );
+    let mut deliver = sent.deliver.clone();
+    deliver.annotation.statement.wake_granted = WakeLevel::None;
+    deliver.annotation = Signed::sign(deliver.annotation.statement, &keys.broker).unwrap();
+    let own = deliver.annotation.statement.clone();
+    let opened = UnvalidatedMessage::from(deliver)
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &sent.plaintext,
+        )
+        .unwrap();
+    let validated = validate(opened);
+    let level = |covering: &rtk_proto::DeliveryAnnotation| {
+        GatesPassed::attest_joined(&validated, WakeLevel::Interrupt, covering).level()
+    };
+    let earlier = |by: u64| rtk_proto::DeliveryAnnotation {
+        seq: rtk_types::Seq(own.seq.0 - 1),
+        delivered_at: rtk_types::Timestamp::from_millis(own.delivered_at.as_millis() - by),
+        wake_granted: WakeLevel::Urgent,
+        ..own.clone()
+    };
+    assert_eq!(
+        level(&earlier(0)),
+        WakeLevel::Normal,
+        "capped at the request"
+    );
+    assert_eq!(level(&earlier(1_999)), WakeLevel::Normal);
+    assert_eq!(level(&earlier(2_000)), WakeLevel::None, "after the window");
+    let mut covering = earlier(0);
+    covering.wake_granted = WakeLevel::None;
+    assert_eq!(level(&covering), WakeLevel::None, "nothing was granted");
+    let mut covering = earlier(0);
+    covering.seq = own.seq;
+    assert_eq!(level(&covering), WakeLevel::None, "not an earlier message");
+    let mut covering = earlier(0);
+    covering.space = rtk_types::SpaceId::from_bytes([0xEE; 16]);
+    assert_eq!(level(&covering), WakeLevel::None, "another space");
+}
+
 #[test]
 fn an_altered_header_or_a_foreign_aad_never_opens() {
     let keys = keys();
