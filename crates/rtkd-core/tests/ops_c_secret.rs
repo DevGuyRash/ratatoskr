@@ -1702,7 +1702,6 @@ fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
 /// can do (ingest, cells) is `capability-absent`. Whoever answers in the
 /// custodian's place without its keys gets no call, and the daemon runs at SC-3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "switched off (rtkd_core::custody::remote_custodian_offered): this starts a daemon with a [custodian] table"]
 async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     use rtk_custodian::remote::serve_remote;
     use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};

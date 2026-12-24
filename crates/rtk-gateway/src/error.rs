@@ -26,9 +26,13 @@ impl From<rtk_sdk::SdkError> for Error {
             rtk_sdk::SdkError::CeremonyRequired(id) => Some(*id),
             _ => None,
         };
+        let reason = match &e {
+            rtk_sdk::SdkError::ClocksApart => rtk_sdk::CLOCKS_APART,
+            _ => "endpoint refused",
+        };
         Self {
             outcome: e.outcome(),
-            reason: "endpoint refused",
+            reason,
             proposal,
         }
     }

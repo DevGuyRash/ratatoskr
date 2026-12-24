@@ -481,7 +481,8 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         })
     ));
     let mut future_head = request.clone();
-    future_head.kt.head_at = Timestamp::from_millis(12);
+    future_head.kt.head_at =
+        Timestamp::from_millis(12).saturating_add(rtk_types::defaults::CLOCK_LEAD);
     assert!(matches!(
         validate_add_commit(&future_head, &policy, Timestamp::from_millis(11)),
         Err(IdentityError::AdmissionRejected {

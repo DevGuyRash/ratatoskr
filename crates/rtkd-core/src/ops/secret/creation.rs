@@ -433,7 +433,7 @@ async fn exchange(
     client
         .refresh_authority()
         .await
-        .map_err(|error| Error::refused(error.outcome(), "secret exchange authority refresh"))?;
+        .map_err(|error| crate::endpoint::assembly(error, "secret exchange authority refresh"))?;
     let sdk = endpoint.endpoint();
     sdk.secret_gate_state(record.space, "secret:create".into())
         .await

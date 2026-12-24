@@ -410,7 +410,10 @@ pub(crate) fn apply_consent(
     bytes: &[u8],
 ) -> Result<()> {
     let (value, decision) = publication(name, bytes)?;
-    if value.principal != sender || value.space != space || value.published_at > ctx.now {
+    if value.principal != sender
+        || value.space != space
+        || value.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     let key = rtk_codec::to_vec(&(space, sender))?;

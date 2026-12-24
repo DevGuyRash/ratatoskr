@@ -611,7 +611,7 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
             "endpoint",
             holder,
             &[],
-            now.saturating_add(rtk_types::DurationMs::from_mins(1))
+            now.saturating_add(rtk_types::DurationMs::from_mins(2))
         ),
         Err(PolicyError::PolicyInputStale)
     ));

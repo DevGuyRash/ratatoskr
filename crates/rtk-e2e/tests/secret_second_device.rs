@@ -5,6 +5,9 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/moved_clock.rs"]
+#[allow(dead_code)]
+mod moved_clock;
 #[path = "support/own_devices.rs"]
 mod own_devices;
 #[allow(dead_code)]
@@ -15,6 +18,7 @@ use own_devices::{eventually, joins, provision, puts_on_the_laptop, restarted, r
 use rtk_testkit::canary::Canary;
 use rtk_types::SecretHandleId;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use support::{Daemon, WAIT};
 
@@ -39,6 +43,18 @@ async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
     .await
 }
 
+/// The state directory of a laptop that will reach the desk's broker and custodian network.
+fn laptop_state(desk: &secret::Fixture) -> tempfile::TempDir {
+    let state = tempfile::tempdir().unwrap();
+    provision(desk, state.path());
+    std::fs::copy(
+        desk.daemon.state.path().join("custodian-network.rce"),
+        state.path().join("custodian-network.rce"),
+    )
+    .unwrap();
+    state
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_revoked() {
     let canary = Canary::generate(&mut rand_core::OsRng);
@@ -46,13 +62,7 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     let origin = desk.api.origin();
 
     // ---- The laptop joins the principal ----
-    let state = tempfile::tempdir().unwrap();
-    provision(&desk, state.path());
-    std::fs::copy(
-        desk.daemon.state.path().join("custodian-network.rce"),
-        state.path().join("custodian-network.rce"),
-    )
-    .unwrap();
+    let state = laptop_state(&desk);
     let mut laptop = Daemon::resume_binary_with_failpoints(state, desk.binary.clone(), None).await;
     joins(&desk, &mut laptop).await;
 
@@ -125,4 +135,51 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     assert_eq!(desk.api.authorized(), 1, "not one use after the revocation");
     drop(laptop);
     desk.stop().await;
+}
+
+/// A program in `place` that runs `daemon` under `clock`, and ends it when it is ended itself.
+fn under(clock: &moved_clock::MovedClock, place: &Path, daemon: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let mut words = clock.starter();
+    words.insert(1, "--die-with-parent".into());
+    words.push(daemon.into());
+    let quoted: Vec<_> = words
+        .iter()
+        .map(|word| format!("'{}'", word.to_str().unwrap().replace('\'', "'\\''")))
+        .collect();
+    let program = place.join("rtkd-under-its-clock");
+    let script = format!("#!/bin/sh\nexec {} \"$@\"\n", quoted.join(" "));
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// The clocks of two computers never agree exactly (§3.9). A person links a laptop whose clock is
+/// 400 ms behind the desk's, or ahead of it, and a tool there uses their credential. Two minutes
+/// behind, the use is refused and the person learns that it is the clocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_is_used_on_a_laptop_whose_clock_is_a_little_off() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    for off in [-400, 400] {
+        let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+        let origin = desk.api.origin();
+        let state = laptop_state(&desk);
+        let clock = moved_clock::MovedClock::new();
+        clock.set_off(off);
+        let binary = under(&clock, state.path(), &desk.binary);
+        let mut laptop = Daemon::resume_binary_with_failpoints(state, binary, None).await;
+        joins(&desk, &mut laptop).await;
+        let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |_| {}).await;
+        let ran = uses(&laptop, handle, &origin).await;
+        assert_eq!(ran["result"]["exit"], 0, "{off} ms: {ran}");
+
+        clock.set_off(-120_000);
+        let refused = uses(&laptop, handle, &origin).await;
+        assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
+        let why = refused["reason"].as_str().unwrap();
+        assert!(why.contains("clocks"), "{why}");
+        assert_eq!(desk.api.authorized(), 1);
+        drop(laptop);
+        desk.stop().await;
+    }
 }

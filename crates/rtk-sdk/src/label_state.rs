@@ -464,10 +464,14 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
             .collect(),
     })
 }
+/// Take over the label state a newcomer is handed. `at` is when the broker sequenced the commit that
+/// added it: every declaration in the state was sequenced by then, so what the members let through
+/// is let through here, whatever this device's own clock says.
 pub(crate) fn accept_snapshot(
     ctx: &Ctx<'_>,
     space: SpaceId,
     snapshot: &LabelStateSnapshot,
+    at: rtk_types::Timestamp,
 ) -> Result<()> {
     if snapshot.admissions.len() > 4096
         || snapshot.host_parties.len() > 4096
@@ -509,7 +513,10 @@ pub(crate) fn accept_snapshot(
         }
         let key = crate::evidence::historical_signer_in(&facts, d.statement.device, d)?;
         d.verify(&key)?;
-        if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
+        if d.statement.space != space
+            || *seq > record.cursor
+            || d.statement.issued_at > at.saturating_add(crate::governance::CLOCK_SKEW)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
     }

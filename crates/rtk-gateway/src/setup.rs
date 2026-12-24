@@ -224,11 +224,15 @@ pub async fn install(config: &GatewayConfig, approval: &str) -> Result<serde_jso
             "the approval names another operator",
         ));
     }
-    let identity = installation
-        .endpoint
-        .install_link(approval)
-        .await
-        .map_err(|e| Error::new(e.outcome(), "enrollment approval"))?;
+    let identity =
+        installation
+            .endpoint
+            .install_link(approval)
+            .await
+            .map_err(|error| match error {
+                rtk_sdk::SdkError::ClocksApart => error.into(),
+                _ => Error::new(error.outcome(), "enrollment approval"),
+            })?;
     Ok(serde_json::json!({
         "principal": identity.certificate.statement.principal,
         "device": declaration.device,

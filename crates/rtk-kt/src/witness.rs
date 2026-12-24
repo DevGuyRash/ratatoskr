@@ -454,10 +454,9 @@ impl Cosignature {
             )
     }
 
-    /// A timestamp is timely when it is not in the future and is within the injected bound.
+    /// Whether the witness signed recently enough to count at `now` ([`Timestamp::is_fresh`]).
     pub fn is_timely(&self, now: Timestamp, max_staleness: DurationMs) -> bool {
-        let timestamp = Timestamp::from_millis(self.timestamp.saturating_mul(1_000));
-        timestamp <= now && now.saturating_since(timestamp) <= max_staleness
+        Timestamp::from_millis(self.timestamp.saturating_mul(1_000)).is_fresh(now, max_staleness)
     }
 }
 

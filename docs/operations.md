@@ -196,7 +196,7 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 
 ### Secrets on a machine of their own
 
-On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. A custodian on another machine is written for that too, and this version does not offer it.
+On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
 A system update that removes the image of the running kernel, as Arch Linux does, stops veiled uses there: they answer only the error symbol `1`, or `capability-absent` once the custodian was restarted. Restarting the computer ends that.
 
@@ -269,6 +269,8 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 | Tries to send a message the server does not answer | 24 hours | By itself: the next connection that finds the message missing sends it again |
 
 Credentials (30 days) are renewed when 10 days are left.
+
+**Keep every computer's clock within a minute of the server's.** A smaller difference stops nothing; joining the organization then takes up to a minute longer. Beyond a minute, commands answer `policy-input-stale` and their reason names the clocks. Set the clock right and repeat the command.
 
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 

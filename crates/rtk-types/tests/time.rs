@@ -52,3 +52,22 @@ fn a_timestamp_reads_as_a_date_across_leap_days_and_centuries() {
     }
     assert!(!Timestamp::from_millis(u64::MAX).rfc3339().is_empty());
 }
+
+/// §3.9: revocations count for five minutes, and one minute ahead of the clock that judges them is
+/// as far as the clocks of two machines may differ.
+#[test]
+fn a_date_counts_from_a_minute_ahead_to_the_end_of_its_bound() {
+    let now = Timestamp::from_millis(1_700_000_000_000);
+    let five = DurationMs::from_mins(5);
+    for (ahead, fresh) in [
+        (60_001, false),
+        (60_000, true),
+        (1, true),
+        (0, true),
+        (-300_000, true),
+        (-300_001, false),
+    ] {
+        let at = Timestamp::from_millis(now.as_millis().checked_add_signed(ahead).unwrap());
+        assert_eq!(at.is_fresh(now, five), fresh, "{ahead} ms ahead");
+    }
+}

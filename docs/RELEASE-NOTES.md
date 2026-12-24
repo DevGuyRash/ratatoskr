@@ -40,6 +40,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Secrets:** a program uses a token or key and your agent never sees it. You can hand one to a helper that your agent starts; the record then names the helper.
 - **A drop box for secrets:** somebody hands you a secret through a link. Your custodian holds it, and it can be used once you activate it.
 - **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
+- **A custodian on another machine,** which keeps secrets from your agents. A disposable virtual machine stood for the other machine. It makes a call with a secret itself and hands nothing out, so `rtk run` does not work with it ([its limits](../crates/rtkd-core/README.md#custodian-on-another-machine)).
 - **Clearing up after a call without an answer:** when a call with a secret broke off, the daemon asks those who can know how it ended, and settles it only if the answer is certain. Everything else waits for you in `rtk reconcile`.
 - **Allowing more than before:** if you had forbidden others to quote or pass on what you write in a space, you can allow it again with two of your controller keys. What you wrote until then stays closed.
 - **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
@@ -71,7 +72,7 @@ Tests talk to imitations that follow the published documentation. The real servi
 | Journals in an object store | an S3 service with object lock |
 | Short links | a shlink server |
 | Release signatures, release log and witnesses | the people and machines of a real release |
-| Installation as a system service | a disposable virtual machine for a real computer |
+| Installation as a system service, and a custodian on another machine | a disposable virtual machine for a real computer |
 | Certificates by ACME, and passkeys | a public certificate authority, and a real browser |
 
 ### Written, but not shown to work
@@ -79,6 +80,7 @@ Tests talk to imitations that follow the published documentation. The real servi
 Do not rely on these.
 
 - **Showing yourself a secret's value on a system install,** and sealing a secret there for another device of yours. The custodian does this only for a key that the organization's identity authority named. Its parts passed their tests, and nobody has run the whole path inside an installed system.
+- **A custodian between two real machines,** and on macOS and Windows, where it is the only way to keep secrets from your agents.
 - **A bridge or notices that run by themselves on a system install,** the only kind of installation on Linux that can run them. In the tests against stand-ins the test ran them.
 - **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs, `rtk-calls-media` ([where to put it](../crates/rtkd-core/README.md#telephone-calls)).
 - **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
@@ -95,7 +97,6 @@ Do not rely on these.
 **Secrets**
 
 - **Receiving a secret from somebody on an ordinary install.** Whoever receives one needs a custodian apart from their agents, today the system install on Linux. Two people with ordinary installs cannot share yet. When you take a shared secret back, the others stop within 5 minutes. A server that hides this from them on purpose can keep them going for up to 72 hours, or until the secret expires if you took it back on another device than the one you shared it from. To be certain, change the credential at the service that issued it.
-- **A custodian on another machine,** which would keep secrets from your agents without a system install. It is written and switched off, because its test from beginning to end has not passed.
 - **Passing on a secret that somebody else gave you.**
 - **Secrets for every agent of an installation.** Only its first agent can use them.
 - **`secret.use` for programs, language models and shared budgets.** Use `rtk run` for programs.
@@ -144,7 +145,7 @@ Of the features that came in last, each was read by a fresh Claude model that ha
 
 **The last repairs before this version, about forty, were read by Claude only.** A GPT model was asked to read them, and its provider's filter stopped it after the first few.
 
-**GPT did not read these parts either:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine (switched off), and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
+**GPT did not read these parts either:** how secrets are used and shared, how somebody gets their identity back after a loss, personal backups, the custodian on another machine, and the check whose key a custodian seals to. GPT was to read secrets and recovery, and its provider's filter stopped it before the end. Claude models wrote these parts and only Claude models read them, so a mistake that both make alike would have gone unseen. In secrets and recovery two fresh readers found four serious faults. Those are repaired, and two readers then went through the new rule for getting an identity back. **Be most careful with these parts:** give the program no secret whose loss would hurt, do not keep your only copy of anything in its backups, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 
