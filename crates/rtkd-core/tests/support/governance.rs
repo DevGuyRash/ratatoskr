@@ -215,6 +215,11 @@ impl Fixture {
         stranger: bool,
         template: rtk_policy::SpaceTemplate,
     ) -> Self {
+        // A failing test shows its members' log as `RUST_LOG` selects it.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();

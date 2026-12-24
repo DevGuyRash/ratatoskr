@@ -101,8 +101,16 @@ async fn a_use_applies_a_burn_this_device_was_never_told_of() {
     burn(&alice, &a, target).await;
     bob.endpoint.body(target).await.unwrap();
     b.refresh_use_authority().await.unwrap();
-    let gone = bob.endpoint.body(target).await.unwrap_err();
-    assert_eq!(gone.outcome(), Outcome::TargetBurned);
+    // Whether the burn was authorized shows only in the log, which this session has not read:
+    // the message is hidden until then, and not called burned.
+    let hidden = bob.endpoint.body(target).await.unwrap_err();
+    assert_eq!(hidden.outcome(), Outcome::NotVisible);
+    b.flush();
+    eventually(&bob.endpoint, || async {
+        let gone = bob.endpoint.body(target).await.unwrap_err();
+        gone.outcome() == Outcome::TargetBurned
+    })
+    .await;
     assert_eq!(count(&records(&bob), PENDING), 0);
     close_broker_client(a).await;
     close_broker_client(b).await;
