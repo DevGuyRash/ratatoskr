@@ -306,9 +306,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     };
     std::fs::write(path("operator.json"), facts("log operator").to_string()).unwrap();
 
-    let mut witnesses = Vec::new();
-    let mut addresses = Vec::new();
-    for name in ["w1", "w2"] {
+    let witness = |name: &str, logs: &[(&str, &str)]| {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap().to_string();
         drop(socket);
@@ -329,17 +327,12 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &state,
             "--declaration",
             &declaration,
-            "--log-origin",
-            origin,
-            "--log-key",
-            &log_key,
-            "--log-origin",
-            other_origin,
-            "--log-key",
-            &other_key,
             "--listen",
             &address,
         ];
+        for (origin, key) in logs {
+            arguments.extend(["--log-origin", origin, "--log-key", key]);
+        }
         for link in &chain {
             arguments.extend(["--certificate", link]);
         }
@@ -350,15 +343,27 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
                 other => other,
             })
             .collect();
-        assert!(run(&mistaken).is_err(), "one key given for both lines");
+        if mistaken != arguments {
+            assert!(run(&mistaken).is_err(), "one key given for both lines");
+        }
         save(&format!("{name}.record"), &arguments);
         let key = std::path::Path::new(&state).join("witness/tls-key.der");
         std::fs::write(&key, certificate.key_der().secret_der()).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        witnesses.push(Witness::start(&binary, &state, &address));
-        addresses.push(format!("https://{address}=127.0.0.1"));
-    }
+        (
+            Witness::start(&binary, &state, &address),
+            format!("https://{address}=127.0.0.1"),
+        )
+    };
+    let lines = [
+        (origin, log_key.as_str()),
+        (other_origin, other_key.as_str()),
+    ];
+    let (mut witnesses, addresses): (Vec<_>, Vec<_>) = ["w1", "w2"]
+        .map(|name| witness(name, &lines))
+        .into_iter()
+        .unzip();
 
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("https://{}/package.rce", server.local_addr().unwrap());
@@ -923,6 +928,235 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         release("5", &["s2", "s3"]).is_err(),
         "a removed signer no longer counts, nor does the old set"
     );
+
+    // The log key is stolen, and the operator of w2 gives up at the same time. The new log has a
+    // key in another directory, a name of its own, and w5 in the place of w2.
+    let before_theft = std::fs::read(path("out/package.rce")).unwrap();
+    let new_origin = "release.example/ratatoskr/test/2";
+    let new_key = save(
+        "new-log.key",
+        &[
+            "release",
+            "log-key",
+            "--state-dir",
+            &path("log2"),
+            "--origin",
+            new_origin,
+            "--copy",
+            &path("log2.copy"),
+        ],
+    );
+    let (_w5, w5_address) = witness("w5", &[(new_origin, &new_key)]);
+    run(&[
+        "release",
+        "channel",
+        "--signers",
+        &signers,
+        "--origin",
+        new_origin,
+        "--log-key",
+        &new_key,
+        "--witness",
+        &path("w1.record"),
+        "--witness",
+        &path("w5.record"),
+        "--operator",
+        &path("operator.json"),
+        "--endpoint",
+        &endpoint,
+        "--ca",
+        &path("ca.der"),
+        "--address",
+        "127.0.0.1",
+        "--package-version",
+        "5",
+        "--output",
+        &path("new.rce"),
+    ])
+    .unwrap();
+    let agree = |party: &str, signers: &str| {
+        save(
+            &format!("{party}.trust"),
+            &[
+                "release",
+                "sign-trust",
+                "--state-dir",
+                &path(party),
+                "--current",
+                &path("channel.rce"),
+                "--next",
+                &path("new.rce"),
+                "--signers",
+                signers,
+            ],
+        )
+    };
+    let change_trust = |signatures: &[&str], previous: Option<&str>| {
+        let (state, ca) = (path("log2"), path("ca.der"));
+        let mut arguments = vec!["release", "change-trust", "--state-dir", &state];
+        arguments.extend(["--witness-ca", &ca]);
+        for address in &addresses {
+            arguments.extend(["--witness-address", address]);
+        }
+        for signature in signatures {
+            arguments.extend(["--signature", signature]);
+        }
+        if let Some(previous) = previous {
+            arguments.extend(["--previous-state-dir", previous]);
+        }
+        run(&arguments)
+    };
+    let (one, four_agrees) = (agree("s1", &next), agree("s4", &next));
+    let removed = agree("s3", &signers);
+    let (one, four_agrees, removed) = (one.as_str(), four_agrees.as_str(), removed.as_str());
+    let old_log = path("log");
+    assert!(
+        change_trust(&[one, four_agrees], None)
+            .unwrap_err()
+            .contains("the log that is given up")
+    );
+    for signatures in [&[one][..], &[one, one], &[one, removed]] {
+        assert!(
+            change_trust(signatures, Some(&old_log)).is_err(),
+            "{signatures:?} are not two of the signers in force"
+        );
+    }
+    // Both witnesses of the list that is replaced have to confirm it.
+    witnesses.pop();
+    assert!(change_trust(&[one, four_agrees], Some(&old_log)).is_err());
+    witnesses.push(Witness::start(&binary, &path("w2"), address));
+    change_trust(&[one, four_agrees], Some(&old_log)).unwrap();
+    // From here on nobody needs the one that gave up.
+    witnesses.pop();
+
+    let publish_new = |extra: &[&str]| {
+        let (state, channel, ca, out) =
+            (path("log2"), path("new.rce"), path("ca.der"), path("out"));
+        let mut arguments = vec!["release", "publish", "--state-dir", &state];
+        arguments.extend(["--channel", &channel, "--witness-ca", &ca, "--output", &out]);
+        for address in [&addresses[0], &w5_address] {
+            arguments.extend(["--witness-address", address]);
+        }
+        arguments.extend(extra);
+        run(&arguments)
+    };
+    let release_new = |version: &str, parties: [&str; 2], signers: &str, extra: &[&str]| {
+        let signatures = parties.map(|party| sign_in(party, version, "new.rce", signers).unwrap());
+        let artifact = path(&format!("package{version}"));
+        let mut arguments = vec!["--artifact", artifact.as_str()];
+        for signature in &signatures {
+            arguments.extend(["--signature", signature]);
+        }
+        arguments.extend(extra);
+        publish_new(&arguments)
+    };
+    assert_eq!(
+        log_size(release_new("5", ["s2", "s4"], &next, &[]).unwrap()),
+        2,
+        "the change of trust and the release"
+    );
+    // An installation follows with the channel file it has, and with the one of a new package.
+    let followed = run(&[
+        "release-update",
+        "--state-dir",
+        &path("home"),
+        "--channel",
+        &path("channel.rce"),
+        "--install",
+        &path("home.package"),
+    ])
+    .unwrap();
+    let followed: serde_json::Value = serde_json::from_slice(&followed).unwrap();
+    assert_eq!(followed["version"], 5);
+    assert_eq!(followed["new_trust"], new_origin);
+    assert_eq!(
+        followed["evidence"]["witnesses"],
+        serde_json::json!(["w1", "w5"])
+    );
+    for (channel, state) in [
+        ("new.rce", "victim"),
+        ("new.rce", "home"),
+        ("channel.rce", "victim"),
+        ("new.rce", "bought-today"),
+        ("channel.rce", "old-package"),
+    ] {
+        assert_eq!(
+            update(channel, state).unwrap(),
+            "package bytes 5",
+            "{state}"
+        );
+    }
+    // A file alone moves nobody to another trust.
+    let mut own: ReleaseConfiguration =
+        rtk_codec::from_slice(&std::fs::read(path("new.rce")).unwrap()).unwrap();
+    own.trust.max_staleness = rtk_types::DurationMs::from_hours(23);
+    std::fs::write(path("own.rce"), rtk_codec::to_vec(&own).unwrap()).unwrap();
+    assert!(
+        update("own.rce", "home")
+            .unwrap_err()
+            .contains("no change that the release signers signed")
+    );
+    // What the stolen log served, all of it genuine, no longer installs anything here.
+    let genuine = std::fs::read(path("out/package.rce")).unwrap();
+    std::fs::write(path("out/package.rce"), before_theft).unwrap();
+    assert!(update("channel.rce", "home").is_err());
+    std::fs::write(path("out/package.rce"), genuine).unwrap();
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 5");
+
+    // s4 is replaced later. It signed the change of trust, so s2 has to stand in for it there
+    // before the rotation is served: installations count only the signers in force.
+    let last = save(
+        "last.json",
+        &[
+            "release",
+            "signers",
+            "--threshold",
+            "2",
+            "--signer",
+            &path("s1.key"),
+            "--signer",
+            &path("s2.key"),
+            "--signer",
+            &path("s3.key"),
+            "--replaces",
+            &next,
+        ],
+    );
+    let rotations = ["s1", "s2"].map(|party| {
+        save(
+            &format!("{party}.rotation2"),
+            &[
+                "release",
+                "sign-rotation",
+                "--state-dir",
+                &path(party),
+                "--current",
+                &next,
+                "--next",
+                &last,
+            ],
+        )
+    });
+    let rotate = ["--rotation", &rotations[0], "--rotation", &rotations[1]];
+    assert!(
+        release_new("6", ["s1", "s2"], &last, &rotate)
+            .unwrap_err()
+            .contains("change-trust")
+    );
+    let two_agrees = agree("s2", &next);
+    change_trust(&[&two_agrees], None).unwrap();
+    release_new("6", ["s1", "s2"], &last, &rotate).unwrap();
+    for (channel, state) in [
+        ("channel.rce", "home"),
+        ("channel.rce", "first-after-rotation"),
+        ("new.rce", "new-after-rotation"),
+    ] {
+        assert_eq!(
+            update(channel, state).unwrap(),
+            "package bytes 6",
+            "{state}"
+        );
+    }
 }
 
 /// A running `rtkd witness`, stopped when dropped.

@@ -709,7 +709,8 @@ struct InstallArgs {
     #[arg(long)]
     cell_init: Option<PathBuf>,
     /// The release trust to pin: signers and threshold, log and witnesses. Required for a first
-    /// installation; only the signers themselves can rotate it afterwards.
+    /// installation. Afterwards only a release whose signers changed the trust brings another, and
+    /// one named here has to be that.
     #[arg(long)]
     release_trust: Option<PathBuf>,
     /// Run a bridge with this operator configuration.

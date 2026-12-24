@@ -1427,6 +1427,20 @@ async fn upgrades(world: &World, report: &mut Report) {
     use_once();
     report.step("an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version and its operator back when the new one does not come up");
 
+    // The release log's key was stolen: the next release brings the installation to another log.
+    release
+        .desk
+        .replace_log("release.ratatoskr.invalid/after-theft")
+        .unwrap();
+    installed(&release.options(rtkd, true));
+    assert_eq!(
+        fs::read("/var/lib/rtk-installer/release-trust.rce").unwrap(),
+        rtk_codec::to_vec(&release.desk.trust().unwrap()).unwrap()
+    );
+    earns_sc2("endpoint");
+    use_once();
+    report.step("a release whose signers changed the release trust brings the installation to it, with its state and secrets");
+
     // ---- The operator's agents ----
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
     assert_eq!(
