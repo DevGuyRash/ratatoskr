@@ -120,6 +120,7 @@ impl Custodian {
                     reveal_equivalent: reveal,
                     echo_detected: false,
                     attempt: None,
+                    on_behalf_of: request.on_behalf_of,
                 },
             )
         })

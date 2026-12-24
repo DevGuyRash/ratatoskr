@@ -195,6 +195,7 @@ pub(crate) fn guest_says(payload: &Payload) -> Result<()> {
         crate::withdrawal::CONTROL,
         crate::consent::PUBLISHED_CONTROL,
         crate::derivation::CONSENT_CONTROL,
+        crate::derivation::WIDENING_CONTROL,
         crate::governance::NARROWING_CONTROL,
         crate::gateway_inventory::CONTROL,
         crate::egress::ACKNOWLEDGED_CONTROL,

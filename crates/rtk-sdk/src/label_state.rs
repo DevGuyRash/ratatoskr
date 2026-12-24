@@ -294,7 +294,7 @@ pub(crate) fn inputs(
     epoch: u64,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<LabelInputs> {
-    let marks = crate::facts::marks(ctx.tx)?;
+    let marks = crate::facts::marks_in(ctx, space)?;
     let present: BTreeSet<_> = certificates.iter().map(|c| c.device).collect();
     let inventories: Vec<_> = declarations
         .iter()

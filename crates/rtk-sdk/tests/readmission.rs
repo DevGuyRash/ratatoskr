@@ -443,10 +443,13 @@ async fn the_invitation_of_a_return_lets_no_other_device_in() {
     assert_eq!(refused.outcome(), Outcome::NotAdmitted);
     let info = alice.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.devices, [alice.device, bob.device].into());
-    // Invited, it comes in.
+    // Invited, it comes in. The space's locator key reaches it over a session of its own, which
+    // reads its spaces from the first flush on.
+    let p = resumed(&world, &phone).await;
     world.join(&alice, &a, &phone, space).await;
     close_broker_client(a).await;
     close_broker_client(b).await;
+    close_broker_client(p).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -702,6 +705,15 @@ async fn a_readmitter_lost_after_its_commit_leaves_the_device_a_member_that_may_
     assert!(info.devices.contains(&bob.device));
 
     clock.advance(ago);
+    // Time goes on from here, as it does for everybody. A message of Alice's that got no answer goes
+    // again after a few seconds (§10.1), and what she does next in the space waits behind it.
+    let time = tokio::spawn(async move {
+        let step = DurationMs::from_millis(50);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(step.as_millis())).await;
+            clock.advance(step);
+        }
+    });
     refresh_kt(&world, &[&alice, &bob, &carol]).await;
     eventually(&alice.endpoint, || async {
         a.refresh_authority().await.is_ok()
@@ -716,6 +728,7 @@ async fn a_readmitter_lost_after_its_commit_leaves_the_device_a_member_that_may_
     })
     .await;
     assert_eq!(state(&carol, group).await, SpaceState::Active);
+    time.abort();
     for client in [a, b, c] {
         close_broker_client(client).await;
     }

@@ -277,7 +277,7 @@ impl Endpoint {
             )?;
             if let Some(tombstone) = &tombstone {
                 tombstone
-                    .verify(&ctx.inner.trust.broker)
+                    .verify(&crate::sequencer::key(ctx, reference.space)?)
                     .map_err(|_| crate::store::corrupt("burn tombstone"))?;
             }
             Ok(tombstone
@@ -314,7 +314,7 @@ impl Endpoint {
                 .get("budget-reservation", &crate::request::key(space, request))?;
             if let Some(budget) = &budget {
                 budget
-                    .verify(&ctx.inner.trust.broker)
+                    .verify(&crate::sequencer::key(ctx, space)?)
                     .map_err(|_| crate::store::corrupt("budget reservation"))?;
             }
             Ok((
@@ -612,7 +612,7 @@ impl Endpoint {
             let damaged = || crate::store::corrupt("budget settlement notice");
             let annotation = notice
                 .annotation
-                .verify(&ctx.inner.trust.broker)
+                .verify(&crate::sequencer::key(ctx, space)?)
                 .map_err(|_| damaged())?;
             if annotation.space != space
                 || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?

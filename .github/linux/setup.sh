@@ -3,8 +3,10 @@
 # machine's own kernel, user namespaces, and space for the test programs.
 set -euo pipefail
 [[ "$(id -u)" != 0 ]] || { echo 'PostgreSQL tests require an unprivileged runner' >&2; exit 1; }
-# Nothing here needs these, and test programs take the space.
-sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+# Test programs take about 25 GB. These are not needed here, but deleting them takes two minutes.
+if (( $(df --output=avail -BG . | tail -1 | tr -dc 0-9) < 45 )); then
+  sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+fi
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
 echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
 sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod

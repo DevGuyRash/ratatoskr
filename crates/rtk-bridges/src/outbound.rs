@@ -38,6 +38,7 @@ pub fn operation_descriptors(platform: Platform) -> Result<Vec<rtk_policy::Opera
         ("delete", OutboundKind::BurnDeletion),
     ]
     .into_iter()
+    .chain((platform == Platform::Voice).then_some(("end", OutboundKind::PhoneEnd)))
     .map(|(verb, kind)| {
         let op = format!("rtk.bridges.{}.{verb}", platform.name());
         rtk_policy::OperationDescriptor::new(
@@ -182,6 +183,33 @@ enum Body {
         user: String,
         text: String,
     },
+    Phone(Phone),
+}
+/// What a voice bridge does to a telephone call (PRD §17.6 "Phone: voice").
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Phone {
+    /// Ring the attachment's number and carry the call's audio over `stream_url`: from its answer
+    /// on, the carrier and the provider hear what is said in the call.
+    Ring {
+        stream_url: String,
+    },
+    /// The bridge's own words to the person on the telephone.
+    Say {
+        leg: String,
+        text: String,
+    },
+    /// Turn away a call that nobody answered.
+    Reject {
+        leg: String,
+    },
+    Hangup {
+        leg: String,
+    },
+}
+impl Phone {
+    fn ends(&self) -> bool {
+        matches!(self, Self::Reject { .. } | Self::Hangup { .. })
+    }
 }
 /// What became of a bridge's copy of a burned message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,7 +433,7 @@ impl Delivery {
     }
     /// Whether this is the bridge's own statement to a platform user, not a mirrored message.
     pub fn is_statement(&self) -> bool {
-        matches!(self.body, Body::Direct { .. })
+        matches!(self.body, Body::Direct { .. } | Body::Phone(_))
     }
     /// Whether the author's own content is in this delivery, rather than a placeholder.
     pub fn carries_content(&self) -> bool {
@@ -462,6 +490,18 @@ impl Delivery {
                 target,
                 notice: notice.clone(),
             },
+            Body::Phone(phone) => {
+                use rtk_custodian::adapter::platform::PhoneCommand;
+                Request::Phone(match phone.clone() {
+                    Phone::Ring { stream_url } => PhoneCommand::Dial {
+                        to: target,
+                        stream_url,
+                    },
+                    Phone::Say { leg, text } => PhoneCommand::Speak { call: leg, text },
+                    Phone::Reject { leg } => PhoneCommand::Reject { call: leg },
+                    Phone::Hangup { leg } => PhoneCommand::Hangup { call: leg },
+                })
+            }
             Body::Direct { user, text } => {
                 #[cfg(feature = "email")]
                 if registration.config.platform == Platform::Email {
@@ -731,6 +771,20 @@ impl Delivery {
             },
         ))
     }
+    /// What the bridge does to a telephone call, about the space's call that `about` announced.
+    pub fn phone(
+        registration: &Registration,
+        about: MessageRef,
+        phone: Phone,
+        now: Timestamp,
+    ) -> Result<Self> {
+        if registration.config.platform != Platform::Voice
+            || about.space != registration.config.space
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(Self::new(registration, about, now, Body::Phone(phone)))
+    }
     pub async fn burn_delete(
         registration: &Registration,
         message: MessageRef,
@@ -831,6 +885,7 @@ impl Delivery {
         match self.body {
             Body::Notice(_) => OutboundKind::NotifyNotice,
             Body::Delete { .. } => OutboundKind::BurnDeletion,
+            Body::Phone(ref phone) if phone.ends() => OutboundKind::PhoneEnd,
             _ => platform.outbound_kind(),
         }
     }
@@ -841,6 +896,7 @@ impl Delivery {
             match self.body {
                 Body::Notice(_) => "notify",
                 Body::Delete { .. } => "delete",
+                Body::Phone(ref phone) if phone.ends() => "end",
                 _ => "post",
             }
         )
@@ -861,6 +917,7 @@ impl Delivery {
     fn disclosure_path(&self, mode: &Mode) -> Result<Option<DisclosurePath>> {
         let path = match (&self.body, mode) {
             (Body::Delete { .. }, _) => return Ok(None),
+            (Body::Phone(phone), _) if phone.ends() => return Ok(None),
             (Body::Notice(bytes), Mode::Notify { opt_ins, .. }) => {
                 let event = opt_ins.check_frozen(bytes).map_err(mapped)?;
                 DisclosurePath::Notify(event.as_str().into())
@@ -1083,20 +1140,24 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         {
             return failed(Outcome::PolicyDenied);
         }
-        let Ok(_admitted) = self.registration.admit(self.clock.now()).await else {
-            return failed(Outcome::PolicyDenied);
+        // A telephone call is ended whatever became of the attachment that placed it: a detached
+        // bridge or a space that no longer holds is a reason to hang up, not to stay on the line.
+        let kind = self.delivery.kind(self.registration.config.platform);
+        let _admitted = if kind == OutboundKind::PhoneEnd {
+            None
+        } else {
+            let Ok(admitted) = self.registration.admit(self.clock.now()).await else {
+                return failed(Outcome::PolicyDenied);
+            };
+            if let Err(e) = self
+                .checks
+                .check(self.registration, self.delivery.message, kind)
+                .await
+            {
+                return failed(e.0);
+            }
+            Some(admitted)
         };
-        if let Err(e) = self
-            .checks
-            .check(
-                self.registration,
-                self.delivery.message,
-                self.delivery.kind(self.registration.config.platform),
-            )
-            .await
-        {
-            return failed(e.0);
-        }
         let Ok(worker) = self.workers.acquire(
             self.registration.config.id,
             self.registration.config.registrant,
@@ -1122,9 +1183,15 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                 _ => CallResult::Refused(response.clone()),
             };
         }
-        worker.complete(matches!(result, CallResult::Done(_)), self.clock.now());
+        let healthy = match &result {
+            CallResult::Done(_) => true,
+            // Who ends a call that is already over learns nothing bad of the provider.
+            CallResult::Refused(response) => kind == OutboundKind::PhoneEnd && call_over(response),
+            _ => false,
+        };
+        worker.complete(healthy, self.clock.now());
         if let CallResult::Done(response) = &result
-            && !matches!(self.delivery.body, Body::Delete { .. })
+            && !matches!(self.delivery.body, Body::Delete { .. } | Body::Phone(_))
         {
             match post_id(self.registration.config.platform, &response.body) {
                 Ok(Some(id)) => {
@@ -1153,6 +1220,10 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         result
     }
 }
+/// Whether the provider refused a command because it has no such telephone call any more.
+pub(crate) fn call_over(response: &ExternalResponse) -> bool {
+    matches!(response.status, Some(404 | 410 | 422))
+}
 pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     if body.len() > 64 * 1024 {
         return Err(Outcome::Malformed.into());
@@ -1175,8 +1246,6 @@ pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     let value = match platform {
         Platform::Slack => json.get("ts"),
         Platform::Sms => json.pointer("/data/id").or_else(|| json.get("sid")),
-        Platform::Matrix => json.get("event_id"),
-        Platform::Telegram => json.pointer("/result/message_id"),
         _ => json.get("id"),
     }
     .ok_or(Error(Outcome::Malformed))?;

@@ -302,7 +302,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let principal = ctx.principal()?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             require_right(ctx, &record, principal, mutation.right())?;
             let prior = current_role(ctx, &record, &write.role)?;
             if prior.as_ref().map_or(Generation(0), |prior| prior.version) != write.expected {
@@ -394,7 +394,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             require_right(ctx, &record, issuer, "grant:issue")?;
             space::require_sendable(&record)?;
             match fence {
@@ -1051,8 +1051,38 @@ fn check_role_edit(
         require_released(ctx, record.space, edit.editor)?;
     }
     let conferred = conferred_by_role(ctx, record, edit);
+    require_delegated(ctx, record, edit.editor, &conferred)?;
     crate::authority::check_floor(ctx, record, roster, &conferred, postures)?;
     Ok(audit)
+}
+
+/// A role that somebody of another org than the space's creator issues reaches no further than
+/// what the space's policy gives that person (§18.6): whoever may write roles there still hands on
+/// only the rights they hold. The creator's org decides whose space it is, as for its witnesses
+/// ([`crate::partner::admission_log`]), so that every member judges alike.
+fn require_delegated(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    editor: PrincipalId,
+    conferred: &BTreeMap<PrincipalId, BTreeSet<Right>>,
+) -> Result<()> {
+    if editor == record.policy.creator || conferred.values().all(BTreeSet::is_empty) {
+        return Ok(());
+    }
+    let org = |principal| {
+        crate::facts::load(ctx.tx, principal)?
+            .map(|facts| facts.credential.statement.org)
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+    };
+    if org(editor)? == org(record.policy.creator)?
+        || conferred
+            .values()
+            .flatten()
+            .all(|right| record.policy.holds_at(editor, right.as_str(), ctx.now))
+    {
+        return Ok(());
+    }
+    Err(Outcome::PolicyDenied.into())
 }
 
 /// An andon in force for `principal` is a mandatory restriction on what it may confer (§12.1,
@@ -1769,12 +1799,45 @@ pub(crate) fn require_use_threshold(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let set = current_controller_set(ctx)?;
+    let count = signatures(ctx, &set, statement)?;
+    if count == 0 || count < usize::from(set.use_threshold()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// Whether enough controllers of its principal, this endpoint's own or another member, signed the
+/// high-risk `statement` for it to count at once (F1): two keys, or the use threshold if that is
+/// higher, of the set its identity journal put in force here, or of its credential's where no journal
+/// entry was read.
+pub(crate) fn counts_at_once(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<bool> {
+    let principal = statement.statement.principal;
+    let set = match crate::identity_journal::set_in_force(ctx.tx, principal)? {
+        Some(set) => Some(set),
+        None => crate::facts::load(ctx.tx, principal)?
+            .and_then(|facts| facts.credential.statement.controller_set),
+    };
+    let Some(set) = set else { return Ok(false) };
+    let count = crate::receive::verdict(signatures(ctx, &set, statement))?.unwrap_or(0);
+    Ok(rtk_identity::effective_without_window(
+        &set,
+        &statement.statement.body,
+        count,
+    ))
+}
+
+/// How many keys of `set` signed `statement`.
+fn signatures(
+    ctx: &Ctx<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<usize> {
     // The statement is of now, so a revoked key signs none, whatever later date a clock that ran
     // ahead gave the revocation (§4.7).
     let mut bindings = crate::identity_bindings::live(ctx, statement.statement.principal)?;
     bindings.retain(|binding| binding.revocation().is_none());
-    let count = rtk_identity::valid_controller_signature_count(
-        &set,
+    Ok(rtk_identity::valid_controller_signature_count(
+        set,
         statement,
         &bindings,
         ctx.now,
@@ -1784,11 +1847,7 @@ pub(crate) fn require_use_threshold(
             .unwrap_or(Timestamp::from_millis(0)),
         rtk_types::defaults::KT_MAX_STALENESS,
         ctx.inner.webauthn(),
-    )?;
-    if count == 0 || count < usize::from(set.use_threshold()) {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    Ok(())
+    )?)
 }
 
 /// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
@@ -1852,6 +1911,11 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         }
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
+        }
+        // It is decided in the order of its space, not in the identity journal
+        // ([`Endpoint::widen_derivative_consent`]).
+        ControllerStatementBody::DerivativeLoosen { .. } => {
+            return Err(Outcome::PolicyDenied.into());
         }
         _ => {}
     }
@@ -1923,6 +1987,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ControllerChange { .. }
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
+        | ControllerStatementBody::DerivativeLoosen { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())

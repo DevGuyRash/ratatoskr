@@ -349,6 +349,11 @@ pub struct SecretExchangeInput {
     pub client_id: String,
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
+    /// The issuer's own endpoint that closes an exchange nobody knows the end of, if it offers
+    /// one: an HTTPS URL at the origin of `token_url` (docs/operations.md, "When an exchange ends
+    /// without an answer"). The daemon then settles such an exchange by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_url: Option<String>,
 }
 
 /// What `generate` creates inside the custodian (§7.11 "generate").
@@ -447,12 +452,17 @@ pub struct SecretForwardResult {
 
 /// Back up this daemon's custodian keys and the secrets it holds (§7.9 "Endpoint backups",
 /// §7.11 "Backups"): only on the user's opt-in with the custodian's exact declaration, and only
-/// sealed to the user's recovery key. No secret with a partitioned budget slice is included.
+/// sealed for the user's recovery code. No secret with a partitioned budget slice is included.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretBackupRequest {
-    /// The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.
-    pub recovery_key: String,
+    /// What the recovery code says backups are sealed to, as `rtkd recovery backup-key` prints it.
+    /// It is needed once for each code, and only where the code was not made here.
+    #[serde(default)]
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
+    )]
+    pub recovery_key: Option<Rce<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>>,
     /// The opt-in declaration, word for word.
     pub declaration: String,
 }
@@ -467,7 +477,7 @@ pub struct SecretBackupView {
 }
 
 /// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,
-/// §7.11 "Backups"). The API carries only the sealed backup; the recovery key goes from the CLI
+/// §7.11 "Backups"). The API carries only the sealed backup; the backup's own key goes from the CLI
 /// straight to the custodian through the handoff this returns.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1007,8 +1017,9 @@ pub struct DelegateCreateRequest {
     /// Rights the caller holds itself, such as `read`, `send` or `claim`.
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
-    /// Handles the delegate may have used for it. Refused in this build: a secret's journal and
-    /// ledger cannot name a delegate yet.
+    /// Handles of secrets of this space that the delegate may have used for it, with
+    /// `secret.use` or `run`. The caller holds `secret:use` itself. The delegate is
+    /// not given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.
     #[serde(default)]
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,
@@ -1154,6 +1165,18 @@ pub struct CallRequest {
     pub announcement: MessageRef,
 }
 
+/// Somebody on a telephone in a call, carried by a bridge member.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallPhone {
+    /// The bridge's device: its voice in the call is this person's.
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// The telephone as the bridge asserts it. Only the bridge vouches for who that is.
+    pub caller: String,
+    /// Who hears the call on the way: the provider, the carriers and any speech service.
+    pub heard_by: String,
+}
+
 /// A call as the space's members hold it, not media keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallView {
@@ -1172,6 +1195,8 @@ pub struct CallView {
     /// Participants recording the call, each to a declared and ledgered plaintext destination.
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub recorders: Vec<DeviceId>,
+    /// Participants whose voice is somebody's on a telephone.
+    pub phones: Vec<CallPhone>,
     pub active: bool,
     pub hidden_speaking: bool,
     /// Media evidence status. Without the §22.4 review record, surfaces must display

@@ -384,6 +384,35 @@ pub(crate) async fn register_recovery(runtime: &EndpointRuntime) -> DaemonResult
         .map_err(super::domain)
 }
 
+/// Whether a separate authority service answers for this principal's recovery code. It reads no
+/// journal, so it would go on admitting devices by the code it was told of first.
+pub(crate) async fn separate_authority(runtime: &EndpointRuntime) -> DaemonResult<bool> {
+    let Ok(provision) = runtime.enrollment() else {
+        return Ok(false);
+    };
+    let facts = runtime
+        .endpoint()
+        .identity_facts(runtime.principal())
+        .await
+        .map_err(super::domain)?;
+    let Some(binding) = facts.recovery_binding else {
+        return Ok(false);
+    };
+    // Saying again what it was told changes nothing there.
+    match Client::new(provision)?
+        .call(Step::RecoverySigner(Box::new(binding)), None)
+        .await
+    {
+        // The broker has no such route: another daemon is the authority, and it reads the journal.
+        Err(failure) if failure.outcome == Outcome::NotFound => Ok(false),
+        Err(failure) if failure.outcome == Outcome::TargetUnavailable => Err(Error::refused(
+            failure.outcome,
+            "whether the organization runs its own authority service cannot be told now: try again once the server answers",
+        )),
+        _ => Ok(true),
+    }
+}
+
 /// Have the org's own authority admit this recovered device, where the broker reaches one. `None`
 /// where it does not: another daemon is the authority, and the admission is carried to it.
 pub(crate) async fn recover_here(
@@ -492,6 +521,8 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         &set,
         &[device].into(),
         &records,
+        // Only the principal's journal says which device holds a controller now.
+        None,
         None,
         rtk_env::Clock::now(&rtk_env::SystemClock),
     )

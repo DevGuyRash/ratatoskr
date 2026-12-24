@@ -82,6 +82,7 @@ pub(super) fn run(
             nonce: [1; 32],
             cell_key: cell.verifying_key(),
             attestation: b"cell".to_vec(),
+            on_behalf_of: None,
         },
         &cell,
     )?;

@@ -61,6 +61,7 @@ pub(crate) fn queue_result(
             output,
         }),
     );
+    crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
     compose.request = Some(RequestHeader {
         request_id: RequestId::from_bytes(ctx.random()),
         parent: Some((
@@ -567,24 +568,34 @@ pub(crate) fn apply_sequenced(
             crate::delegate::CONTROL => {
                 crate::delegate::receive(ctx, record.space, sender, bytes)?;
             }
-            crate::derivation::CONSENT_CONTROL if !history_only => {
-                // A projection that is wider or not newer than the one held is refused alike at every
-                // member, the author's own devices included: a void effect, not a fault. Another
+            crate::derivation::CONSENT_CONTROL | crate::derivation::WIDENING_CONTROL
+                if !history_only =>
+            {
+                // A projection that is not newer than the one held, or wider without its author's
+                // controllers, is refused alike at every member, the author's own devices included:
+                // a void effect, not a fault. Another
                 // projection of the author's took this generation first. A tightening is carried
-                // to the next generation by this device, its author, and its decision stands
-                // (§12.9); a loosening fails with `cas-conflict`, as a lost conditional register
-                // write does.
-                match crate::derivation::apply_consent(ctx, record.space, sender, bytes) {
+                // to the next generation by every device of its author, and its decision stands
+                // (§12.9). The device that sent it may not know that it lost: one linked just now
+                // held nothing, and took it for the first. A loosening fails with `cas-conflict`, as
+                // a lost conditional register write does.
+                match crate::derivation::apply_consent(ctx, record.space, sender, name, bytes) {
                     Ok(()) => {}
                     Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) => {
-                        if own
-                            && crate::derivation::carry_lost_tightening(
+                        if sender == ctx.principal()? && name == crate::derivation::CONSENT_CONTROL
+                        {
+                            let carried = crate::derivation::carry_lost_tightening(
                                 ctx,
                                 header.statement.thread,
                                 bytes,
-                            )?
-                        {
-                            return Ok(None);
+                            );
+                            match receive::verdict(carried)? {
+                                Ok(true) => return Ok(None),
+                                Ok(false) => {}
+                                Err(outcome) => {
+                                    tracing::warn!(target: "rtk_sdk", %outcome, "a lost withdrawal of consent was not published again");
+                                }
+                            }
                         }
                         return Ok(Some(Outcome::CasConflict));
                     }
@@ -811,7 +822,7 @@ pub(crate) fn apply_sequenced(
                 ctx,
                 rtk_kt::ComparisonArtifacts {
                     checkpoint: checkpoint.clone(),
-                    kt_checkpoint: crate::verification::note(ctx.tx)?,
+                    kt_checkpoint: crate::verification::note_for(ctx, checkpoint.statement.signer)?,
                 },
                 Some(at),
             )?;
@@ -1246,6 +1257,7 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     let (inherited, retention) = limits_of(ctx, &policy, &held)?;
     let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
+    compose.inherited = inherited.triggers;
     compose.retention = Some(rtk_retention::policy::tighten_retention(
         compose.retention.unwrap_or(retention),
         retention,
@@ -1445,15 +1457,35 @@ impl Endpoint {
         thread: ThreadId,
         text: String,
     ) -> Result<OutboxId> {
-        self.send(Compose::new(
+        self.send_derived(space, thread, text, Vec::new()).await
+    }
+
+    /// Send a text message made from `sources` (§14.8), which its lineage names. It says of its author's
+    /// decision only what that refuses: these are others' words too, so an opt-in to a bridge does not
+    /// carry them across.
+    pub async fn send_derived(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        text: String,
+        sources: Vec<MessageRef>,
+    ) -> Result<OutboxId> {
+        let mut compose = Compose::new(
             space,
             thread,
             Payload::Text(TextPayload {
                 text,
                 supersedes: None,
             }),
-        ))
-        .await
+        );
+        compose.derived_from.extend(sources);
+        let compose = self
+            .run(move |ctx| {
+                crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
+                Ok(compose)
+            })
+            .await?;
+        self.send(compose).await
     }
 
     /// Reply to a message in the same space (§6.7), quoting `excerpt` from it when given. The
@@ -1499,6 +1531,11 @@ impl Endpoint {
                     supersedes: None,
                 }),
             );
+            crate::derivation::narrow_to_decision(
+                ctx,
+                target.space,
+                &mut compose.derivative_policy,
+            )?;
             compose.reply_to = Some(target);
             compose.automatic = automatic;
             if let Some(excerpt) = excerpt {
@@ -1587,16 +1624,22 @@ impl Endpoint {
                 }),
             );
             // An edit changes what the message says. When it burns, who gets it and what may be
-            // made of it stay what its author chose.
+            // made of it stay what its author chose, unless they decided for less since: its words are
+            // new.
             let record = space::load(ctx.tx, target.space)?;
             let (mut burn, retention) = limits_of(ctx, &record, &held)?;
             let header = &held.header.statement;
             burn.hide_until_floor = header.burn_class.hide_until_floor;
-            compose.burn = Some(burn);
+            compose.inherit(burn);
             compose.retention = Some(retention);
             compose.audience = header.audience.clone();
             let body = receive::held_body(ctx.tx, &held)?;
             compose.derivative_policy = body.derivative_policy;
+            crate::derivation::narrow_to_decision(
+                ctx,
+                target.space,
+                &mut compose.derivative_policy,
+            )?;
             compose.reply_to = body.reply_to;
             compose.automatic = automatic;
             match submission {
@@ -1783,6 +1826,7 @@ impl Endpoint {
                 }),
             );
             compose.mentions = sealed;
+            crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             Ok((outbox::queue(ctx, compose)?, results))
         })
         .await
@@ -2448,6 +2492,7 @@ impl Endpoint {
                 thread,
                 Payload::Progress(ProgressPayload { request, note }),
             );
+            crate::derivation::narrow_to_decision(ctx, space, &mut compose.derivative_policy)?;
             compose.state_change = Some((change, generation));
             compose.request = Some(RequestHeader {
                 request_id: request,
@@ -3223,6 +3268,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }),
         _ => None,
     };
+    let sequencer = crate::sequencer::key(ctx, target.space)?;
     let rendering = rtk_retention::derivatives::render_quote(
         rtk_retention::derivatives::QuoteContext {
             reply: &reply_class,
@@ -3233,7 +3279,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             managed: &managed,
             max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
             devices: &roster,
-            broker_key: &ctx.inner.trust.broker,
+            broker_key: &sequencer,
         },
         ctx.now,
     );

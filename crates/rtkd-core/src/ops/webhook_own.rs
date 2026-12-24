@@ -985,7 +985,7 @@ async fn provider_key(
         (true, None, Some(handle)) => {
             // The credential must be one this endpoint may use to verify, before anyone is told
             // where to send events.
-            let record = crate::bound_use::usable(context, handle)?;
+            let record = crate::bound_use::usable(context, handle).await?;
             if provider == Sender::StandardSymmetric {
                 crate::notify_worker::permitted(&record, "webhook-verify", "verify")?;
             } else {

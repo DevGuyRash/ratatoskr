@@ -19,6 +19,7 @@ use std::{
 use zeroize::Zeroizing;
 
 mod copies;
+pub mod peering;
 pub mod upkeep;
 
 pub use copies::{Restored, Standing, WAY_BACK, back_up, hold_operator, require_original, restore};
@@ -373,6 +374,20 @@ fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, 
 /// Issue a certificate for `host` from the server's own authority, which is made on first use, and
 /// return that authority's certificate. The broker serves it from its next start.
 pub fn issue(broker: &Path, host: &str) -> Result<Vec<u8>> {
+    issue_as(
+        broker,
+        host,
+        vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth],
+    )
+}
+
+/// [`issue`] for the `uses` of a certificate, with everything kept in `broker`: the authority in
+/// `ca.pem` and `ca-key.pem`, the certificate in `tls.pem` and `tls-key.pem`.
+fn issue_as(
+    broker: &Path,
+    host: &str,
+    uses: Vec<rcgen::ExtendedKeyUsagePurpose>,
+) -> Result<Vec<u8>> {
     let failed = |_: rcgen::Error| Error::refused(Outcome::Failed, "certificate generation");
     let now = time::OffsetDateTime::now_utc();
     let key_file = broker.join("ca-key.pem");
@@ -408,7 +423,7 @@ pub fn issue(broker: &Path, host: &str) -> Result<Vec<u8>> {
         .map_err(failed)?;
     leaf.not_before = now - time::Duration::hours(1);
     leaf.not_after = now + time::Duration::days(CERTIFICATE_DAYS);
-    leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    leaf.extended_key_usages = uses;
     leaf.use_authority_key_identifier_extension = true;
     let leaf_key = rcgen::KeyPair::generate().map_err(failed)?;
     let issued = leaf

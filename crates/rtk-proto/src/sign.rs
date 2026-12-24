@@ -169,6 +169,11 @@ pub mod classes {
         "ratatoskr.controller.derivative-relax",
         KeyClass::Controller,
     );
+    /// The `consent:loosen` of a published derivative decision.
+    pub const CONTROLLER_DERIVATIVE_LOOSEN: StatementClass = StatementClass::new(
+        "ratatoskr.controller.derivative-loosen",
+        KeyClass::Controller,
+    );
     /// An author's bridge opt-in.
     pub const CONTROLLER_BRIDGE_OPT_IN: StatementClass =
         StatementClass::new("ratatoskr.controller.bridge-opt-in", KeyClass::Controller);
@@ -229,6 +234,7 @@ pub mod classes {
         CONTROLLER_CHANGE,
         CONTROLLER_VETO,
         CONTROLLER_DERIVATIVE_RELAX,
+        CONTROLLER_DERIVATIVE_LOOSEN,
         CONTROLLER_BRIDGE_OPT_IN,
         CONTROLLER_ASK_ANSWER,
         CONTROLLER_REVEAL,

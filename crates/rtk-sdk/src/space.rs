@@ -2960,6 +2960,9 @@ fn invite_by(
     let me = ctx.principal()?;
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    if !matches!(way, Way::Return) {
+        crate::partner::require_two_orgs(ctx, space, invitee)?;
+    }
     let exchange = match &way {
         Way::Person { .. } | Way::Return => None,
         Way::Request(asked) => Some(permission::Exchange {
@@ -3031,7 +3034,7 @@ fn invite_by(
         note,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: Vec::new(),
-        sequencer: Some(rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker)),
+        sequencer: Some(crate::sequencer::id(ctx, space)?),
         broker_generation: broker_generation(ctx.tx, space)?,
         join_intent,
         link,
@@ -3105,18 +3108,6 @@ fn check_note(note: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-/// A space that another broker than this endpoint's own sequences is not joined in this build
-/// (§18.1): the endpoint pins one org's root and log and its own broker's key, so it could check
-/// neither the members of another org nor what that broker signs. Said before anything of the
-/// invitation is taken up, so that nobody consents to a space they would then wait for in vain.
-fn require_own_sequencer(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
-    let own = rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker);
-    match invitation.sequencer {
-        Some(sequencer) if sequencer != own => Err(Outcome::CapabilityAbsent.into()),
-        _ => Ok(()),
-    }
-}
-
 /// Verify an invitation's signature under its inviter device's recorded key.
 pub(crate) fn verify_invitation(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
     verify_invitation_signature(ctx, invitation)?;
@@ -3134,7 +3125,9 @@ fn verify_invitation_signature(
     invitation: &Signed<Invitation>,
 ) -> Result<AdmissionRight> {
     let statement = &invitation.statement;
-    require_own_sequencer(ctx, statement)?;
+    // Said before anything of the invitation is taken up, so that nobody consents to a space whose
+    // broker this endpoint could not check (§18.1).
+    crate::sequencer::named(ctx, statement.sequencer)?;
     let key = facts::device_key(
         ctx.tx,
         ctx.now,
@@ -3335,6 +3328,11 @@ fn admission_consent(
         &invitation.group,
     )?;
     world.shared_space = shares_a_space;
+    // A link's invitation names no member's rights (§13.9). It answers this device's own redemption
+    // and comes from who made the link, which takes `invite` (§13.8, `verify_invitation`).
+    if invitation.link.is_some() {
+        world.sender_rights.extend(rights(&["invite"]));
+    }
     let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     // Contact is whether a stranger reaches this principal at all, whatever it proposes: a live
     // `deny` there ends an invitation to a group too (§12.9).
@@ -3949,15 +3947,17 @@ pub(crate) fn check_admission(
     // it: the commit counted for the others, and only the root of an org is asked how it stands now.
     let candidate_set = candidate_facts
         .clone()
-        .device_set_naming(tx, at, trust, candidate)?;
+        .device_set_naming(tx, at, trust, candidate, None)?;
     let certificate = candidate_set
         .device(candidate.device)
         .map(rtk_identity::Device::current_certificate)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let org = candidate_facts.credential.statement.org;
+    let (log, witness_k) = crate::partner::admission_log(tx, trust, record, org)?;
     let kt = candidate_facts.kt_evidence_at(
         data.candidate.as_ref().map(IdentityCard::lookups),
         &certificate,
-        &crate::space_management::admission_trust(&trust.kt, record)?,
+        &log,
         (now, at),
         record.policy.kt_max_staleness,
     )?;
@@ -4007,24 +4007,28 @@ pub(crate) fn check_admission(
         at,
     )
     .ok();
+    // Whose confirmation the Add carries may have been linked just before it, by a clock ahead.
+    let confirmed_by = data
+        .approval
+        .as_ref()
+        .map(|approval| approval.confirmation.statement.device);
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
         device_set: candidate_set,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
-        // The deployment's own log may have no witnesses for the space to require (§7.6).
-        witness_k: if trust.kt.witnesses.is_member_operated() {
-            0
-        } else {
-            usize::try_from(record.policy.witness_k).map_err(|_| SdkError::Invalid("witness k"))?
-        },
+        witness_k,
         policy_generation: authorization.statement.policy_generation,
         committer: authorization,
         committer_certificate: committer_entry.certificate.clone(),
-        committer_device_set: committer_facts
-            .clone()
-            .device_set_naming(tx, at, trust, committer)?,
+        committer_device_set: committer_facts.clone().device_set_naming(
+            tx,
+            at,
+            trust,
+            committer,
+            confirmed_by,
+        )?,
         committer_device_key: committer.device_key,
         label: record.policy.label,
         lock: admission_lock(&record.group),
@@ -4065,6 +4069,23 @@ pub(crate) fn check_admission(
                 && request.committer.statement.right != AdmissionRight::AutoAdmit)
         {
             return Err(Outcome::PolicyDenied.into());
+        }
+        // Into a host-confidential space a person lets a requester in only after comparing codes
+        // with it (§13.9 step 4). Members judge that by the policy, which all of them share.
+        let demanded = record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            && request.committer.statement.right != AdmissionRight::AutoAdmit;
+        #[cfg(feature = "test-support")]
+        let demanded = demanded && !tx.exists(UNCOMPARED, record.space.as_bytes())?;
+        if demanded {
+            let context = crate::join::comparison_context(
+                &intent.statement,
+                &candidate.device_key,
+                key_package_ref,
+            );
+            data.approval
+                .as_ref()
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                .verify(&request.committer_device_set, &context, at)?;
         }
         // The rule answers requests only, so it is applied where there is one.
         if crate::auto_admit::permits(
@@ -4145,13 +4166,13 @@ struct Staged {
     admission: AdmissionData,
     /// Who its Welcome introduces.
     introduced: crate::identity_card::Introductions,
-    /// When the first runs out of what it rests on: this device's yes, the newcomer's consent, and
-    /// the link with its approval.
+    /// When the first runs out of what it rests on: this device's yes, the newcomer's consent, the
+    /// comparison of codes, and the link with its approval.
     until: Timestamp,
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
     // Admitting a device is never done on stale authority (§5.1).
-    facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    facts::require_fresh_in(ctx, offer.invitation.statement.space)?;
     // Nor while this principal's recovery window withholds `invite` and `admit` (§4.6).
     crate::identity_journal::require_high_risk(ctx)?;
     let identity = ctx.identity()?;
@@ -4222,6 +4243,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     }
     let requested = offer.invitation.statement.join_intent.as_ref();
     let candidate = &offer.certificate.statement;
+    crate::partner::require_two_orgs(ctx, space, candidate.principal)?;
     let admission_right = if readmission {
         readmission_right(ctx, &record, candidate.principal)?
     } else {
@@ -4232,6 +4254,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if let Some(right) = right_name(admission_right) {
         outbox::require_lasting(ctx, &record, right)?;
     }
+    let mut compared = None;
     if let Some(intent) = requested {
         crate::join::verify_intent(
             ctx.tx,
@@ -4241,6 +4264,10 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             space,
             offer.certificate.statement.principal,
         )?;
+        if crate::auto_admit::needs_comparison(ctx, &record)? {
+            let request = intent.statement.request;
+            compared = Some(crate::join::comparison_proof(ctx, space, request)?);
+        }
     }
     // The floor for that right (§25 F1): this device holds itself to it, and presents the posture the
     // members judge it by.
@@ -4292,7 +4319,13 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             until = until.min(link.until);
             (Some(link.redemption), link.approval)
         }
-        None => (None, None),
+        None => {
+            // The Add has to be sequenced while the comparison stands.
+            if let Some(proof) = &compared {
+                until = until.min(proof.proposal.expiry);
+            }
+            (None, compared)
+        }
     };
     // Everybody has to be able to authenticate everybody once the Add is sequenced, so whatever
     // that takes is in hand before it. A readmitted device met the members before, and so did the
@@ -4384,11 +4417,19 @@ pub(crate) fn link_grant(
 #[cfg(feature = "test-support")]
 const CARDLESS: &str = "admits-without-card";
 #[cfg(feature = "test-support")]
+pub(crate) const UNCOMPARED: &str = "admits-without-comparison";
+#[cfg(feature = "test-support")]
 impl crate::Endpoint {
     /// Test support: from now on admit to `space` without saying who the newcomer is, as happens
     /// where this device cannot prove it.
     pub async fn admit_without_card(&self, space: SpaceId) -> Result<()> {
         self.run(move |ctx| ctx.tx.put(CARDLESS, space.as_bytes(), &()))
+            .await
+    }
+    /// Test support: play a client that lets requesters into `space` without comparing codes with
+    /// them, whatever the space demands.
+    pub async fn admit_without_comparison(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(UNCOMPARED, space.as_bytes(), &()))
             .await
     }
 }
@@ -4574,7 +4615,13 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // become an expiry exception. The pending join-consent still bounds this Welcome.
     let right = verify_invitation_signature(ctx, &invitation)?;
     let statement = invitation.statement.clone();
-    if find(ctx.tx, statement.space)?.is_some_and(|space| space.state == SpaceState::Contradicted) {
+    let sequencer = crate::sequencer::named(ctx, statement.sequencer)?;
+    let known = find(ctx.tx, statement.space)?;
+    // Who sequences a space this device has been in stays the same.
+    if known.is_some() && crate::sequencer::partner(ctx.tx, statement.space)? != sequencer {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if known.is_some_and(|space| space.state == SpaceState::Contradicted) {
         return Err(Outcome::PolicyDenied.into());
     }
     if statement.invitee != identity.certificate.statement.principal {
@@ -4582,7 +4629,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
-    let commit = welcome.commit.verify(&ctx.inner.trust.broker)?.clone();
+    crate::sequencer::joined(ctx, statement.space, sequencer)?;
+    let commit = crate::sequencer::verify_item(ctx, &welcome.commit)?.clone();
     crate::receive::dated(ctx.tx, &welcome.commit)?;
     let inviter_key = facts::device_key(
         ctx.tx,

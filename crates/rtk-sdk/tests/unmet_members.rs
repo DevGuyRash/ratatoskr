@@ -97,8 +97,21 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
     let space = bare_space_of(&world, SpaceTemplate::Community).await;
     let mut members = Vec::new();
     for seed in 9711..9720 {
-        let mut member = Member::enroll(&world.pki, seed, PrincipalKind::Human).await;
-        // An entry in the log as large as those of many members together.
+        members.push(Member::enroll(&world.pki, seed, PrincipalKind::Human).await);
+    }
+    let alice = &world.alice;
+    let mut clients = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        introduce(alice, member).await;
+        for other in &members[index + 1..] {
+            introduce(member, other).await;
+        }
+        clients.push(session(&world, member).await);
+        join(&world.pki, alice, &world.client, member, space).await;
+    }
+    // Nobody is added with a card of more than 64 KiB, but what the log holds of a member grows. Now
+    // each entry is as large as those of many members together.
+    for member in &mut members {
         let certificate = member.endpoint.identity().await.unwrap().certificate;
         let attributes = (0..1500u32)
             .map(|n| rtk_kt::KtAttribute::IdentityAttestation {
@@ -111,24 +124,13 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
             .kt_with_attributes(certificate.statement, attributes);
         member.facts.kt = vec![proof];
         let facts = member.facts.clone();
-        member.endpoint.record_principal(facts).await.unwrap();
-        members.push(member);
+        alice.endpoint.record_principal(facts).await.unwrap();
     }
     let size: usize = members
         .iter()
         .map(|member| rtk_codec::to_vec(&member.facts).unwrap().len())
         .sum();
     assert!(size > 900 * 1024, "one frame does not carry {size}");
-    let alice = &world.alice;
-    let mut clients = Vec::new();
-    for (index, member) in members.iter().enumerate() {
-        introduce(alice, member).await;
-        for other in &members[index + 1..] {
-            introduce(member, other).await;
-        }
-        clients.push(session(&world, member).await);
-        join(&world.pki, alice, &world.client, member, space).await;
-    }
     eventually(&alice.endpoint, || async {
         let upkeep = alice.endpoint.maintain_admission_keys(&world.client).await;
         upkeep.is_ok() && alice.endpoint.admission_public_key(space).await.is_ok()
@@ -782,6 +784,78 @@ async fn invited_without_the_logs_word(
         );
         assert!(carol.endpoint.airlock().await.unwrap().is_empty());
     }
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+/// Whoever asked, was let in and was away past the time their device gives a request finds their
+/// Welcome when they are back: they are a member by then (§4.3, §13.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requester_that_was_away_comes_in_after_its_request_lapsed() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let alice = &world.alice.endpoint;
+    // The space can be asked only once its card shows the key, which is a step after the key.
+    eventually(alice, || async {
+        let upkeep = alice.maintain_admission_keys(&world.client).await;
+        upkeep.is_ok()
+            && alice.admission_public_key(space).await.is_ok()
+            && alice.maintain_admission_keys(&world.client).await.is_ok()
+    })
+    .await;
+    let key = alice.admission_public_key(space).await.unwrap();
+    let carol = Member::enroll(&world.pki, 9795, PrincipalKind::Human).await;
+    let mut settings = carol.endpoint.operational_defaults().await.unwrap();
+    settings.airlock_window = rtk_types::DurationMs::from_hours(1);
+    let configured = carol.endpoint.configure_operational_defaults(settings);
+    configured.await.unwrap();
+    let client = session(&world, &carol).await;
+    let request = RequestId::from_bytes([11; 16]);
+    let submission = carol
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, "may I?".into())
+        .await
+        .unwrap();
+    let queued = carol.endpoint.queue_join_submission(submission).await;
+    queued.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    eventually(alice, || async {
+        !alice.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    alice.queue_join_decision(request, true).await.unwrap();
+    let status = async |of: &rtk_sdk::Endpoint| {
+        let progress = of.join_progress(request).await.unwrap();
+        progress.expect("a stored exchange").status
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while status(alice).await != JoinStatus::Admitted {
+        assert!(tokio::time::Instant::now() < deadline, "not handed over");
+        // Alice takes the last step of a round, so Carol did not look for the Welcome yet.
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    client.stop().await.ok();
+    world.client.stop().await.ok();
+
+    clock.advance(rtk_types::DurationMs::from_hours(3));
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    let client = connect(&world, &carol);
+    client.connected(WAIT).await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while status(&carol.endpoint).await == JoinStatus::Pending {
+        assert!(tokio::time::Instant::now() < deadline, "still waits");
+        carol.endpoint.drive_pending_joins(&client).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(status(&carol.endpoint).await, JoinStatus::Admitted);
+    let members = carol.endpoint.space_info(space).await.unwrap().members;
+    assert!(members.contains(&carol.principal), "{members:?}");
     client.stop().await.ok();
     shutdown(world).await;
 }

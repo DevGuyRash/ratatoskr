@@ -206,6 +206,39 @@ fn fragments_queries_shared_scope_and_unjournaled_writes_refuse() {
     );
 }
 
+/// §10.6: a short URL is deleted after its link ended, which is mostly after it expired. Whether
+/// it is gone can be asked then too, and nothing can be created any more.
+#[test]
+fn a_lookup_goes_on_after_the_link_expired() {
+    let mut lookup = params();
+    lookup.remove("tags_json");
+    lookup.insert("slug".into(), Parameter::Text("a".repeat(52)));
+    let (created, asked) = (clause("create"), clause("lookup"));
+    let original = params();
+    let mut create = plan_input("create", &original, &created, Some(ExtKey([4; 32])));
+    create.now = EXPIRY;
+    assert!(Adapter.plan(&create).is_err());
+    let mut input = plan_input("lookup", &lookup, &asked, None);
+    input.now = EXPIRY;
+    assert_eq!(http_plan(&input).method, http::Method::GET);
+    let Finish::Output(projected) = Adapter
+        .finish(
+            &input,
+            StepResult::Http {
+                status: 404,
+                body: b"{}",
+            },
+        )
+        .unwrap()
+    else {
+        panic!("projected output expected");
+    };
+    assert_eq!(
+        projected.get("found"),
+        Some(&ProjectedValue::Boolean(false))
+    );
+}
+
 #[test]
 fn mismatched_mapping_and_fractional_lifetime_are_ambiguous_writes() {
     let params = params();

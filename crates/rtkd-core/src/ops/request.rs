@@ -536,16 +536,11 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::MessageDerived, Request::MessageDerived(input)) => {
-            let mut compose = rtk_sdk::Compose::new(
-                input.space,
-                input.thread,
-                rtk_proto::Payload::Text(rtk_proto::TextPayload {
-                    text: input.text,
-                    supersedes: None,
-                }),
-            );
-            compose.derived_from.extend(input.sources);
-            let id = endpoint.endpoint().send(compose).await.map_err(domain)?;
+            let id = endpoint
+                .endpoint()
+                .send_derived(input.space, input.thread, input.text, input.sources)
+                .await
+                .map_err(domain)?;
             let seq = endpoint
                 .sequencer()
                 .await?
@@ -588,14 +583,13 @@ pub(super) async fn dispatch(
             {
                 Ok(id) => id,
                 Err(error) if error.outcome() == Outcome::CeremonyRequired => {
-                    // Publishing a projection carries no controller authority (§12.9), and a signed
-                    // `derivative-relax` is about one message.
+                    // Publishing a projection carries no controller authority (§12.9).
                     return crate::api::reported(
                         operation,
                         Outcome::PolicyDenied,
                         None,
                         Some(
-                            "what is published for you in this space is narrower, by your own decision or with your opt-in to a bridge, and nothing in this build widens it again",
+                            "what is published for you in this space is narrower, by your own decision or with your opt-in to a bridge. Only the person who controls this principal widens it again, with `rtk consent widen`",
                         ),
                     );
                 }
@@ -616,9 +610,11 @@ pub(super) async fn dispatch(
                         rtk_proto::DerivativeValue::Allow => {
                             "What you send in this space from now on may leave it: agents may read it through a gateway, and members may quote, cross-post and snapshot it elsewhere and pass it to webhooks. Bridges still need an opt-in of their own."
                         }
-                        rtk_proto::DerivativeValue::WithinSpace
-                        | rtk_proto::DerivativeValue::Deny => {
-                            "What you wrote and write in this space may not leave it, so an agent behind a gateway cannot read it either. Nothing in this build opens it again."
+                        rtk_proto::DerivativeValue::Deny => {
+                            "What you wrote and write in this space may not leave it, nor be quoted in it, so an agent behind a gateway cannot read it either. What you write from now on stays that way for good, and the space's archive does not take it in, so who joins later does not see it. The person who controls this principal opens what comes after with `rtk consent widen`."
+                        }
+                        rtk_proto::DerivativeValue::WithinSpace => {
+                            "What you wrote and write in this space may not leave it, so an agent behind a gateway cannot read it either. The person who controls this principal opens it again with `rtk consent widen`."
                         }
                     }
                     .into(),

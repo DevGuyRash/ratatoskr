@@ -93,6 +93,8 @@ pub mod ops {
     pub const INTRODUCTION_READ: &str = "introduction.read";
     /// [`IntroductionContent`](super::IntroductionContent).
     pub const INTRODUCTION_CONTENT: &str = "introduction.content";
+    /// [`IntroductionAcross`](super::IntroductionAcross).
+    pub const INTRODUCTION_ACROSS: &str = "introduction.across";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -577,6 +579,10 @@ pub struct BudgetSettled {
     pub disputed: u64,
     pub deduplicated: bool,
 }
+
+/// How long after the deadline of a join its Welcome is still kept for a requester that was added
+/// before that (§4.3): it is a member, and nothing else brings it in.
+pub const WELCOME_KEPT: rtk_types::DurationMs = rtk_types::DurationMs::from_days(14);
 
 /// A join request into a Listed or Unlisted space (§13.9), sealed to the admission key.
 fn zero_request_id() -> rtk_types::RequestId {
@@ -1168,6 +1174,26 @@ pub struct IntroductionRead {
     pub recipient: PrincipalId,
     pub id: IntroductionId,
 }
+/// The sender's side of an introduction to a principal that another broker serves (PRD §18.1): the
+/// caller's broker hands it to the peer that homes `org`, which answers as if it had been asked
+/// itself. The recipient's side needs none of this: its introductions are kept at its own broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroductionAcross {
+    /// The recipient's org, by the sender's own list of partners.
+    pub org: OrgId,
+    pub request: AcrossRequest,
+}
+/// What a sender asks of the recipient's broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcrossRequest {
+    /// Answered with [`IntroductionCards`].
+    Cards(IntroductionCardRead),
+    /// Answered with [`Accepted`].
+    Submit(IntroductionSubmit),
+    /// Answered with [`IntroductionContent`].
+    Read(IntroductionRead),
+}
 /// For the recipient, the introduction and the Welcome; for the sender, the answer, or the refusal
 /// of its Welcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1205,6 +1231,11 @@ frame_body!(
     ops::INTRODUCTION_LIST
 );
 frame_body!(Introductions, caps::SIGNATURE_BINDING, ops::INTRODUCTIONS);
+frame_body!(
+    IntroductionAcross,
+    caps::SIGNATURE_BINDING,
+    ops::INTRODUCTION_ACROSS
+);
 frame_body!(
     IntroductionRead,
     caps::SIGNATURE_BINDING,

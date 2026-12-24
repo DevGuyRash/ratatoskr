@@ -12,10 +12,10 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
     exercise_request(SpaceTemplate::Announce).await;
 }
 
-/// The approver has to compare a short code with the requester first (§13.9), which this build
-/// cannot do for a join request: no approval, and so no Welcome.
+/// The approver first compares a short code with the requester, in a ceremony (§13.9 step 4). The
+/// Add carries its confirmation, and Bob, who approved nothing, admits Carol by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comparison() {
+async fn a_request_into_a_host_confidential_space_is_approved_by_comparing_codes() {
     exercise_request(SpaceTemplate::Team).await;
 }
 
@@ -136,22 +136,37 @@ async fn exercise_request(template: SpaceTemplate) {
         .unwrap();
     alice.endpoint.receive_join_request(bytes).await.unwrap();
     if template == SpaceTemplate::Team {
-        publish(owner_rights).await;
-        for refused in [
-            alice
-                .endpoint
-                .queue_join_decision(request, true)
-                .await
-                .err(),
-            alice.endpoint.approve_join_request(request).await.err(),
-        ] {
-            assert_eq!(
-                refused.unwrap().outcome(),
-                rtk_types::Outcome::CapabilityAbsent
-            );
+        let refused = alice.endpoint.approve_join_request(request).await;
+        assert_eq!(
+            refused.unwrap_err().outcome(),
+            rtk_types::Outcome::CeremonyRequired
+        );
+        let mut proposals = Vec::new();
+        for _ in 0..2 {
+            match alice.endpoint.queue_join_decision(request, true).await {
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => proposals.push(proposal),
+                other => panic!("codes have to be compared: {other:?}"),
+            }
         }
-        assert_eq!(alice.endpoint.join_progress(request).await.unwrap(), None);
-        return;
+        assert_eq!(proposals[0], proposals[1]);
+        let asked = alice.endpoint.join_request(request).await.unwrap();
+        let own = carol.endpoint.join_request(request).await.unwrap();
+        assert_eq!(asked.code, own.code, "both sides see one code");
+        assert_eq!(
+            (asked.proposal, asked.approved),
+            (Some(proposals[0]), false)
+        );
+        let shown = alice.endpoint.proposal(proposals[0]).await.unwrap();
+        let code = own.code.expect("a code to compare");
+        assert!(shown.text.contains(&code), "{}", shown.text);
+        let confirmation = common::confirmed(&alice, proposals[0]).await;
+        alice
+            .endpoint
+            .confirm_redemption(proposals[0], confirmation)
+            .await
+            .unwrap();
+        let asked = alice.endpoint.join_request(request).await.unwrap();
+        assert_eq!((asked.proposal, asked.approved), (None, true));
     }
     if template == SpaceTemplate::Community {
         assert_eq!(

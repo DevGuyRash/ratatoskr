@@ -1,7 +1,6 @@
 //! A person's secret on their own devices (PRD §7.11 "Import from another device", "Revoke and
 //! burn", "rotate", §4.7), through the devices' daemons, each with the custodian process it
-//! supervises, and a broker. A third device confirms what leaves. Nothing is opened for the test:
-//! this is what the version does.
+//! supervises, and a broker. A third device confirms what leaves.
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-bridges/tests/support/deployment.rs"]
 mod deployment;
@@ -139,6 +138,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
             .await
             .unwrap();
     }
+    stated(&[&desk, &laptop]).await;
     confer(&desk, &desk, space, &["secret:create", "secret:use"]).await;
 
     // Each secret has a value of its own: a custodian takes one it knows for the secret it has.
@@ -159,7 +159,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         give(desk, &phone, plan, &fresh()).await
     };
 
-    // ---- Nobody else gets one (§7.11: closed in this version) ----
+    // ---- An agent without a custodian of its own gets none (§7.11) ----
     assert_eq!(
         put(
             &desk,
@@ -167,7 +167,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         )
         .await
         .err(),
-        Some(Outcome::CapabilityAbsent)
+        Some(Outcome::UnsupportedForRecipient)
     );
 
     // ---- It arrives, whatever else was posted ----
@@ -236,6 +236,20 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     assert!(!has(&laptop, late).await, "replaced before it was taken in");
     assert!(has(&laptop, kept).await, "the one nobody took back stands");
 
+    let reply = laptop
+        .daemon
+        .call::<ops::SecretGet>(&SecretRequest { handle: revoked })
+        .await
+        .reply;
+    assert!(
+        matches!(
+            &reply,
+            Reply::Reported { outcome: Outcome::SecretUseDenied { .. }, reason: Some(reason), .. }
+                if reason.contains("its creator revoked it")
+        ),
+        "{reply:?}"
+    );
+
     // ---- Any device of the person's takes back what another one made ----
     let elsewhere = given(&desk).await;
     eventually("one more on the laptop", || has(&laptop, elsewhere)).await;
@@ -245,6 +259,25 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     eventually("its end on the desk, which made it", || async {
         let next = credential(space, VALUE_LEN, &[(me, 5)], &[]);
         replace(&desk, next, Some(elsewhere)).await.is_err()
+    })
+    .await;
+
+    // While the desk is not heard, the laptop is told that its end is not certain yet.
+    let unheard = given(&desk).await;
+    eventually("another one on the laptop", || has(&laptop, unheard)).await;
+    desk.reception.abort();
+    let reply = revoke(&laptop, unheard).await;
+    assert!(
+        matches!(
+            &reply,
+            Reply::Reported { outcome: Outcome::DurablyQueued, reason: Some(reason), .. }
+                if reason.contains("has not confirmed its end")
+        ),
+        "{reply:?}"
+    );
+    desk.reception = tokio::spawn(desk.daemon.context.clone().run_secret_reception());
+    eventually("the desk's own word on it", || async {
+        matches!(revoke(&laptop, unheard).await, Reply::Completed { .. })
     })
     .await;
 
@@ -270,18 +303,22 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let plan = replace(&desk, next, Some(stuck)).await.unwrap();
     staged(&plan, &fresh()).await;
     let cut = |step| failpoints::set(step, failpoints::Action::Error);
-    cut("secret.sent.before");
+    // First the journal never hears of it: the desk says in the space that the old value is over.
+    cut("secret.replaced.before_publication");
     let (_, reply) = confirm(&desk, &phone, plan.proposal.unwrap()).await;
     assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
     eventually("the end of the old value", || async {
         !has(&laptop, stuck).await
     })
     .await;
+    assert_eq!(position().await, before + 1, "only this question's own");
+    cut("secret.sent.before");
+    failpoints::remove("secret.replaced.before_publication");
     tokio::time::sleep(Duration::from_secs(35)).await;
     assert_eq!(
         position().await,
-        before + 2,
-        "one entry for the rotation, and this question's own"
+        before + 3,
+        "one entry for the rotation, and one for each of these questions"
     );
     failpoints::remove("secret.sent.before");
     let generation = async |handle| {
@@ -323,7 +360,11 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
         .reply;
     assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");
     assert!(desk.endpoint().visible_message(message).await.is_ok());
-    assert!(has(&laptop, late).await, "nothing reached it yet");
+    // The journal has nothing of it, and the desk's own word in the space ends it all the same.
+    eventually("the end the desk says in the space", || async {
+        !has(&laptop, late).await
+    })
+    .await;
     failpoints::remove("secret.end.before_publication");
     burn_by_daemon(&desk, message).await;
     eventually("the burn on the laptop", || async {
@@ -347,6 +388,21 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     })
     .await;
 
+    // Stopped right after the end was written, and the journal never answers: the next round has
+    // the endpoint say it, which would otherwise go on vouching for the secret.
+    let written = given(&desk).await;
+    eventually("one more to stop at", || has(&laptop, written)).await;
+    cut("secret.end.written");
+    cut("secret.end.before_publication");
+    let reply = revoke(&desk, written).await;
+    assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
+    eventually("the end said in the space", || async {
+        !has(&laptop, written).await
+    })
+    .await;
+    failpoints::remove("secret.end.written");
+    failpoints::remove("secret.end.before_publication");
+
     // ---- A device that is removed keeps nothing ----
     world
         .remove((&desk.member, &desk.client), space, laptop.member.device)
@@ -356,23 +412,23 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     })
     .await;
 
-    let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
-    for root in [
-        world.dir.path(),
-        homes[0].path(),
-        homes[1].path(),
-        desk.state.path(),
-        laptop.state.path(),
-        desk.member.dir.path(),
-        laptop.member.dir.path(),
-        agent.member.dir.path(),
-    ] {
-        let leaks = scanner.scan_dir(root).unwrap();
-        assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
-    }
+    // What a running device holds open, its socket among it, is no stored file to read.
+    let mut stored = Vec::new();
     for party in [desk, laptop, agent] {
-        party.stop().await;
+        stored.push(party.stop().await);
     }
     first_supervisor.shutdown().await.unwrap();
     second_supervisor.shutdown().await.unwrap();
+    let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
+    for root in [world.dir.path(), homes[0].path(), homes[1].path()]
+        .into_iter()
+        .chain(
+            stored
+                .iter()
+                .flat_map(|(member, state)| [member.dir.path(), state.path()]),
+        )
+    {
+        let leaks = scanner.scan_dir(root).unwrap();
+        assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
+    }
 }

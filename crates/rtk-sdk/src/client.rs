@@ -232,10 +232,10 @@ pub enum SessionStep {
     /// Opening the session: reading the identity and the spaces the handshake and the resume
     /// are made from.
     Start,
-    /// Resuming the spaces: reading their cursors.
+    /// Resuming the spaces: reading their cursors, and which of them this device leaves.
     Resume,
     /// Reporting the receipts and typed denials queued for the broker, and clearing them once
-    /// they are sent.
+    /// they are sent, and asking how the pending quorum wakes stand.
     Reports,
 }
 
@@ -300,6 +300,12 @@ const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 /// stay queued, so a receipt or denial that cannot be sent is sent when the client is started
 /// again.
 pub const MAX_APPLY_ATTEMPTS: u32 = 8;
+
+/// How long a partner's broker has for the two answers that all its spaces wait for, and how long a
+/// round goes on to begin with another of its spaces.
+const PARTNER_LIMIT: Duration = Duration::from_secs(20);
+/// How long one space of a partner's may take in a round. What was read of its burns stays read.
+const PARTNER_SPACE_LIMIT: Duration = Duration::from_secs(60);
 
 impl BrokerClient {
     /// Fetch a nonce-bound authority snapshot from the live native broker, then apply its
@@ -430,6 +436,113 @@ impl BrokerClient {
             .await?;
         self.endpoint
             .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
+            .await
+    }
+
+    /// Take part in the spaces that partners' brokers sequence (§18.1): read each one's authority
+    /// feeds and compare this device's state with what it has seen of it, once in the life of this
+    /// process. Until that is done the spaces of that broker wait. Then, space by space, replay the
+    /// burns, and return to a space that an older copy of the state gave up.
+    ///
+    /// Nothing of the own broker's waits for it, so a driver calls this apart from the upkeep of
+    /// home, when [`Endpoint::partners_due`] says so. The partners are asked at the same time. One
+    /// that is away is asked again with the next call, and one that is slow goes on there with the
+    /// space after the last.
+    pub async fn follow_partners(&self) -> Result<()> {
+        let partners = self
+            .endpoint
+            .run(|ctx| crate::sequencer::partners(ctx))
+            .await?;
+        let followed = futures::future::join_all(
+            partners
+                .into_iter()
+                .map(|partner| async move { (partner, self.follow(partner).await) }),
+        );
+        for (partner, done) in followed.await {
+            match done {
+                Ok(()) => {}
+                Err(error) if receive::item_error(&error) => {
+                    tracing::info!(target: "rtk_sdk", org = %partner.org, outcome = %error.outcome(), "a partner's server did not answer everything; what is open waits");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    async fn follow(&self, partner: crate::sequencer::Partner) -> Result<()> {
+        let began = tokio::time::Instant::now();
+        // The two answers every space there waits for come first, however many there are.
+        tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
+            .await
+            .unwrap_or(Err(Outcome::TimedOut.into()))?;
+        let mut failure = None;
+        let round = self
+            .endpoint
+            .run(move |ctx| crate::sequencer::round(ctx, &partner))
+            .await?;
+        let last = round.last().copied();
+        for space in round {
+            let done = async {
+                self.synchronize_burns_in(vec![space]).await?;
+                self.endpoint.return_to_partner(self, space).await
+            };
+            let done = tokio::time::timeout(PARTNER_SPACE_LIMIT, done).await;
+            if let Err(error) = done.unwrap_or(Err(Outcome::TimedOut.into())) {
+                failure.get_or_insert(error);
+            }
+            let open = (Some(space) != last).then_some(space);
+            self.endpoint
+                .run(move |ctx| {
+                    crate::sequencer::reached(ctx, &partner, open);
+                    Ok(())
+                })
+                .await?;
+            if began.elapsed() >= PARTNER_LIMIT {
+                break;
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn listen_to(&self, partner: crate::sequencer::Partner) -> Result<()> {
+        // The feeds come before the comparison: what waited in those spaces is judged under them as
+        // it comes in, and it comes once the comparison is done.
+        let fed = crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await;
+        // A space that removed this device while it was away refuses the question about all of them,
+        // until the device has read its removal there. So it reads on under what it has.
+        let refused = matches!(&fed, Err(error) if error.outcome() == Outcome::NotFound);
+        self.endpoint
+            .run_changed(move |ctx| {
+                crate::sequencer::set_unfed(ctx, &partner, refused);
+                Ok(())
+            })
+            .await?;
+        if !refused {
+            fed?;
+        }
+        if !self
+            .endpoint
+            .run(move |ctx| Ok(crate::sequencer::is_compared(ctx, &partner)))
+            .await?
+        {
+            self.compare_with(partner).await?;
+        }
+        Ok(())
+    }
+
+    async fn compare_with(&self, partner: crate::sequencer::Partner) -> Result<()> {
+        let challenge = self.endpoint.partner_challenge(partner).await?;
+        let nonce = challenge.nonce;
+        let capability = caps::SIGNATURE_BINDING
+            .parse()
+            .map_err(|_| SdkError::Invalid("capability"))?;
+        let frame = self
+            .domain_request(capability, "endpoint.startup".into(), challenge)
+            .await?;
+        let evidence = rtk_codec::from_slice(&frame.body)?;
+        self.endpoint
+            .compare_with_partner(partner, nonce, evidence)
             .await
     }
 
@@ -628,7 +741,7 @@ impl BrokerClient {
                         )? {
                             notice
                                 .annotation
-                                .verify(&ctx.inner.trust.broker)
+                                .verify(&crate::sequencer::key(ctx, target.space)?)
                                 .map_err(|_| crate::store::corrupt("burn notice"))?;
                             if notice
                                 .notice
@@ -812,7 +925,8 @@ struct StepAttempts {
 }
 
 impl StepAttempts {
-    /// Take `step`. Its failures so far no longer count once it completes. One that fails ends the
+    /// Take `step`, all of it: its failures so far no longer count once it completes, so a pass that
+    /// took it in parts would never reach the bound for the later ones. One that fails ends the
     /// session with `current` still naming it, for [`StepAttempts::ended`] to charge.
     async fn take<T>(
         &mut self,
@@ -1128,7 +1242,7 @@ async fn read_feeds<T: FrameTransport>(
     }
     let deadline = tokio::time::Instant::now() + FEEDS_DEADLINE;
     for _ in 0..FEED_ROUNDS {
-        let (query, mut frame) = match ask_feeds(endpoint).await {
+        let (query, mut frame) = match ask_feeds(endpoint, None).await {
             Ok(asked) => asked,
             Err(error) if receive::item_error(&error) => return Ok(others),
             Err(error) => return Err(error),
@@ -1157,7 +1271,7 @@ async fn read_feeds<T: FrameTransport>(
             tracing::info!(target: "rtk_sdk", %outcome, "the authority feeds were refused");
             return Ok(others);
         }
-        match take_feeds(endpoint, query, &answer).await {
+        match take_feeds(endpoint, None, query, &answer).await {
             Ok((FeedRound::Complete, _)) => return Ok(others),
             Ok(_) => {}
             Err(error) if receive::item_error(&error) => {
@@ -1444,18 +1558,10 @@ async fn run_session<T: FrameTransport>(
             // Spaces joined since the session started are resumed from their cursors too.
             if *sending {
                 steps
-                    .take(
-                        SessionStep::Resume,
-                        resume(endpoint, &mut session, &mut inflight, native),
-                    )
-                    .await?;
-            }
-            if *sending {
-                steps
-                    .take(
-                        SessionStep::Reports,
-                        ask_to_leave(endpoint, &mut session, &mut inflight),
-                    )
+                    .take(SessionStep::Resume, async {
+                        resume(endpoint, &mut session, &mut inflight, native).await?;
+                        ask_to_leave(endpoint, &mut session, &mut inflight).await
+                    })
                     .await?;
             }
             if *sending
@@ -1466,13 +1572,11 @@ async fn run_session<T: FrameTransport>(
                 return Ok(end);
             }
             due = steps
-                .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
-                .await?;
-            steps
-                .take(
-                    SessionStep::Reports,
-                    read_quorums(endpoint, &mut session, &mut inflight),
-                )
+                .take(SessionStep::Reports, async {
+                    let more = flush_receipts(endpoint, &mut session).await?;
+                    read_quorums(endpoint, &mut session, &mut inflight).await?;
+                    Ok(more)
+                })
                 .await?;
         }
         let mut reads = Vec::new();
@@ -1638,6 +1742,8 @@ async fn resume<T: FrameTransport>(
                         | SpaceState::Closed
                 ) || subscribed.get(&record.space) == Some(&record.joined_at)
                     || later.contains(&record.space)
+                    || !crate::sequencer::followed(ctx, record.space)?
+                    || crate::secret_gate::feeds_first(ctx, record.space)?
                     || !crate::device_rotation::resumable(ctx, &record)?
                 {
                     continue;
@@ -1994,7 +2100,10 @@ async fn handle_frame(
     } else if frame.is::<SendAccepted>() {
         let accepted: SendAccepted = frame.open()?;
         if let Some(id) = inflight.sends.remove(&frame.corr) {
-            let broker = endpoint.inner.trust.broker;
+            let space = accepted.annotation.statement.space;
+            let broker = endpoint
+                .run(move |ctx| crate::sequencer::key(ctx, space))
+                .await?;
             accepted.receipt.verify(&broker)?;
             let (annotation, wake) = (accepted.annotation, accepted.wake);
             let at = (annotation.statement.space, annotation.statement.seq);
@@ -2249,7 +2358,8 @@ async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<b
                         outbox::load(ctx.tx, id)?.filter(outbox::OutboxEntry::waits)
                     {
                         if other == Outcome::PolicyInputStale
-                            && outbox::signed_before_change(ctx, &entry)?
+                            && (outbox::signed_before_change(ctx, &entry)?
+                                || outbox::may_hear_of_change(ctx, &entry)?)
                         {
                             return Ok(false);
                         }
