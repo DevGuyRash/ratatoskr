@@ -2,9 +2,9 @@
 //!
 //! Nothing here elevates: the caller is already root. Every path is checked for another
 //! account's write access before it is used, what may be installed is decided by the release
-//! channel ([`crate::release`], §7.8) under the trust the first installation pinned, and the
-//! receipt is written before anything else, so that an interrupted run is finished by the next one
-//! or removed by `uninstall`.
+//! channel ([`crate::release`], §7.8) under the trust the first installation pinned, or the one its
+//! signers put in the place of that, and the receipt is written before anything else, so that an
+//! interrupted run is finished by the next one or removed by `uninstall`.
 //!
 //! # An upgrade and its way back
 //!
@@ -84,8 +84,9 @@ pub struct SystemInstaller {
     pub conformance: Option<PathBuf>,
     /// The `rtk-cell-init` that record names, for veiled uses (§7.11 T-CELL).
     pub cell_init: Option<PathBuf>,
-    /// The release trust (`ReleaseTrust`) to pin. Required first; only the signers it names, by a
-    /// rotation, ever change it.
+    /// The release trust (`ReleaseTrust`) to pin. Required first. Afterwards only the signers it
+    /// names change it, by a rotation or a change of trust that a release record carries. One named
+    /// then has to be what those changes lead to.
     pub release_trust: Option<PathBuf>,
     /// Bridges to run, each with its operator's configuration.
     pub bridges: BTreeMap<BridgePlatform, PathBuf>,
@@ -127,6 +128,10 @@ fn privilege(root: &Path) -> Result<()> {
 /// The installer's own state: what the release channel accepted, and what an upgrade in progress
 /// can go back to. Root's alone.
 const STATE: &str = "/var/lib/rtk-installer";
+
+fn pinned_trust(root: &Path) -> PathBuf {
+    within(root, &Path::new(STATE).join("release-trust.rce"))
+}
 
 /// Only one installer works on a root at a time. The lock is on a directory only root can open,
 /// so no other account can hold it, and it ends with the process.
@@ -283,6 +288,7 @@ impl SystemInstaller {
     fn plan(
         &self,
         channel: &mut rtk_kt::ReleaseChannel,
+        trust: &rtk_kt::ReleaseTrust,
         services: &BTreeSet<Service>,
         old: Option<&Receipt>,
     ) -> Result<BTreeMap<PathBuf, Put>> {
@@ -320,6 +326,7 @@ impl SystemInstaller {
                 let bytes = source(path, MAX_FILE)?;
                 crate::release::accept_file(
                     channel,
+                    trust,
                     &decoded(&bytes)?,
                     &binary,
                     rtk_env::SystemClock.now(),
@@ -327,12 +334,19 @@ impl SystemInstaller {
                 .map_err(|error| {
                     Error::refused(
                         rtk_types::HasOutcome::outcome(&error),
-                        "the release signers, log or downgrade rule do not allow this executable",
+                        "the release signers, log, downgrade rule or pinned trust do not allow this executable",
                     )
                 })?;
                 put(RELEASE.into(), bytes, 0o644);
             }
             None => {
+                if !channel.has_trusted(trust).map_err(|error| {
+                    Error::refused(rtk_types::HasOutcome::outcome(&error), "release trust")
+                })? {
+                    return Err(Error::denied(
+                        "another release trust comes only with a release whose signers changed it",
+                    ));
+                }
                 if old.is_none_or(|old| !old.recorded(&executable(), &hex(digest))) {
                     return Err(Error::refused(
                         Outcome::SignatureInvalid,
@@ -460,7 +474,7 @@ impl SystemInstaller {
             settle(root)?;
             old = read_receipt(root)?;
         }
-        let mut channel = self.channel(old.as_ref())?;
+        let (mut channel, trust) = self.channel(old.as_ref())?;
         let operator = self
             .operator
             .clone()
@@ -492,7 +506,18 @@ impl SystemInstaller {
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
         }
-        let plan = self.plan(&mut channel, &services, old.as_ref())?;
+        let plan = self.plan(&mut channel, &trust, &services, old.as_ref())?;
+        let bytes =
+            rtk_codec::to_vec(channel.trust()).map_err(|_| Error::malformed("release trust"))?;
+        if read_root_owned(&pinned_trust(root), MAX_FILE)? != bytes {
+            // The channel's own state decides. This file is for whoever reads what is pinned, and
+            // for a channel whose state was lost.
+            replace(&pinned_trust(root), &bytes, 0o600, 0)?;
+            eprintln!(
+                "rtkd: the release signers changed what this installation trusts: the log is now {:?}",
+                channel.trust().origin
+            );
+        }
         let signers = channel.signers().map_err(|error| {
             Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
         })?;
@@ -583,39 +608,40 @@ impl SystemInstaller {
         ))
     }
 
-    /// The release channel this installation pinned, or the one this first run pins (§7.8).
-    fn channel(&self, old: Option<&Receipt>) -> Result<rtk_kt::ReleaseChannel> {
+    /// The release channel this installation pinned, or the one this first run pins (§7.8), and the
+    /// trust that the release has to lead to: the one given, or else the pinned one.
+    fn channel(
+        &self,
+        old: Option<&Receipt>,
+    ) -> Result<(rtk_kt::ReleaseChannel, rtk_kt::ReleaseTrust)> {
         let root = self.root.as_path();
-        let pinned = within(root, &Path::new(STATE).join("release-trust.rce"));
         let given = self
             .release_trust
             .as_ref()
             .map(|path| source(path, MAX_FILE))
             .transpose()?;
-        let bytes = if old.is_none() {
-            // Nothing is installed: what an earlier refused run named pins nothing.
-            given.ok_or_else(|| Error::malformed("a first installation pins its release trust"))?
-        } else {
-            let held = read_root_owned(&pinned, MAX_FILE)?;
-            if given.is_some_and(|given| given != held) {
-                return Err(Error::denied(
-                    "an upgrade keeps the release trust the installation pinned",
-                ));
-            }
-            held
-        };
         let database = within(root, &Path::new(STATE).join("release.db"));
-        if old.is_none() {
+        let pinned = if old.is_none() {
+            // Nothing is installed: what an earlier refused run named pins nothing.
+            let given = given
+                .as_ref()
+                .ok_or_else(|| Error::malformed("a first installation pins its release trust"))?;
+            let pinned = decoded(given)?;
             for suffix in ["", "-wal", "-shm"] {
                 let mut path = database.clone().into_os_string();
                 path.push(suffix);
                 remove(Path::new(&path))?;
             }
-        }
-        replace(&pinned, &bytes, 0o600, 0)?;
-        rtk_kt::ReleaseChannel::open(&database, decoded(&bytes)?).map_err(|error| {
-            Error::refused(rtk_types::HasOutcome::outcome(&error), "release trust")
-        })
+            replace(&pinned_trust(root), given, 0o600, 0)?;
+            pinned
+        } else {
+            decoded(&read_root_owned(&pinned_trust(root), MAX_FILE)?)?
+        };
+        let trust = match given {
+            Some(given) => decoded(&given)?,
+            None => pinned.clone(),
+        };
+        Ok((crate::release::open(&database, &pinned)?, trust))
     }
 
     /// Accounts, state and files this installation did not make are never adopted: an uninstall
