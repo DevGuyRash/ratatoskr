@@ -93,6 +93,13 @@ pub fn provision(desk: &secret::Fixture, state: &Path) {
     .unwrap();
 }
 
+/// Start `laptop` again and bring it to the desk's broker, which its configuration does not name.
+pub async fn restarted(desk: &secret::Fixture, laptop: &mut Daemon) -> Value {
+    laptop.restart().await;
+    let up = json!({"broker": desk.remote, "display_name": null}).to_string();
+    completes("the laptop at the broker", laptop, &["up", "--args", &up]).await
+}
+
 /// Make `laptop`, which [`provision`] prepared, a device of the desk's person and a member of the
 /// space the desk keeps its secrets in.
 pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
@@ -116,9 +123,7 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
     .await;
     let installed = link(laptop, json!({"step": "install", "approval": approval})).await;
     assert_eq!(installed["status"], "completed", "{installed}");
-    laptop.restart().await;
-    let up = json!({"broker": desk.remote, "display_name": null}).to_string();
-    let up = completes("the laptop at the broker", laptop, &["up", "--args", &up]).await;
+    let up = restarted(desk, laptop).await;
     assert_eq!(up["principal"], json!(desk.up.principal), "{up}");
 
     let space = json!(desk.up.solo.space);
