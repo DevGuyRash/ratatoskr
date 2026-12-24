@@ -705,8 +705,20 @@ impl Endpoint {
     /// ([`refresh_authority`](crate::BrokerClient::refresh_authority)) for this endpoint to stay
     /// ready: before they are too old to act on, not after.
     pub async fn authority_due(&self) -> Result<bool> {
-        self.run(|ctx| crate::facts::authority_due(ctx.tx, ctx.now))
-            .await
+        self.run(|ctx| {
+            if crate::facts::authority_due(ctx.tx, ctx.now)? {
+                return Ok(true);
+            }
+            for partner in crate::sequencer::partners(ctx)? {
+                if !crate::sequencer::is_compared(ctx, &partner)
+                    || crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
     }
     pub async fn require_fresh_authority(&self) -> Result<()> {
         self.run(|ctx| {
@@ -724,7 +736,7 @@ fn queue_authority(
     principal: PrincipalId,
     rules: AuthorityRules,
 ) -> Result<OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
     if ctx.principal()? != record.policy.creator || !record.policy.rights.contains_key(&principal) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));

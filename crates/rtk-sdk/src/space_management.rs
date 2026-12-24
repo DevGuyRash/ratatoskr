@@ -620,7 +620,7 @@ impl Endpoint {
                         _ => false,
                     });
             if !protective {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, space)?;
             }
             next.policy.history_none = matches!(group.history, rtk_mls::HistoryPolicy::None);
             if group.membership != record.group.membership {
@@ -1379,7 +1379,10 @@ impl Endpoint {
             }
         };
         self.run_changed(move |ctx| {
-            accepted.receipt.verify(&ctx.inner.trust.broker)?;
+            let space = accepted.annotation.statement.space;
+            accepted
+                .receipt
+                .verify(&crate::sequencer::key(ctx, space)?)?;
             crate::receive::take(
                 ctx,
                 crate::receive::Sequenced::Accepted {

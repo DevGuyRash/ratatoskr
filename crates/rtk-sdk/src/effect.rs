@@ -518,7 +518,7 @@ pub(crate) fn verify_local_permit(
     target: &str,
 ) -> Result<()> {
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, permit.space)?;
     let key = log_key(permit.space, permit.request);
     let log = read_log(ctx, &key)?.ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
     let record = log
@@ -739,7 +739,7 @@ impl EffectRunner {
     ) -> Result<Zeroizing<Vec<u8>>> {
         self.endpoint
             .run_changed(move |ctx| {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, space)?;
                 crate::recovery_evidence::require_ready(ctx)?;
                 let held = crate::request::require(ctx.tx, space, request)?;
                 if held.history_only {
@@ -2448,7 +2448,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let approvals = self
             .endpoint()
             .run(move |ctx| {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, space)?;
                 let record = space::load(ctx.tx, space)?;
                 let args = crate::request::args(ctx.tx, space, request)?;
                 crate::approval::plan(ctx, &record, &held, &held.op, &args)

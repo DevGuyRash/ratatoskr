@@ -18,6 +18,7 @@ use rtk_crypto::VerifyingKey;
 use rtk_proto::{BrokerId, DeliveryAnnotation, SignedAnnotation};
 use rtk_types::{OrgId, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::endpoint::{Ctx, TrustAnchors};
 use crate::store::Tx;
@@ -61,14 +62,79 @@ pub(crate) fn verify_item<'a>(
     Ok(annotation.verify(&key(ctx, annotation.statement.space)?)?)
 }
 
-/// Whether this endpoint still takes and sends anything in `space`: its own broker sequences it, or
-/// one the installed list names with the key the space was joined under.
-pub(crate) fn followed(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
-    let Some(partner) = partner(tx, space)? else {
-        return Ok(true);
-    };
+/// Whether this endpoint takes and sends anything in `space` now: its own broker sequences it, or
+/// one that the installed list names with the key the space was joined under, and that this
+/// process has compared its state with ([`compared`]).
+pub(crate) fn followed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    match partner(ctx.tx, space)? {
+        Some(partner) => Ok(listed(ctx.tx, &partner)? && is_compared(ctx, &partner)),
+        None => Ok(true),
+    }
+}
+
+/// Whether the installed list names `partner` with the key it has here.
+pub(crate) fn listed(tx: &Tx<'_>, partner: &Partner) -> Result<bool> {
     Ok(crate::partner::find(tx, partner.org)?
         .is_some_and(|listed| listed.broker.broker == partner.key))
+}
+
+/// The spaces that wait for a partner's broker ([`followed`]).
+pub(crate) fn waiting(ctx: &Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
+    let mut spaces = BTreeSet::new();
+    for record in elsewhere(ctx)? {
+        if !followed(ctx, record.space)? {
+            spaces.insert(record.space);
+        }
+    }
+    Ok(spaces)
+}
+
+/// The spaces of this endpoint that a partner sequences.
+fn elsewhere(ctx: &Ctx<'_>) -> Result<Vec<crate::space::SpaceRecord>> {
+    if ctx.tx.scan::<Partner>(ELSEWHERE, &[])?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut records = Vec::new();
+    for record in crate::space::all(ctx.tx)? {
+        if partner(ctx.tx, record.space)?.is_some() {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+/// The listed partners whose brokers sequence a space this endpoint still reads.
+pub(crate) fn partners(ctx: &Ctx<'_>) -> Result<Vec<Partner>> {
+    let mut partners: Vec<Partner> = Vec::new();
+    for record in elsewhere(ctx)? {
+        if let Some(partner) = partner(ctx.tx, record.space)?
+            && crate::rejoin::reads_feeds(ctx, &record)?
+            && !partners.contains(&partner)
+            && listed(ctx.tx, &partner)?
+        {
+            partners.push(partner);
+        }
+    }
+    Ok(partners)
+}
+
+/// This process has compared its state with `partner`'s record of this device, or began with that
+/// partner itself. A reopened database may be an older copy, which a broker that saw the newer
+/// state can tell (§4.6); until each has been asked, the spaces it sequences wait. The others go on.
+pub(crate) fn compared(ctx: &Ctx<'_>, partner: &Partner) {
+    ctx.inner
+        .partners_compared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(BrokerId::from_key(&partner.key));
+}
+
+pub(crate) fn is_compared(ctx: &Ctx<'_>, partner: &Partner) -> bool {
+    ctx.inner
+        .partners_compared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&BrokerId::from_key(&partner.key))
 }
 
 /// The partner that `named`, the sequencer an invitation names, belongs to; `None` for the home
@@ -93,7 +159,18 @@ pub(crate) fn named(ctx: &Ctx<'_>, named: Option<BrokerId>) -> Result<Option<Par
 /// This endpoint joins `space`, which `partner` sequences.
 pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, partner: Option<Partner>) -> Result<()> {
     match partner {
-        Some(partner) => ctx.tx.put(ELSEWHERE, space.as_bytes(), &partner),
+        Some(partner) => {
+            // The first space with this partner: it has nothing of this device to compare with.
+            if !ctx
+                .tx
+                .scan::<Partner>(ELSEWHERE, &[])?
+                .iter()
+                .any(|(_, known)| known.key == partner.key)
+            {
+                compared(ctx, &partner);
+            }
+            ctx.tx.put(ELSEWHERE, space.as_bytes(), &partner)
+        }
         None => ctx.tx.delete(ELSEWHERE, space.as_bytes()),
     }
 }

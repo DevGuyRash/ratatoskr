@@ -654,7 +654,7 @@ fn authorize_creation(
     capability: &rtk_proto::CapabilityRef,
 ) -> Result<BTreeSet<rtk_policy::Right>> {
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, declaration.space)?;
     let record = crate::space::load(ctx.tx, declaration.space)?;
     // A link an agent makes is an effect of its own, and it makes none while this device may have
     // missed a stop.
@@ -907,7 +907,7 @@ fn plan(
     let record = crate::space::load(ctx.tx, input.space)?;
     crate::space::require_sendable(&record)?;
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, input.space)?;
     if !rtk_policy::link_grants_allowed(&ctx.inner.registry, &input.rights) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -1014,7 +1014,7 @@ enum Cause {
 }
 
 fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, d.space)?;
     crate::recovery_evidence::require_ready(ctx)?;
     if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
         for (seq, digest) in sources {
@@ -1051,7 +1051,7 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     }
     // The creator's own authority: role rights, grants, restrictions and revocation, now.
     let record = crate::space::load(ctx.tx, d.space)?;
-    let marks = crate::facts::marks(ctx.tx)?;
+    let marks = crate::facts::marks_in(ctx, d.space)?;
     if d.creator_revocation_ids
         .iter()
         .any(|id| marks.revoked.contains(id))

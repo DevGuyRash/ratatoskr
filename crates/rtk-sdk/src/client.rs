@@ -428,8 +428,64 @@ impl BrokerClient {
                 challenge,
             )
             .await?;
-        self.endpoint
+        let state = self
+            .endpoint
             .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
+            .await?;
+        if state == crate::StartupState::Normal {
+            self.follow_partners().await?;
+        }
+        Ok(self.endpoint.startup_state())
+    }
+
+    /// Take part in the spaces that partners' brokers sequence (§18.1): compare this device's state
+    /// with what each has seen of it, once in the life of this process, and read each one's
+    /// authority feeds. Until both are done the spaces of that broker wait, and only those. A
+    /// broker that cannot be reached is asked again with the next refresh. Returns whether a burn
+    /// the feeds named still waits for the burn feed's own replay.
+    pub async fn follow_partners(&self) -> Result<bool> {
+        let partners = self
+            .endpoint
+            .run(|ctx| {
+                let mut due = Vec::new();
+                for partner in crate::sequencer::partners(ctx)? {
+                    let compared = crate::sequencer::is_compared(ctx, &partner);
+                    due.push((partner, compared));
+                }
+                Ok(due)
+            })
+            .await?;
+        let mut waiting = false;
+        for (partner, compared) in partners {
+            let followed = async {
+                if !compared {
+                    self.compare_with(partner).await?;
+                }
+                crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await
+            };
+            match followed.await {
+                Ok(burns) => waiting |= burns,
+                Err(error) if receive::item_error(&error) => {
+                    tracing::info!(target: "rtk_sdk", org = %partner.org, outcome = %error.outcome(), "a partner's server did not answer; its spaces wait");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(waiting)
+    }
+
+    async fn compare_with(&self, partner: crate::sequencer::Partner) -> Result<()> {
+        let challenge = self.endpoint.partner_challenge(partner).await?;
+        let nonce = challenge.nonce;
+        let capability = caps::SIGNATURE_BINDING
+            .parse()
+            .map_err(|_| SdkError::Invalid("capability"))?;
+        let frame = self
+            .domain_request(capability, "endpoint.startup".into(), challenge)
+            .await?;
+        let evidence = rtk_codec::from_slice(&frame.body)?;
+        self.endpoint
+            .compare_with_partner(partner, nonce, evidence)
             .await
     }
 
@@ -1128,7 +1184,7 @@ async fn read_feeds<T: FrameTransport>(
     }
     let deadline = tokio::time::Instant::now() + FEEDS_DEADLINE;
     for _ in 0..FEED_ROUNDS {
-        let (query, mut frame) = match ask_feeds(endpoint).await {
+        let (query, mut frame) = match ask_feeds(endpoint, None).await {
             Ok(asked) => asked,
             Err(error) if receive::item_error(&error) => return Ok(others),
             Err(error) => return Err(error),
@@ -1157,7 +1213,7 @@ async fn read_feeds<T: FrameTransport>(
             tracing::info!(target: "rtk_sdk", %outcome, "the authority feeds were refused");
             return Ok(others);
         }
-        match take_feeds(endpoint, query, &answer).await {
+        match take_feeds(endpoint, None, query, &answer).await {
             Ok((FeedRound::Complete, _)) => return Ok(others),
             Ok(_) => {}
             Err(error) if receive::item_error(&error) => {
@@ -1638,6 +1694,7 @@ async fn resume<T: FrameTransport>(
                         | SpaceState::Closed
                 ) || subscribed.get(&record.space) == Some(&record.joined_at)
                     || later.contains(&record.space)
+                    || !crate::sequencer::followed(ctx, record.space)?
                     || !crate::device_rotation::resumable(ctx, &record)?
                 {
                     continue;
@@ -1994,7 +2051,10 @@ async fn handle_frame(
     } else if frame.is::<SendAccepted>() {
         let accepted: SendAccepted = frame.open()?;
         if let Some(id) = inflight.sends.remove(&frame.corr) {
-            let broker = endpoint.inner.trust.broker;
+            let space = accepted.annotation.statement.space;
+            let broker = endpoint
+                .run(move |ctx| crate::sequencer::key(ctx, space))
+                .await?;
             accepted.receipt.verify(&broker)?;
             let (annotation, wake) = (accepted.annotation, accepted.wake);
             let at = (annotation.statement.space, annotation.statement.seq);

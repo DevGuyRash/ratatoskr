@@ -102,7 +102,7 @@ fn zero_head() -> FeedHead {
 }
 
 fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
-    let marks = facts::marks(ctx.tx)?;
+    let marks = facts::marks_in(ctx, space)?;
     let record = space::find(ctx.tx, space)?;
     Ok(HighWaterMarks {
         sequencer_generation: facts::sequencer_generation(ctx.tx, space)?,
@@ -115,7 +115,7 @@ fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
 
 fn stamp(ctx: &Ctx<'_>, space: SpaceId) -> Result<FreshnessStamp> {
     let record = space::load(ctx.tx, space)?;
-    let marks = facts::marks(ctx.tx)?;
+    let marks = facts::marks_in(ctx, space)?;
     let stamp = FreshnessStamp {
         sequencer_generation: facts::sequencer_generation(ctx.tx, space)?.unwrap_or(Generation(0)),
         policy_generation: record.policy.generation,

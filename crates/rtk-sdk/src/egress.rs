@@ -286,7 +286,7 @@ impl Endpoint {
         org: Option<Signed<OrgEgressAttestation>>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, declaration.space)?;
             if declaration.member != ctx.principal()? || declaration.device != ctx.inner.device {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -349,7 +349,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             crate::space::require_sendable(&record)?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let declaration = declarations(ctx, space)?
                 .into_iter()
                 .find(|d| d.declaration().device == ctx.inner.device)
@@ -385,7 +385,7 @@ impl Endpoint {
     }
     pub async fn reattest_admission(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "invite", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());

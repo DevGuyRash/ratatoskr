@@ -142,7 +142,7 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     {
         return Err(Outcome::Malformed.into());
     }
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, plan.space)?;
     crate::recovery_evidence::require_ready(ctx)?;
     let space = crate::space::load(ctx.tx, plan.space)?;
     crate::space::require_sendable(&space)?;

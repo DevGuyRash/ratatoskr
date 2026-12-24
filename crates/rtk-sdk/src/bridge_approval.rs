@@ -406,7 +406,7 @@ fn decision<'a, S: Standing>(
         threshold: record.policy.approval_threshold.max(1),
         human_required: true,
         at: ctx.now,
-        standing_fresh: approval::standing_fresh(ctx)?,
+        standing_fresh: approval::standing_fresh(ctx, record.space)?,
         posture: true,
     })
 }
@@ -768,7 +768,7 @@ impl Endpoint {
                 space::SpaceState::Removed => return Ok(false),
                 _ => return Err(Outcome::PolicyDenied.into()),
             }
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let me = ctx.principal()?;
             let row: Option<HeldAttachment> =
                 ctx.tx.get(ANNOUNCED, &row_key(space, registration))?;
@@ -926,11 +926,15 @@ impl HeldAttachment {
     }
     /// Whether no revocation had ended it at `at`. What was sequenced after the last this endpoint
     /// heard of revocations counts only while that is recent enough to act on.
-    fn unrevoked(&self, ctx: &crate::endpoint::Ctx<'_>, at: Timestamp) -> Result<bool> {
-        let heard = crate::facts::marks(ctx.tx)?.revocation;
+    fn unrevoked(
+        &self,
+        ctx: &crate::endpoint::Ctx<'_>,
+        space: SpaceId,
+        at: Timestamp,
+    ) -> Result<bool> {
+        let heard = crate::facts::marks_in(ctx, space)?.revocation;
         if heard.is_none_or(|(_, heard)| heard < at)
-            && crate::receive::verdict(crate::facts::require_fresh_authority(ctx.tx, ctx.now))?
-                .is_err()
+            && crate::receive::verdict(crate::facts::require_fresh_in(ctx, space))?.is_err()
         {
             return Ok(false);
         }
@@ -1224,7 +1228,7 @@ pub(crate) fn is_bridge(
         if row.attachment.bridge == principal
             && row.attachment.platform == platform
             && row.covers(message, at)
-            && row.unrevoked(ctx, at)?
+            && row.unrevoked(ctx, record.space, at)?
         {
             return Ok(true);
         }

@@ -2133,6 +2133,8 @@ impl Endpoint {
                 if slots == 0 {
                     return Ok((redrives, Vec::new()));
                 }
+                let mut unread = unread;
+                unread.extend(crate::sequencer::waiting(ctx)?);
                 let reading = Reading {
                     unread,
                     read,

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, TrustAnchors};
 use crate::error::{Result, SdkError};
+use crate::sequencer::Partner;
 use crate::store::{Tx, kind, seq_key};
 
 /// One entry of a principal's append-only device-set chain: a signed certificate and the key
@@ -1125,6 +1126,47 @@ pub(crate) fn put_sequencer_generation(
 
 const MARKS: &[u8] = b"marks";
 
+/// What is kept once for the feeds of each broker that sequences spaces of this endpoint: under
+/// `name` for the home broker's, and by its org for a partner's.
+fn kept_at(name: &[u8], at: Option<&Partner>) -> Vec<u8> {
+    match at {
+        None => name.to_vec(),
+        Some(partner) => [name, b"/", partner.org.as_bytes()].concat(),
+    }
+}
+
+/// How far this endpoint has read the feeds of the partner's broker `at`; none for one never read.
+fn partner_marks(tx: &Tx<'_>, at: &Partner) -> Result<Marks> {
+    Ok(tx
+        .get(kind::SINGLETON, &kept_at(MARKS, Some(at)))?
+        .unwrap_or_default())
+}
+
+/// Forget how current the partners' feeds are: a restored device reads them anew.
+pub(crate) fn forget_partner_marks(tx: &Tx<'_>) -> Result<()> {
+    for org in crate::partner::orgs(tx)? {
+        tx.delete(kind::SINGLETON, &[MARKS, b"/", org.as_bytes()].concat())?;
+    }
+    Ok(())
+}
+
+/// [`marks`] as they count in `space` (§18.1). Its revocations and burns are journaled by the broker
+/// that sequences it, so for a partner's space those of that broker stand. The rest is this
+/// endpoint's own: what it revoked itself, and the head of its own org's log. The log of the
+/// partner is judged where one of its people is (`crate::partner`).
+pub(crate) fn marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
+    let home = marks(ctx.tx)?;
+    let Some(partner) = crate::sequencer::partner(ctx.tx, space)? else {
+        return Ok(home);
+    };
+    let read = partner_marks(ctx.tx, &partner)?;
+    Ok(Marks {
+        revocation: read.revocation,
+        burn: read.burn,
+        ..home
+    })
+}
+
 pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
     let mut marks: Marks = tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default();
     // A local grant revoke is an authority input immediately. It is also retained in the signed
@@ -1690,13 +1732,20 @@ fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Re
 }
 
 pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
-    apply_heads(ctx, signed, advance)
+    apply_heads(ctx, signed, None, advance)
 }
 
 /// Whether this device holds feeds the broker dated after `feeds`. A held time that has not come was
 /// the broker's while its clock ran ahead, and orders nothing.
-pub(crate) fn overtaken(ctx: &Ctx<'_>, feeds: &AuthorityFeeds) -> Result<bool> {
-    let marks = marks(ctx.tx)?;
+pub(crate) fn overtaken(
+    ctx: &Ctx<'_>,
+    feeds: &AuthorityFeeds,
+    from: Option<&Partner>,
+) -> Result<bool> {
+    let marks = match from {
+        None => marks(ctx.tx)?,
+        Some(partner) => partner_marks(ctx.tx, partner)?,
+    };
     let later = |held: Option<Timestamp>, new: Option<Timestamp>| {
         held.filter(|at| *at <= ctx.now)
             .zip(new)
@@ -1710,8 +1759,12 @@ pub(crate) fn overtaken(ctx: &Ctx<'_>, feeds: &AuthorityFeeds) -> Result<bool> {
 /// The feeds of a snapshot whose scopes were each compared with what this endpoint applied of them
 /// (`secret_gate`). Their one head covers the spaces the endpoint is in now, so it says nothing
 /// against a head over others; only its time may not go back.
-pub(crate) fn apply_scoped_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Result<()> {
-    apply_heads(ctx, signed, |old, new| {
+pub(crate) fn apply_scoped_feeds(
+    ctx: &Ctx<'_>,
+    signed: Signed<AuthorityFeeds>,
+    from: Option<&Partner>,
+) -> Result<()> {
+    apply_heads(ctx, signed, from, |old, new| {
         if old.is_some_and(|(_, at)| new.1 < at) {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
@@ -1722,9 +1775,11 @@ pub(crate) fn apply_scoped_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) 
 fn apply_heads(
     ctx: &Ctx<'_>,
     signed: Signed<AuthorityFeeds>,
+    from: Option<&Partner>,
     advance: impl Fn(Option<(FeedHead, Timestamp)>, (FeedHead, Timestamp)) -> Result<()>,
 ) -> Result<()> {
-    let feeds = signed.verify(&ctx.inner.trust.broker)?.clone();
+    let sequencer = from.map_or(ctx.inner.trust.broker, |partner| partner.key);
+    let feeds = signed.verify(&sequencer)?.clone();
     if feeds.revocation_head.is_some_and(|(_, at)| at > ctx.now)
         || feeds.burn_head.is_some_and(|(_, at)| at > ctx.now)
         || feeds.kt_at.is_some_and(|at| at > ctx.now)
@@ -1732,10 +1787,14 @@ fn apply_heads(
     {
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
-    let mut marks = marks(ctx.tx)?;
+    let mut marks = match from {
+        None => marks(ctx.tx)?,
+        Some(partner) => partner_marks(ctx.tx, partner)?,
+    };
+    let private_heads = kept_at(b"private-authority-heads-v2", from);
     let (mut revocation_private, mut burn_private): (bool, bool) = ctx
         .tx
-        .get(kind::SINGLETON, b"private-authority-heads-v2")?
+        .get(kind::SINGLETON, &private_heads)?
         .unwrap_or_default();
     // Version 2 blinds private journal digests. Rebind each hash namespace once, while
     // retaining the existing position and timestamp checks for old endpoint stores (§8.5).
@@ -1791,7 +1850,7 @@ fn apply_heads(
             marks.kt_witnesses = 0;
         }
     }
-    put_marks(ctx.tx, &marks)?;
+    ctx.tx.put(kind::SINGLETON, &kept_at(MARKS, from), &marks)?;
     for tombstone in feeds.tombstones {
         if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
             ctx.tx.put(
@@ -1806,7 +1865,7 @@ fn apply_heads(
     }
     ctx.tx.put(
         kind::SINGLETON,
-        b"private-authority-heads-v2",
+        &private_heads,
         &(revocation_private, burn_private),
     )?;
     Ok(())
@@ -1827,20 +1886,68 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
 /// checked, and the broker's own word on it is in the same feeds.
 pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
     let marks = marks(tx)?;
-    let within = |at: Option<Timestamp>, bound: u64| {
-        at.is_some_and(|at| at <= now && now.saturating_since(at).as_millis() <= bound)
-    };
+    Ok(feeds_due(&marks, now)
+        || !within(
+            marks.kt_at,
+            now,
+            rtk_types::defaults::KT_MAX_STALENESS.as_millis(),
+        ))
+}
+
+/// [`authority_due`] for what the partner's broker `at` says about its spaces.
+pub(crate) fn partner_due(tx: &Tx<'_>, now: Timestamp, at: &Partner) -> Result<bool> {
+    Ok(feeds_due(&partner_marks(tx, at)?, now))
+}
+
+fn within(at: Option<Timestamp>, now: Timestamp, bound: u64) -> bool {
+    at.is_some_and(|at| at <= now && now.saturating_since(at).as_millis() <= bound)
+}
+
+fn feeds_due(marks: &Marks, now: Timestamp) -> bool {
     let half = |bound: rtk_types::DurationMs| bound.as_millis() / 2;
-    Ok(!within(
+    !within(
         marks.revocation.map(|(_, at)| at),
+        now,
         half(rtk_types::defaults::REVOCATION_FEED_FRESHNESS),
     ) || !within(
         marks.burn.map(|(_, at)| at),
+        now,
         half(rtk_types::defaults::BURN_SYNC_MAX_STALENESS),
-    ) || !within(
-        marks.kt_at,
-        rtk_types::defaults::KT_MAX_STALENESS.as_millis(),
-    ))
+    )
+}
+
+/// The gate of [`require_fresh_authority`] for an action in `space`. What this endpoint's own
+/// broker says has to be current for every space, since it journals the revocations of this
+/// device; for a space that a partner sequences, so has what that partner's broker says, and the
+/// partner has to be trusted still (§18.1). A partner's server that is away stops its own spaces only.
+pub(crate) fn require_fresh_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    fresh_marks_in(ctx, space).map(drop)
+}
+
+/// [`require_fresh_in`], with the marks that then stand in `space`.
+pub(crate) fn fresh_marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
+    let home = fresh_authority_marks(ctx.tx, ctx.now)?;
+    if crate::sequencer::partner(ctx.tx, space)?.is_none() {
+        return Ok(home);
+    }
+    let marks = marks_in(ctx, space)?;
+    if !crate::sequencer::followed(ctx, space)? || !feeds_fresh(&marks, ctx.now) {
+        return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+    }
+    Ok(marks)
+}
+
+/// Whether what a broker's feeds say of revocations and burns is recent enough to act on.
+fn feeds_fresh(marks: &Marks, now: Timestamp) -> bool {
+    within(
+        marks.revocation.map(|(_, at)| at),
+        now,
+        rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis(),
+    ) && within(
+        marks.burn.map(|(_, at)| at),
+        now,
+        rtk_types::defaults::BURN_SYNC_MAX_STALENESS.as_millis(),
+    )
 }
 
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
@@ -1850,16 +1957,12 @@ pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let marks = marks(tx)?;
-    let fresh = |at: Option<Timestamp>, bound: rtk_types::DurationMs| {
-        at.is_some_and(|at| at <= now && now.saturating_since(at) <= bound)
-    };
-    let fresh = fresh(
-        marks.revocation.map(|(_, at)| at),
-        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
-    ) && fresh(
-        marks.burn.map(|(_, at)| at),
-        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
-    ) && fresh(marks.kt_at, rtk_types::defaults::KT_MAX_STALENESS);
+    let fresh = feeds_fresh(&marks, now)
+        && within(
+            marks.kt_at,
+            now,
+            rtk_types::defaults::KT_MAX_STALENESS.as_millis(),
+        );
     if !fresh || crate::rejoin::rejoin_state(tx)?.resync_pending {
         tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));

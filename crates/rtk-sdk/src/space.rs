@@ -4148,7 +4148,7 @@ struct Staged {
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
     // Admitting a device is never done on stale authority (§5.1).
-    facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    facts::require_fresh_in(ctx, offer.invitation.statement.space)?;
     // Nor while this principal's recovery window withholds `invite` and `admit` (§4.6).
     crate::identity_journal::require_high_risk(ctx)?;
     let identity = ctx.identity()?;

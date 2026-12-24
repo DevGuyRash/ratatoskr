@@ -101,7 +101,7 @@ fn check_scope(ctx: &Ctx<'_>, scope: &DelegateScope) -> Result<()> {
         return Err(Outcome::CapabilityAbsent.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, scope.space)?;
     let record = crate::space::load(ctx.tx, scope.space)?;
     crate::space::require_sendable(&record)?;
     let me = ctx.principal()?;

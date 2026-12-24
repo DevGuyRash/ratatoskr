@@ -568,7 +568,7 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -
         return Ok(false);
     }
     // A burn this endpoint has not heard of yet must not be answered with its content (§8.5).
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let archive = archive_id(space)?;
     let roster = space::roster(ctx, space)?;
     let through = state(ctx, record)?.through;

@@ -828,7 +828,7 @@ pub(crate) fn operation_authority_constraints(
         )?;
     }
     let token = CapabilityToken::from_bytes(capability.0.clone())?;
-    let marks = facts::marks(ctx.tx)?;
+    let marks = facts::marks_in(ctx, record.space)?;
     let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     // What is known up to a later moment covers an earlier one: a device that was away has read the
     // feeds up to now before it reads what was sent meanwhile. A mark ahead of this device's own

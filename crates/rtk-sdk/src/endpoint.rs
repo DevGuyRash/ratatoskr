@@ -137,6 +137,8 @@ pub(crate) struct Inner {
     /// Where the log of each partner org is read, with the entry it was made for (§18.1).
     pub partner_sources:
         Mutex<BTreeMap<rtk_types::OrgId, (crate::provision::Connection, crate::KtSource)>>,
+    /// The partners' brokers this process compared its state with (`crate::sequencer`).
+    pub partners_compared: Mutex<std::collections::BTreeSet<rtk_proto::BrokerId>>,
     /// Timers due before this instant were missed during downtime (§6.10).
     pub opened_at: Timestamp,
 }
@@ -612,6 +614,7 @@ impl Endpoint {
                 quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
                 partner_sources: Default::default(),
+                partners_compared: Default::default(),
                 opened_at,
             }),
         }

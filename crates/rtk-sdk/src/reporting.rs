@@ -362,7 +362,7 @@ fn queue(ctx: &mut Ctx<'_>, space: SpaceId, name: &str, body: Vec<u8>) -> Result
     )
 }
 fn declare(ctx: &mut Ctx<'_>, policy: ReportingPolicy) -> Result<crate::OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, policy.space)?;
     // Validate without publishing an unsequenced policy.
     let record = crate::space::load(ctx.tx, policy.space)?;
     if !record
