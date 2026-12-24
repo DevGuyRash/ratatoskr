@@ -13,8 +13,8 @@ use rtk_proto::{
 };
 use rtk_sdk::{BrokerClient, HistoryStatus, JoinDecision, SpaceKind};
 use rtk_types::{
-    Confidentiality, ConfidentialityLabel, HasOutcome, Kind, MessageRef, Outcome, Seq, SpaceId,
-    ThreadId,
+    Confidentiality, ConfidentialityLabel, Discoverability, HasOutcome, Kind, MessageRef, Outcome,
+    Seq, SpaceId, ThreadId,
 };
 
 struct Pair {
@@ -30,10 +30,15 @@ struct Pair {
 
 /// Alice's space from `template`, with Bob in it, both online.
 async fn pair(template: SpaceTemplate, seed: u64) -> Pair {
+    pair_with(template, seed, PrincipalKind::Human).await
+}
+
+/// The same, where Bob is a `kind`.
+async fn pair_with(template: SpaceTemplate, seed: u64, kind: PrincipalKind) -> Pair {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, seed + 1, kind).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -194,6 +199,85 @@ impl Pair {
             other => panic!("{other:?}"),
         };
         (message, status)
+    }
+
+    /// Alice makes the space Listed, or takes it out of the public's sight.
+    async fn set_listed(&self, listed: bool) -> Seq {
+        let info = self.alice.endpoint.space_info(self.space).await.unwrap();
+        let change = rtk_sdk::space_management::PolicyChange {
+            discoverability: Some(if listed {
+                Discoverability::Listed
+            } else {
+                Discoverability::Unlisted
+            }),
+            goes_public: listed,
+            ..Default::default()
+        };
+        let changed = self
+            .alice
+            .endpoint
+            .change_space_policy(self.space, info.policy_generation, change)
+            .await;
+        let (id, _) = changed.unwrap();
+        self.a.wait_accepted(id, WAIT).await.unwrap()
+    }
+
+    /// Bob writes `what` while offline, and Alice lists the space before he is back.
+    async fn overtaken(&mut self, what: &str) -> rtk_sdk::OutboxId {
+        let seq = self.set_listed(false).await;
+        self.reaches(&self.bob, seq).await;
+        self.offline().await;
+        let id = self
+            .bob
+            .endpoint
+            .send_text(self.space, self.thread, what.into())
+            .await
+            .unwrap();
+        // An offline export signs it for the policy of that time.
+        self.bob
+            .endpoint
+            .export_bundle(
+                self.space,
+                Seq(0),
+                rtk_proto::MAX_BUNDLE_LEN,
+                rtk_proto::MAX_BUNDLE_ITEMS,
+            )
+            .await
+            .unwrap();
+        let seq = self.set_listed(true).await;
+        let b = BrokerClient::start(self.bob.endpoint.clone(), self.broker.connector());
+        b.connected(WAIT).await.unwrap();
+        self.b = Some(b);
+        self.reaches(&self.bob, seq).await;
+        id
+    }
+
+    /// Whether the broker sequenced something that says `what`.
+    async fn public(&self, what: &str) -> bool {
+        let log = self.broker.log(self.space).await;
+        log.iter().any(|item| holds(&item.mls, what))
+    }
+
+    /// Bob reads what waits for him and decides about it on another device.
+    async fn decide(&self, decision: rtk_proto::CeremonyDecision) -> (String, Option<Outcome>) {
+        let bob = &self.bob.endpoint;
+        let changes = bob.membership_changes(self.space).await.unwrap();
+        let proposal = changes.proposal.unwrap();
+        let rendered = rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap();
+        let confirmation = rtk_proto::CeremonyConfirmation {
+            proposal: proposal.id,
+            class: rtk_proto::CeremonyClass::DestinationGrowth,
+            decision,
+            rendered,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: self.bob.device,
+            confirmed_at: bob.now(),
+        };
+        let confirmation = Signed::sign(confirmation, &device_key(&self.bob)).unwrap();
+        let decided = bob
+            .acknowledge_membership(self.space, Some(confirmation))
+            .await;
+        (changes.rendered, decided.err().map(|error| error.outcome()))
     }
 
     /// Bob takes only what the test hands him from here on.
@@ -574,6 +658,241 @@ async fn no_policy_change_turns_one_kind_of_space_into_the_other() {
         let after = pair.alice.endpoint.space_info(pair.space).await.unwrap();
         assert_eq!(after, info, "nothing changed");
     }
+}
+
+/// Listing makes public what is said from then on. Whoever does it is told, and every member sees
+/// it in the space.
+#[tokio::test]
+async fn a_transparent_space_goes_public_only_on_purpose_and_says_so() {
+    let pair = pair(SpaceTemplate::Forum, 7771).await;
+    let alice = &pair.alice.endpoint;
+    let set = async |discoverability, goes_public| {
+        let info = alice.space_info(pair.space).await.unwrap();
+        let change = rtk_sdk::space_management::PolicyChange {
+            discoverability: Some(discoverability),
+            goes_public,
+            ..Default::default()
+        };
+        let asks = alice.goes_public(pair.space, &change).await.unwrap();
+        let changed = alice
+            .change_space_policy(pair.space, info.policy_generation, change)
+            .await;
+        if let Ok((id, _)) = &changed {
+            let seq = pair.a.wait_accepted(*id, WAIT).await.unwrap();
+            pair.reaches(&pair.bob, seq).await;
+        }
+        (asks, changed.map_err(|error| error.outcome()).err())
+    };
+    let says_so = async |expected: bool| {
+        for member in [&pair.alice, &pair.bob] {
+            let shown = member.endpoint.space_info(pair.space).await.unwrap();
+            let text = shown.label_text;
+            assert_eq!(text.contains("public feed"), expected, "{text}");
+        }
+    };
+    // A forum is Listed from its creation.
+    says_so(true).await;
+    assert_eq!(set(Discoverability::Unlisted, false).await, (false, None));
+    says_so(false).await;
+    let refused = Some(Outcome::PolicyDenied);
+    assert_eq!(set(Discoverability::Listed, false).await, (true, refused));
+    says_so(false).await;
+    assert_eq!(set(Discoverability::Listed, true).await, (true, None));
+    says_so(true).await;
+}
+
+/// What a person wrote offline, for a space that was not public, does not become public because
+/// somebody else listed the space meanwhile. They read that, and decide.
+#[tokio::test]
+async fn what_was_written_before_a_listing_waits_for_its_author() {
+    use rtk_proto::CeremonyDecision::{Confirm, Decline};
+    use rtk_sdk::OutboxStatus;
+    let mut pair = pair(SpaceTemplate::Forum, 7781).await;
+    let waiting = pair.overtaken("written among ourselves").await;
+    let held = OutboxStatus::Held(Outcome::CeremonyRequired);
+    let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();
+    assert_eq!(status, held);
+    let batch = pair.bob.endpoint.outbox_batch(32).await.unwrap();
+    assert!(batch.iter().all(|(id, _)| *id != waiting));
+    // Nothing Bob writes now overtakes it: he is asked first.
+    let asked = pair
+        .bob
+        .endpoint
+        .send_text(pair.space, pair.thread, "and this".into())
+        .await
+        .unwrap_err();
+    assert_eq!(asked.outcome(), Outcome::CeremonyRequired);
+    assert!(!pair.public("written among ourselves").await);
+    let (shown, refused) = pair.decide(Confirm).await;
+    assert!(shown.contains("became public"), "{shown}");
+    assert!(shown.contains("public feed"), "{shown}");
+    assert_eq!(refused, None);
+    let b = pair.b.as_ref().unwrap();
+    b.wait_accepted(waiting, WAIT).await.unwrap();
+    assert!(pair.public("written among ourselves").await);
+
+    // Who has nothing waiting is told all the same, once, before they send again.
+    let seq = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, seq).await;
+    let seq = pair.set_listed(true).await;
+    pair.reaches(&pair.bob, seq).await;
+    let asked = pair
+        .bob
+        .endpoint
+        .send_text(pair.space, pair.thread, "hello".into())
+        .await
+        .unwrap_err();
+    assert_eq!(asked.outcome(), Outcome::CeremonyRequired);
+    let (_, refused) = pair.decide(Confirm).await;
+    assert_eq!(refused, None);
+    let b = pair.b.as_ref().unwrap();
+    pair.say(&pair.bob, b, "hello").await;
+
+    // To decline withdraws the message.
+    let waiting = pair.overtaken("better not said").await;
+    let (_, refused) = pair.decide(Decline).await;
+    assert_eq!(refused, Some(Outcome::DeclinedByRecipientPolicy));
+    let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();
+    assert_eq!(status, OutboxStatus::Failed(Outcome::BurnedBeforeDelivery));
+    // The answer stands, however often he tries, until he changes it.
+    for _ in 0..2 {
+        let refused = pair
+            .bob
+            .endpoint
+            .send_text(pair.space, pair.thread, "not for everyone".into())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
+    }
+    let (_, refused) = pair.decide(Confirm).await;
+    assert_eq!(refused, None);
+    let b = pair.b.as_ref().unwrap();
+    pair.say(&pair.bob, b, "said to everyone").await;
+    assert!(!pair.public("not for everyone").await);
+    assert!(!pair.public("better not said").await);
+}
+
+/// An agent decides nothing about it: what it wrote before is refused, and it writes anew.
+#[tokio::test]
+async fn an_agents_message_from_before_a_listing_is_refused() {
+    let mut pair = pair_with(SpaceTemplate::Forum, 7785, PrincipalKind::Agent).await;
+    let waiting = pair.overtaken("a note between agents").await;
+    let b = pair.b.as_ref().unwrap();
+    b.wait_accepted(waiting, WAIT).await.unwrap_err();
+    let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();
+    assert_eq!(status, rtk_sdk::OutboxStatus::Failed(Outcome::PolicyDenied));
+    // It is told once why, before it writes for everyone.
+    let told = pair
+        .bob
+        .endpoint
+        .send_text(pair.space, pair.thread, "a note for everyone".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(told, rtk_sdk::SdkError::SpaceIsPublic), "{told:?}");
+    pair.say(&pair.bob, b, "a note for everyone").await;
+    pair.say(&pair.bob, b, "and another").await;
+    assert!(!pair.public("a note between agents").await);
+}
+
+/// Between an invitation and the Welcome somebody lists the space. The person agreed to one that
+/// was not public, so they are asked before they write there.
+#[tokio::test]
+async fn who_joins_while_a_space_goes_public_is_told() {
+    let pair = pair(SpaceTemplate::Forum, 7801).await;
+    pair.set_listed(false).await;
+    let carol = Member::enroll(&pair.pki, 7809, PrincipalKind::Human).await;
+    introduce(&pair.alice, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), pair.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let invitation = pair
+        .alice
+        .endpoint
+        .invite(pair.space, carol.principal)
+        .await
+        .unwrap();
+    let held = carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap();
+    assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
+    let offer = common::accept_from_airlock(&carol, pair.space).await;
+    pair.set_listed(true).await;
+    pair.alice
+        .endpoint
+        .prepare_introductions(&pair.a, None, pair.space, carol.principal)
+        .await
+        .unwrap();
+    let pending = pair.alice.endpoint.admit(offer).await.unwrap();
+    pair.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = pair.alice.endpoint.welcome(pending).await.unwrap();
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    let asked = carol
+        .endpoint
+        .send_text(pair.space, pair.thread, "hello".into())
+        .await
+        .unwrap_err();
+    assert_eq!(asked.outcome(), Outcome::CeremonyRequired);
+    let changes = carol.endpoint.membership_changes(pair.space).await.unwrap();
+    assert!(changes.rendered.contains("became public"));
+    c.close().await;
+}
+
+/// A search names an author only where it could check them. A post whose author changed their key,
+/// which this endpoint does not know yet, is shown without one, and costs nobody the others. One
+/// that is not what its own header says is no post.
+#[tokio::test]
+async fn a_search_survives_a_key_it_does_not_know() {
+    let pair = pair(SpaceTemplate::Forum, 7791).await;
+    let b = pair.b.as_ref().unwrap();
+    let genuine = pair.say(&pair.alice, &pair.a, "signed as ever").await;
+    pair.reaches(&pair.bob, genuine.seq).await;
+    let genuine = pair.raw(genuine).await;
+    let mut rng = rtk_crypto::SeededRng::from_u64(7793);
+    let rotated = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+    let clear = ClearMessage::decode(&genuine.mls).unwrap();
+    let resigned = |plaintext: Vec<u8>| {
+        let header = Signed::sign(genuine.header.statement.clone(), &rotated).unwrap();
+        let mut annotation = genuine.annotation.statement.clone();
+        annotation.header_digest = header.digest().unwrap();
+        Deliver {
+            annotation: Signed::sign(annotation, &pair.pki.broker).unwrap(),
+            mls: ClearMessage::sign(&header, clear.epoch(), plaintext, &rotated)
+                .unwrap()
+                .encode()
+                .unwrap(),
+            header,
+        }
+    };
+    let found = |posts: Vec<Deliver>| {
+        let post = |post| rtk_broker::wire::FoundPost {
+            post: rtk_broker::wire::ShownPost::Signed(Box::new(post)),
+            reactions: Default::default(),
+        };
+        pair.broker.set_found(posts.into_iter().map(post).collect());
+        b.search_posts(
+            pair.space,
+            String::new(),
+            rtk_sdk::PostOrder::Newest,
+            None,
+            10,
+        )
+    };
+    let later = resigned(clear.plaintext().to_vec());
+    let posts = found(vec![genuine.clone(), later]).await.unwrap().posts;
+    let authors: Vec<_> = posts.iter().map(|post| post.author).collect();
+    assert_eq!(authors, [Some(pair.alice.principal), None]);
+    assert!(posts.iter().all(|post| post.text == "signed as ever"));
+
+    let (_, other) = SealedBody::new(
+        text("never said"),
+        rtk_crypto::FrankingKey::from_bytes([1; 32]),
+    )
+    .to_plaintext(&[])
+    .unwrap();
+    let forged = resigned(other.to_vec());
+    let refused = found(vec![genuine.clone(), forged]).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
 }
 
 /// Bob knows the space as sealed. An administrator who invites him back into a transparent group

@@ -49,6 +49,8 @@ postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 # contract for tests. It is not T-CELL: hosts without a supported hypervisor report veiled use
 # unavailable, and rtkd never enables this.
 cell-test-backend = []
+# What only a test may take for granted of its fixtures. No program is built with it.
+test-support = []
 # T-CELL on Linux KVM hosts: a fresh QEMU/KVM virtual machine per veiled run, with the
 # `rtk-cell-init` guest (§7.11). Hosts without KVM, QEMU or a kernel image report it unavailable.
 cell-hypervisor = ["dep:nix", "dep:tempfile"]
@@ -134,7 +136,19 @@ required-features = ["adapter-reference"]
 
 [[test]]
 name = "crypto"
-required-features = ["adapter-crypto", "adapter-decrypt"]
+required-features = ["adapter-crypto", "adapter-decrypt", "test-support"]
+
+[[test]]
+name = "relay"
+required-features = ["adapter-crypto", "test-support"]
+
+[[test]]
+name = "custody"
+required-features = ["test-support"]
+
+[[test]]
+name = "deployment"
+required-features = ["test-support"]
 
 [[test]]
 name = "ci"

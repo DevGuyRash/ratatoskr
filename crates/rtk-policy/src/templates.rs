@@ -233,12 +233,18 @@ impl SpaceTemplate {
 }
 
 /// The full policy that a template preview displays before creation.
+///
+/// Whether webhooks are allowed came later. It is left out while they are, which is what a policy
+/// without it meant, so an endpoint reads the policies it stored before, and their signatures hold
+/// (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct TemplatePolicy {
     /// Whether recipients may register fixed-schema activity notices (§17.6).
     pub notify_allowed: bool,
     /// Whether members may register ping, egress and ingest webhooks (§17.3). A member's own
     /// delivery webhook is its transport, and not the space's to refuse.
+    #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks_allowed: bool,
     pub discoverability: Discoverability,
     pub confidentiality: Confidentiality,
@@ -299,6 +305,26 @@ impl TemplatePolicy {
     }
 }
 
+fn allowed() -> bool {
+    true
+}
+fn is_allowed(value: &bool) -> bool {
+    *value
+}
+impl Serialize for TemplatePolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+impl<'de> Deserialize<'de> for TemplatePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Fields(#[serde(with = "TemplatePolicy")] TemplatePolicy);
+        rtk_proto::compat::fields(deserializer).map(|Fields(policy)| policy)
+    }
+}
+
 impl Default for TemplatePolicy {
     fn default() -> Self {
         Self {
@@ -332,8 +358,9 @@ impl Default for TemplatePolicy {
     }
 }
 
-/// F1's controller/separation floor for built-in multi-party templates. A template never sets less;
-/// a space may, by its own signed policy ([`check`](Self::check)). The product floor, which nobody
+/// F1's controller/separation floor for built-in multi-party templates. A template never sets less.
+/// A space may do without the separation, but not without the keys, by its own signed policy
+/// ([`check`](Self::check)). The product floor, which nobody
 /// can lower, is another rule: an approval that needs a human always needs a separated one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateFloor {
@@ -346,10 +373,11 @@ pub struct TemplateFloor {
 }
 
 impl TemplateFloor {
-    /// Check the floor a space's own policy sets: it covers every right F1 names, and asks for a
-    /// controller.
+    /// Check the floor a space's own policy sets: it covers every right F1 names, and asks for the
+    /// two controller keys. What is left to lower is the separation, which
+    /// [`without_separation`](Self::without_separation) tells.
     pub fn check(&self) -> Result<(), PolicyError> {
-        if self.min_controller_keys == 0 || !self.covers_every_right() {
+        if self.min_controller_keys < 2 || !self.covers_every_right() {
             return Err(PolicyError::InvalidTemplate);
         }
         Ok(())
@@ -466,13 +494,10 @@ impl TemplateDocument {
         {
             return Err(PolicyError::InvalidTemplate);
         }
-        if self.policy.floor.min_controller_keys < 2
-            || self.policy.floor.max_separation > ControllerSeparation::Cc2
-            || !self.policy.floor.covers_every_right()
-        {
+        if self.policy.floor.without_separation() {
             return Err(PolicyError::InvalidTemplate);
         }
-        Ok(())
+        self.policy.floor.check()
     }
 
     /// Verify and validate a document as one atomic load operation.

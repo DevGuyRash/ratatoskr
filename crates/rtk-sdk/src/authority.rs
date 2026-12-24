@@ -259,11 +259,7 @@ pub(crate) fn postures(
         match crate::posture::signed(ctx.tx, &ctx.inner.trust, member.device, ctx.now)? {
             Some(posture) => postures.push(posture),
             None if floor.without_separation() => {
-                let set = &facts.credential.statement.controller_set;
-                let keys = set.as_ref().map_or(0, |set| set.keys().len());
-                if keys < usize::from(floor.min_controller_keys) {
-                    return Err(Outcome::SeparationRequired.into());
-                }
+                crate::posture::enough_keys(&floor, &facts)?;
                 continue;
             }
             None => return Err(Outcome::PolicyInputStale.into()),
@@ -319,9 +315,11 @@ pub(crate) fn check_device_floor(
         return Ok(());
     }
     let floor = &record.policy.policy.floor;
-    // An absent declaration stands for the weakest class, which such a space accepts.
+    // An absent declaration stands for the weakest class, which such a space accepts. The keys are
+    // counted from the credential held here, and it may be this endpoint that has an old one.
     if presented.is_none() && floor.without_separation() {
-        return Ok(());
+        let facts = crate::facts::load(ctx.tx, device.0)?.ok_or(Outcome::NotAdmitted)?;
+        return crate::posture::enough_keys(floor, &facts).inspect_err(|_| ctx.unjudged.set(true));
     }
     let presented = presented.ok_or(Outcome::SeparationRequired)?;
     let posture = crate::posture::presented(ctx, presented, device, at)?;
@@ -703,6 +701,13 @@ impl Endpoint {
 
     /// Apply the stale-authority gate before a service starts an effect, uses a secret, or
     /// creates an exposure. Service adapters call it again at the actual action boundary.
+    /// Whether the authority feeds should be read again
+    /// ([`refresh_authority`](crate::BrokerClient::refresh_authority)) for this endpoint to stay
+    /// ready: before they are too old to act on, not after.
+    pub async fn authority_due(&self) -> Result<bool> {
+        self.run(|ctx| crate::facts::authority_due(ctx.tx, ctx.now))
+            .await
+    }
     pub async fn require_fresh_authority(&self) -> Result<()> {
         self.run(|ctx| {
             crate::recovery_evidence::require_ready(ctx)?;

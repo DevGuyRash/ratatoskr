@@ -1,6 +1,5 @@
 //! A deployment with the real broker over WSS and HTTPS, for tests of links (PRD §13.4–13.8).
 #![allow(dead_code)]
-#![allow(dead_code)]
 use std::sync::Arc;
 
 use crate::common::{Member, WAIT, loopback_network};
@@ -140,6 +139,7 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
             },
             pki.now(),
         )
+        .await
         .unwrap();
     let port = broker.local_addr().port();
     let client = BrokerClient::start_bootstrap(
@@ -202,6 +202,7 @@ pub async fn session(world: &World, member: &Member) -> BrokerClient {
             },
             world.pki.now(),
         )
+        .await
         .unwrap();
     let client = connect(world, member);
     client.connected(WAIT).await.unwrap();
@@ -211,14 +212,17 @@ pub async fn session(world: &World, member: &Member) -> BrokerClient {
 /// A client of the world's broker for `member`, whose KT entry it holds already.
 pub fn connect(world: &World, member: &Member) -> BrokerClient {
     let port = world.port;
-    BrokerClient::start(
+    let client = BrokerClient::start_bootstrap(
         member.endpoint.clone(),
         WssConnector::new(
             loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
             Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
             Limits::default(),
         ),
-    )
+    );
+    // As every program does once it is attached: from here on it reads and sends.
+    client.flush();
+    client
 }
 
 /// Another principal, a member of `space`, with its own session.

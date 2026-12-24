@@ -25,6 +25,7 @@ on_both! {
     a_nonce_is_remembered_while_its_proof_is_valid => nonce_memory;
     each_path_binds_the_session_its_own_way => channel_bindings;
     a_device_key_is_authenticated_by_its_principals_device_set => device_authentication;
+    a_linked_device_outlives_the_key_and_the_device_that_linked_it => linked;
     two_live_copies_of_a_device_are_refused_but_a_reconnect_is_not => clones;
     hostile_and_slow_connections_are_dropped_while_others_continue => edge;
     https_holds_each_frame_to_the_frame_limit => https_frame_limit;
@@ -615,14 +616,17 @@ async fn device_authentication(env: Env) {
         Some(rtk_proto::Admitter::RecoverySigner(human)),
         &recovery,
     );
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(human),
-        kt_entry_of(
-            human,
-            &credential,
-            &[&laptop.certificate, &phone.certificate, &spare.certificate],
-        ),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(human),
+            kt_entry_of(
+                human,
+                &credential,
+                &[&laptop.certificate, &phone.certificate, &spare.certificate],
+            ),
+        )
+        .await;
     // The person signs the first agent certificate. Only the authority may
     // confirm that this key belonged to the active approving device.
     let mut agent = env.org.identity();
@@ -635,7 +639,10 @@ async fn device_authentication(env: Env) {
     );
     let mut entry = kt_entry_of(agent.principal, &agent.credential, &[&agent.certificate]);
     let identifier = rtk_kt::LookupIdentifier::Principal(agent.principal);
-    broker.running.kt_append(identifier.clone(), entry.clone());
+    broker
+        .running
+        .kt_append(identifier.clone(), entry.clone())
+        .await;
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
             .await
@@ -655,7 +662,10 @@ async fn device_authentication(env: Env) {
         .push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
             other_org.sign_as_authority(confirmation.clone()),
         )));
-    broker.running.kt_append(identifier.clone(), entry.clone());
+    broker
+        .running
+        .kt_append(identifier.clone(), entry.clone())
+        .await;
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
             .await
@@ -673,7 +683,10 @@ async fn device_authentication(env: Env) {
         vec![approved.clone(), approved.clone()],
     ] {
         entry.attributes = invalid;
-        broker.running.kt_append(identifier.clone(), entry.clone());
+        broker
+            .running
+            .kt_append(identifier.clone(), entry.clone())
+            .await;
         assert_eq!(
             Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
                 .await
@@ -682,7 +695,7 @@ async fn device_authentication(env: Env) {
         );
     }
     entry.attributes = vec![approved];
-    broker.running.kt_append(identifier, entry);
+    broker.running.kt_append(identifier, entry).await;
     Client::connect(broker.addr, &env.ca, &agent)
         .await
         .close()
@@ -735,14 +748,17 @@ async fn device_authentication(env: Env) {
         key: rekeyed_key.clone(),
         ..laptop.clone()
     };
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(human),
-        kt_entry_of(
-            human,
-            &credential,
-            &[&rekeyed.certificate, &phone.certificate],
-        ),
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(human),
+            kt_entry_of(
+                human,
+                &credential,
+                &[&rekeyed.certificate, &phone.certificate],
+            ),
+        )
+        .await;
     let mut rekeyed_session = Client::connect(broker.addr, &env.ca, &rekeyed).await;
     let reply = rekeyed_session
         .call(&message(&rekeyed, human_space, 0, &Spec::text(), b"am I?"))
@@ -769,6 +785,91 @@ async fn device_authentication(env: Env) {
         "a device the current device set dropped"
     );
     member.close().await;
+    broker.stop().await;
+}
+
+/// A computer links two others, changes its key and is removed (§4.3, §4.5, §4.7). Those it linked
+/// still connect after each step, until they are removed themselves.
+async fn linked(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let first = env.org.identity();
+    let link = || {
+        let mut device = env.org.device_of(first.principal);
+        device.certificate = certificate(
+            first.principal,
+            device.device,
+            &device.key,
+            rtk_proto::Admitter::Device(first.device),
+            &first.key,
+        );
+        device.credential = first.credential.clone();
+        device
+    };
+    let (second, third) = (link(), link());
+    let list = async |devices: &[&Identity]| {
+        let certificates: Vec<_> = devices.iter().map(|device| &device.certificate).collect();
+        broker
+            .running
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(first.principal),
+                kt_entry_of(first.principal, &first.credential, &certificates),
+            )
+            .await;
+    };
+    let connects = async |device: &Identity| {
+        let session = Client::connect(broker.addr, &env.ca, device).await;
+        session.close().await;
+    };
+    let refused_now = async |device: &Identity| {
+        Client::establish(broker.addr, &env.ca, device, Binding::Exporter)
+            .await
+            .err()
+    };
+    list(&[&first, &second, &third]).await;
+    connects(&second).await;
+
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    let rotated = Identity {
+        certificate: certificate(
+            first.principal,
+            first.device,
+            &key,
+            rtk_proto::Admitter::Device(first.device),
+            &key,
+        ),
+        key: key.clone(),
+        ..first.clone()
+    };
+    list(&[&rotated, &second, &third]).await;
+    connects(&rotated).await;
+    connects(&second).await;
+
+    // Gone from the log is not yet removed: nothing then says that the signer was ever a device here.
+    list(&[&second, &third]).await;
+    assert_eq!(refused_now(&second).await, Some(Outcome::NotAdmitted));
+    list(&[&rotated, &second, &third]).await;
+    let mut session = Client::connect(broker.addr, &env.ca, &second).await;
+    let mut remove = async |device: &Identity| {
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: first.principal,
+                device: device.device,
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        let _: AuthorityAck = open_or_refusal(&session.call(&revoke).await).unwrap();
+    };
+    remove(&rotated).await;
+    list(&[&second, &third]).await;
+    connects(&third).await;
+    assert_eq!(refused_now(&rotated).await, Some(Outcome::NotAdmitted));
+    // The log may name a removed device a little longer. It is out all the same.
+    remove(&third).await;
+    assert_eq!(refused_now(&third).await, Some(Outcome::PolicyDenied));
+    session.close().await;
+    connects(&second).await;
     broker.stop().await;
 }
 
@@ -1470,6 +1571,81 @@ async fn credential_namespaces(env: Env) {
 
 on_both! {
     native_startup_compares_generation_before_overwriting_it => native_startup;
+    commits_that_wait_for_a_device_explain_its_epoch_and_those_it_read_do_not => waiting_commits;
+}
+
+/// PRD §4.6 step 1. Bob is off while Alice adds and removes somebody: the broker counts both commits
+/// as waiting for him. Once he has acknowledged something from after them they explain nothing: a
+/// copy of his state from before is that old. A space that removed him meanwhile is compared up
+/// to his removal, and refuses none of the others.
+async fn waiting_commits(env: Env) {
+    use rtk_broker::endpoint_state::{DeviceState, StartupEvidence, StartupQuery};
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Signed, caps};
+    let broker = env.start(Start::default()).await;
+    let bob_id = env.org.identity();
+    let carol = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (left, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let state = |epoch| {
+        let state = DeviceState {
+            device: bob_id.device,
+            generation: 1,
+            epochs: vec![(space, epoch), (left, 1)],
+        };
+        Signed::sign(state, &bob_id.key).unwrap()
+    };
+    let call = |op: &str, body| Frame {
+        cap: caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: op.into(),
+        corr: 900,
+        body,
+    };
+    let register = call("endpoint.register", rtk_codec::to_vec(&state(1)).unwrap());
+    let reply = bob.call_frame(register).await;
+    rtk_codec::from_slice::<()>(&reply.body).unwrap();
+    bob.close().await;
+
+    add_members(&mut alice, space, 1, &[&carol]).await;
+    send_text(&mut alice, space, 2, b"to all three").await;
+    let removal = commit(&alice.id, space, 2, Generation(1), &[], &[carol.device]);
+    open_or_refusal::<SendAccepted>(&alice.call(&removal).await).unwrap();
+    let last = send_text(&mut alice, space, 3, b"to bob").await;
+    let removal = commit(&alice.id, left, 1, Generation(1), &[], &[bob_id.device]);
+    open_or_refusal::<SendAccepted>(&alice.call(&removal).await).unwrap();
+    add_members(&mut alice, left, 2, &[&carol]).await;
+
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let compare = async |bob: &mut Client, epoch| -> Vec<_> {
+        let query = StartupQuery {
+            nonce: [31; 32],
+            local: state(epoch),
+        };
+        let query = rtk_codec::to_vec(&Signed::sign(query, &bob_id.key).unwrap()).unwrap();
+        let reply = bob.call_frame(call("endpoint.startup", query)).await;
+        let evidence: Signed<StartupEvidence> = rtk_codec::from_slice(&reply.body).unwrap();
+        let evidence = evidence.verify(&broker.key).unwrap();
+        let seen = evidence.epochs.iter();
+        seen.map(|e| (e.space, e.epoch, e.queued_handshakes))
+            .collect()
+    };
+    assert_eq!(compare(&mut bob, 1).await, [(space, 3, 2), (left, 2, 1)]);
+    let receipt = Receipt::new(
+        ReceiptKind::DeliveredToEndpoint,
+        ReceiptSubject::Message(last.annotation.statement.message_ref()),
+        Issuer::Device(bob_id.device),
+        now(),
+    );
+    let receipts = Receipts {
+        receipts: vec![Signed::sign(receipt.unwrap(), &bob_id.key).unwrap()],
+    };
+    open_or_refusal::<Accepted>(&bob.call(&receipts).await).unwrap();
+    assert_eq!(compare(&mut bob, 1).await, [(space, 3, 0), (left, 2, 1)]);
+    assert_eq!(compare(&mut bob, 3).await, [(space, 3, 0), (left, 2, 1)]);
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
 }
 
 async fn native_startup(env: Env) {

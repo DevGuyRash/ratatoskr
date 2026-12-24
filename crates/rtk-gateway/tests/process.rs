@@ -303,7 +303,7 @@ async fn scenario(mut env: Env) {
                 namespace: None,
                 probationary: false,
                 generation: 0,
-                signers: None,
+                signers: Some(pki.signers()),
             }]),
             ..Default::default()
         })
@@ -318,17 +318,20 @@ async fn scenario(mut env: Env) {
     )
     .await;
     let identity = member.endpoint.identity().await.unwrap();
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(member.principal),
-        rtk_kt::KtEntry {
-            principal: member.principal,
-            devices: vec![identity.certificate.statement.clone()],
-            custodian_keys: Vec::new(),
-            credentials: vec![identity.credential.statement.clone()],
-            controller_set: identity.credential.statement.controller_set.clone(),
-            attributes: Vec::new(),
-        },
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(member.principal),
+            rtk_kt::KtEntry {
+                principal: member.principal,
+                devices: vec![identity.certificate.statement.clone()],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+        )
+        .await;
     let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
     // Delegate-owned fetch services below have unknown placement. This ordinary private
     // sealed group explicitly permits host exports; it does not claim host confidentiality.
@@ -370,17 +373,20 @@ async fn scenario(mut env: Env) {
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let sender = sdk::Member::enroll(&pki, 816, PrincipalKind::Human).await;
     let sender_identity = sender.endpoint.identity().await.unwrap();
-    broker.running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(sender.principal),
-        rtk_kt::KtEntry {
-            principal: sender.principal,
-            devices: vec![sender_identity.certificate.statement.clone()],
-            custodian_keys: Vec::new(),
-            credentials: vec![sender_identity.credential.statement.clone()],
-            controller_set: sender_identity.credential.statement.controller_set.clone(),
-            attributes: Vec::new(),
-        },
-    );
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(sender.principal),
+            rtk_kt::KtEntry {
+                principal: sender.principal,
+                devices: vec![sender_identity.certificate.statement.clone()],
+                custodian_keys: Vec::new(),
+                credentials: vec![sender_identity.credential.statement.clone()],
+                controller_set: sender_identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+        )
+        .await;
     sdk::introduce(&member, &sender).await;
     let sender_client = BrokerClient::start_gateway(sender.endpoint.clone(), connector());
     sender_client.connected(WAIT).await.unwrap();
@@ -434,6 +440,7 @@ async fn scenario(mut env: Env) {
                     .unwrap(),
                 }],
                 policy: vec![1, 2, 3],
+                authority: None,
             }),
         ))
         .await
@@ -679,7 +686,7 @@ async fn scenario(mut env: Env) {
                 namespace: None,
                 probationary: false,
                 generation: 0,
-                signers: None,
+                signers: Some(pki.signers()),
             },
             addresses: vec![broker.addr.ip()],
         },
@@ -762,7 +769,8 @@ async fn scenario(mut env: Env) {
         config.links.push(rtk_gateway::launch::LinkFile {
             creation: creation_path,
             credential: credential_path,
-            delegate: config.delegates.last().unwrap().clone(),
+            assistant: None,
+            services: vec!["scripted R1 fetch client".into()],
         });
     }
     json(&path("config.json"), &config);
@@ -1595,6 +1603,8 @@ async fn scenario(mut env: Env) {
             threads: Vec::new(),
             secrets: Vec::new(),
             program: None,
+            services: Vec::new(),
+            assistant: None,
             rights: vec![rtk_policy::Right::new("read").unwrap()],
             expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
         }),
@@ -1712,10 +1722,29 @@ async fn scenario(mut env: Env) {
     stop(child).await;
     #[cfg(feature = "acme")]
     tls_renewal::exercise(&config, &path("config.json")).await;
+    // The organization's root changes hands while the gateway is stopped (§18.6). It follows at its
+    // next start, with the connection file it has: the old root and the signers vouch for the new.
+    sender
+        .endpoint
+        .publish_org_root(&sender_client, rotated_root(&pki))
+        .await
+        .unwrap();
+    let followed = || {
+        rusqlite::Connection::open(path("endpoint.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sdk_records WHERE kind = 'org-root'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(followed(), 0);
     // This sealed group explicitly sequenced host-export authority above. Host placement is
     // therefore permitted here; protected Team-space rejection is checked by label_contract.
     declare(&path("config.json"), "Example Operator").await;
     let host = start_standalone(&path("config.json")).await;
+    assert_eq!(followed(), 1);
     assert_eq!(
         http(&network, format!("{origin}/"), None, None, None)
             .await
@@ -1731,6 +1760,37 @@ async fn scenario(mut env: Env) {
     }
     sender_client.close().await;
     broker.stop().await;
+}
+
+/// The statement by which the organization of `pki` gives itself another root.
+fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
+    let now = pki.now();
+    let root = SigningKey::generate(&mut SeededRng::from_u64(77), KeyClass::OrgRoot);
+    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        pki.authority_cert.issued_at,
+        now.saturating_add(DurationMs::from_days(30)),
+        &root,
+    )
+    .unwrap();
+    let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
+        rtk_identity::OrgRootRotation {
+            org: pki.org,
+            old_root: pki.root.verifying_key(),
+            new_root: root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            agreed_by: pki.signers(),
+            signers: pki.signers(),
+            authorities: vec![authority],
+        },
+        &pki.root,
+        &root,
+    )
+    .unwrap();
+    rotation.add_signer(&pki.authority).unwrap();
+    rtk_sdk::OrgRootStatement::Rotation { rotation }
 }
 
 async fn run_process_scenario(env: Env) {

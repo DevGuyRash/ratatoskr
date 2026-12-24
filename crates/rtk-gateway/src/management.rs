@@ -2,7 +2,7 @@
 //! daemon that started it over inherited pipes, or on the gateway's private local socket
 //! ([`crate::control`]). Neither is ever exposed on the delegates' HTTP listener.
 use crate::classification::{Assistant, ExaminationRecord};
-use crate::{DelegateRegistration, Error, Gateway, Result, launch::GatewayConfig, session::report};
+use crate::{DelegateRegistration, DelegateService, Error, Gateway, Result, launch::GatewayConfig};
 use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
@@ -12,6 +12,8 @@ use rtk_sdk::services::{
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 const LIMIT: usize = dto::MAX_JSON_BYTES;
+/// Below the daemon's own limit for a management call.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 
 pub(crate) struct Parent {
     #[cfg(unix)]
@@ -111,8 +113,25 @@ pub(crate) fn answer(operation: OperationId, result: Result<serde_json::Value>) 
     Ok(bytes)
 }
 
-/// One request of the operator to the running gateway.
+/// One request of the operator to the running gateway. It ends in time for a caller that waits
+/// less than a minute: a broker that does not answer must not cost anybody the gateway. What a
+/// request ended here had not finished yet is not done: no credential is handed out.
 pub(crate) async fn manage(
+    gateway: &Gateway,
+    config: &GatewayConfig,
+    request: Request,
+) -> Result<serde_json::Value> {
+    tokio::time::timeout(DEADLINE, carry_out(gateway, config, request))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::new(
+                Outcome::TargetUnavailable,
+                "the broker did not answer in time",
+            ))
+        })
+}
+
+async fn carry_out(
     gateway: &Gateway,
     config: &GatewayConfig,
     request: Request,
@@ -125,6 +144,14 @@ pub(crate) async fn manage(
         Request::Join(input) => join(gateway, input).await,
         Request::RequestGet(input) => joining(gateway, input).await,
         Request::SpaceLeave(input) => {
+            let info = gateway.endpoint.space_info(input.space).await?;
+            if info.state == rtk_sdk::SpaceState::Removed {
+                return serde_json::to_value(dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                })
+                .map_err(|_| Error::from(Outcome::Malformed));
+            }
             gateway.endpoint.request_space_leave(input.space).await?;
             gateway.broker.flush();
             Err(Error::new(
@@ -206,6 +233,7 @@ fn join_view(progress: rtk_sdk::JoinProgress) -> dto::RequestView {
             _ => dto::RequestStateView::OperationallyClosed,
         },
         accepted: progress.status == JoinStatus::Admitted,
+        waiting: progress.waiting,
         outcome: match progress.status {
             JoinStatus::Pending | JoinStatus::Admitted => None,
             JoinStatus::NotAdmitted => Some(Outcome::NotAdmitted),
@@ -220,12 +248,8 @@ fn join_view(progress: rtk_sdk::JoinProgress) -> dto::RequestView {
 /// credential, so its own durable record is what ends it.
 async fn revoke(gateway: &Gateway, principal: PrincipalId) -> Result<serde_json::Value> {
     let ended = gateway.auth.revoke(principal).await?;
-    if let Err(error) = gateway.publish_inventory().await {
-        report(
-            "members were not yet told of a revoked delegate",
-            &error.outcome,
-        );
-    }
+    // The members are told at once, and the operator does not have to wait for the broker.
+    gateway.changed.notify_one();
     let delegate = ended.ok_or(Outcome::NotFound)?;
     delegate_view(&delegate, dto::DelegateState::Revoked, None)
 }
@@ -249,6 +273,14 @@ pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
     .map_err(|_| Error::from(Outcome::Malformed))
 }
 
+fn named(assistant: dto::HostedAssistant) -> Assistant {
+    match assistant {
+        dto::HostedAssistant::Grokbot => Assistant::Grokbot,
+        dto::HostedAssistant::Muse => Assistant::Muse,
+        dto::HostedAssistant::Dots => Assistant::Dots,
+    }
+}
+
 /// Record a dated examination of a named assistant (§25 A1): a signed record, or the
 /// operator's own failed check.
 async fn examine(
@@ -256,11 +288,7 @@ async fn examine(
     config: &GatewayConfig,
     input: dto::GatewayExamineRequest,
 ) -> Result<serde_json::Value> {
-    let assistant = match input.assistant {
-        dto::HostedAssistant::Grokbot => Assistant::Grokbot,
-        dto::HostedAssistant::Muse => Assistant::Muse,
-        dto::HostedAssistant::Dots => Assistant::Dots,
-    };
+    let assistant = named(input.assistant);
     match input.record {
         Some(record) => {
             let record: ExaminationRecord = serde_json::from_value(record)
@@ -306,8 +334,16 @@ async fn create(
     if !input.secrets.is_empty() {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
+    let space = gateway.endpoint.space_info(input.space).await?;
+    // Members read this name beside what the delegate writes. It is no member's (§10.6).
+    if principal == gateway.principal || space.members.contains(&principal) {
+        return Err(Error::new(
+            Outcome::PolicyDenied,
+            "this principal is a member of the space; name the agent by an ID of its own",
+        ));
+    }
     let threads: BTreeSet<_> = if input.threads.is_empty() {
-        [gateway.endpoint.space_info(input.space).await?.main_thread].into()
+        [space.main_thread].into()
     } else {
         input.threads.into_iter().collect()
     };
@@ -327,8 +363,16 @@ async fn create(
         space: input.space,
         threads,
         rights,
-        assistant: None,
-        services: Vec::new(),
+        assistant: input.assistant.map(named),
+        services: input
+            .services
+            .into_iter()
+            .map(|service| DelegateService {
+                name: service.name,
+                operator: Some(service.operator),
+                infrastructure: service.infrastructure,
+            })
+            .collect(),
         expires: Some(input.expiry),
     };
     // What goes into an `Authorization: Bearer` header, so that the file can be used as it is.
@@ -337,8 +381,7 @@ async fn create(
     );
     // Members learn of the delegate before it can read anything (§7.10). AuthStore then holds it
     // to the bearer ceiling and to the gateway's current authority.
-    gateway.announce(&registration).await?;
-    gateway.auth.register(registration.clone(), token).await?;
+    gateway.admit_delegate(registration.clone(), token).await?;
     let mut id = [0; 16];
     crypto::OsRng.fill_bytes(&mut id);
     let proposal = ProposalId::from_bytes(id);

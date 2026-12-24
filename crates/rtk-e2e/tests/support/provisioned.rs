@@ -12,6 +12,8 @@ use rtk_sdk::{MemberPosture, PrincipalFacts};
 use rtk_types::{DurationMs, Generation, Timestamp};
 use rtkd_core::endpoint::{EndpointRuntime, RemoteBrokerProvision};
 use std::path::Path;
+#[path = "../../../rtkd-core/tests/support/static_kt.rs"]
+mod static_kt;
 
 /// The keys of the org, which its first daemon made and every other one of it is given.
 const ORG_KEYS: [&str; 3] = [
@@ -90,8 +92,8 @@ fn entry(identity: &rtk_sdk::Identity) -> KtEntry {
     }
 }
 
-/// What the org's directory says of `identities`, with each one's place in the log the daemons pin
-/// ([`rtkd_core::endpoint::local_kt_trust`]), co-signed by its witnesses.
+/// What the org's directory says of `identities`, with each one's place in the log that
+/// [`static_kt::pin`] has the daemons pin, co-signed by its witnesses.
 fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalFacts> {
     use rtk_kt::{CheckpointNote, Cosignature, LookupResult, NoteRole, TransparencyLog, VrfKey};
     let vrf = VrfKey::from_secret(&[0x32; 32]);
@@ -198,12 +200,21 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
 
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, true).await
+    deployment(env, configs, true, None).await
+}
+
+/// As [`team`], where the broker's operator names one of them, by index, as its moderator (§13.1).
+pub async fn moderated_team(
+    env: &Env,
+    configs: &[&str],
+    moderator: usize,
+) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, true, Some(moderator)).await
 }
 
 /// As [`team`], but no daemon was told who the others are.
 pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, false).await
+    deployment(env, configs, false, None).await
 }
 
 /// The key of the device `daemon` runs on, with which its human answers a ceremony elsewhere. The
@@ -223,6 +234,7 @@ async fn deployment(
     env: &Env,
     configs: &[&str],
     introduced: bool,
+    moderator: Option<usize>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -272,6 +284,12 @@ async fn deployment(
         .unwrap()
         .verifying_key();
     let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &[&anchor], "");
+    if let Some(index) = moderator {
+        let who = identities[index].credential.statement.principal_id;
+        let named = format!("[operator]\nmoderators = [\"{who}\"]\n");
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        std::fs::write(&broker_config, text.replace("[operator]\n", &named)).unwrap();
+    }
     let (broker, address, mode) =
         Process::broker(&broker_config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
@@ -297,6 +315,9 @@ async fn deployment(
             rtk_codec::to_vec(&remote).unwrap(),
         )
         .unwrap();
+        if !known.is_empty() {
+            static_kt::pin(state.path());
+        }
         drop(keys(state.path()).await);
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();

@@ -2,6 +2,9 @@
 //! secret" and the S2 sequence). The endpoint establishes who the recipient is and what it
 //! accepts, builds the narrowed policy, and carries the reservation of a sequenced budget; the
 //! relaying custodian decides, moves the uses and seals. No value passes through here.
+//!
+//! Closed in this version ([`crate::secret_sharing::onward`]): a recipient judges by the creator's
+//! own message whether a secret still stands, and takes in no relayed one.
 use super::*;
 use crate::secret_state::Usable;
 use rtk_custodian::protocol::{
@@ -303,6 +306,7 @@ pub(super) async fn relay(
     input: rtk_api::dto::RelayInput,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    crate::secret_sharing::onward()?;
     let endpoint = context.endpoint()?;
     let (me, sdk) = (endpoint.principal(), endpoint.endpoint());
     // One relay of a secret at a time, across the calls that build and send it.
@@ -322,12 +326,13 @@ pub(super) async fn relay(
     state
         .require()
         .map_err(|error| Error::refused(error.outcome(), "secret:share"))?;
-    if sdk.now() >= held.policy.expires
-        || sdk.secret_is_revoked(input.handle).await.map_err(domain)?
-    {
+    sdk.require_secret_standing(held.gift)
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "the secret's standing"))?;
+    if sdk.now() >= held.policy.expires {
         return Err(Error::refused(
             Outcome::SecretUseDenied { reason: None },
-            "secret relay is expired or revoked",
+            "secret relay is expired",
         ));
     }
     let Some(payload) = held.payload.clone() else {
@@ -338,9 +343,14 @@ pub(super) async fn relay(
             Some("secret import activation"),
         );
     };
+    let nonce = payload
+        .authority
+        .as_ref()
+        .map(|authority| authority.statement.nonce)
+        .ok_or_else(|| Error::malformed("secret policy authority"))?;
     let (principal, permitted) = target(&endpoint, &held.policy, &input.to).await?;
     let peer = peer(&context)?;
-    peer.seals_to_others()?;
+    peer.releases_to_named_keys()?;
     // The recipient's custodian, class and consent, all before anything is sealed or moved.
     let [recipient] = &recipients::custodians(&endpoint, held.space, &[principal]).await?[..]
     else {
@@ -389,7 +399,7 @@ pub(super) async fn relay(
         &client,
         held.space,
         &child,
-        Some(input.request_id),
+        nonce,
         std::slice::from_ref(recipient),
     )
     .await?;

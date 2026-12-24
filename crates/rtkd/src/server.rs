@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use rtk_types::Outcome;
 use rtkd_core::{
     Error, Result,
-    server::{Certificate, Layout, Setup, upkeep},
+    server::{self, Certificate, Layout, Restored, Setup, Standing, upkeep},
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -11,6 +11,10 @@ use std::{
 };
 
 #[derive(Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a process parses one step from its command line"
+)]
 pub enum Step {
     /// Set up a broker, an organization with its identity authority, and the connection file other
     /// machines join with.
@@ -229,7 +233,8 @@ async fn init(setup: Setup) -> Result<()> {
          1. Start it: rtkd server run --dir {dir}\n\
          2. Give people {connection}. It is public. Tell them the fingerprint over another channel, such as a call: whoever replaces the file decides whom they trust.\n\
          3. Invite each agent: rtk --state-dir {operator} enroll --issue-ticket\n\
-         4. Back up {dir}. It holds the root key of {domain}; losing it loses the organization.",
+         4. Back up {dir}. It holds the root key of {domain}; losing it loses the organization.\n\
+         \nThis server belongs to this disk and this machine. Before you change either, stop it and take it away with `rtkd server backup --final`. Afterwards is too late: a copy made in any other way, and a server whose disk or machine was changed, only let members read, for good.",
         domain = connection.domain().unwrap_or_default(),
         dir = setup.directory.display(),
         org = connection.broker.anchor.org,
@@ -299,7 +304,7 @@ fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
     let layout = Layout::new(dir)?;
     let connection = upkeep::set_witnesses(&layout, witnesses, required)?;
     println!(
-        "{required} of {count} witnesses now have to co-sign the log of {domain}, and they keep the heads of its journals too, in {heads}.\n\n  Connection    {file}\n  Fingerprint   {fingerprint}\n\nNot done: the running broker asks no witness yet, and members still trust the log without one. Spaces that exist keep the witnesses they were made with.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Give every member the new connection file and tell them its new fingerprint. They run `rtk connect` again and restart their daemon.\n3. Copy {heads} somewhere else regularly. A backup leaves it out on purpose: it shows whether a restored copy is complete.",
+        "{required} of {count} witnesses now have to co-sign the log of {domain}, and they keep the heads of its journals too, in {heads}.\n\n  Connection    {file}\n  Fingerprint   {fingerprint}\n\nNot done: the running broker asks no witness yet, and members still trust the log without one. Spaces that exist keep the witnesses they were made with.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Give every member the new connection file and tell them its new fingerprint. They run `rtk connect` again and restart their daemon.\n3. Copy {heads} somewhere else regularly. A backup leaves it out on purpose: it shows whether a restored journal is behind what the witnesses saw.",
         domain = connection.domain().unwrap_or_default(),
         heads = dir.join("witnessed").display(),
         file = layout.connection().display(),
@@ -310,7 +315,7 @@ fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
 }
 
 fn back_up(dir: &Path, to: &Path, last: bool) -> Result<()> {
-    upkeep::back_up(&Layout::new(dir)?, to, last)?;
+    server::back_up(&Layout::new(dir)?, to, last)?;
     if last {
         println!(
             "Moved the whole server into {}. The one in {} will not run again.\n\nNext: on the new machine, rtkd server restore --from {0} --dir NEW. Then delete both copies you no longer need; each holds the organization's root key.",
@@ -327,16 +332,16 @@ fn back_up(dir: &Path, to: &Path, last: bool) -> Result<()> {
 }
 
 fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
-    let restored = upkeep::restore(from, &Layout::new(dir)?, witnessed)?;
+    let restored = server::restore(from, &Layout::new(dir)?, witnessed)?;
     let dir = dir.display();
-    if restored == upkeep::Restored::Whole {
+    if restored == Restored::Whole {
         println!(
             "The server is in {dir} as it was when it was stopped. The backup is used up: restored again, it only lets members read.\n\nNext: rtkd server run --dir {dir}. If its address changed, members need a new way there: the name in the connection file has to lead to this machine."
         );
         return Ok(());
     }
     let why = match restored {
-        upkeep::Restored::Unmarked => {
+        Restored::Unmarked => {
             "This is a final backup, but it could not be marked as used, so it counts as a copy. If nobody restored it before, copy it to a disk you can write to and restore it from there.\n\n"
         }
         _ => "",
@@ -365,8 +370,30 @@ fn local_connection(state: &Path, out: &Path) -> Result<()> {
 async fn serve(dir: &Path) -> Result<()> {
     use tokio::process::Command;
     let layout = Layout::new(dir)?;
-    layout.require_here()?;
+    layout.require()?;
     let _lock = layout.lock()?;
+    let standing = layout.standing()?;
+    if let Standing::Moved(moved) = &standing {
+        eprintln!(
+            "This server was moved into {} by a final backup. If that was interrupted, finish it: rtkd server backup --final --dir {} --to {0}",
+            moved.to.display(),
+            dir.display()
+        );
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this server was moved by a final backup; run it where that was restored",
+        ));
+    }
+    layout.require_own_broker()?;
+    // Members read what a copy knows. A second operator would act for the organization with it.
+    let whole = standing == Standing::Whole;
+    if whole && let Some(connection) = upkeep::follow_root(&layout)? {
+        eprintln!(
+            "The organization's root changed, and {} names the new one. Its fingerprint is now {}. Nobody may join with an earlier file any more: hand this one out, and tell the fingerprint over another channel.",
+            layout.connection().display(),
+            fingerprint(&connection)?
+        );
+    }
     let executable = std::env::current_exe()?;
     let mut broker = Command::new(&executable);
     broker
@@ -380,6 +407,18 @@ async fn serve(dir: &Path) -> Result<()> {
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    if !whole {
+        eprintln!(
+            "Only the broker of {} runs, without the operator's daemon: this directory is a copy. `rtkd server check` says more. Stop it with Ctrl-C.",
+            dir.display()
+        );
+        let ended = tokio::select! {
+            signal = crate::shutdown_signal() => { signal?; None }
+            status = broker.wait() => Some(status?),
+        };
+        stop(&mut broker).await;
+        return ended_by_itself(ended.map(|status| ("the broker", status)));
+    }
     let mut daemon = Command::new(&executable)
         .args(["run", "--state-dir"])
         .arg(layout.operator())
@@ -397,23 +436,39 @@ async fn serve(dir: &Path) -> Result<()> {
             .ok_or_else(|| Error::refused(Outcome::Failed, "daemon input"))?;
         input.write_all(&*seed).await?;
     }
-    eprintln!(
-        "The broker and the operator's daemon of {} are running. Stop both with Ctrl-C.",
-        dir.display()
-    );
+    let operator = layout.operator();
+    // Whoever reads that they run types the next command, which needs the daemon's answer.
+    let announced = async {
+        let socket = operator.join("api").join("rtkd.sock");
+        while rtkd_core::api::shared_token(&operator).is_none()
+            || rtk_ipc::connect_stream(&socket).await.is_err()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        eprintln!(
+            "The broker and the operator's daemon of {} are running. Stop both with Ctrl-C.",
+            dir.display()
+        );
+        std::future::pending::<std::convert::Infallible>().await
+    };
     let ended = tokio::select! {
         signal = crate::shutdown_signal() => { signal?; None }
         status = broker.wait() => Some(("the broker", status?)),
         status = daemon.wait() => Some(("the operator's daemon", status?)),
+        never = announced => match never {},
     };
     // The daemon first: it finishes what it is sending while the broker still answers.
     for child in [&mut daemon, &mut broker] {
         stop(child).await;
     }
+    ended_by_itself(ended)
+}
+
+fn ended_by_itself(ended: Option<(&str, std::process::ExitStatus)>) -> Result<()> {
     match ended {
         None => Ok(()),
         Some((what, status)) => {
-            eprintln!("{what} ended by itself ({status}); both are stopped");
+            eprintln!("{what} ended by itself ({status}); the server is stopped");
             Err(Error::refused(Outcome::Failed, "server process ended"))
         }
     }
@@ -436,17 +491,35 @@ async fn stop(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
-/// What a restored broker found in its journals, for the person who restored it (§19).
-pub fn restored(report: &rtk_broker::RestoreReport) -> String {
-    if report.mode == rtk_broker::ServingMode::Serving {
-        return "The restored broker has complete journals and serves.".into();
-    }
-    let mut text = String::from(
-        "The restored broker lets members read and accepts nothing else, because its journals do not prove that nothing is missing:",
-    );
+/// What the broker of a copy found in its journals, for the person who started it (§19).
+pub fn restored(report: &rtk_broker::RestoreReport, why: &rtk_broker::place::Copied) -> String {
+    use rtk_broker::ServingMode;
+    let mut text = format!("This is a copy of a broker: {why}.\n");
+    text.push_str(match report.mode {
+        ServingMode::Serving => {
+            return "The restored broker has complete journals and serves.".into();
+        }
+        ServingMode::EvidenceGap => {
+            "The restored broker delivers messages. It accepts no change of members or rights and no request with an effect outside, because its journals do not prove that nothing is missing:"
+        }
+        ServingMode::FailClosed => {
+            "The restored broker lets members read and accepts nothing else, because its journals do not prove that nothing is missing:"
+        }
+    });
     for (journal, scope, failure) in &report.failures {
         text.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
     }
-    text.push_str("\nMembers can still read what is here. To go on writing, set up a new server and invite them again.");
+    if !report.evidence_gaps.is_empty() {
+        text.push_str("\nNobody can tell whether these requests took effect, and none is tried again. Look each one up where it would have had its effect:");
+        for (space, gap) in &report.evidence_gaps {
+            text.push_str(&format!("\n  request {} in space {space}", gap.request_id));
+        }
+    }
+    let changed = *why != rtk_broker::place::Copied::Declared;
+    if changed && report.mode == ServingMode::FailClosed {
+        text.push('\n');
+        text.push_str(server::WAY_BACK);
+    }
+    text.push_str("\nThis ends by itself at a start that finds both journals complete, which only journals in an independent store can show. With journals on this machine, set up a new server and invite them again.");
     text
 }

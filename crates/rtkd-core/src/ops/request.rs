@@ -839,38 +839,45 @@ pub(super) async fn dispatch(
             }
             let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
             let client = endpoint.sequencer().await?;
-            client.synchronize_evidence(space).await.map_err(domain)?;
             let runner = EffectRunner::new(endpoint.endpoint().clone());
+            if input.attempt.is_some() {
+                // The attempt named may be known from the journal alone. One that cannot be read
+                // now is no dead end: `reconcile` then asks a person.
+                let _ = client.synchronize_evidence(space).await;
+            }
             if let Some(attempt) = input.attempt
                 && runner
-                    .attempt_records(space, input.request)
+                    .latest_attempt(space, input.request)
                     .await
                     .map_err(domain)?
-                    .iter()
-                    .max_by_key(|record| record.statement.time)
-                    .is_none_or(|record| record.statement.attempt_id != attempt)
+                    != Some(attempt)
             {
                 return Err(Error::refused(
                     Outcome::NotFound,
                     "attempt does not belong to request",
                 ));
             }
-            runner
-                .reconcile(&client, space, input.request, input.resolution)
+            match runner
+                .reconcile(&client, space, input.request, input.resolution, input.note)
                 .await
-                .map_err(domain)?;
-            if !input.note.trim().is_empty() {
-                endpoint
-                    .endpoint()
-                    .note_reconciliation(space, input.request, input.note)
-                    .await
-                    .map_err(domain)?;
+            {
+                Ok(()) => crate::api::reported(operation, Outcome::DurablyQueued, None, None),
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(GAP_DECISION),
+                ),
+                Err(error) => Err(domain(error)),
             }
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         _ => unavailable(operation, "request operation is not assembled"),
     }
 }
+
+/// How a person settles what the evidence does not (§20.1). With one machine there is no way: the
+/// gap stays open and in the inbox.
+pub(super) const GAP_DECISION: &str = "PRD §20.1: a person decides this on a device of theirs that no agent can drive. Without one, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours. Then show the proposal with `rtk proposal get` and confirm it there with `rtkd device confirm`.";
 
 /// A message the request's record names. Its record stays when its content burns, so that is an
 /// answer here, not a refusal (§8.7).
@@ -907,5 +914,6 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         result,
         outcome,
         accepted,
+        waiting: None,
     }
 }

@@ -27,6 +27,12 @@ pub trait HasOutcome {
     fn proposal(&self) -> Option<crate::ProposalId> {
         None
     }
+
+    /// Why, for the person who asked, where the outcome alone leaves them guessing. It names nothing
+    /// they gave as input.
+    fn explanation(&self) -> Option<String> {
+        None
+    }
 }
 
 impl HasOutcome for Outcome {
@@ -47,6 +53,8 @@ string_enum! {
         RateLimit => "rate-limit",
         /// The recipient's own policy reduced it; never says which rule (§12.9).
         RecipientPolicy => "recipient-policy",
+        /// The target is no member of the space, or no longer.
+        NotInSpace => "not-in-space",
     }
 }
 

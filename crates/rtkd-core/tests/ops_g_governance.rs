@@ -34,6 +34,67 @@ fn role(space: rtk_types::SpaceId, generation: u64, right: &str) -> RoleWriteReq
     }
 }
 
+/// Whoever changes a role hears where the change stands: in effect, refused once it was sequenced, or
+/// waiting for the broker. A refusal never looks like something that still waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_changes_a_role_hears_where_the_change_stands() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let bob = f.members[1].principal();
+    let named = |name: &str, right: &str, holders: &[rtk_types::PrincipalId]| RoleWriteRequest {
+        role: name.into(),
+        holders: holders.to_vec(),
+        ..role(f.space, 0, right)
+    };
+    let stands = |response: Response<RoleView>| match response.reply {
+        Reply::Reported {
+            outcome, reason, ..
+        } => (outcome, reason.unwrap_or_default()),
+        reply => panic!("a report: {reply:?}"),
+    };
+    let creator = named("creator", "role:create", &[bob]);
+    let (outcome, reason) = stands(a.call::<ops::RoleCreate>(&creator).await);
+    assert_eq!(outcome, Outcome::DurablyQueued);
+    assert!(reason.starts_with("In effect since position"), "{reason}");
+    let space = f.space;
+    until(async || {
+        let held = f.members[1].endpoint().authority_view(space, bob).await;
+        held.is_ok_and(|held| {
+            held.rights
+                .iter()
+                .any(|right| right.as_str() == "role:create")
+        })
+    })
+    .await;
+
+    // Both make the same role at the same moment. The space takes the first.
+    for index in 0..8 {
+        let same = named(&format!("contested-{index}"), "send", &[]);
+        let (one, other) = tokio::join!(
+            a.call::<ops::RoleCreate>(&same),
+            b.call::<ops::RoleCreate>(&same)
+        );
+        let mut both = [stands(one), stands(other)];
+        both.sort_by_key(|(outcome, _)| *outcome != Outcome::DurablyQueued);
+        let [(taken, how), (refused, why)] = both;
+        assert_eq!(taken, Outcome::DurablyQueued, "{how}");
+        assert!(how.starts_with("In effect since position"), "{how}");
+        assert_eq!(refused, Outcome::CasConflict, "{why}");
+    }
+
+    f.broker.shutdown().await;
+    let (outcome, reason) = stands(
+        a.call::<ops::RoleCreate>(&named("later", "send", &[]))
+            .await,
+    );
+    assert_eq!(outcome, Outcome::DurablyQueued);
+    assert!(
+        reason.contains("nothing has changed until then"),
+        "{reason}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn role_mutations_and_reads_use_rights_and_role_versions() {
     let f = Fixture::new().await;
@@ -849,6 +910,27 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
         },
         true,
     );
+    // §25 F3: an agent's opt-in names one attachment and ends within 30 days, however many of its
+    // controllers sign.
+    let attachment =
+        rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes([91; 16]));
+    let whole = rtk_proto::BridgeTarget::Platform {
+        platform: "telegram".into(),
+        operator: "somebody".into(),
+    };
+    for (target, days) in [(attachment, 31), (whole, 1)] {
+        let now = f.members[0].endpoint().now();
+        let wide = Body::BridgeOptIn {
+            target,
+            space: Some(f.space),
+            expiry: now.saturating_add(DurationMs::from_days(days)),
+        };
+        reported(
+            a.call::<ops::ConsentBridgeOptIn>(&statement(&controller(&f, wide, true)))
+                .await,
+            Outcome::PolicyDenied,
+        );
+    }
     let mut unsigned = opt.clone();
     unsigned.signatures.clear();
     reported(
@@ -1007,6 +1089,7 @@ async fn an_approval_is_taken_back_through_the_local_api() {
     for (approve, listed) in [(true, Some(true)), (false, None)] {
         reported(
             a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+                space: None,
                 request,
                 approve,
                 proposal: None,
@@ -1044,6 +1127,7 @@ async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comp
     };
     until(&waiting).await;
     let decide = |approve| JoinDecisionRequest {
+        space: None,
         request,
         approve,
         proposal: None,
@@ -1093,6 +1177,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
     c.close().await;
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request,
             approve: true,
             proposal: None,
@@ -1250,6 +1335,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     }
     reported(
         b.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: first.request,
             approve: false,
             proposal: None,
@@ -1259,6 +1345,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     );
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: first.request,
             approve: false,
             proposal: None,
@@ -1299,6 +1386,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     );
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: first.request,
             approve: true,
             proposal: None,
@@ -1319,6 +1407,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     .await;
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: second.request,
             approve: true,
             proposal: None,
@@ -1381,6 +1470,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     // requires the broker to go backwards to AwaitApproval.
     let _ = a
         .call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: second.request,
             approve: true,
             proposal: None,
@@ -2515,6 +2605,7 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
         .await;
         reported(
             b.call::<ops::JoinApprove>(&JoinDecisionRequest {
+                space: None,
                 request,
                 approve: true,
                 proposal: None,
@@ -2539,6 +2630,16 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     };
     admitted().await;
     until(async || member(0).await).await;
+    let page = PageRequest {
+        space: Some(f.space),
+        cursor: None,
+        limit: 10,
+    };
+    let waiting = async |by: &api::Api| {
+        let page = api::completed(by.call::<ops::JoinList>(&page).await);
+        page.items.iter().map(|item| item.request).next()
+    };
+    until(async || waiting(&a).await.is_none()).await;
 
     // `admit` pulls in nobody that did not ask, and removes nobody.
     let target = MemberRequest {
@@ -2580,9 +2681,88 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
         threads.iter().any(|(thread, _)| *thread == heard)
     })
     .await;
+
+    // A decision that comes after somebody else's says so, and the first one stands.
+    api::completed(b.call::<ops::SpaceRemove>(&target).await);
+    until(async || !member(0).await && !member(1).await).await;
+    until(async || {
+        let info = f.members[2].endpoint().space_info(f.space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    let join = JoinRequest {
+        space: Some(f.space),
+        link: None,
+        note: "once more".into(),
+        introduction: None,
+    };
+    let request = api::completed(c.call::<ops::Join>(&join).await).request;
+    until(async || waiting(&a).await == Some(request) && waiting(&b).await == Some(request)).await;
+    let decline = JoinDecisionRequest {
+        space: None,
+        request,
+        approve: false,
+        proposal: None,
+    };
+    reported(
+        b.call::<ops::JoinApprove>(&decline).await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::JoinApprove>(&decline).await,
+        Outcome::CasConflict,
+    );
+
+    // What Bob approves, Alice sees as his. She administers the space, so she ends it all the same.
+    let request = api::completed(c.call::<ops::Join>(&join).await).request;
+    let listed = async |by: &api::Api| {
+        let page = api::completed(by.call::<ops::JoinList>(&page).await);
+        page.items.first().map(|item| item.approved_by)
+    };
+    until(async || listed(&a).await == Some(None) && listed(&b).await == Some(None)).await;
+    c.close().await;
+    let decide = |approve| JoinDecisionRequest {
+        space: None,
+        request,
+        approve,
+        proposal: None,
+    };
+    reported(
+        b.call::<ops::JoinApprove>(&decide(true)).await,
+        Outcome::DurablyQueued,
+    );
+    let his = Some(JoinApprover {
+        principal: bob,
+        device: f.members[1].device(),
+    });
+    until(async || listed(&a).await == Some(his)).await;
+    reported(
+        a.call::<ops::JoinApprove>(&decide(false)).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || listed(&a).await.is_none() && listed(&b).await.is_none()).await;
+    // Nor does an invitation of Bob's outlast her word, although her device sent none.
+    confer("hosts", "invite").await;
+    let bobs = f.members[1].endpoint();
+    let invitation = bobs.invite(f.space, carol).await.unwrap();
+    let asked = f.members[2].endpoint().consider_invitation(invitation);
+    let rtk_sdk::JoinDecision::Offer(offer) = asked.await.unwrap() else {
+        panic!("the fixture's manifest allows the join");
+    };
+    let cursor = async |of: usize| {
+        let info = f.members[of].endpoint().space_info(f.space).await;
+        info.unwrap().cursor
+    };
+    let before = cursor(0).await;
+    reported(
+        a.call::<ops::SpaceInviteWithdraw>(&target).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || cursor(0).await > before && cursor(1).await >= cursor(0).await).await;
+    let refused = bobs.admit(*offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
     a.close().await;
     b.close().await;
-    c.close().await;
     f.close().await;
 }
 

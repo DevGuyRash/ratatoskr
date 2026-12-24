@@ -484,7 +484,7 @@ impl LinkService for Boxes {
                         answer("application/octet-stream", b"age-box:once")
                     }
                 }
-                ("slow", false) => {
+                ("slow", _) => {
                     self.release.acquire().await.unwrap().forget();
                     answer("text/plain", b"late")
                 }
@@ -507,6 +507,13 @@ impl LinkService for Boxes {
             }
         })
     }
+
+    fn interrupted(&self) -> LinkAnswer {
+        LinkAnswer::Served(LinkResponse {
+            content_type: "text/plain".into(),
+            body: Bytes::from_static(b"perhaps"),
+        })
+    }
 }
 
 /// The response's headers other than `date`.
@@ -527,8 +534,8 @@ fn headers_without_date(reply: &Reply) -> Vec<(String, Vec<u8>)> {
 /// unknown link, a redeemed one, a malformed ID and a URL with a query (which would carry a
 /// credential) all get one not-found, identical to every other in status, headers and body and
 /// held to the same floor, and a query never reaches the service. A link that stalls fills only
-/// its own share of the links pool: its next fetch is refused `overloaded` while other links
-/// serve. Posters that wait for somebody else's decision hold no worker, however many they are.
+/// its caller's share of the links pool: the next fetch from there is refused `overloaded` while
+/// other links serve, and while this one is fetched from another address. Posters that wait for somebody else's decision hold no worker, however many they are.
 /// Without a link service every link is not found.
 async fn links(env: Env) {
     let boxes = Arc::new(Boxes::default());
@@ -631,7 +638,20 @@ async fn links(env: Env) {
     assert!(refused.headers.contains_key("retry-after"));
     let other = https.request("GET", "/l/rep", Vec::new(), &[]).await;
     assert_eq!(other.status, 200, "other links still serve");
-    boxes.release.add_permits(share);
+    let mut neighbour = Https::new(broker.addr, &env.ca);
+    neighbour.local_address = Some([127, 0, 0, 2].into());
+    let calls = boxes.calls.load(Ordering::SeqCst);
+    let served = neighbour.request("GET", "/l/slow", Vec::new(), &[]);
+    let release = async {
+        while boxes.calls.load(Ordering::SeqCst) == calls {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        boxes.release.add_permits(share + 1);
+    };
+    let (served, ()) = tokio::time::timeout(WAIT, async { tokio::join!(served, release) })
+        .await
+        .expect("another address has a share of its own");
+    assert_eq!(served.status, 200);
     for stalled in stalled {
         assert_eq!(stalled.await.unwrap().status, 200);
     }
@@ -669,13 +689,25 @@ async fn links(env: Env) {
     let https = Https::new(broker.addr, &env.ca);
     let calls = boxes.calls.load(Ordering::SeqCst);
     let left = tokio::spawn(async move { https.request("POST", "/l/deposit", vec![1], &[]).await });
-    while boxes.calls.load(Ordering::SeqCst) == calls {
+    // Nor is one whose post the service was still busy with; a reader only found nothing.
+    let busy = |method: &'static str, body: Vec<u8>| {
+        let https = Https::new(broker.addr, &env.ca);
+        tokio::spawn(async move { https.request(method, "/l/slow", body, &[]).await })
+    };
+    let (posting, reading) = (busy("POST", vec![1]), busy("GET", Vec::new()));
+    while boxes.calls.load(Ordering::SeqCst) < calls + 3 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     broker.stop().await;
     let left = left.await.unwrap();
     assert_eq!((left.status, left.body.as_slice()), (200, &b"waiting"[..]));
+    let posting = posting.await.unwrap();
+    assert_eq!(
+        (posting.status, posting.body.as_slice()),
+        (200, &b"perhaps"[..])
+    );
+    assert_eq!(reading.await.unwrap().status, 404);
 
     let plain = env.start(Start::default()).await;
     let reply = Https::new(plain.addr, &env.ca)

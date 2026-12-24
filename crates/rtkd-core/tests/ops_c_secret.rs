@@ -334,7 +334,6 @@ async fn seed(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
-        authority: None,
         activation: None,
         grants: Vec::new(),
     }
@@ -385,6 +384,7 @@ async fn seed(
                 relay_signers: Vec::new(),
                 activation: None,
                 recipient_root: None,
+                held_before: false,
             },
         )
         .await
@@ -640,32 +640,28 @@ async fn secret_list_filters_by_recipient_principal_and_space() {
     daemon.stop().await;
 }
 
-/// Revocation reaches the creator's custodian before the authority journal: a pending import
-/// is discarded there, and the refusal of a broker with no secret-revocation authority service
-/// is reported as that refusal, never as a committed revocation.
+/// SEC-7.11-REVOKE-BURN: a creator's revocation is over for its own custodian and committed to
+/// the space's authority journal by the broker the daemon itself runs, also for an import that
+/// still waits for its activation; asked for again, it is the same one.
 #[tokio::test]
-async fn secret_revoke_stops_the_creators_custodian_before_the_journal() {
+async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
     let handle = upload(&daemon, import_metadata(&up)).await;
-    let response = daemon
-        .client
-        .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &response.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "broker secret-revocation authority service"
-        ),
-        "revoke response: {:?}",
-        response.reply
-    );
+    let revoke = async || {
+        completed(
+            daemon
+                .client
+                .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+                .await
+                .unwrap(),
+        )
+        .seq
+    };
+    let first = revoke().await;
+    assert!(first.0 > 0);
+    assert_eq!(revoke().await, first);
     let unknown = daemon
         .client
         .call::<ops::SecretRevoke>(
@@ -885,8 +881,10 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
 /// `secret.relay` needs `secret:share` (§7.11) under fresh authority before any policy or
 /// recipient check, and the note-to-self space never grants it (§6.11): a relayable secret
 /// there is refused for that right, and an unknown handle is not found.
+/// No secret is handed onward in this version, whatever its creator allowed (`secret_sharing`), and
+/// a relay says so before it looks at the secret.
 #[tokio::test]
-async fn secret_relay_requires_secret_share_before_anything_moves() {
+async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
@@ -895,44 +893,28 @@ async fn secret_relay_requires_secret_share_before_anything_moves() {
     metadata.policy.relay_to = vec![target.clone()];
     metadata.policy.max_relay_depth = 1;
     let handle = upload(&daemon, metadata).await;
-    let relay = |handle| SecretRelayRequest {
-        relay: RelayInput {
-            handle,
-            to: target.clone(),
-            uses: None,
-            narrowing: None,
-            request_id: RequestId::from_bytes([65; 16]),
-        },
-    };
-    let refused = daemon
-        .client
-        .call::<ops::SecretRelay>(&relay(handle), DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &refused.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "secret:share"
-        ),
-        "relay: {:?}",
-        refused.reply
-    );
-    let unknown = daemon
-        .client
-        .call::<ops::SecretRelay>(&relay(SecretHandleId::from_bytes([67; 16])), DEADLINE)
-        .await
-        .unwrap();
-    assert!(matches!(
-        unknown.reply,
-        Reply::Reported {
-            outcome: Outcome::NotFound,
-            ..
-        }
-    ));
+    for handle in [handle, SecretHandleId::from_bytes([67; 16])] {
+        let request = SecretRelayRequest {
+            relay: RelayInput {
+                handle,
+                to: target.clone(),
+                uses: None,
+                narrowing: None,
+                request_id: RequestId::from_bytes([65; 16]),
+            },
+        };
+        let refused = daemon
+            .client
+            .call::<ops::SecretRelay>(&request, DEADLINE)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.reply.outcome(),
+            Some(&Outcome::CapabilityAbsent),
+            "relay: {:?}",
+            refused.reply
+        );
+    }
     daemon.stop().await;
 }
 
@@ -1069,116 +1051,6 @@ fn import_metadata(up: &UpResult) -> SecretMetadataInput {
     metadata["policy"]["expiry"] =
         serde_json::json!(SystemClock.now().saturating_add(DurationMs::from_mins(20)));
     serde_json::from_value(metadata).unwrap()
-}
-
-/// PRD §12.5: a delegate has only the handles its parent named used for it, and gets no further
-/// than its parent does.
-#[tokio::test]
-async fn a_delegate_reaches_the_gate_only_for_the_secrets_it_was_given() {
-    let directory = rtk_testkit::private_tempdir().unwrap();
-    let daemon = Daemon::start(directory.path()).await;
-    let up = up(&daemon).await;
-    let handle = upload(&daemon, import_metadata(&up)).await;
-    let run = serde_json::json!({
-        "command": ["true"],
-        "secrets": [{"environment_name": "API", "handle": handle, "destination": "https://example.org"}],
-        "enforcement": "X0",
-    })
-    .to_string();
-    let Reply::Completed { result: threads } = daemon
-        .client
-        .call::<ops::ThreadList>(
-            &PageRequest {
-                space: Some(up.solo.space),
-                cursor: None,
-                limit: 1,
-            },
-            DEADLINE,
-        )
-        .await
-        .unwrap()
-        .reply
-    else {
-        panic!("threads");
-    };
-    let mut answers = Vec::new();
-    for (rights, secrets) in [
-        (["read", "secret:use"], vec![handle]),
-        (["read", "secret:use"], vec![]),
-        (["read", "read"], vec![]),
-    ] {
-        let Reply::Completed { result } = daemon
-            .client
-            .call::<ops::DelegateCreate>(
-                &DelegateCreateRequest {
-                    principal: None,
-                    class: None,
-                    space: up.solo.space,
-                    threads: vec![threads.items[0].thread],
-                    rights: rights
-                        .map(|right| rtk_policy::Right::new(right).unwrap())
-                        .into(),
-                    secrets,
-                    expiry: SystemClock.now().saturating_add(DurationMs::from_mins(10)),
-                    program: None,
-                },
-                DEADLINE,
-            )
-            .await
-            .unwrap()
-            .reply
-        else {
-            panic!("delegate");
-        };
-        answers.push(
-            as_delegate(
-                &directory.path().join("api/rtkd.sock"),
-                Path::new(&result.credential_file.unwrap()),
-                "/v1/operations/run",
-                &run,
-            )
-            .await["reply"]["outcome"]
-                .clone(),
-        );
-    }
-    // The import still waits for its activation, for the delegate as for everybody else.
-    assert_eq!(
-        answers,
-        ["ceremony-required", "policy-denied", "policy-denied"]
-    );
-    daemon.stop().await;
-}
-
-async fn as_delegate(
-    socket: &Path,
-    credential: &Path,
-    path: &str,
-    body: &str,
-) -> serde_json::Value {
-    use http_body_util::{BodyExt, Full};
-    let credential = rtkd_core::delegates::DelegateCredential::read(credential).unwrap();
-    let mut request = http::Request::post(path)
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .header("authorization", credential.authorization())
-        .body(Full::new(bytes::Bytes::copy_from_slice(body.as_bytes())))
-        .unwrap();
-    credential
-        .signer()
-        .unwrap()
-        .sign(path, request.headers_mut(), body.as_bytes())
-        .unwrap();
-    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .unwrap();
-    let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
-    let response = sender.send_request(request).await.unwrap();
-    assert_eq!(response.status(), http::StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    drop(driver);
-    serde_json::from_slice(&body).unwrap()
 }
 
 #[tokio::test]
@@ -1321,7 +1193,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
 }
 
 #[tokio::test]
-async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
+async fn import_preparation_rejects_an_excessive_ceiling_and_no_recipient() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let Reply::Completed { result: up } = daemon
@@ -1378,7 +1250,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
         )
         .await
         .unwrap();
-    assert_eq!(response.reply.outcome(), Some(&Outcome::NotAdmitted));
+    assert_eq!(response.reply.outcome(), Some(&Outcome::PolicyDenied));
     daemon.stop().await;
 }
 
@@ -1777,7 +1649,6 @@ async fn remote_secret(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
-        authority: None,
         activation: None,
         grants: Vec::new(),
     }
@@ -1824,6 +1695,7 @@ async fn remote_secret(
                 relay_signers: Vec::new(),
                 activation: None,
                 recipient_root: None,
+                held_before: false,
             },
         )
         .await

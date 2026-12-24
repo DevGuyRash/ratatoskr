@@ -138,6 +138,7 @@ impl World {
                     envelope: sealed,
                 }],
                 policy: rtk_codec::to_vec(&c.slices[actor])?,
+                authority: None,
             }),
             rtk_crypto::FrankingKey::generate(&mut self.rng),
         );

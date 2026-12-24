@@ -369,7 +369,7 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
         s.bridge.serve_handoffs(space).await.unwrap().answered,
         [s.id]
     );
-    attach::admit_offers(&s.alice.endpoint, &s.a, &s.attacher_store, space)
+    attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, space)
         .await
         .unwrap();
     assert!(s.bridge.serve_handoffs(space).await.unwrap().joined);
@@ -394,7 +394,25 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
             ))
             .await
             .unwrap();
-        s.a.wait_accepted(sent, sdk::WAIT).await.unwrap();
+        // Every member judges it where it is sequenced, its sender among them.
+        let refused = s.a.wait_accepted(sent, sdk::WAIT).await.unwrap_err();
+        let position = s.alice.endpoint.space_position(space).await.unwrap().cursor;
+        for member in [&s.bob, &s.member] {
+            sdk::eventually(&member.endpoint, || async {
+                member.endpoint.space_position(space).await.unwrap().cursor >= position
+            })
+            .await;
+            assert!(
+                member
+                    .endpoint
+                    .bridge_attachments(space)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(s.bridge.adopt().await.unwrap().is_empty());
+        refused.outcome()
     };
     let verdict = || async {
         world::until(&s.member.endpoint, || async {
@@ -403,23 +421,21 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
         .await
     };
     // A registrant who announces without the approval is not believed.
-    announce(s.attacher.attachment(bridge, None).unwrap()).await;
     assert_eq!(
-        verdict().await,
-        Adoption::Rejected(s.id, Outcome::CeremonyRequired)
+        announce(s.attacher.attachment(bridge, None).unwrap()).await,
+        Outcome::CeremonyRequired
     );
     // Nor one who announces more than was approved.
     let mut wider = s.attacher.approved().await.unwrap().unwrap();
     wider.reach_bound *= 2;
-    announce(s.attacher.attachment(bridge, Some(wider)).unwrap()).await;
     assert_eq!(
-        verdict().await,
-        Adoption::Rejected(s.id, Outcome::PolicyDenied)
+        announce(s.attacher.attachment(bridge, Some(wider)).unwrap()).await,
+        Outcome::PolicyDenied
     );
     // Nor one that outlives what was approved.
     let mut longer = s.attacher.declaration().unwrap();
     longer.expires = longer.expires.saturating_add(DurationMs::from_hours(1));
-    announce(rtk_proto::ControlPayload::Domain {
+    let longer = announce(rtk_proto::ControlPayload::Domain {
         name: rtk_bridges::registration::ATTACHMENT.into(),
         body: rtk_codec::to_vec(&rtk_bridges::registration::Attachment {
             declaration: longer,
@@ -429,10 +445,7 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
         .unwrap(),
     })
     .await;
-    assert_eq!(
-        verdict().await,
-        Adoption::Rejected(s.id, Outcome::PolicyDenied)
-    );
+    assert_eq!(longer, Outcome::PolicyDenied);
     // Authors are shown neither as an attachment they could opt in to.
     assert!(
         rtk_bridges::principal::attachments(&s.bob.endpoint, &s.b, space)
@@ -622,4 +635,206 @@ async fn a_github_attachment_is_adopted_only_for_a_private_repository() {
     })
     .await;
     assert_eq!(verdict, Adoption::Rejected(s.id, Outcome::PolicyDenied));
+}
+
+/// The bridge is a member before its attachment is announced. What it seals in its own format until
+/// then is that member's claim, and stays that once it is attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_came_before_stays_the_members() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let (space, bridges) = (s.space, world::bridges_word(s.platform));
+    s.bridge.serve_handoffs(space).await.unwrap();
+    attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, space)
+        .await
+        .unwrap();
+    assert!(s.bridge.serve_handoffs(space).await.unwrap().joined);
+    let says = async |text| {
+        world::seals_as_bridge(&s.member, &s.m, space, s.platform, text).await;
+    };
+    says("too early").await;
+    world::vouched_as(&s.bob, space, "too early", world::MEMBERS_WORD).await;
+    s.settled().await;
+    says("in time").await;
+    for reader in [&s.bob, &s.carol] {
+        world::vouched_as(reader, space, "in time", &bridges).await;
+        world::vouched_as(reader, space, "too early", world::MEMBERS_WORD).await;
+    }
+}
+
+/// A revocation is in the journal before any commit has taken Alice out of the space (PRD §4.7). From
+/// there on the bridge she attached speaks for nobody on the platform, and what it brought before
+/// stays theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
+    let _serial = SERIAL.lock().await;
+    for of_device in [true, false] {
+        let s = Scenario::new().await;
+        s.adopted().await;
+        let (space, bridges) = (s.space, world::bridges_word(s.platform));
+        let says = async |text| {
+            world::seals_as_bridge(&s.member, &s.m, space, s.platform, text).await;
+        };
+        says("in time").await;
+        for reader in [&s.bob, &s.carol] {
+            world::vouched_as(reader, space, "in time", &bridges).await;
+        }
+        let records = if of_device {
+            device_removal(&s).await
+        } else {
+            vec![expulsion(&s)]
+        };
+        for record in records {
+            let submit = rtk_broker::wire::IdentitySubmit {
+                event: rtk_identity::IdentityEvent::Record(record)
+                    .to_authority()
+                    .unwrap(),
+                authority: None,
+            };
+            let _: rtk_broker::wire::IdentityReceipt =
+                s.a.request(&submit, sdk::WAIT).await.unwrap();
+        }
+        says("too late").await;
+        for (reader, client) in [(&s.bob, &s.b), (&s.carol, &s.c)] {
+            reader
+                .endpoint
+                .sync_member_identities(client)
+                .await
+                .unwrap();
+            let info = reader.endpoint.space_info(space).await.unwrap();
+            assert!(info.members.contains(&s.alice.principal));
+            world::vouched_as(reader, space, "too late", world::MEMBERS_WORD).await;
+            world::vouched_as(reader, space, "in time", &bridges).await;
+            let standing = reader.endpoint.bridge_attachments(space).await.unwrap();
+            assert!(standing.is_empty());
+        }
+    }
+}
+/// Bob's endpoint has lost what it knew of Alice, so it cannot tell whether she is revoked. What he
+/// writes then opts in to no platform, and the bridge she attached opens no conversation with him.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_cannot_judge_the_attacher_opts_in_to_nothing() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let (bob, space) = (&s.bob.endpoint, s.space);
+    let platforms = || async {
+        let policy = bob.default_derivative_policy(space).await.unwrap();
+        policy.bridge_platforms
+    };
+    let pair = |id| {
+        let pair = rtk_types::SpaceId::from_bytes([id; 16]);
+        bob.keep_bridged_pair(pair, s.id, space, s.member.principal)
+    };
+    assert_eq!(
+        platforms().await,
+        std::collections::BTreeSet::from([s.platform.name().to_owned()])
+    );
+    pair(1).await.unwrap();
+
+    rtk_store::EndpointStore::open(&s.bob.db)
+        .unwrap()
+        .with_txn(|tx| {
+            let alice = s.alice.principal;
+            let forgotten = tx
+                .execute(
+                    "DELETE FROM sdk_records WHERE kind = 'peer' AND key = ?1",
+                    [alice.as_bytes().as_slice()],
+                )
+                .map_err(|error| rtk_store::StoreError::Backend(error.to_string()))?;
+            assert_eq!(forgotten, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert!(platforms().await.is_empty());
+    assert_eq!(pair(2).await.unwrap_err().outcome(), Outcome::NotFound);
+    assert!(bob.bridge_attachments(space).await.unwrap().is_empty());
+}
+/// Alice links a second device, and removes with it the one she attached the bridge on.
+async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
+    use rtk_identity::{DeviceSetChange, IdentityRecord};
+    let now = s.world.pki.now();
+    let mut rng = rtk_crypto::SeededRng::from_u64(9311);
+    let key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+    let second = rtk_proto::DeviceCertificate {
+        device: rtk_types::DeviceId::from_bytes([93; 16]),
+        device_key: key.verifying_key(),
+        admitted_by: rtk_proto::Admitter::Device(s.alice.device),
+        issued_at: now,
+        ..s.alice.facts.chain[0].certificate.statement.clone()
+    };
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: s.alice.principal,
+        device: s.alice.device,
+        removed_at: now,
+    };
+    vec![
+        IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+            certificate: s.alice.endpoint.certify_device(second).await.unwrap(),
+            signer: s.alice.endpoint.device_key(),
+        }),
+        IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: rtk_proto::Signed::sign(removal, &key).unwrap(),
+            signer: key.verifying_key(),
+        }),
+    ]
+}
+/// Alice's org expels her.
+fn expulsion(s: &Scenario) -> rtk_identity::IdentityRecord {
+    let pki = &s.world.pki;
+    let expulsion = rtk_identity::Expulsion {
+        principal: s.alice.principal,
+        org: pki.org,
+        at: pki.now(),
+    };
+    rtk_identity::IdentityRecord::Expulsion {
+        expulsion: rtk_proto::Signed::sign(expulsion, &pki.authority).unwrap(),
+        authority: pki.authority_cert.clone(),
+    }
+}
+
+/// Bob takes his opt-in back while somebody who joined waits to be confirmed, with other words of his
+/// already waiting for that. The withdrawal goes out at once, ahead of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_opt_in_does_not_wait_for_a_growth() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    let (late, _client) = s.joins_late(s.space, 9205, &[]).await;
+    sdk::eventually(&s.bob.endpoint, || async {
+        let changes = s.bob.endpoint.membership_changes(s.space).await.unwrap();
+        let joined = |added: &rtk_proto::DeviceCertificate| added.principal == late.principal;
+        changes.proposal.is_some() && changes.added.iter().any(joined)
+    })
+    .await;
+    let waiting = s.bob.endpoint.create_thread(s.space, "aside".into()).await;
+    waiting.unwrap();
+    s.withdraw_opt_ins(&s.bob).await;
+    assert!(s.sync(&s.bob, &s.b).await, "the withdrawal is sequenced");
+    sdk::eventually(&s.member.endpoint, || async {
+        let held = s
+            .member
+            .endpoint
+            .consent_projections(s.space, [s.bob.principal].into())
+            .await
+            .unwrap();
+        held.fresh(
+            s.bob.principal,
+            s.space,
+            s.world.pki.now(),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .is_some_and(|projection| {
+            !projection
+                .bridge_attachments
+                .contains(&registration.config().id)
+        })
+    })
+    .await;
+    let changes = s.bob.endpoint.membership_changes(s.space).await.unwrap();
+    assert!(
+        changes.proposal.is_some(),
+        "Bob still has the growth to confirm"
+    );
 }

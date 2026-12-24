@@ -38,7 +38,8 @@ impl TicketCredential {
     pub fn expose_for_redemption(&self) -> Zeroizing<String> {
         Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(self.0.as_ref()))
     }
-    pub(crate) fn hash(&self) -> [u8; 32] {
+    /// What a broker keeps of the credential.
+    pub fn hash(&self) -> [u8; 32] {
         sha256(self.0.as_ref())
     }
     pub(crate) fn matches(&self, hash: &[u8; 32]) -> bool {
@@ -360,9 +361,39 @@ pub fn approve_enrollment(
             now,
         )?;
     }
+    enrollment_grant(d, redemption, d.expiry.min(approval.expiry))
+}
+/// The creator's decision to hand the org's ticket for an agent it manages to the device that
+/// redeemed the link. The org's enrollment service is the admitting device (§4.2) and checks the
+/// ticket itself, so all the creator answers for is which device gets it.
+pub fn approve_handover(
+    d: &Declaration,
+    redemption: &Redemption,
+    ceremony: Option<&VerifiedCeremony>,
+    now: Timestamp,
+) -> Result<TicketGrant> {
+    if d.verb != LinkVerb::Enroll || redemption.link != d.link || now >= d.expiry {
+        return Err(not_admitted());
+    }
+    if d.approve_on_redeem {
+        require_ceremony(
+            ceremony,
+            &redemption.context(d),
+            CeremonyClass::ApproveOnRedeem,
+            d.creator,
+            now,
+        )?;
+    }
+    enrollment_grant(d, redemption, d.expiry)
+}
+fn enrollment_grant(
+    d: &Declaration,
+    redemption: &Redemption,
+    expiry: Timestamp,
+) -> Result<TicketGrant> {
     Ok(TicketGrant {
         redemption: redemption.clone(),
-        expiry: d.expiry.min(approval.expiry),
+        expiry,
         declaration_digest: rtk_proto::tagged_digest("ratatoskr.link.grant/1", d)?,
         source_space: d.space,
         consent: None,

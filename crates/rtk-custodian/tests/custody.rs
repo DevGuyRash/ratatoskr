@@ -647,6 +647,7 @@ async fn a_pass_through_policy_activates_only_with_the_whole_policy_confirmed() 
 async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact() {
     let (creator_env, carrier_env, final_env) = (Env::new(), Env::new(), Env::new());
     let creating = creator_env.open().await;
+    creating.vouch_for_recipients();
     let carrier = carrier_env.open().await;
     let receiver = final_env.open().await;
     let creator = Creator::new(1);
@@ -684,20 +685,30 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
         .unwrap_err();
     assert_eq!(refused.outcome, Outcome::DecryptFailed);
 
-    // A carrier that swaps in a wider policy gets an envelope that no longer opens.
-    let mut widened = payload.clone();
-    let mut bundle = PolicyBundle::decode(&widened.policy).unwrap();
+    // A carrier that swaps in a wider policy is refused, because the creator signed another one.
+    // Nor does the envelope open under a wider policy that the creator did sign.
+    let mut bundle = PolicyBundle::decode(&payload.policy).unwrap();
     bundle.policy.budget.count = Some(1000);
     bundle.policy.budget.slices[0].size = 1000;
-    widened.policy = bundle.encode().unwrap();
-    assert_eq!(
-        receiver
-            .accept(widened, creator.facts(IngestOrigin::Import))
-            .await
-            .unwrap_err()
-            .outcome,
-        Outcome::DecryptFailed
-    );
+    let signed = creator.bundle(&bundle.policy, creator_env.now());
+    for (policy, refusal) in [
+        (
+            bundle.encode().unwrap(),
+            Outcome::SecretUseDenied { reason: None },
+        ),
+        (signed, Outcome::DecryptFailed),
+    ] {
+        let mut widened = payload.clone();
+        widened.policy = policy;
+        assert_eq!(
+            receiver
+                .accept(widened, creator.facts(IngestOrigin::Import))
+                .await
+                .unwrap_err()
+                .outcome,
+            refusal
+        );
+    }
     // A policy token not signed under the creator's root is refused.
     let impostor = Creator::new(5);
     assert!(
@@ -721,6 +732,7 @@ async fn an_s1_envelope_opens_only_at_the_final_custodian_with_its_policy_intact
 async fn an_import_from_another_device_needs_the_creator_activation_and_keeps_its_lineage() {
     let (device_env, agent_env) = (Env::new(), Env::new());
     let device_custodian = device_env.open().await;
+    device_custodian.vouch_for_recipients();
     let agent = agent_env.open().await;
     let creator = Creator::new(1);
     let target = agent.identity().custodian_key;
@@ -1099,6 +1111,7 @@ async fn generation_refuses_a_declared_kind_that_contradicts_the_generator() {
 async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
     let source_env = Env::new();
     let source = source_env.open().await;
+    source.vouch_for_recipients();
     let receiver_env = Env::new();
     let mut config = receiver_env.config();
     config.conformance.facts.claimed = CustodianClass::Sc2;
@@ -1317,6 +1330,20 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
             grants,
         )
     };
+    // Whose key the confirming device's is, only the endpoint says: a custodian apart from it
+    // reveals nothing on that word, however well the call fits together.
+    assert_eq!(
+        custodian
+            .reveal(call(
+                Some(facts.clone()),
+                digest(std::slice::from_ref(&grant))
+            ))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CapabilityAbsent
+    );
+    custodian.vouch_for_recipients();
     // A confirmation of a reveal to another key, or without the controller's grant, opens
     // nothing.
     let other = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();
@@ -1481,14 +1508,29 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
     let recovery = rtk_custodian::backup::recovery_key(&seed).public_key();
     assert_eq!(
         custodian
-            .backup_custody(recovery, "back up my keys")
+            .backup_custody(recovery, "back up my keys", &Default::default())
             .await
             .unwrap_err()
             .outcome,
         Outcome::CeremonyRequired
     );
+    // One the daemon does not find to stand stays out, though nothing ended it here yet.
+    // Nor does one that stands in a newer generation than this custodian holds.
+    let named = |generation| {
+        [&sliced, &uncounted, &revoked]
+            .map(|policy| (policy.handle, rtk_types::Generation(generation)))
+            .into()
+    };
+    let standing = named(1);
+    for other in [Default::default(), named(2)] {
+        let (_, none) = custodian
+            .backup_custody(recovery, BACKUP_DECLARATION, &other)
+            .await
+            .unwrap();
+        assert_eq!(none, []);
+    }
     let (backup, included) = custodian
-        .backup_custody(recovery, BACKUP_DECLARATION)
+        .backup_custody(recovery, BACKUP_DECLARATION, &standing)
         .await
         .unwrap();
     assert_eq!(

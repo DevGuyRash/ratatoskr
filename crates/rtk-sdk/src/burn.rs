@@ -128,6 +128,7 @@ pub(crate) fn derived(
         tx.delete(kind::REGISTER_INDEX, &key)?;
     }
     tx.delete(kind::NOTICE, &key)?;
+    tx.delete(kind::TOOK_EFFECT, &key)?;
     tx.delete_prefix(kind::MENTION_RESULT, &key)?;
     tx.delete_prefix(kind::REACTION, &key)?;
     tx.delete(kind::CO_DEVICES, &key)?;
@@ -266,6 +267,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         || tx.exists(kind::REGISTER_INDEX, &key)?
         || tx.exists(kind::NOTICE, &key)?
         || tx.exists(kind::REPLIED_TO, &key)?
+        || tx.exists(kind::ANSWERED, &key)?
         || !tx
             .scan::<crate::ops::MentionResult>(kind::MENTION_RESULT, &key)?
             .is_empty()

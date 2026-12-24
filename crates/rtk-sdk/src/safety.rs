@@ -570,6 +570,11 @@ pub(crate) fn notify(
     let me = ctx.principal()?;
     let original = crate::receive::message(ctx.tx, message.space, message.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let entitled = record.policy.holds_at(
+        sender,
+        "interrupt",
+        original.annotation.statement.delivered_at,
+    );
     let mut targets = std::collections::BTreeSet::new();
     for certificate in crate::space::roster(ctx, message.space)? {
         if crate::ops::addressed(
@@ -589,7 +594,7 @@ pub(crate) fn notify(
                 payload.request,
                 payload.deadline,
                 original.annotation.statement.delivered_at,
-                record.policy.holds_at(sender, "interrupt", ctx.now),
+                entitled,
                 Ok(()),
                 rtk_types::WakeTier::A,
             )?;
@@ -610,7 +615,7 @@ pub(crate) fn notify(
         payload.request,
         payload.deadline,
         ctx.now,
-        record.policy.holds_at(sender, "interrupt", ctx.now),
+        entitled,
         consent,
         tier,
     )?;

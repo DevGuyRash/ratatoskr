@@ -16,7 +16,9 @@ pub(super) fn projections(
     secret: SecretPayload,
     canary: Canary,
 ) -> Result<(), Error> {
-    use rtk_adapters::briefing::{Briefing, BriefingMessage, Occasion, Quoted, SecretHandleInfo};
+    use rtk_adapters::briefing::{
+        Body, Briefing, BriefingMessage, Item, Occasion, Own, SecretHandleInfo, Trust,
+    };
     use rtk_api::dto::{
         SecretBudgetInput, SecretMetadataInput, SecretPolicyInput, SecretPutRequest,
         SecretUseRequest,
@@ -59,25 +61,28 @@ pub(super) fn projections(
         canary.scan(&args).is_ok()
             && serde_json::from_slice::<SecretUseRequest>(&args).is_ok_and(|r| r.handle == id),
     ));
-    let quoted = |text: String| Quoted {
-        label: "fixture".into(),
-        text,
-    };
+    let quoted = |text: String| Item::new(Own::new("fixture")).quote(text);
     let briefing = Briefing {
         agent: p(2),
         occasion: Occasion::Activated,
         unread_messages: vec![BriefingMessage {
             message: message(),
             sender: p(1),
-            kind: "text".into(),
+            kind: rtk_types::Kind::Text,
+            trust: Trust::MemberVerified,
+            on_behalf_of: None,
+            shared: None,
+            host_readable: false,
             wake: true,
             flags: Default::default(),
-            content: Some(format!("summary {text}")),
+            origin: None,
+            body: Body::Text(format!("summary {text}").into()),
         }],
         more_unread: 0,
         unacknowledged: 0,
         active_notices: vec![quoted(format!("quote {text}"))],
         open_requests: vec![],
+        unreadable_requests: 0,
         followed_registers: vec![quoted(text.clone())],
         secret_handles: vec![SecretHandleInfo {
             handle: handle.clone(),

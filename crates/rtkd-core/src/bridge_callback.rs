@@ -225,6 +225,8 @@ async fn media<G: Gate + 'static>(
     };
     let file = match receiver.bridge.media(&address).await {
         Ok(file) => file,
+        // It may have burned, and the bridge cannot learn that yet.
+        Err(error) if error.0 == Outcome::PolicyInputStale => return again(),
         Err(error) => {
             tracing::info!(outcome = %error.0, "file of a mirrored message not served");
             return StatusCode::NOT_FOUND.into_response();

@@ -142,7 +142,10 @@ async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks()
     assert!(!stranded.is_empty());
     for space in stranded {
         let left = restored
-            .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceRequest { space })
+            .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceLeaveRequest {
+                space,
+                leave_unadministered: true,
+            })
             .await;
         api::completed(left);
         assert_eq!(
@@ -167,6 +170,40 @@ async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks()
     owner.close().await;
     restored.close().await;
     drop((a, alice, bob, members));
+    broker.shutdown().await;
+}
+
+/// Bob's device is removed from a space while his daemon is off. The daemon attaches all the same
+/// when it is back, reads the removal, and works on in what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_removed_while_its_daemon_was_off_attaches_and_learns_of_it() {
+    let governance::Fixture {
+        dirs,
+        mut members,
+        space,
+        broker,
+        address,
+        ..
+    } = governance::Fixture::with_members(2).await;
+    let alice = members[0].clone();
+    let a = alice.sequencer().await.unwrap();
+    let bob = members.pop().unwrap();
+    let device = bob.device();
+    let bob_dir = dirs[1].path().to_owned();
+    restore::release(bob, &bob_dir).await;
+    let removed = alice.endpoint().remove_device(space, device).await;
+    a.wait_accepted(removed.unwrap(), governance::WAIT)
+        .await
+        .unwrap();
+
+    let bob = std::sync::Arc::new(governance::open_runtime(&bob_dir).await);
+    bob.start_remote_broker(&address).await.unwrap();
+    let state = async || bob.endpoint().space_info(space).await.unwrap().state;
+    eventually(async || (state().await == SpaceState::Removed).then_some(())).await;
+    let client = bob.sequencer().await.unwrap();
+    eventually(async || client.refresh_authority().await.ok()).await;
+    bob.endpoint().require_fresh_authority().await.unwrap();
+    drop((a, client, alice, bob, members));
     broker.shutdown().await;
 }
 
@@ -209,9 +246,23 @@ async fn a_restored_device_that_was_removed_learns_which_space_holds_its_work() 
     assert!(bob.endpoint().resync_pending().await.unwrap());
 
     let left = restored
-        .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceRequest { space })
+        .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceLeaveRequest {
+            space,
+            leave_unadministered: true,
+        })
         .await;
-    api::completed(left);
+    // It cannot tell that its old place is gone already, so it does not call the leave complete.
+    assert!(
+        matches!(
+            &left.reply,
+            rtk_api::dto::Reply::Reported {
+                outcome: rtk_types::Outcome::LeavePending,
+                ..
+            }
+        ),
+        "{:?}",
+        left.reply
+    );
     eventually(async || (!bob.endpoint().resync_pending().await.ok()?).then_some(())).await;
     assert!(rejoining().await.is_empty());
     restored.context().lifecycle.shutdown.cancel();

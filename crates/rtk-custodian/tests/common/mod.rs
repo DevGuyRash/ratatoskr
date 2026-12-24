@@ -121,7 +121,6 @@ impl Creator {
             relays: vec![],
             token: self.token(policy, &holder, now),
             grant: None,
-            authority: None,
             activation: None,
             grants: vec![],
         }
@@ -166,6 +165,7 @@ impl Creator {
             relay_signers: vec![],
             activation: None,
             recipient_root: None,
+            held_before: false,
         }
     }
 
@@ -951,6 +951,8 @@ pub async fn run_child() {
     let mut config = child_config(&dir, clock.clone());
     config.network = Some(network_with_root(root, &[origin.as_str()], clock));
     let custodian = Custodian::open(config).await.unwrap();
+    #[cfg(feature = "test-support")]
+    custodian.vouch_for_recipients();
     let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
     let answer = match call {
         ChildCall::Generate(args) => {

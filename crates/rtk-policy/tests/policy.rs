@@ -706,6 +706,45 @@ fn consent_lattice_lapses_to_ask_and_never_weakens_non_allow_rules() {
     ));
 }
 
+/// F3 lists org roles. Whoever administers a space names its roles, so one they call `human` does
+/// not make its holder a person the org certified.
+#[test]
+fn a_space_role_named_like_a_kind_of_principal_is_not_that_kind() {
+    let partner = rtk_types::OrgId::from_bytes([42; 16]);
+    let policy = AgentConsentPolicy {
+        own_org: Some(rtk_types::OrgId::from_bytes([41; 16])),
+        allowed_org_roles: [(partner, "human".to_owned())].into_iter().collect(),
+        ..Default::default()
+    };
+    let admission = |kind| {
+        let world = ConsentWorld {
+            sender: Some(rtk_types::PrincipalId::from_bytes([43; 16])),
+            sender_org: Some(partner),
+            sender_kind: Some(kind),
+            sender_rights: [Right::new("invite").unwrap()].into_iter().collect(),
+            space_confidentiality: Some(rtk_types::Confidentiality::Sealed),
+            sender_roles: [(SpaceId::from_bytes([44; 16]), "human".to_owned())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        default_consent(
+            ConsentAction::Admission,
+            PrincipalKind::Agent,
+            &world,
+            Some(&policy),
+        )
+    };
+    assert!(matches!(
+        admission(PrincipalKind::Agent),
+        ConsentResult::Deny { .. }
+    ));
+    assert!(matches!(
+        admission(PrincipalKind::Human),
+        ConsentResult::Ask
+    ));
+}
+
 #[test]
 fn consent_defaults_are_action_specific_and_missing_manifest_is_not_allow() {
     let sender_org = rtk_types::OrgId::from_bytes([42; 16]);
@@ -2390,4 +2429,80 @@ fn an_unbound_mirror_is_withheld_even_if_an_attachment_has_the_zero_id() {
         decide(Some(rtk_types::RegistrationId::from_bytes([1; 16]))),
         DerivativeExportDecision::Withheld
     );
+}
+
+/// PRD §19: a policy stored before webhooks could be refused allowed them, and stays as it was.
+#[test]
+fn a_policy_names_webhooks_only_where_it_refuses_them() {
+    let mut policy = rtk_policy::TemplatePolicy::default();
+    let named = |bytes: &[u8]| bytes.windows(16).any(|part| part == b"webhooks_allowed");
+    for allowed in [true, false] {
+        policy.webhooks_allowed = allowed;
+        let bytes = rtk_codec::to_vec(&policy).unwrap();
+        assert_eq!(named(&bytes), !allowed);
+        assert_eq!(
+            rtk_codec::from_slice::<rtk_policy::TemplatePolicy>(&bytes).unwrap(),
+            policy
+        );
+    }
+}
+
+/// Which bridge platforms may have a message is decided apart from who may quote or cross-post it
+/// (PRD §12.9): naming a platform opens the bridge and nothing else.
+#[test]
+fn a_platform_a_message_names_opens_that_bridge_and_no_other_way_out() {
+    use rtk_proto::DerivativeValue::{Allow, Deny, WithinSpace};
+    let author = rtk_types::PrincipalId::from_bytes([1; 16]);
+    let space = SpaceId::from_bytes([4; 16]);
+    let attachment = rtk_types::RegistrationId::from_bytes([7; 16]);
+    let mut store = ProjectionStore::default();
+    store
+        .accept(ConsentProjection {
+            principal: author,
+            space,
+            cg: 1,
+            published_at: Timestamp::UNIX_EPOCH,
+            value: Allow,
+            bridge_attachments: [attachment].into(),
+        })
+        .unwrap();
+    let decide = |cross_post, named: &[&str], kind| {
+        evaluate_derivative_export_kind(
+            Timestamp::UNIX_EPOCH,
+            author,
+            space,
+            &rtk_proto::DerivativePolicy {
+                cross_post,
+                bridge_platforms: named.iter().map(|name| (*name).to_owned()).collect(),
+                ..Default::default()
+            },
+            &store,
+            kind,
+            Some(attachment),
+            rtk_types::DurationMs::from_hours(1),
+        )
+        .unwrap()
+    };
+    let bridge = || DerivativeKind::Bridge {
+        platform: "chat".into(),
+    };
+    use DerivativeExportDecision::{Allowed, Denied, Withheld};
+    assert_eq!(decide(WithinSpace, &["chat"], bridge()), Allowed);
+    assert_eq!(decide(WithinSpace, &[], bridge()), Withheld);
+    assert_eq!(decide(WithinSpace, &["other"], bridge()), Withheld);
+    assert_eq!(decide(Allow, &[], bridge()), Withheld);
+    assert_eq!(decide(Deny, &["chat"], bridge()), Denied);
+    for kind in [
+        DerivativeKind::Quote,
+        DerivativeKind::CrossPost,
+        DerivativeKind::Snapshot,
+        DerivativeKind::Webhook,
+        DerivativeKind::Project,
+    ] {
+        assert_eq!(
+            decide(WithinSpace, &["chat"], kind.clone()),
+            Denied,
+            "{kind:?}"
+        );
+    }
 }

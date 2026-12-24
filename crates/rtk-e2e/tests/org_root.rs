@@ -35,7 +35,12 @@ fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
         let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match value["code"].as_str() {
             Some(code) => {
-                assert!(value["rendered"].as_str().unwrap().contains("oot: "));
+                let rendered = value["rendered"].as_str().unwrap();
+                assert!(rendered.contains("oot: "));
+                // Who signs a rotation sees which online keys it certifies, and until when.
+                if ["rotate", "sign"].contains(&args[0]) {
+                    assert!(rendered.contains(" until 20"), "{rendered}");
+                }
                 writeln!(stdin, "CONFIRM {code}").unwrap();
             }
             None => printed.push(value),
@@ -111,6 +116,17 @@ impl Member {
     }
     /// Enroll here as human `n`, through the org's authority.
     async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) -> support::Human {
+        let until = org.human_plan(n).credential_expiry;
+        self.enroll_until(org, host, n, until).await
+    }
+    /// [`enroll`](Self::enroll) with a credential that ends at `until`.
+    async fn enroll_until(
+        &self,
+        org: &mut Org,
+        host: &Daemon,
+        n: u8,
+        until: rtk_types::Timestamp,
+    ) -> support::Human {
         use rtk_crypto::KeyStore;
         let open = || rtkd_core::endpoint::EndpointRuntime::open(self.state.path());
         let device = open().await.unwrap().device();
@@ -126,7 +142,10 @@ impl Member {
         .unwrap();
         let key = keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
         drop(keys);
-        let plan = org.human_plan(n);
+        let plan = rtk_authority::EnrollmentPlan {
+            credential_expiry: until,
+            ..org.human_plan(n)
+        };
         let (ticket, bearer) = issued(
             host.call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
                 .await
@@ -153,8 +172,9 @@ impl Member {
     }
 }
 
-/// What `rtkd recovery use` gives a person who types `code` for the device `request` is of.
-fn recovered_with(code: &[u8; 16], request: &Value) -> String {
+/// What `rtkd recovery use` gives a person who types `code` for the device `request` is of, and the
+/// code that replaces it.
+fn recovered_with(code: &str, request: &Value) -> (String, String) {
     let mut child = Command::new(support::binary())
         .args(["recovery", "use"])
         .env_clear()
@@ -167,12 +187,12 @@ fn recovered_with(code: &[u8; 16], request: &Value) -> String {
     let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
     writeln!(input, "{}", request["handover"].as_str().unwrap()).unwrap();
     next();
-    writeln!(input, "{}", rtkd_core::recovery::written(code).as_str()).unwrap();
-    assert!(next()["code"].is_string(), "the next code comes first");
+    writeln!(input, "{code}").unwrap();
+    let following = next()["code"].as_str().unwrap().to_owned();
     writeln!(input, "CONFIRM {}", next()["code"].as_str().unwrap()).unwrap();
     let proof = next();
     assert!(child.wait().unwrap().success());
-    proof["handover"].as_str().unwrap().to_owned()
+    (proof["handover"].as_str().unwrap().to_owned(), following)
 }
 
 async fn host(org: &Org) -> Daemon {
@@ -460,10 +480,45 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
         )
         .unwrap()
         .remove(0);
+    let told = replaced["fingerprint"].as_str().unwrap();
+    // A member pins it before the org's server has it. Whoever runs a command there is told which
+    // server stayed behind.
+    publisher.done(&["daemon", "stop"]);
+    let state = publisher.state.path().to_str().unwrap();
+    offline
+        .step(
+            &["repin", "--state-dir", state, "--fingerprint", told],
+            &replaced,
+        )
+        .unwrap();
+    publisher.up(&provision);
+    let differs = |member: &Member| member.done(&["daemon", "status"])["org_roots"].clone();
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while differs(&publisher).is_null() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the member notices the server's earlier root");
+    let other = differs(&publisher)[0].clone();
+    assert_eq!(other["root"], second, "{other}");
+    assert_eq!(other["server_behind"], true, "{other}");
+    let server = other["server"].as_str().unwrap();
+    assert!(
+        provision
+            .endpoint
+            .contains(server.trim_start_matches("https://"))
+    );
+    let told_again = publisher.command(&["org-root", "get"]).output().unwrap();
+    let said = String::from_utf8(told_again.stderr).unwrap();
+    assert!(
+        said.contains(server) && said.contains("earlier root"),
+        "{said}"
+    );
+
     running.stop().await;
     offline.install(&mut org, &broker, &replaced);
     let running = host(&org).await;
-    let told = replaced["fingerprint"].as_str().unwrap();
     let wrong = if told.starts_with('0') {
         told.replacen('0', "1", 1)
     } else {
@@ -488,6 +543,13 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
         assert_eq!(root["generation"], 2);
         assert!(!compromised(&root));
     }
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while !differs(&publisher).is_null() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the server has the present root");
     // One that was not pinned again still holds the org's admissions stale.
     assert!(compromised(&newcomer.root()));
     // An installed service is pinned through the file its administrator gives the installer.
@@ -536,24 +598,36 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
     let principal = human.principal.to_string();
     let new = Member::new(&provision, &kt);
     let request = new.done(&["enroll", "--recover", &principal]);
-    let forged = recovered_with(&[7; 16], &request);
+    let written = |code: &[u8; 16]| rtkd_core::recovery::written(code).to_string();
+    let (forged, _) = recovered_with(&written(&[7; 16]), &request);
     let refused = new.run(&["enroll", "--recovery-proof", &forged]);
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
 
-    let genuine = recovered_with(&human.recovery_code, &request);
+    let (genuine, following) = recovered_with(&written(&human.recovery_code), &request);
     let present = ["enroll", "--recovery-proof", genuine.as_str()];
     running.stop().await;
     assert_ne!(new.run(&present)["status"], "completed");
     let running = host(&org).await;
     let admitted = new.done(&present);
     assert!(admitted["credential"].is_string(), "{admitted}");
+    // It never connects. The next one does, and finds both recoveries in the journal, each open to
+    // its owner's objection: nobody comes back unheard (§4.6).
+    let first = new;
+    let new = Member::new(&provision, &kt);
+    let request = new.done(&["enroll", "--recover", &principal]);
+    let (genuine, _) = recovered_with(&following, &request);
+    new.done(&["enroll", "--recovery-proof", &genuine]);
     let up = new.up(&provision);
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(up["result"]["principal"], principal.as_str());
+    let of = serde_json::json!({ "principal": principal }).to_string();
+    let open = new.done(&["controller", "get", "--args", &of]);
+    assert_eq!(open["pending"].as_array().unwrap().len(), 2, "{open}");
+    assert_eq!(first.up(&provision)["status"], "completed");
 
     let thief = Member::new(&provision, &kt);
     let request = thief.done(&["enroll", "--recover", &principal]);
-    let spent = recovered_with(&human.recovery_code, &request);
+    let (spent, _) = recovered_with(&written(&human.recovery_code), &request);
     let refused = thief.run(&["enroll", "--recovery-proof", &spent]);
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
 
@@ -570,5 +644,52 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
         applied["result"]["root"],
         hex(trust_of(&rotated[2]).anchor.root)
     );
+    running.stop().await;
+}
+
+/// §4.1, §4.7: the org's own authority renews its members, who do nothing for it: one whose
+/// credential is about to end, and one whose credential ended while the machine was off. Somebody
+/// revoked stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
+    use rtk_types::DurationMs;
+    let mut org = Org::new();
+    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let running = host(&org).await;
+    let [present, away, revoked] = [(); 3].map(|()| Member::new(&provision, &kt));
+    let start = SystemClock.now();
+    let soon = start.saturating_add(DurationMs::from_days(2));
+    let at_once = start.saturating_add(DurationMs::from_secs(45));
+    let present_human = present.enroll_until(&mut org, &running, 2, soon).await;
+    let away_human = away.enroll_until(&mut org, &running, 3, at_once).await;
+    let revoked_human = revoked.enroll_until(&mut org, &running, 4, at_once).await;
+    let revoke = org.command(rtk_authority::Revoke {
+        id: rtk_proto::RevocationId::from_bytes([9; 16]),
+        target: rtk_proto::RevocationTarget::Principal(revoked_human.principal),
+        compromised_since: None,
+    });
+    running
+        .call(AuthorityRequest::Revoke(revoke))
+        .await
+        .unwrap();
+
+    assert_eq!(present.up(&provision)["status"], "completed");
+    let left = at_once.saturating_since(SystemClock.now()).as_millis();
+    tokio::time::sleep(std::time::Duration::from_millis(left + 1_000)).await;
+    let back = away.up(&provision);
+    assert_eq!(back["status"], "completed", "{back}");
+    assert_ne!(revoked.up(&provision)["status"], "completed");
+
+    let renewed = start.saturating_add(DurationMs::from_days(29));
+    for human in [&present_human, &away_human] {
+        let entry = org.kt_entry(&running, human.principal).await.unwrap();
+        assert!(entry.credentials.iter().all(|held| held.expiry > renewed));
+    }
+    let entry = org.kt_entry(&running, revoked_human.principal).await;
+    assert!(entry.is_none_or(|entry| entry.credentials.iter().all(|held| held.expiry <= at_once)));
+    for member in [&present, &away] {
+        let status = member.done(&["daemon", "status"]);
+        assert!(status["expiring"].is_null(), "{status}");
+    }
     running.stop().await;
 }

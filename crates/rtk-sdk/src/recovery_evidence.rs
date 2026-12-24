@@ -98,6 +98,17 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The highest state generation of this device the broker has confirmed.
+const CONFIRMED: &[u8] = b"broker-confirmed-generation";
+/// The broker has this device's state `generation` on record.
+pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()> {
+    let known: Option<u64> = tx.get(kind::SINGLETON, CONFIRMED)?;
+    if known.is_none_or(|known| known < generation) {
+        tx.put(kind::SINGLETON, CONFIRMED, &generation)?;
+    }
+    Ok(())
+}
+
 /// Read generation and epochs under the same endpoint transaction as their comparison
 /// (PRD §4.6). A concurrent normal write must not look like a database restore.
 fn local_state(ctx: &mut Ctx<'_>) -> Result<DeviceState> {
@@ -139,6 +150,21 @@ impl Endpoint {
 
     /// Compare authenticated broker, hardware and peer evidence before using a reopened MLS
     /// database. A whole-machine rollback is detected even when its keystore rolled back too.
+    ///
+    /// The first row that applies decides (§4.6 step 1). *Record* is the generation the broker has
+    /// of this device, *own* the one in this database, *confirmed* the highest the broker ever
+    /// confirmed to it. *Behind* is by how many epochs the broker's group is ahead in a space, and
+    /// *waiting* how many commits after the last acknowledged message it holds there.
+    ///
+    /// | Evidence | It means | The device |
+    /// |---|---|---|
+    /// | record > own | an older copy; the newer state sent something | gives its groups up and is readmitted |
+    /// | hardware counter > own | an older copy beside the current key store | the same |
+    /// | behind > waiting, in any space | an older copy; the newer state had read those commits | the same |
+    /// | record < confirmed, or < what a peer saw | the broker lost what it had | holds its work until its human acknowledges the loss |
+    /// | record < own, nothing confirmed on file | the same, as far as a database of an earlier build shows | the same |
+    /// | record < own | it worked offline: an admission, a backup | goes on, and registers its generation |
+    /// | record = own | it was off, whatever waits for it | goes on |
     pub async fn synchronize_startup(
         &self,
         evidence: Signed<StartupEvidence>,
@@ -221,10 +247,26 @@ impl Endpoint {
                         rtk_identity::KeyAdmissionStatus::Revoked
                     },
                 })?;
-                if next != rtk_identity::SafeRejoinDecision::Normal {
-                    decision = next;
-                    break;
+                match next {
+                    rtk_identity::SafeRejoinDecision::Normal => {}
+                    // The same in every space, unless one of them shows an older copy.
+                    rtk_identity::SafeRejoinDecision::BrokerRegressed => decision = next,
+                    rtk_identity::SafeRejoinDecision::Restored
+                    | rtk_identity::SafeRejoinDecision::ReadmissionRequired => {
+                        decision = next;
+                        break;
+                    }
                 }
+            }
+            // The device's own counter also runs ahead of the broker's record by what it did since
+            // the broker last heard of it: a commit made offline, a backup. That is no loss of the
+            // broker's while it still has all it confirmed and all that others saw.
+            let confirmed_before: Option<u64> = ctx.tx.get(kind::SINGLETON, CONFIRMED)?;
+            if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed
+                && confirmed_before.is_some_and(|known| known <= value.generation)
+                && peer_generation.is_none_or(|seen| seen <= value.generation)
+            {
+                decision = rtk_identity::SafeRejoinDecision::Normal;
             }
             // The broker's record of this device is older than its own state. Its human may have
             // taken that loss already.
@@ -239,6 +281,7 @@ impl Endpoint {
                 }
             } else if decision == rtk_identity::SafeRejoinDecision::Normal {
                 crate::contradiction::caught_up(ctx, None)?;
+                confirmed(ctx.tx, value.generation)?;
             }
             ctx.inner.regressed.store(
                 crate::contradiction::held(ctx.tx)?,

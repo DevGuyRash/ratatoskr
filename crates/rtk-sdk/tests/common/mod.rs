@@ -51,7 +51,9 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
-    kt_log: std::sync::Mutex<kt::Log>,
+    kt_log: Arc<std::sync::Mutex<kt::Log>>,
+    /// Roots of other orgs this deployment's endpoints pin (§18.1).
+    pub peers: Vec<OrgRoot>,
     pub org: OrgId,
     pub root: SigningKey,
     pub authority: SigningKey,
@@ -61,6 +63,9 @@ pub struct Pki {
     pub profiles: Signed<ProfileRegistry>,
     pub clock: Arc<dyn Clock>,
     pub pool: Arc<ComputePool>,
+    /// By how many days the clock of a device enrolled now runs ahead when it dates its first
+    /// certificate, the one document of an enrollment nobody can make again.
+    pub certified_ahead: std::sync::atomic::AtomicU64,
 }
 
 impl Pki {
@@ -113,8 +118,26 @@ impl Pki {
         endpoint.record_posture(posture).await.unwrap();
     }
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        let mut rng = SeededRng::from_u64(4242);
-        let org = OrgId::from_bytes([7; 16]);
+        Self::for_org(clock, OrgId::from_bytes([7; 16]), 4242)
+    }
+
+    /// Another org with a broker of its own, whose devices are in the same KT log. Each of the
+    /// two pins the other's root.
+    pub fn peer_org(&mut self, seed: u64) -> Self {
+        let mut peer = Self::for_org(
+            self.clock.clone(),
+            OrgId::from_bytes([seed as u8; 16]),
+            seed,
+        );
+        peer.kt_log = self.kt_log.clone();
+        peer.peers = vec![OrgRoot::new(self.org, self.root.verifying_key())];
+        self.peers
+            .push(OrgRoot::new(peer.org, peer.root.verifying_key()));
+        peer
+    }
+
+    fn for_org(clock: Arc<dyn Clock>, org: OrgId, seed: u64) -> Self {
+        let mut rng = SeededRng::from_u64(seed);
         let root = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
         let authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
         let now = clock.now();
@@ -149,7 +172,8 @@ impl Pki {
             .unwrap(),
         );
         Pki {
-            kt_log: std::sync::Mutex::new(kt::Log::new()),
+            kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
+            peers: Vec::new(),
             org,
             root,
             authority,
@@ -159,6 +183,7 @@ impl Pki {
             profiles,
             clock,
             pool,
+            certified_ahead: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -191,7 +216,7 @@ impl Pki {
         .unwrap();
         TrustAnchors {
             kt: kt::trust(),
-            org_roots: vec![org],
+            org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
         }
@@ -231,9 +256,13 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
-    /// The log's proof of exactly `entry`, whatever it recorded of the principal before.
+    /// KT inclusion evidence of `entry`, as its principal's identity authority would publish it.
     pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record_entry(entry, self.now())
+    }
+    /// [`kt_entry`](Self::kt_entry), as its witnesses signed it at `at`.
+    pub fn kt_entry_at(&self, entry: rtk_kt::KtEntry, at: Timestamp) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().record_entry(entry, at)
     }
     /// What the log says of `principal` now, freshly witnessed. Nothing is written to it.
     pub fn kt_current(&self, principal: PrincipalId) -> rtk_sdk::KtProof {
@@ -277,7 +306,10 @@ impl Pki {
 
     /// Fresh authority feed heads, as the broker would serve them.
     pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
-        let now = self.now();
+        Self::feeds_at(&self.broker, self.now(), position)
+    }
+    /// The same, for whoever serves them beside the deployment.
+    pub fn feeds_at(broker: &SigningKey, now: Timestamp, position: u64) -> Signed<AuthorityFeeds> {
         Signed::sign(
             AuthorityFeeds {
                 kt_at: Some(now),
@@ -302,7 +334,7 @@ impl Pki {
                     root_hash: [position as u8; 32],
                 }),
             },
-            &self.broker,
+            broker,
         )
         .unwrap()
     }
@@ -556,7 +588,7 @@ impl Member {
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
         let principal = PrincipalId::from_bytes(rand16(&mut rng));
-        let template = ticket
+        let mut template = ticket
             .certificate_template(
                 &claim,
                 principal,
@@ -566,6 +598,10 @@ impl Member {
                 Some(claim.device),
             )
             .unwrap();
+        template.issued_at = template.issued_at.saturating_add(DurationMs::from_days(
+            pki.certified_ahead
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ));
         let certificate = if org_managed {
             Signed::sign(template, &pki.authority).unwrap()
         } else {
@@ -696,12 +732,19 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let recorded = self.endpoint.device_state().await.unwrap().statement;
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
         let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
         self.endpoint = Endpoint::open(store, config).await.unwrap();
+        // The broker answers for every space the reopened copy asks about. One that is missing in
+        // the later record is one this device was removed from, by a commit it had read.
+        for (space, epoch) in self.endpoint.device_state().await.unwrap().statement.epochs {
+            if recorded.epochs.iter().all(|(known, _)| *known != space) {
+                recorded.epochs.push((space, epoch + 1));
+            }
+        }
         let challenge = self.endpoint.startup_challenge().await.unwrap();
         let evidence = Signed::sign(
             rtk_sdk::StartupEvidence {
@@ -814,7 +857,15 @@ impl Member {
     /// Restore a disk snapshot under the same key store (whose monotonic counter moved on) and
     /// start the endpoint from it.
     pub async fn restore(&mut self, pki: &Pki, snapshot: &[u8]) {
-        let restored = self.dir.path().join(format!("restored-{}.db", self.seed));
+        // Each restore has a file of its own: the endpoint still runs on the last one.
+        let restored = (0..)
+            .map(|n| {
+                self.dir
+                    .path()
+                    .join(format!("restored-{}-{n}.db", self.seed))
+            })
+            .find(|path| !path.exists())
+            .unwrap();
         std::fs::write(&restored, snapshot).unwrap();
         self.db = restored;
         self.reopen(pki).await;

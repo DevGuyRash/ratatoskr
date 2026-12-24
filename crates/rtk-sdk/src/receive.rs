@@ -10,6 +10,9 @@
 //! contradicted, the whole delivery rolls back with the cursor where it was, and the item comes
 //! again.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use rtk_mls::Group;
 use rtk_policy::{Boundary, CapabilityToken, ConsentResult, OperationRequest, verify_capability};
 use rtk_proto::{
@@ -18,7 +21,9 @@ use rtk_proto::{
     RequestChecked, SealedBody, Signed, SignedAnnotation, SignedHeader, UnvalidatedMessage,
     ValidatedMessage,
 };
-use rtk_types::{HasOutcome, MessageRef, OpClass, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{
+    DurationMs, HasOutcome, MessageRef, OpClass, Outcome, PrincipalId, Seq, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -143,6 +148,21 @@ pub(crate) fn held_plaintext(tx: &Tx<'_>, held: &MessageRecord) -> Result<Zeroiz
     }
 }
 
+/// A held body padded again to the size its signed header names. A sent message keeps its body
+/// unpadded, so whoever checks it again restores the zero padding that the signed size was taken
+/// over. A body that arrived is stored padded and stays as it is. `None` for a body longer than
+/// the header names.
+pub(crate) fn as_sent(header: &rtk_proto::PublicHeader, body: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let size = usize::try_from(header.size_bucket.0).ok()?;
+    if body.len() > size {
+        return None;
+    }
+    let mut padded = Zeroizing::new(Vec::with_capacity(size));
+    padded.extend_from_slice(body);
+    padded.resize(size, 0);
+    Some(padded)
+}
+
 /// The sealed body of a message this endpoint holds, as it stored it: it decoded when the
 /// endpoint composed or opened it, so what no longer decodes is a fault of its own storage.
 pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody> {
@@ -151,12 +171,16 @@ pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody>
 
 /// [`held_body`], checked again against the commitment of the header that was verified when the
 /// message was stored. A body that no longer opens its commitment was damaged in storage: a fault
-/// of this endpoint, not a signature that is wrong.
+/// of this endpoint, not a signature that is wrong. A reply whose quoted message burned lost its
+/// excerpt here, so nobody else could check this copy: `target-burned`.
 pub(crate) fn held_opened(
     tx: &Tx<'_>,
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
     let bytes = held_plaintext(tx, held)?;
+    if crate::burn::redacted(tx, held.reference())? {
+        return Err(Outcome::TargetBurned.into());
+    }
     let body = crate::store::stored_body(&bytes)?;
     let header = &held.header.statement;
     fn damaged<E>(_: E) -> SdkError {
@@ -311,6 +335,29 @@ fn validate_steps(
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<ValidatedMessage, Rejection> {
+    let judged = judge_item(ctx, record, opened, sender, boundary)?;
+    apply_consent(ctx, record, sender, judged)
+}
+
+/// A message that passed steps 2–4.
+struct Judged {
+    opened: Opened,
+    admission: AdmissionChecked,
+    honesty: HeaderHonest,
+    request: RequestChecked,
+}
+
+/// Steps 2–4: whether the sender could send this. They are asked at `ctx.now`. When an item arrives
+/// that is the time the sequencer gave it, or a member that reads it late, when the sender has
+/// replaced its device, its role has run out or a deadline has passed, would hold another history
+/// than one that was there (§6.13). Before the item is acted on they are asked again, now.
+fn judge_item(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    opened: Opened,
+    sender: &DeviceCertificate,
+    boundary: Boundary,
+) -> std::result::Result<Judged, Rejection> {
     // A control of the space's own state is judged where it is applied, by the control and the
     // sequence alone. What the steps below read of this endpoint's own history, identity facts,
     // delegations or consents differs between members, and must not decide it.
@@ -318,24 +365,16 @@ fn validate_steps(
         let admission = AdmissionChecked::attest(&opened);
         let honesty = HeaderHonest::check(&opened, None, false).map_err(|e| (3, e.outcome()))?;
         let request = RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?;
-        let consent = ConsentApplied::attest(&opened);
-        return ValidatedMessage::new(opened, admission, honesty, request, consent)
-            .map_err(|e| Rejection::Step(5, e.outcome()));
+        return Ok(Judged {
+            opened,
+            admission,
+            honesty,
+            request,
+        });
     }
     // Step 2: the sender device was validly admitted (§4.3): its certificate is the recorded,
     // active certificate in its principal's authenticated chain.
-    // A sequenced lifecycle fact uses its historical admission (§6.5); later device removal
-    // cannot revoke an acceptance already observed by another member.
-    let certificate_at = if matches!(&opened.body().payload,
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
-            if name == crate::request_lifecycle::CONTROL
-                || name == crate::acceptance::CONTROL)
-    {
-        opened.annotation().statement.delivered_at
-    } else {
-        ctx.now
-    };
-    facts::check_certificate(ctx.tx, certificate_at, &ctx.inner.trust, sender).map_err(
+    facts::check_certificate(ctx.tx, ctx.now, &ctx.inner.trust, sender).map_err(
         |error| match error {
             rtk_mls::Error::Storage(_) => Rejection::Local(error.into()),
             _ => Rejection::Step(2, Outcome::NotAdmitted),
@@ -365,6 +404,13 @@ fn validate_steps(
     if !record
         .policy
         .posts(sender.principal, &header.kind, header.thread, ctx.now)
+    {
+        return Err(Rejection::Step(4, Outcome::PolicyDenied));
+    }
+    // A report goes to the declared moderator and nobody else: whoever it is made to is all that
+    // can burn it besides its author.
+    if header.kind == rtk_types::Kind::Report
+        && !crate::reporting::addressed_to_moderator(&record.policy, &header)
     {
         return Err(Rejection::Step(4, Outcome::PolicyDenied));
     }
@@ -422,6 +468,28 @@ fn validate_steps(
         }
         _ => RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?,
     };
+    Ok(Judged {
+        opened,
+        admission,
+        honesty,
+        request,
+    })
+}
+
+/// Step 5: what this principal consents to is its own choice, so it is asked now.
+fn apply_consent(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: &DeviceCertificate,
+    judged: Judged,
+) -> std::result::Result<ValidatedMessage, Rejection> {
+    let Judged {
+        opened,
+        admission,
+        honesty,
+        request,
+    } = judged;
+    let header = opened.header().statement.clone();
     // Step 5: the recipient's consent (§12.9). Requests are dispatch actions; secrets need the
     // recipient's consent to receive them; mentions and wakes are decided by the dispatch gates.
     match &opened.body().payload {
@@ -526,36 +594,26 @@ pub(crate) fn dispatch_consent(
     op: &str,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
-    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     let descriptor = ctx.inner.registry.resolve(op);
     let mut world = rtk_policy::ConsentWorld {
-        sender: Some(sender),
-        sender_org: credential.as_ref().map(|c| c.org),
-        sender_kind: credential.as_ref().map(|c| c.kind),
-        space: Some(record.space),
-        thread: Some(header.thread),
         operation: Some(op.to_owned()),
         operation_effect_class: Some(descriptor.effect_class),
-        shared_space: true,
-        sender_rights: record.policy.rights_at(sender, ctx.now),
-        space_confidentiality: Some(record.policy.policy.confidentiality),
-        ..Default::default()
+        ..crate::consent::world(ctx, record, sender, Some(header.thread))?
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating, shortening and unshortening a link, creating or using a secret and backing up
-    // custody are the principal's own acts on its own endpoint, which is also the executor: the
-    // operator's allow-list for dispatch (§12.9) includes them, while a published rule of the
-    // principal's own that denies one still does.
-    let own_act = crate::links::is_creation(op)
-        || [
-            crate::links::SHORTEN,
-            crate::links::UNSHORTEN,
-            "secret.create",
-            "secret.use",
-            crate::BACKUP_OPERATION,
-        ]
-        .contains(&op);
-    if sender == ctx.principal()? && own_act {
+    // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
+    // what its endpoint executes for them. A request of its own, such as the use of a secret, a
+    // notice or a link it creates, is its own act: authority, approvals and its executor's checks
+    // decide it, and a rule it published that denies the operation still does. What its gateway
+    // sends for a delegate is the delegate's request, whoever signs the message.
+    let delegated = crate::delegate::recorded_attribution(
+        ctx,
+        record.space,
+        header.sender_device,
+        header.idempotency_key,
+    )?
+    .is_some();
+    if sender == ctx.principal()? && !delegated {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;
@@ -751,13 +809,13 @@ pub(crate) fn operation_authority_constraints(
     std::collections::BTreeSet<rtk_policy::Right>,
     rtk_policy::InheritedConstraints,
 )> {
-    let gateway_registry;
-    let registry = if intersect_member {
-        gateway_registry = crate::delegate::authority_registry(ctx, &operation.op)?;
-        &gateway_registry
+    let mut registry = if intersect_member {
+        Cow::Owned(crate::delegate::authority_registry(ctx, &operation.op)?)
     } else {
-        &ctx.inner.registry
+        Cow::Borrowed(&ctx.inner.registry)
     };
+    crate::links::amend_registry(&mut registry, operation);
+    let registry: &rtk_policy::OperationRegistry = &registry;
     if record.policy.kind == crate::SpaceKind::Group {
         crate::posture::floor(
             ctx.tx,
@@ -956,8 +1014,29 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
 }
 
 /// How far past the cursor an item is held while an earlier one is missing. Anything further
-/// ahead is dropped; the broker sends it again when the space is resumed from its cursor.
+/// ahead is dropped, and read again once the cursor gets there ([`short`]).
 const MAX_AHEAD: u64 = 1024;
+/// The spaces of which an item was dropped for being too far ahead.
+const DROPPED: &str = "dropped-ahead";
+/// The spaces whose cursor stands before an item that was dropped, with that cursor. Nobody sends
+/// it again unasked, so whoever drives the session reads on from there; each is returned once.
+pub(crate) fn short(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, Seq)>> {
+    let mut short = Vec::new();
+    for (key, ()) in ctx.tx.scan::<()>(DROPPED, &[])? {
+        let space = SpaceId::from_bytes(crate::store::exact(&key, "dropped item's space")?);
+        let Some(record) = space::find(ctx.tx, space)? else {
+            ctx.tx.delete(DROPPED, &key)?;
+            continue;
+        };
+        let next = seq_key(space, Seq(record.cursor.0.saturating_add(1)));
+        // An item that waits for something holds up those behind it still.
+        if !ctx.tx.exists(kind::AHEAD, &next)? {
+            ctx.tx.delete(DROPPED, &key)?;
+            short.push((space, record.cursor));
+        }
+    }
+    Ok(short)
+}
 /// The position of the notice, still ahead of the cursor, that says a position still ahead burned.
 const BURNED_AHEAD: &str = "burned-ahead";
 
@@ -1024,13 +1103,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
     if statement.seq <= record.cursor {
-        // The same position again must be the same item. Two broker-signed items at one
-        // position are sequencer equivocation: detected here, not prevented (§18.5, §7.7).
-        if let Some(held) = message(ctx.tx, statement.space, statement.seq)?
-            && held.annotation.statement.header_digest != statement.header_digest
-        {
-            equivocation(ctx, &held.annotation, item.annotation())?;
-        }
+        again(ctx, item.annotation())?;
         // The broker's acceptance of this device's own entry at a position already applied: the
         // entry is settled now if the item applied there was not, so that nothing an earlier
         // pass could not settle stays pending and holds up the space's later sends.
@@ -1042,14 +1115,6 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
             })
         {
             settle_own(ctx, entry, annotation.clone())?;
-        }
-        if let Sequenced::BrokerNotice(notice) = item
-            && ctx.tx.exists(
-                "native-broker-notice",
-                &seq_key(statement.space, statement.seq),
-            )?
-        {
-            crate::native_broker::apply_notice(ctx, *notice)?;
         }
         return Ok(Taken::Already);
     }
@@ -1066,7 +1131,13 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
                     .put(BURNED_AHEAD, &seq_key(burn.space, burn.seq), &statement.seq)?;
             }
         }
-        _ if statement.seq.0 - record.cursor.0 > MAX_AHEAD => return Ok(Taken::Held),
+        // While the broker's record is short, what it sequences next follows a history this device
+        // may not share. It is read once the two are found to be one.
+        _ if crate::contradiction::lost(ctx.tx, statement.space)? => return Ok(Taken::Held),
+        _ if statement.seq.0 - record.cursor.0 > MAX_AHEAD => {
+            ctx.tx.put(DROPPED, statement.space.as_bytes(), &())?;
+            return Ok(Taken::Held);
+        }
         _ => {}
     }
     buffer(ctx, &statement, &item)?;
@@ -1078,23 +1149,123 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
     }
 }
 
-/// Two broker-signed items for one position: keep both as evidence, contradict the space.
+/// The broker's word for a position this device passed. It must be the item it was shown there,
+/// whatever kind that was, with the time it had then: two broker-signed items at one position, or
+/// two times of one item, are sequencer equivocation, detected here, not prevented (§18.5, §7.7).
+pub(crate) fn again(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<()> {
+    let statement = annotation.verify(&ctx.inner.trust.broker)?;
+    if let Some(held) = shown(ctx.tx, statement.space, statement.seq)?
+        && !held.statement.same_item(statement)
+    {
+        equivocation(ctx, &held, annotation)?;
+    }
+    Ok(())
+}
+
+/// What a burn notice says of the item this device was shown at the burned position.
+pub(crate) enum BurnedItem {
+    /// It is the one that burned.
+    Same,
+    /// This device was shown nothing there.
+    NotShown,
+    /// The broker signed another one for that position, or another time for that one, and the
+    /// notice proves it: the space is contradicted.
+    Another,
+    /// The notice names another one and proves nothing.
+    Unproven,
+}
+pub(crate) fn burned_item(
+    ctx: &mut Ctx<'_>,
+    notice: &rtk_broker::wire::NoticeDeliver,
+    burn: &BurnNotice,
+) -> Result<BurnedItem> {
+    let Some(held) = shown(ctx.tx, burn.space, burn.seq)? else {
+        return Ok(BurnedItem::NotShown);
+    };
+    let named = MessageRef {
+        space: burn.space,
+        seq: burn.seq,
+        header_digest: burn.header_digest,
+    };
+    if let Some((_, annotation)) = notice.burn_proof.as_deref()
+        && annotation
+            .verify(&ctx.inner.trust.broker)
+            .is_ok_and(|statement| {
+                statement.message_ref() == named && !held.statement.same_item(statement)
+            })
+    {
+        equivocation(ctx, &held, annotation)?;
+        return Ok(BurnedItem::Another);
+    }
+    Ok(if held.statement.message_ref() == named {
+        BurnedItem::Same
+    } else {
+        BurnedItem::Unproven
+    })
+}
+
+/// The notices of burned positions of `space` from `from` on: those applied, and those held ahead
+/// of the cursor.
+pub(crate) fn burns_from(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    from: Seq,
+) -> Result<BTreeMap<Seq, (BurnNotice, rtk_broker::wire::NoticeDeliver)>> {
+    let after = seq_key(space, from);
+    let prefix = space.as_bytes();
+    let applied = tx
+        .scan_after::<rtk_broker::wire::NoticeDeliver>(
+            "native-broker-notice",
+            prefix,
+            Some(&after),
+            usize::MAX,
+        )?
+        .into_iter()
+        .map(|(_, notice)| notice);
+    let ahead = tx
+        .scan_after::<Sequenced>(kind::AHEAD, prefix, Some(&after), usize::MAX)?
+        .into_iter()
+        .filter_map(|(_, item)| match item {
+            Sequenced::BrokerNotice(notice) => Some(*notice),
+            _ => None,
+        });
+    let mut burns = BTreeMap::new();
+    for notice in applied.chain(ahead) {
+        if let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
+            && burn.space == space
+            && burn.seq >= from
+            && burn.seq < notice.annotation.statement.seq
+        {
+            burns.insert(burn.seq, (burn.clone(), notice));
+        }
+    }
+    Ok(burns)
+}
+
+/// Two broker-signed items, or times of one item, for one position: keep both as evidence,
+/// contradict the space.
 fn equivocation(
     ctx: &mut Ctx<'_>,
     first: &SignedAnnotation,
     second: &SignedAnnotation,
 ) -> Result<()> {
     let statement = &first.statement;
-    let record = space::load(ctx.tx, statement.space)?;
-    if record.state == SpaceState::Contradicted {
+    let state = space::load(ctx.tx, statement.space)?.state;
+    if matches!(state, SpaceState::Leaving | SpaceState::Removed) {
         return Ok(());
     }
+    let key = seq_key(statement.space, statement.seq);
+    if ctx.tx.exists(kind::EQUIVOCATION, &key)? {
+        return Ok(());
+    }
+    first
+        .verify(&ctx.inner.trust.broker)
+        .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
+    // Kept also where the space stopped for something else: on a broker that signed two histories
+    // no other way out holds.
     tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
-    ctx.tx.put(
-        kind::EQUIVOCATION,
-        &seq_key(statement.space, statement.seq),
-        &(first.clone(), second.clone()),
-    )?;
+    ctx.tx
+        .put(kind::EQUIVOCATION, &key, &(first.clone(), second.clone()))?;
     space::contradict_with(ctx, statement.space, "broker-signed-sequence-conflict")
 }
 
@@ -1108,7 +1279,7 @@ fn buffer(
     let key = seq_key(statement.space, statement.seq);
     match ctx.tx.get::<Sequenced>(kind::AHEAD, &key)? {
         Some(mut existing) => {
-            if existing.annotation().statement.header_digest != statement.header_digest {
+            if !existing.annotation().statement.same_item(statement) {
                 let first = existing.annotation().clone();
                 equivocation(ctx, &first, item.annotation())?;
             } else if let (
@@ -1160,16 +1331,8 @@ fn proves(ctx: &mut Ctx<'_>, item: &Sequenced) -> Result<bool> {
 
 /// When the item at the cursor of `space` was sequenced.
 pub(crate) fn applied_until(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Timestamp>> {
-    let record = space::load(tx, space)?;
-    if let Some(held) = message(tx, space, record.cursor)? {
-        return Ok(Some(held.annotation.statement.delivered_at));
-    }
-    Ok(tx
-        .get::<rtk_broker::wire::NoticeDeliver>(
-            "native-broker-notice",
-            &seq_key(space, record.cursor),
-        )?
-        .map(|notice| notice.annotation.statement.delivered_at))
+    let cursor = space::load(tx, space)?.cursor;
+    Ok(shown(tx, space, cursor)?.map(|annotation| annotation.statement.delivered_at))
 }
 
 /// What stands at a position whose message burned before it reached this endpoint: the broker has
@@ -1235,10 +1398,40 @@ fn burned_ahead(
     })))
 }
 
-/// Apply every held item from the cursor on, in order, until a gap or an item that must wait.
-/// Returns whether anything was applied.
+/// Whether the items that wait at a cursor may be tried now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// No item is being applied.
+    #[default]
+    Free,
+    /// An item is being applied. The cursor is still before it, so trying again now would apply it a
+    /// second time, inside itself.
+    Applying,
+    /// An item is being applied, and what it taught may let others go on.
+    Asked,
+}
+
+/// [`drain_space`], and then the items of any space that wait for what the applied ones taught.
 fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -> Result<bool> {
-    let mut applied = false;
+    let (applied, learned) = drain_space(ctx, space, reports)?;
+    if learned {
+        retry_waiting(ctx)?;
+    }
+    Ok(applied)
+}
+
+/// Apply every held item from the cursor on, in order, until a gap or an item that must wait.
+/// Returns whether anything was applied, and whether that may let items of other spaces go on.
+fn drain_space(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    reports: &mut Vec<DeliveryReport>,
+) -> Result<(bool, bool)> {
+    let (mut applied, mut learned) = (false, false);
+    // Nothing is applied on a record of the broker's that may be of another history.
+    if crate::contradiction::lost(ctx.tx, space)? {
+        return Ok((applied, learned));
+    }
     loop {
         let record = space::load(ctx.tx, space)?;
         let position = Seq(record.cursor.0.saturating_add(1));
@@ -1255,27 +1448,60 @@ fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -
             },
         };
         let Some(next) = next else {
-            return Ok(applied);
+            return Ok((applied, learned));
         };
         crate::burn_sync::catch_up(ctx, space, next.annotation().statement.delivered_at)?;
-        match apply(ctx, next, reports)? {
+        ctx.waiting.set(Waiting::Applying);
+        let step = apply(ctx, next, reports);
+        let asked = ctx.waiting.take() == Waiting::Asked;
+        match step? {
             Step::Applied => {
+                learned |= asked;
                 ctx.tx.delete(kind::AHEAD, &key)?;
                 ctx.tx.delete(BURNED_AHEAD, &key)?;
                 applied = true;
             }
-            Step::Waiting => return Ok(applied),
+            Step::Waiting => return Ok((applied, learned)),
         }
     }
 }
 
 /// Retry every item waiting at a cursor for an input that may now be here (identity facts, a
-/// committer's admission, a fresh KT view).
+/// committer's admission, a fresh KT view). What an item teaches while it is applied is tried once
+/// that item and those after it in its space are done ([`drain`]).
 pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
-    for record in space::all(ctx.tx)? {
-        drain(ctx, record.space, &mut Vec::new())?;
+    if ctx.waiting.get() != Waiting::Free {
+        ctx.waiting.set(Waiting::Asked);
+        return Ok(());
     }
-    crate::native_broker::retry_notices(ctx)
+    loop {
+        let mut again = false;
+        for record in space::all(ctx.tx)? {
+            // A space that cannot go on keeps its items. It costs neither the others theirs, nor the
+            // item that asked for this.
+            ctx.tx.raw().execute_batch("SAVEPOINT rtk_retry")?;
+            match drain_space(ctx, record.space, &mut Vec::new()) {
+                Ok((_, learned)) => {
+                    ctx.tx.raw().execute_batch("RELEASE rtk_retry")?;
+                    again |= learned;
+                }
+                Err(error) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO rtk_retry; RELEASE rtk_retry")?;
+                    if !item_error(&error) {
+                        return Err(error);
+                    }
+                    tracing::warn!(target: "rtk_sdk", space = %record.space, outcome = %error.outcome(), "the items that wait in a space were not applied");
+                }
+            }
+        }
+        crate::native_broker::retry_notices(ctx)?;
+        // Each further round follows an item that was applied, so it ends with the held items.
+        if !again {
+            return Ok(());
+        }
+    }
 }
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this
@@ -1322,9 +1548,81 @@ pub(crate) fn permanent_fault(error: &SdkError) -> bool {
     )
 }
 
+/// How far a broker's clock may run ahead of this device's before it waits with what the broker
+/// dated. It has to cover devices nobody set the clock of, and nothing is gained by dating ahead.
+const CLOCK_AHEAD: DurationMs = DurationMs::from_hours(1);
+/// The broker's annotation of the item this device passed at each position, by space and position.
+/// It stands for every kind of item, also one that left no other row: a notice, the commit this
+/// device joined with, what it read while it left, a message compacted since.
+const SHOWN: &str = "sequenced-annotation";
+/// Two annotations of the broker, by space: the later item is dated before the earlier.
+pub(crate) const MISDATED: &str = "misdated-item";
+/// The spaces that wait with an item dated ahead of this device's clock.
+const EARLY: &str = "early-item";
+
+/// Whether the time the broker gave the next item can be the one it is judged by. Members judge a
+/// sender's rights, credentials and devices at that time, and it is the broker's word alone: dated
+/// back, an item would count for a right or a device that is gone.
+///
+/// * *Before the item it follows.* The broker takes care that this never happens, whatever its clock
+///   does, so its two signatures are evidence against it (§18.5), and the space stops here.
+/// * *Ahead of this device's clock.* Either clock may be wrong, and nothing is evidence. The item
+///   waits until its time has come.
+///
+/// A time that is only late says nothing: a broker may deliver late, and this device may have been
+/// away. What it can hide is bounded by the last item of the space, which every member has.
+fn well_dated(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<bool> {
+    let (space, at) = (
+        annotation.statement.space,
+        annotation.statement.delivered_at,
+    );
+    let cursor = space::load(ctx.tx, space)?.cursor;
+    if let Some(latest) = shown(ctx.tx, space, cursor)?
+        && at < latest.statement.delivered_at
+    {
+        if space::load(ctx.tx, space)?.state == SpaceState::Active {
+            tracing::warn!(target: "rtk_sdk", %space, "the broker dated an item before the one it follows");
+            ctx.tx
+                .put(MISDATED, space.as_bytes(), &(latest, annotation))?;
+            space::contradict_with(ctx, space, "broker-signed-time-regression")?;
+        }
+        return Ok(false);
+    }
+    if at > ctx.now.saturating_add(CLOCK_AHEAD) {
+        ctx.tx.put(EARLY, space.as_bytes(), &())?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+/// The space's cursor passes the item `annotation` names: every later one follows it, and nothing
+/// else may ever stand at its position.
+pub(crate) fn dated(tx: &Tx<'_>, annotation: &SignedAnnotation) -> Result<()> {
+    let statement = &annotation.statement;
+    tx.put(SHOWN, &seq_key(statement.space, statement.seq), annotation)
+}
+/// What this device was shown at a position it passed.
+pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<SignedAnnotation>> {
+    tx.get(SHOWN, &seq_key(space, seq))
+}
+/// Try again the items that waited for their time. A driver calls this periodically.
+pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (key, ()) in ctx.tx.scan::<()>(EARLY, &[])? {
+        ctx.tx.delete(EARLY, &key)?;
+        let space = SpaceId::from_bytes(crate::store::exact(&key, "early item's space")?);
+        if space::find(ctx.tx, space)?.is_some() {
+            drain(ctx, space, &mut Vec::new())?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply the next item and move the cursor past it, or leave it waiting.
 fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) -> Result<Step> {
-    let statement = item.annotation().statement.clone();
+    let sequenced = item.annotation().clone();
+    if !well_dated(ctx, &sequenced)? {
+        return Ok(Step::Waiting);
+    }
+    let statement = sequenced.statement.clone();
     let message = statement.message_ref();
     match item {
         Sequenced::BrokerNotice(notice) => crate::native_broker::apply_notice(ctx, *notice)?,
@@ -1416,6 +1714,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     let mut record = space::load(ctx.tx, statement.space)?;
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
+    dated(ctx.tx, &sequenced)?;
     crate::label_state::advance(ctx, statement.space)?;
     crate::newcomer::after_item(ctx, statement.space)?;
     crate::acknowledgment::settle(ctx, statement.space)?;
@@ -1800,8 +2099,10 @@ pub(crate) fn accept_entry(
     annotation: SignedAnnotation,
 ) -> Result<()> {
     let statement = annotation.verify(&ctx.inner.trust.broker)?.clone();
-    let header = match &entry.state {
-        EntryState::Prepared { header, .. } => header.clone(),
+    let (header, generation) = match &entry.state {
+        EntryState::Prepared {
+            header, generation, ..
+        } => (header.clone(), *generation),
         EntryState::Accepted { .. } => return Ok(()),
         EntryState::Queued | EntryState::Failed(_) => {
             return Err(SdkError::Outcome(Outcome::HeaderMismatch));
@@ -1811,6 +2112,8 @@ pub(crate) fn accept_entry(
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
     observe_generation(ctx.tx, statement.space, statement.generation)?;
+    // The broker records it with everything it accepts (§4.6).
+    crate::recovery_evidence::confirmed(ctx.tx, generation)?;
     let message = statement.message_ref();
     let identity = ctx.identity()?;
     let mls = match &entry.state {
@@ -1866,6 +2169,10 @@ pub(crate) fn accept_entry(
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                if let Payload::Secret(secret) = &body.payload {
+                    let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
+                    crate::secret_standing::given(ctx, message, me, device, secret)?;
+                }
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
                     crate::ops::apply_sequenced(
@@ -1918,22 +2225,62 @@ pub(crate) fn accept_entry(
     Ok(())
 }
 
-/// Run `apply` for a sequenced message. A control of the space's own state is judged at the time
-/// the sequencer gave it, at every member and whenever it reaches one, so that a clock or a late
-/// arrival never decides what the state is (§12.2).
+/// Whether what `payload` does is the same at every member, so that it is judged at the time the
+/// sequencer gave it wherever and whenever it is applied (§6.13, §12.2). The rest either says
+/// something about its receiver, or asks for no time at all.
+fn applies_in_order(payload: &Payload) -> bool {
+    if crate::state_control::of(payload).is_some() {
+        return true;
+    }
+    match payload {
+        Payload::Control(rtk_proto::ControlPayload::Attempt(_)) => true,
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) => [
+            crate::acceptance::CONTROL,
+            crate::admission_key::KEY_CONTROL,
+            crate::admission_key::RECEIVER_CONTROL,
+            crate::approval::CEREMONY_CONTROL,
+            crate::approval::REVOKE_CONTROL,
+            crate::coordination::CONTROL,
+            crate::delegate::CONTROL,
+            crate::derivation::CONSENT_CONTROL,
+            crate::effect::DISCLOSURE_CONTROL,
+            crate::effect::RECONCILIATION_CONTROL,
+            crate::egress::LINK_CREATED,
+            crate::egress::REATTEST,
+            crate::external::INGEST_DECLARED,
+            crate::gateway_inventory::CONTROL,
+            crate::governance::NARROWING_CONTROL,
+            crate::links::REVOKED_CONTROL,
+            crate::request_lifecycle::CONTROL,
+            crate::safety::CONSTRAINT_CONTROL,
+            crate::safety::CONTROL,
+            space::RETAINED_THREAD_CONTROL,
+            space::THREAD_CONTROL,
+        ]
+        .contains(&name.as_str()),
+        _ => false,
+    }
+}
+
+/// Run `ask` with `at` as the time.
+fn at_time<T>(ctx: &mut Ctx<'_>, at: Timestamp, ask: impl FnOnce(&mut Ctx<'_>) -> T) -> T {
+    let local_now = std::mem::replace(&mut ctx.now, at);
+    let result = ask(ctx);
+    ctx.now = local_now;
+    result
+}
+
+/// Run `apply` for a sequenced message, at its own time if that decides what it does.
 fn at_sequenced_time<T>(
     ctx: &mut Ctx<'_>,
     annotation: &SignedAnnotation,
     body: &SealedBody,
     apply: impl FnOnce(&mut Ctx<'_>) -> Result<T>,
 ) -> Result<T> {
-    if crate::state_control::of(&body.payload).is_none() {
+    if !applies_in_order(&body.payload) {
         return apply(ctx);
     }
-    let local_now = std::mem::replace(&mut ctx.now, annotation.statement.delivered_at);
-    let result = apply(ctx);
-    ctx.now = local_now;
-    result
+    at_time(ctx, annotation.statement.delivered_at, apply)
 }
 
 /// Decrypt inside a savepoint; on any MLS failure undo its state writes.
@@ -1976,10 +2323,11 @@ fn foreign_delivery(
     // read of it. A commit is a control, which never is.
     let clear = crate::transparent::travels(record, &header.statement.kind)?;
     let mut is_commit = None;
-    let mut oversteps = false;
     let tx = ctx.tx;
-    let now = ctx.now;
     let inner = ctx.inner;
+    // MLS judges the item, and the devices in it, by the time the broker sequenced it (§4.3).
+    let at = annotation.statement.delivered_at;
+    let now = std::mem::replace(&mut ctx.now, at);
     let processed = with_savepoint(tx, || {
         if clear {
             is_commit = Some(false);
@@ -2015,8 +2363,6 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
-                    let at = annotation.statement.delivered_at;
-                    oversteps = space::oversteps(tx, record, at, &summary)?;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
@@ -2026,13 +2372,13 @@ fn foreign_delivery(
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
-                    let v = rtk_mls::Validation { now: at, ..*v };
-                    group.merge(p, *staged, &consents, &v, |_| Ok(()))?;
+                    group.merge(p, *staged, &consents, v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }
             }
         })
     });
+    ctx.now = now;
     let (plaintext, aad, sender) = match processed {
         Ok(Decrypted::Application(parts)) => *parts,
         Ok(Decrypted::Commit(summary)) => {
@@ -2085,13 +2431,7 @@ fn foreign_delivery(
                     ctx,
                     space_id,
                     (&annotation, &header),
-                    if matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)) {
-                        crate::contradiction::Breaks::Lock
-                    } else if oversteps {
-                        crate::contradiction::Breaks::Authority
-                    } else {
-                        crate::contradiction::Breaks::Nothing
-                    },
+                    matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)),
                 )?;
             }
             if !commit {
@@ -2149,17 +2489,31 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
+    // Before this member's own rules judge the message: a generation they refuse still ends the
+    // one before it.
+    if let Payload::Secret(secret) = &opened.body().payload {
+        crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
+    }
+    let deadline = match &opened.body().payload {
+        Payload::Request(request) => Some(request.deadline),
+        _ => None,
+    };
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == space::ADMISSION_CONTROL);
-    let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {
+    let at = annotation.statement.delivered_at;
+    let judged = at_time(ctx, at, |ctx| {
+        judge_item(ctx, record, opened, &sender, Boundary::Dispatch)
+    });
+    let validated = match judged.and_then(|judged| apply_consent(ctx, record, &sender, judged)) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
         Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
             return Ok(Processed::Wait);
         }
+        // It waits for the sequencer's reservation, and no longer than anybody could run it.
         Err(Rejection::Step(4, Outcome::PolicyInputStale))
-            if header.statement.kind == rtk_types::Kind::Request
+            if deadline.is_some_and(|deadline| ctx.now < deadline)
                 && header.statement.budget_claim.is_some()
                 && header.statement.policy_generation
                     <= space::header_generation(ctx.tx, record)?
@@ -2331,6 +2685,7 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
         seq: notice.seq,
         header_digest: notice.header_digest,
     };
+    crate::derivation::burn_elsewhere(ctx, target)?;
     match message(ctx.tx, notice.space, notice.seq)? {
         Some(record) if record.reference() == target => {
             burn_copy(ctx, notice.space, notice.seq)?;
@@ -2481,6 +2836,7 @@ impl Endpoint {
                     handle: secret.handle.clone(),
                     envelopes: Vec::new(),
                     policy: Vec::new(),
+                    authority: None,
                 }),
                 other => other.clone(),
             };

@@ -69,12 +69,67 @@ pub struct SpaceView {
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
     pub confirmation: SpaceConfirmation,
+    /// Why this device's agents start nothing in the space, if this device may have missed a change
+    /// there. People read and write as before.
+    pub agents_held: Option<String>,
     pub verification: SpaceVerification,
     /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
     /// members hold stays readable under the space's retention policy.
     pub closed: Option<SpaceClosed>,
+    /// Whether this member was removed. It sends and receives nothing there any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
     /// What everything sealed for the space is padded to, in bytes (PRD §5).
     pub size_buckets: Vec<u32>,
+    /// Who was revoked and is still a member (PRD §4.7). A member who may remove them does so by
+    /// itself once its daemon is online. Until then nobody who never met them can join. Empty in
+    /// the answer to a change of the space.
+    #[serde(default)]
+    pub leaving: Vec<RevokedMember>,
+    /// The members nobody new can be introduced to. While there is one, only people who know it can
+    /// join. Shown when one space is asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub introductions_held: Vec<IntroductionHoldView>,
+}
+
+/// A device that has to leave a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RevokedMember {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    pub reason: RevokedReason,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RevokedReason {
+    /// The person or agent removed this device from their own.
+    DeviceRemoved,
+    /// Their organization expelled them.
+    Expelled,
+}
+
+/// A member nobody new can be introduced to (PRD §4.3, §7.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IntroductionHoldView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub reason: IntroductionHoldReason,
+    /// What ends it.
+    pub way_out: String,
+}
+
+/// Why nobody new can be introduced to a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum IntroductionHoldReason {
+    /// The key-transparency log does not list a device it has here.
+    DeviceNotListed,
+    /// The log was not read for it yet.
+    LogNotRead,
+    /// The root of its org was declared compromised, or is not pinned here.
+    OrgNotTrusted,
 }
 
 /// Who closed a space, and when its signed close statement was sequenced.
@@ -152,6 +207,10 @@ pub struct SpaceUpdateRequest {
     pub kt_max_staleness: Option<DurationMs>,
     #[serde(default)]
     pub verified_within: Option<VerifiedWithinPolicy>,
+    /// The caller was told that listing this transparent space makes public what is said in it
+    /// from then on. Without it such a change is refused and says so.
+    #[serde(default)]
+    pub goes_public: bool,
     /// Who may write which register, as the complete table (PRD §6.13). A register it does not
     /// name can be written by every member that may send.
     #[serde(default)]
@@ -524,6 +583,10 @@ pub struct MessageEditRequest {
     pub text: String,
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
+    /// As for a message that is sent: an edit of a message that another agent has answered counts
+    /// as a reply to that answer, and `false` says that a person asked for it.
+    #[serde(default)]
+    pub automatic: Option<bool>,
 }
 
 /// Re-encrypt selected messages into another space with provenance and author consent.
@@ -638,6 +701,10 @@ pub struct RequestView {
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
     pub accepted: bool,
+    /// For a request to join: what its next step waits for. Once it ended: what asking again has to
+    /// wait for, if that helps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 /// Acquire, renew or release work under a fencing generation.
@@ -857,6 +924,44 @@ pub struct BurnRequest {
     pub preserve_for_report: Option<bool>,
 }
 
+/// What a burn did, and what is known of the copies that left Ratatoskr. Repeat the burn to read
+/// the latest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BurnResult {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// One for each bridge that mirrors the space.
+    pub copies: Vec<BurnCopyView>,
+}
+
+/// The copy a bridge may have made of a burned message.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BurnCopyView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    pub platform: Platform,
+    pub state: BurnCopyState,
+    /// The same in words, with what happens to files.
+    pub statement: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BurnCopyState {
+    /// The bridge has not said anything yet. It may hold no copy.
+    Unknown,
+    /// The platform took the request to delete it.
+    Requested,
+    /// The bridge has not succeeded, and keeps asking.
+    Unfinished,
+    /// The platform refused to delete it.
+    Refused,
+    /// The platform takes nothing back.
+    Kept,
+}
+
 /// Request a signed chain checkpoint for the space.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -954,7 +1059,7 @@ pub enum LocatorView {
         thread: ThreadView,
     },
     Space {
-        space: SpaceView,
+        space: Box<SpaceView>,
     },
 }
 
@@ -1069,8 +1174,8 @@ pub struct PostView {
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     /// The author, once its device's signatures verified under a key this endpoint authenticated.
-    /// Absent for a device this endpoint knows nothing about: who wrote the post is then only the
-    /// broker's word.
+    /// Absent for a device this endpoint knows nothing about, or not that it changed its key: who
+    /// wrote the post, and that it says this, is then only the broker's word.
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub author: Option<PrincipalId>,
     pub text: String,

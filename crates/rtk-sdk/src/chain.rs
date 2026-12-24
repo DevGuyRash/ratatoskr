@@ -26,7 +26,7 @@ pub(crate) struct ChainState {
 }
 
 impl ChainState {
-    const GENESIS: ChainState = ChainState {
+    pub(crate) const GENESIS: ChainState = ChainState {
         position: 0,
         link: ChainLink::GENESIS,
     };
@@ -164,6 +164,9 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
             &seq_key(statement.space, seq),
             &(state, header.clone()),
         )?;
+        if let Some(sender) = crate::facts::principal_of(ctx.tx, statement.sender_device)? {
+            crate::contradiction::concerns(ctx, statement.space, sender)?;
+        }
         crate::space::contradict_with(ctx, statement.space, "sender-chain-gap")?;
     }
     let next = ChainState {

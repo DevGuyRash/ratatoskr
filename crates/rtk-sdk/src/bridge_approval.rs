@@ -13,17 +13,25 @@
 //!
 //! The endpoint that attaches judges them at the commit point, before the attachment is declared.
 //! The bridge joins the space afterwards and cannot read what was sealed before it joined, so the
-//! attacher seals the approvals it relied on into the attachment's announcement, and the bridge
-//! judges them again for itself before it carries anything.
+//! attacher seals the approvals it relied on into the attachment's announcement.
+//!
+//! **An attachment is part of the space's state** ([`crate::newcomer`]), beside roles and grants:
+//! every member derives its begin and its end from the same sequenced items, and a later member is
+//! handed it with the Welcome. The announcement is judged once, where it was sequenced
+//! ([`apply_announced`]). It ends with a sequenced control ([`apply_detached`]), when its attacher,
+//! the attaching device or the bridge is out of the group, when its attacher loses `bridge:attach`
+//! ([`follow`]), and with its own expiry. Nothing asks later whether its approvers would still count.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_delivery::OutboundKind;
 use rtk_labels::inventory::{Destination, DestinationKind, Placement};
-use rtk_proto::{Approval, ApprovalRequestPayload, ApprovalScope, BridgeMode, Signed};
+use rtk_proto::{
+    Approval, ApprovalRequestPayload, ApprovalScope, BridgeMode, DeviceCertificate, Signed,
+};
 use rtk_types::{
     DeviceId, E3Stance, Generation, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
-    SpaceId, Timestamp,
+    Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +40,7 @@ use crate::ceremony;
 use crate::error::Result;
 use crate::ops::ApprovalRequest;
 use crate::space::{self, SpaceRecord};
+use crate::state_control::Author;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, SdkError};
 
@@ -89,7 +98,14 @@ impl BridgeAttachment {
                 "relay-sealed",
                 format!("{RELAY_LABEL} Visible to mail providers: {UNPROTECTED_FIELDS}."),
             ),
-            BridgeMode::Mirror => ("mirror", format!("{platform}: {MIRROR_APPROVAL}")),
+            BridgeMode::Mirror => {
+                let mut kept = format!("{platform}: {MIRROR_APPROVAL}");
+                if let Some(files) = rtk_policy::files_after_burn(&self.platform) {
+                    kept.push(' ');
+                    kept.push_str(files);
+                }
+                ("mirror", kept)
+            }
             // Notify attaches no bridge to a space.
             BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
         };
@@ -101,11 +117,12 @@ impl BridgeAttachment {
             }
         };
         Ok(format!(
-            "Attach bridge {} to space {space} in {mode} mode. Platform: {platform}. Operator: {}. \
-             Infrastructure: {}. Effect stance: {}. {statement} This attaches the bridge; it does \
-             not opt any author in. Until the bridge's declaration is sequenced and acknowledged, \
-             nothing crosses it.\n",
+            "Attach bridge {} to space {space} in {mode} mode, for principal {}, whose attachment it \
+             is. Platform: {platform}. Operator: {}. Infrastructure: {}. Effect stance: {}. \
+             {statement} This attaches the bridge; it does not opt any author in. Until the \
+             bridge's declaration is sequenced and acknowledged, nothing crosses it.\n",
             self.bridge,
+            self.attacher,
             party(&self.operator),
             party(&self.infrastructure),
             self.stance,
@@ -150,14 +167,10 @@ pub fn platform_effect(name: &str) -> Result<OutboundKind> {
     platform(name).map(|(_, kind)| kind)
 }
 
-/// The control message that tells a space of an attachment it approved.
+/// The state control that attaches a bridge the space approved.
 pub const ATTACHMENT: &str = "rtk-bridges.attachment";
-/// The control message that tells a space an attachment has ended. The authority journal ends it for
-/// the broker and the bridge; the members read what the bridge seals, and none of them reads that
-/// journal.
+/// The state control that ends an attachment before its expiry.
 pub(crate) const DETACHED: &str = "rtk-bridges.detached";
-/// An announcement said again for members who joined after it, with when it was first sequenced.
-pub(crate) const REPEATED: &str = "rtk-bridges.attachment-repeated";
 /// Sequenced member-visible declaration. Local platform credential handles are deliberately
 /// absent; they belong only to the endpoint/custodian configuration, never the space feed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -281,6 +294,37 @@ impl Standing for BridgeAttachment {
     }
 }
 
+/// Whether `asked` is what its own arguments state, for a registration whose approval no request
+/// message stands behind: they name the request, the scope and who asks. `None` for any other
+/// operation.
+#[cfg(feature = "surface")]
+pub(crate) fn states_itself(
+    space: SpaceId,
+    requester: PrincipalId,
+    asked: &ApprovalRequestPayload,
+) -> Option<bool> {
+    let named = match asked.op.as_str() {
+        OP => named::<BridgeAttachment>(requester, asked),
+        EGRESS_OP => named::<EgressWebhook>(requester, asked),
+        _ => return None,
+    };
+    Some(
+        named
+            && asked.request_generation == ceremony::REQUEST_GENERATION
+            && render_standing(&asked.op, &asked.args, space, &asked.scope).is_ok(),
+    )
+}
+
+#[cfg(feature = "surface")]
+fn named<S: Standing + serde::de::DeserializeOwned>(
+    requester: PrincipalId,
+    asked: &ApprovalRequestPayload,
+) -> bool {
+    rtk_codec::from_slice::<S>(&asked.args).is_ok_and(|standing| {
+        standing.request_id() == asked.request_id && standing.excluded().contains(&requester)
+    })
+}
+
 /// A decision someone asked the space's approvers for, as one of them sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalAsk {
@@ -314,6 +358,9 @@ struct Carried {
     approval: Signed<Approval>,
     device: DeviceId,
     ceremony: Option<CeremonyEvidence>,
+    /// How the approver came to the device that confirmed: a second device is often one that no
+    /// other member has met.
+    devices: crate::facts::DeviceHistory,
 }
 
 impl StandingApproval {
@@ -327,6 +374,12 @@ impl StandingApproval {
     }
     pub fn is_empty(&self) -> bool {
         self.approvals.is_empty()
+    }
+    fn approvers(&self) -> BTreeSet<PrincipalId> {
+        self.approvals
+            .iter()
+            .map(|carried| carried.approval.statement.approver_principal)
+            .collect()
     }
 }
 
@@ -411,6 +464,10 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    // Only a read takes a counted view (§8.4).
+    if crate::dispatch::views_limited(&held) {
+        return Err(Outcome::NotVisible.into());
+    }
     let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let rtk_proto::Payload::ApprovalRequest(ask) =
@@ -562,7 +619,8 @@ impl Endpoint {
 
     /// What members have asked this space's approvers to decide and this one has not: bridge
     /// attachments, egress webhooks and every other operation that needs a human's approval
-    /// (§6.9). A member the space's policy does not name as an approver is asked nothing.
+    /// (§6.9). A member the space's policy does not name as an approver is asked nothing, and an
+    /// attachment that was made, or a request that closed or lapsed, asks for nothing.
     pub async fn approval_asks(&self, space: SpaceId) -> Result<Vec<ApprovalAsk>> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
@@ -578,9 +636,14 @@ impl Endpoint {
                     continue;
                 };
                 let askable = match request.op.as_str() {
-                    OP => decidable::<BridgeAttachment>(&request, ask.requester, me, ctx.now),
+                    OP => {
+                        let made = RegistrationId::from_bytes(*request.request.as_bytes());
+                        decidable::<BridgeAttachment>(&request, ask.requester, me, ctx.now)
+                            && !ctx.tx.exists(ANNOUNCED, &row_key(space, made))?
+                    }
                     EGRESS_OP => decidable::<EgressWebhook>(&request, ask.requester, me, ctx.now),
-                    _ => true,
+                    _ => crate::request::load(ctx.tx, space, request.request)?
+                        .is_none_or(|held| held.result.is_none() && ctx.now < held.deadline),
                 } && ask.requester != me
                     && request.request_generation == ceremony::REQUEST_GENERATION;
                 if !askable || approval::decided(ctx, &record, request.request, me)? {
@@ -639,7 +702,7 @@ impl Endpoint {
             }
             let judged = decision(ctx, &record, &attachment, &args, &schema)?;
             let counted = approval::judge(ctx, &judged, held.clone())?;
-            Ok(carry(judged.generation, held, &counted))
+            carry(ctx, judged.generation, held, &counted)
         })
         .await
     }
@@ -678,45 +741,56 @@ impl Endpoint {
             .await
     }
 
-    /// Say the announcement of `registration` again, for members who joined after it and cannot
-    /// read it. The approvals in it are the same signed ones, judged as of when it was first said,
-    /// which is this member's word.
-    pub async fn repeat_bridge_announcement(
-        &self,
-        space: SpaceId,
-        registration: RegistrationId,
-    ) -> Result<crate::OutboxId> {
-        let (thread, said) = self
-            .run(move |ctx| {
-                let said = ctx
-                    .tx
-                    .scan::<Announced>(ANNOUNCED, space.as_bytes())?
-                    .into_iter()
-                    .map(|(_, held)| held)
-                    .find(|held| {
-                        held.attachment.registration == registration && held.ended.is_none()
-                    })
-                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                Ok((
-                    space::load(ctx.tx, space)?.main_thread,
-                    rtk_codec::to_vec(&(said.announcement, said.at))?,
-                ))
-            })
-            .await?;
-        self.send(crate::Compose::new(
-            space,
-            thread,
-            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: REPEATED.into(),
-                body: said,
-            }),
-        ))
+    /// The attachments that stand in `space` now, as every member derives them, without those whose
+    /// attacher is revoked or cannot be judged here. They are the space's own state, no message in it,
+    /// so they ask for no right to read.
+    pub async fn bridge_attachments(&self, space: SpaceId) -> Result<Vec<HeldAttachment>> {
+        self.run(move |ctx| {
+            space::load(ctx.tx, space)?;
+            standing(ctx, space)
+        })
         .await
     }
 
-    /// Tell the space that the attachment `registration` has ended. What its bridge seals from then
-    /// on is read as that member's own. The message waits in the durable outbox where the broker
-    /// cannot be reached.
+    /// Whether this endpoint, the bridge of `registration`, is attached to `space` as far as it can
+    /// tell: the space's state says so, and the device that attached it is still its attacher's
+    /// (§4.7). `false` is a definite no. What cannot be decided now, such as under stale authority,
+    /// is an error, and nothing may be carried on it.
+    pub async fn attachment_stands(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            match record.state {
+                space::SpaceState::Active => {}
+                space::SpaceState::Removed => return Ok(false),
+                _ => return Err(Outcome::PolicyDenied.into()),
+            }
+            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            let me = ctx.principal()?;
+            let row: Option<HeldAttachment> =
+                ctx.tx.get(ANNOUNCED, &row_key(space, registration))?;
+            let Some(row) = row.filter(|row| row.stands(ctx.now) && row.attachment.bridge == me)
+            else {
+                return Ok(false);
+            };
+            let attacher = row.attachment.attacher;
+            let key =
+                crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, attacher, row.device);
+            match crate::receive::verdict(key)? {
+                Ok(_) => Ok(true),
+                Err(Outcome::NotAdmitted) => Ok(false),
+                Err(outcome) => Err(outcome.into()),
+            }
+        })
+        .await
+    }
+
+    /// End the attachment `registration` for the space: what its bridge seals from then on is that
+    /// member's own. The message waits in the durable outbox where the broker cannot be reached,
+    /// and not for a growth of the membership to be confirmed: it carries nobody's content.
     pub async fn announce_detached(
         &self,
         space: SpaceId,
@@ -734,8 +808,10 @@ impl Endpoint {
         .await
     }
 
-    /// Judge the approvals an announcement carries, as the bridge does before it carries anything.
-    /// `at` is when the attachment was sequenced: the approvals must have been in force then.
+    /// Judge what only an endpoint that knows the approvers' devices can of the approvals an
+    /// announcement carries, as the bridge does before it carries anything: that a human of each
+    /// approver confirmed it on an active device of theirs. Who may approve and how many it takes
+    /// was decided for every member where the attachment was sequenced, at `at`.
     pub async fn verify_bridge_approval(
         &self,
         space: SpaceId,
@@ -759,7 +835,8 @@ impl Endpoint {
             .await
     }
 }
-/// Judge the approvals an announcement carried at `at`, when it was sequenced.
+/// Judge the approvals an announcement carried at `at`, when it was sequenced, as of whoever gave
+/// them.
 fn verify_standing<S: Standing>(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
@@ -782,7 +859,7 @@ fn verify_standing<S: Standing>(
                     // Where the approver sent it is not part of what it proves.
                     message: MessageRef {
                         space,
-                        seq: rtk_types::Seq(0),
+                        seq: Seq(0),
                         header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
                     },
                 },
@@ -794,6 +871,8 @@ fn verify_standing<S: Standing>(
     // The approvals are judged where they were signed and when the attachment was
     // sequenced. The revocation feed cannot vouch for that past moment, and this member
     // never held the approvers' device postures: the attacher's commit point checked both.
+    judged.named = standing.approvers();
+    judged.threshold = judged.named.len().max(1);
     judged.generation = standing.generation;
     judged.at = at;
     judged.standing_fresh = true;
@@ -807,135 +886,345 @@ fn verify_standing<S: Standing>(
     Ok(())
 }
 
-/// Keep where an attachment was announced, for the readers of what its bridge seals.
-pub(crate) fn record_announcement(
-    ctx: &crate::endpoint::Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
-    at: Timestamp,
-    attachment: BridgeAnnouncement,
-) -> Result<()> {
-    if attachment.declaration.registrant != sender
-        || attachment.declaration.space != record.space
-        || attachment.bridge == sender
-        || !record.policy.holds_at(sender, OP, ctx.now)
-    {
-        return Ok(());
-    }
-    let Some(approved) = &attachment.approved else {
-        return Ok(());
-    };
-    let Ok(typed) = attachment_of(
-        &attachment.declaration,
-        attachment.bridge,
-        approved.reach_bound,
-    ) else {
-        return Ok(());
-    };
-    // Judged under the policy in force as it was sequenced. An approver this member does not know
-    // yet leaves it undecided, and a reader asks again.
-    let judged = crate::receive::verdict(verify_standing(
-        ctx,
-        record.space,
-        &typed,
-        &approved.approval,
-        at,
-    ))?
-    .is_ok();
-    let key = [
-        record.space.as_bytes().as_slice(),
-        typed.bridge.as_bytes(),
-        typed.registration.as_bytes(),
-    ]
-    .concat();
-    // Said again, it says nothing new, and does not bring back an attachment that ended.
-    if ctx.tx.exists(ANNOUNCED, &key)? {
-        return Ok(());
-    }
-    ctx.tx.put(
-        ANNOUNCED,
-        &key,
-        &Announced {
-            attachment: typed,
-            announcement: attachment,
-            at,
-            ended: None,
-            judged,
-        },
-    )
+/// The attachments of a space that have not expired, by registration: part of its state.
+const ANNOUNCED: &str = "bridge-attachment";
+/// Attachments that expired, and those of an earlier stay in a space. They say who spoke for a
+/// platform when an old message was sequenced, and are no part of the state.
+const PAST: &str = "bridge-attachment-past";
+
+/// One attachment as the members of its space agree on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldAttachment {
+    pub attachment: BridgeAttachment,
+    /// The attacher's device that declared it.
+    pub device: DeviceId,
+    /// Where its announcement was sequenced.
+    pub begun: Seq,
+    /// Where it ended before its expiry. The row stays until then, so that a second copy of the
+    /// announcement does not bring the attachment back.
+    pub ended: Option<Seq>,
 }
-/// Keep when an attachment ended, by the word of the member that made it or of one who could have.
-pub(crate) fn record_detached(
-    ctx: &crate::endpoint::Ctx<'_>,
-    record: &SpaceRecord,
-    sender: PrincipalId,
-    at: Timestamp,
-    body: &[u8],
-) -> Result<()> {
-    let Ok(registration) = rtk_codec::from_slice::<RegistrationId>(body) else {
-        return Ok(());
-    };
-    for (key, mut held) in ctx
-        .tx
-        .scan::<Announced>(ANNOUNCED, record.space.as_bytes())?
-    {
-        if held.attachment.registration == registration
-            && held.ended.is_none()
-            && (held.attachment.attacher == sender || record.policy.holds_at(sender, OP, ctx.now))
+impl HeldAttachment {
+    fn stands(&self, now: Timestamp) -> bool {
+        self.ended.is_none() && now < self.attachment.expires
+    }
+    /// Whether it stood for `message`, sequenced `at`.
+    fn covers(&self, message: MessageRef, at: Timestamp) -> bool {
+        self.begun < message.seq
+            && self.ended.is_none_or(|ended| message.seq < ended)
+            && at < self.attachment.expires
+    }
+    /// When a revocation of the attacher, or of the device it declared this on, ended it, or why this
+    /// endpoint cannot tell. This is no part of the space's state, which ends it where a commit takes
+    /// the attacher out: members read of a revocation at different times.
+    fn revoked(
+        &self,
+        ctx: &crate::endpoint::Ctx<'_>,
+    ) -> Result<std::result::Result<Option<Timestamp>, Outcome>> {
+        let attacher = self.attachment.attacher;
+        crate::receive::verdict(crate::departure::revoked_at(ctx, attacher, self.device))
+    }
+    /// Whether no revocation had ended it at `at`. What was sequenced after the last this endpoint
+    /// heard of revocations counts only while that is recent enough to act on.
+    fn unrevoked(&self, ctx: &crate::endpoint::Ctx<'_>, at: Timestamp) -> Result<bool> {
+        let heard = crate::facts::marks(ctx.tx)?.revocation;
+        if heard.is_none_or(|(_, heard)| heard < at)
+            && crate::receive::verdict(crate::facts::require_fresh_authority(ctx.tx, ctx.now))?
+                .is_err()
         {
-            held.ended = Some(at);
-            ctx.tx.put(ANNOUNCED, &key, &held)?;
+            return Ok(false);
+        }
+        let revoked = self.revoked(ctx)?;
+        Ok(revoked.is_ok_and(|ended| ended.is_none_or(|ended| at < ended)))
+    }
+    /// Whether the attacher, on the device that declared it, and the bridge are in the group.
+    fn has_its_parties(&self, roster: &[DeviceCertificate]) -> bool {
+        let attachment = &self.attachment;
+        let mut members = roster.iter();
+        members.any(|m| (m.principal, m.device) == (attachment.attacher, self.device))
+            && roster.iter().any(|m| m.principal == attachment.bridge)
+    }
+}
+
+fn row_key(space: SpaceId, registration: RegistrationId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), registration.as_bytes()].concat()
+}
+
+/// The attachments that are part of the state of `space`.
+pub(crate) fn held(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<BTreeMap<RegistrationId, HeldAttachment>> {
+    let rows = tx.scan::<HeldAttachment>(ANNOUNCED, space.as_bytes())?;
+    Ok(rows
+        .into_iter()
+        .map(|(_, row)| (row.attachment.registration, row))
+        .collect())
+}
+
+/// The attachments of `space` that stand now: the space's state holds them, and this endpoint can tell
+/// that no revocation it has read ended them before the space is told (PRD §4.7). Consent rests on
+/// this, so one it cannot judge is left out.
+pub(crate) fn standing(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+) -> Result<Vec<HeldAttachment>> {
+    let mut standing = Vec::new();
+    for row in held(ctx.tx, space)?.into_values() {
+        if row.stands(ctx.now) && matches!(row.revoked(ctx)?, Ok(None)) {
+            standing.push(row);
+        }
+    }
+    Ok(standing)
+}
+
+/// Check the attachments a newcomer was handed at `commit` as far as it can: whether the space
+/// approved them is what a second holder confirms.
+pub(crate) fn check_held(
+    policy: &space::SpacePolicy,
+    rows: &BTreeMap<RegistrationId, HeldAttachment>,
+    roster: &[DeviceCertificate],
+    commit: Seq,
+) -> Result<()> {
+    let sound = |(registration, row): (&RegistrationId, &HeldAttachment)| {
+        row.attachment.registration == *registration
+            && platform(&row.attachment.platform).is_ok()
+            && row.begun <= commit
+            && row
+                .ended
+                .map_or_else(|| row.has_its_parties(roster), |ended| ended <= commit)
+    };
+    if !rows.is_empty() && !matches!(policy.kind, space::SpaceKind::Group)
+        || !rows.iter().all(sound)
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    Ok(())
+}
+
+/// Make `rows` the attachments of `space`, for a device that joined it at `commit`. What it kept
+/// from an earlier stay and was not handed ended while it was away.
+pub(crate) fn replace(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    rows: &BTreeMap<RegistrationId, HeldAttachment>,
+) -> Result<()> {
+    for (registration, mut row) in held(tx, space)? {
+        if !rows.contains_key(&registration) {
+            row.ended = row.ended.or(Some(commit));
+            tx.put(PAST, &row_key(space, registration), &row)?;
+        }
+    }
+    tx.delete_prefix(ANNOUNCED, space.as_bytes())?;
+    for (registration, row) in rows {
+        tx.put(ANNOUNCED, &row_key(space, *registration), row)?;
+    }
+    Ok(())
+}
+
+/// End the attachments that lost what they stand on in the item at `seq`, sequenced `at`, and take
+/// the expired ones out of the state. A device readmitted with a fresh leaf ends nothing.
+pub(crate) fn follow(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    roster: &[DeviceCertificate],
+    (seq, at): (Seq, Timestamp),
+) -> Result<()> {
+    let policy = space::load(ctx.tx, space)?.policy;
+    for (registration, mut row) in held(ctx.tx, space)? {
+        let key = row_key(space, registration);
+        if row.ended.is_none()
+            && !(row.has_its_parties(roster) && policy.holds_at(row.attachment.attacher, OP, at))
+        {
+            row.ended = Some(seq);
+            ctx.tx.put(ANNOUNCED, &key, &row)?;
+        }
+        if at >= row.attachment.expires {
+            ctx.tx.delete(ANNOUNCED, &key)?;
+            ctx.tx.put(PAST, &key, &row)?;
         }
     }
     Ok(())
 }
-const ANNOUNCED: &str = "bridge-announced";
-#[derive(Serialize, Deserialize)]
-struct Announced {
-    attachment: BridgeAttachment,
-    announcement: BridgeAnnouncement,
-    /// When the announcement was sequenced.
-    at: Timestamp,
-    /// When the space was told that the attachment ended.
-    ended: Option<Timestamp>,
-    judged: bool,
-}
-impl Announced {
-    /// Whether the attachment was in force at `at`. Its approval ends with its own expiry.
-    fn covers(&self, at: Timestamp) -> bool {
-        at < self.attachment.expires && self.ended.is_none_or(|ended| at < ended)
-    }
-}
 
-/// Whether `principal` was, when something was sequenced `at`, a bridge this space had approved for
-/// `platform` (PRD §17.6), or is the bridge its own membership lock names (§6.11). A member that is
-/// neither speaks for no platform, whatever its messages look like, and a bridge whose attachment
-/// ended is a member like any other.
-pub(crate) fn is_bridge(
+/// Apply an announcement at its sequenced position and time. Like every state control it is judged
+/// by itself and by the state alone, so no device set, revocation feed or clock of this endpoint is
+/// asked (`crate::state_control`).
+pub(crate) fn apply_announced(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
+    roster: &[DeviceCertificate],
+    author: &Author,
+    seq: Seq,
+    bytes: &[u8],
+) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    let BridgeAnnouncement {
+        declaration,
+        bridge,
+        approved,
+    } = rtk_codec::from_slice(bytes)?;
+    let key = row_key(space, declaration.registration);
+    let row = HeldAttachment {
+        attachment: attachment_of(
+            &declaration,
+            bridge,
+            approved.as_ref().map_or(0, |approved| approved.reach_bound),
+        )?,
+        device: declaration.device,
+        begun: seq,
+        ended: None,
+    };
+    if !matches!(record.policy.kind, space::SpaceKind::Group)
+        || declaration.space != space
+        || (declaration.registrant, declaration.device) != (author.principal, author.device)
+        || bridge == author.principal
+        || !row.has_its_parties(roster)
+        || !record.policy.holds_at(author.principal, OP, ctx.now)
+        || ctx.now >= declaration.expires
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if ctx.tx.exists(ANNOUNCED, &key)? {
+        return Err(Outcome::CasConflict.into());
+    }
+    let approved = approved.ok_or(Outcome::CeremonyRequired)?;
+    judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
+    ctx.tx.put(ANNOUNCED, &key, &row)
+}
+
+/// Whether the space approved `attachment`, as every member decides it: enough of its named approvers,
+/// each a human, by the key their device has in the group, under a policy the space had, and
+/// confirmed on a device of their own. What the announcement cannot prove is left to the attacher and
+/// to the bridge ([`Endpoint::verify_bridge_approval`]): that such a device was not removed since, that
+/// no agent can use it, and that the person was shown the right words.
+fn judge_in_space(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &SpaceRecord,
+    roster: &[DeviceCertificate],
+    attachment: &BridgeAttachment,
+    standing: &StandingApproval,
+) -> Result<()> {
+    if standing.generation > record.policy.generation {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let args = attachment.args()?;
+    let schema = rtk_policy::OperationRegistry::core()
+        .resolve(OP)
+        .args_schema_id;
+    let mut candidates = Vec::new();
+    let mut asked = None;
+    for carried in &standing.approvals {
+        // An approver that is not in the group any more does not count, nor one that is no human.
+        let Ok(signer) = Author::of(roster, carried.device) else {
+            continue;
+        };
+        let Some(devices) =
+            crate::facts::human_devices_shown(ctx, signer.principal, &carried.devices, ctx.now)?
+        else {
+            continue;
+        };
+        let confirmed = match &carried.ceremony {
+            Some(evidence) => approval::confirmed_by(
+                evidence,
+                &carried.approval,
+                &devices,
+                &schema,
+                &args,
+                ctx.now,
+            )?,
+            None => None,
+        };
+        // The scope says in words what the arguments say already. Those words are the attacher's
+        // build's, so only its bounds are compared.
+        let separation = confirmed.map(|(separation, scope)| {
+            if matches!(&scope, ApprovalScope::Standing { reach_bound, expiry, .. }
+                if (*reach_bound, *expiry) == (attachment.reach_bound, attachment.expires))
+            {
+                asked.get_or_insert(scope);
+            }
+            separation
+        });
+        candidates.push(rtk_delivery::ApprovalCandidate {
+            approval: carried.approval.clone(),
+            key: *signer.key(),
+            principal: signer.principal,
+            bridge_asserted: false,
+            standing_fresh: true,
+            ceremony_confirmed: separation.is_some(),
+            separation: separation.unwrap_or(rtk_types::ControllerSeparation::Cc3),
+            human: true,
+        });
+    }
+    let context = rtk_delivery::ApprovalContext {
+        space: record.space,
+        policy_generation: standing.generation,
+        op: OP.into(),
+        scope: asked.unwrap_or_else(|| attachment.scope(record.space)),
+        args,
+        request: attachment.request_id(),
+        request_generation: ceremony::REQUEST_GENERATION,
+        threshold: record.policy.approval_threshold.max(1),
+        named_approvers: approval::named_approvers(record, &attachment.excluded(), ctx.now),
+        authority: Ok(()),
+        human_required: true,
+    };
+    rtk_delivery::ApprovalBook::default().evaluate(&context, &candidates, ctx.now)?;
+    Ok(())
+}
+
+/// Apply the end of an attachment, by the word of the member that made it or of one who could have.
+pub(crate) fn apply_detached(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    author: &Author,
+    seq: Seq,
+    bytes: &[u8],
+) -> Result<()> {
+    let registration: RegistrationId = rtk_codec::from_slice(bytes)?;
+    let key = row_key(space, registration);
+    let mut row: HeldAttachment = ctx.tx.get(ANNOUNCED, &key)?.ok_or(Outcome::NotFound)?;
+    let policy = space::load(ctx.tx, space)?.policy;
+    if row.attachment.attacher != author.principal
+        && ![OP, "space:admin"]
+            .iter()
+            .any(|right| policy.holds_at(author.principal, right, ctx.now))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    // The first of what ended it counts, in whatever order they reach this member.
+    if row.ended.is_none_or(|ended| seq < ended) {
+        row.ended = Some(seq);
+        ctx.tx.put(ANNOUNCED, &key, &row)?;
+    }
+    Ok(())
+}
+
+/// Whether `principal` was, where `message` was sequenced `at`, a bridge attached to its space for
+/// `platform` (PRD §17.6), or is the bridge its own membership lock names (§6.11). A member that is
+/// neither speaks for no platform, whatever its messages look like, and a bridge before its
+/// attachment and after it is a member like any other. The attachment ends with a revocation of its
+/// attacher (§4.7), also before the space has taken the attacher out.
+pub(crate) fn is_bridge(
+    ctx: &crate::endpoint::Ctx<'_>,
+    message: MessageRef,
     principal: PrincipalId,
     platform: &str,
     at: Timestamp,
 ) -> Result<bool> {
+    let space = message.space;
     let record = space::load(ctx.tx, space)?;
     if let space::SpaceKind::BridgedPair { bridge, .. } = &record.policy.kind {
         return Ok(*bridge == principal);
     }
-    let prefix = [space.as_bytes().as_slice(), principal.as_bytes()].concat();
-    for (_, held) in ctx.tx.scan::<Announced>(ANNOUNCED, &prefix)? {
-        if held.attachment.platform == platform
-            && held.covers(at)
-            && let Some(approved) = &held.announcement.approved
-            && (held.judged
-                || crate::receive::verdict(verify_standing(
-                    ctx,
-                    space,
-                    &held.attachment,
-                    &approved.approval,
-                    held.at,
-                ))?
-                .is_ok())
+    let mut rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, space.as_bytes())?;
+    rows.extend(ctx.tx.scan(PAST, space.as_bytes())?);
+    for (_, row) in &rows {
+        if row.attachment.bridge == principal
+            && row.attachment.platform == platform
+            && row.covers(message, at)
+            && row.unrevoked(ctx, at)?
         {
             return Ok(true);
         }
@@ -944,25 +1233,27 @@ pub(crate) fn is_bridge(
 }
 
 fn carry(
+    ctx: &crate::endpoint::Ctx<'_>,
     generation: Generation,
     held: Vec<Held>,
     counted: &BTreeSet<rtk_proto::ApprovalDigest>,
-) -> StandingApproval {
-    StandingApproval {
-        generation,
-        approvals: held
-            .into_iter()
-            .filter(|(approval, _)| {
-                approval
-                    .approval
-                    .digest()
-                    .is_ok_and(|digest| counted.contains(&digest))
-            })
-            .map(|(approval, ceremony)| Carried {
-                approval: approval.approval,
-                device: approval.device,
-                ceremony,
-            })
-            .collect(),
+) -> Result<StandingApproval> {
+    let mut approvals = Vec::new();
+    for (approval, ceremony) in held {
+        if !counted.contains(&approval.approval.digest()?) {
+            continue;
+        }
+        let approver = crate::facts::load(ctx.tx, approval.principal)?
+            .ok_or_else(|| crate::store::missing("approver"))?;
+        approvals.push(Carried {
+            approval: approval.approval,
+            device: approval.device,
+            ceremony,
+            devices: approver.device_history(),
+        });
     }
+    Ok(StandingApproval {
+        generation,
+        approvals,
+    })
 }

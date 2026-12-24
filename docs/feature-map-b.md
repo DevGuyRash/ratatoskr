@@ -162,7 +162,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | DMN-17.5-WINDOWS | Windows constructions | rtkd-core | rtk-custodian | e2e on Windows CI: the reported classes match the Windows rows (named-pipe IPC) and unconstructable classes return `capability-absent`. |
 | DMN-17.5-CONTAINERS | Container constructions | rtkd-core | rtk-custodian | e2e in a container: separate-container custodian is reported per the container row; a single-container run reports the weaker class. |
 | DMN-17.5-FREEBSD | FreeBSD next-tier construction | rtkd-core | — | integration: on FreeBSD (or with its probe fixture) the classifier reports the next-tier row and labels the platform as not tier-1. |
-| DMN-17.5-REMOTE-CUSTODIAN | Remote custodian SC-1 | rtk-custodian | rtkd-core, rtk-crypto | e2e: an endpoint using a custodian on another host over authenticated transport reports SC-1, and secret values never transit the endpoint host. |
+| DMN-17.5-REMOTE-CUSTODIAN | Remote custodian SC-1 | rtk-custodian | rtkd-core, rtk-crypto | Not available in this version: no program sets one up or serves it, and a daemon that connects to one reports SC-3 (docs/FOLLOWUPS.md). Library tests cover the authenticated transport. |
 | DMN-17.5-SURFACES-PARITY | Surface parity of typed operations | rtk-api | rtk-policy, rtkd-core, rtk-cli, rtk-mcp, rtk-sdk, rtk-ffi, rtk-e2e | e2e: for every operation in the registry, the CLI, local API, MCP and SDK return the same typed outcome for the same input. |
 | DMN-17.5-CLI | rtk CLI with --json and exit codes | rtk-api | rtk-cli, rtkd-core, rtk-types | e2e: each command's `--json` output parses with its schema and every outcome maps to the published exit code table. |
 | DMN-17.5-LOCALAPI | Local API over socket/pipe | rtkd-core | rtk-api, rtk-ipc, rtk-types | e2e: the Unix-socket HTTP API serves the OpenAPI document, SSE streams deliver events, and a client from another UID is refused. |
@@ -211,7 +211,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 
 | Feature ID | Name | Owning crate | Other crates touched | How an e2e or integration test proves it |
 |---|---|---|---|---|
-| FED-18.1-PEERING | Broker peering federation | rtk-broker | rtk-kt | e2e: two brokers of two orgs peer through pinned roots and witnessed KT, and a cross-org space delivers messages both ways. |
+| FED-18.1-PEERING | Broker peering federation | rtk-broker | rtk-kt | integration: two brokers of two orgs peer through pinned roots and witnessed KT and relay a space's requests and deliveries between them. **Spaces with members at two brokers are not available in this build**: no endpoint can join one, and e2e: a person who tries is refused with `capability-absent` and the reason (`docs/notes/federated-spaces.md`). |
 | FED-18.1-HANDLE-RESOLVE | Cross-federation handle resolution | rtk-broker | rtk-kt, rtk-links | e2e: `name@orgB` resolved from org A goes to org B's home KT by exact match and returns the same uniform not-found for unknown names. |
 | SEQ-18.2-GENERATIONS | Sequencer generations and (g, seq) stamping | rtk-delivery | rtk-broker, rtk-store | integration: every sequenced item carries (generation, seq); an item stamped by a lower generation after succession is rejected by endpoints and storage. |
 | SEQ-18.3-RAFT-LEASE | Raft-backed cluster sequencer lease | rtk-broker | rtk-store-pg | e2e (3 brokers on PG): killing the lease holder moves the lease within the timeout, and a duplicated sequencer's writes fail under the row lock. |

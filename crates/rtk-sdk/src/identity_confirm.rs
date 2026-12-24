@@ -12,7 +12,7 @@ use rtk_identity::{
     RecoveryState,
 };
 use rtk_proto::{Admitter, CeremonyConfirmation, RevocationTarget, Signed};
-use rtk_types::{DeviceId, Outcome, ProposalId, Seq, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, ProposalId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::identity_ops::IdentityDecision;
@@ -22,11 +22,22 @@ use crate::{BrokerClient, ControllerWrite, Endpoint, Result, SdkError, TypedDeci
 /// How long a removal waits for the sequencer's acknowledgement.
 const REVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The devices whose removal was decided, each with who decided it.
+pub(crate) const REMOVAL_DECIDED: &str = "device-removal-decided";
+/// The members somebody confirmed the expulsion of.
+pub(crate) const EXPULSION_DECIDED: &str = "expulsion-decided";
+/// The expulsions that were decided and are not finished, by member: since when.
+pub(crate) const EXPULSION_OPEN: &str = "expulsion-open";
+
 /// What a confirmed identity proposal did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityOutcome {
     /// The new device was admitted; hand it this approval out of band.
     Linked(Box<LinkApproval>),
+    /// This device is to be removed; the caller records it with the authority and the broker.
+    RemovalDecided(DeviceId),
+    /// This member is to be expelled; the caller, which holds the org's authority, does it.
+    ExpulsionDecided(PrincipalId),
     /// The lost devices were removed and the replacement announced; its objection window is
     /// open until the given time.
     Recovered {
@@ -110,30 +121,23 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 // A person's first separate device is linked before any channel is separated: that
-                // comparison is confirmed where it is made, and labeled for it (§20.1).
-                let in_shell = matches!(decision, IdentityDecision::LinkDevice { .. })
-                    && confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell
+                // comparison is confirmed where it is made, and labeled for it (§20.1). So is an
+                // expulsion where the operator has no such device.
+                let in_shell = matches!(
+                    decision,
+                    IdentityDecision::LinkDevice { .. } | IdentityDecision::Expel { .. }
+                ) && confirmation.statement.channel
+                    == rtk_proto::CeremonyChannel::SharedShell
                     && !crate::declaration::has_separate_device(ctx, principal)?;
-                if !in_shell {
-                    crate::ceremony::separated_device(
-                        ctx,
-                        principal,
-                        confirmation.statement.device,
-                    )?;
-                }
-                let devices = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-                crate::ceremony::complete(
+                crate::ceremony::complete_own(
+                    ctx,
                     &pending,
                     &confirmation,
-                    &devices,
                     if in_shell {
                         crate::ceremony::Separation::Labeled
                     } else {
                         crate::ceremony::Separation::Required
                     },
-                    ctx.now,
                 )?;
                 let confirmed = match decision {
                     IdentityDecision::LinkDevice { invitation, offer } => {
@@ -145,6 +149,22 @@ impl Endpoint {
                             &offer,
                         )?;
                         Confirmed::Done(IdentityOutcome::Linked(Box::new(approval)))
+                    }
+                    IdentityDecision::RemoveDevice { device } => {
+                        ctx.tx.put(
+                            REMOVAL_DECIDED,
+                            device.as_bytes(),
+                            &rtk_broker::wire::RemovalGround::Confirmed(Box::new(
+                                confirmation.clone(),
+                            )),
+                        )?;
+                        Confirmed::Done(IdentityOutcome::RemovalDecided(device))
+                    }
+                    IdentityDecision::Expel { member } => {
+                        ctx.tx
+                            .put(EXPULSION_DECIDED, member.as_bytes(), &confirmation)?;
+                        ctx.tx.put(EXPULSION_OPEN, member.as_bytes(), &ctx.now)?;
+                        Confirmed::Done(IdentityOutcome::ExpulsionDecided(member))
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
                         replacement(ctx, &lost_devices)?;
@@ -251,7 +271,9 @@ impl Endpoint {
                 principal,
                 device: *device,
             };
-            let requested_at = removal.statement.removed_at;
+            // Not the removal's own time: an attempt after an outage would be refused as a replay, and
+            // the removal may be dated later than now.
+            let requested_at = self.now();
             let ack: rtk_broker::wire::AuthorityAck = client
                 .request(
                     &rtk_broker::wire::RevokeSubmit {
@@ -308,6 +330,8 @@ impl Endpoint {
                     announcement: announcement.clone(),
                     authority: None,
                     certificate: None,
+                    controllers: None,
+                    code: None,
                 },
             )
             .await?;

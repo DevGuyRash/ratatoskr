@@ -223,6 +223,23 @@ impl OrgRoot {
         }
     }
 
+    /// Whether the org vouched at `at`, when something was journaled, for the key `certificate` names,
+    /// as this root tells it now. A later root certified the org's keys again, and one declared stolen
+    /// since then still vouches for what came before the theft: neither takes back what the org said.
+    /// `at` has to be the sequencer's time, because a thief dates what they sign as they like.
+    pub fn vouched(
+        &self,
+        certificate: &IdentityAuthorityKeyCertificate,
+        at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let root = if self.statement_is_suspect(at) {
+            self.clone()
+        } else {
+            self.clone().for_history()
+        };
+        root.certified(certificate).verify(&root, at)
+    }
+
     /// This root for reading what it certified, whether or not it was declared compromised since.
     /// Admissions are decided with the root itself.
     pub fn for_history(mut self) -> Self {
@@ -312,7 +329,7 @@ impl OrgRoot {
             && rotation.new_root == self.key
             && rotation.generation == self.generation
             && rotation.check().is_ok()
-            && signed.new_root_agrees().is_ok()
+            && signed.complete().is_ok()
     }
 
     /// Apply a relayed statement; `true` when it changed this root. A rotation already applied,
@@ -391,6 +408,9 @@ pub struct OrgRootRotation {
     pub generation: u64,
     /// When the rotation was proposed.
     pub issued_at: Timestamp,
+    /// The signers pinned with the root it replaces, who had to agree. Said here, so whoever pins
+    /// only the new root can still tell that they did.
+    pub agreed_by: OrgSigners,
     /// The signers the next rotation needs.
     pub signers: OrgSigners,
     /// The org's identity-authority keys, certified again under the new root. Everyone who signs
@@ -401,7 +421,9 @@ pub struct OrgRootRotation {
 impl OrgRootRotation {
     fn check(&self) -> Result<(), IdentityError> {
         self.signers.check_beside(&self.new_root)?;
-        if self.authorities.len() > 32 {
+        self.agreed_by.check_beside(&self.old_root)?;
+        // An org's first root replaced none.
+        if self.generation == 0 || self.authorities.len() > 32 {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(())
@@ -483,41 +505,49 @@ impl SignedOrgRootRotation {
         Ok(())
     }
 
-    fn new_root_agrees(&self) -> Result<(), IdentityError> {
-        self.rotation
-            .new_root
-            .verify(
-                ORG_ROOT_ROTATION_NEW,
-                &self.rotation,
-                &self.new_root_signature,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)
-    }
-
-    /// Verifies both roots' signatures and those of distinct signers pinned with the old one.
+    /// Verifies this against the root it replaces, as pinned: the signers it names are the ones
+    /// pinned with that root.
     pub fn verify(&self, current: &OrgRoot) -> Result<(), IdentityError> {
         // Nobody can agree to a rotation of a root pinned without signers.
-        let signers = current
-            .signers
-            .as_ref()
-            .ok_or(IdentityError::PolicyDenied)?;
-        current
-            .key
-            .verify(ORG_ROOT_ROTATION, &self.rotation, &self.old_root_signature)
-            .map_err(|_| IdentityError::SignatureInvalid)?;
-        self.new_root_agrees()?;
-        let agreed: std::collections::BTreeSet<_> = self
-            .signer_signatures
-            .iter()
-            .take(64)
-            .filter(|(key, signature)| {
-                signers.keys.contains(key)
-                    && key
-                        .verify(ORG_ROOT_ROTATION_SIGNER, &self.rotation, signature)
-                        .is_ok()
-            })
-            .map(|(key, _)| key.to_bytes())
-            .collect();
+        if self.rotation.old_root != current.key
+            || current.signers.as_ref() != Some(&self.rotation.agreed_by)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.complete()
+    }
+
+    /// Verifies every signature the rotation carries by its own words: both roots', and those of at
+    /// least the threshold of the signers it names. A signature that nobody named made, or that one
+    /// of them made twice, is refused with the whole: whoever passes a rotation on could otherwise
+    /// swell it until its readers refuse it.
+    fn complete(&self) -> Result<(), IdentityError> {
+        let rotation = &self.rotation;
+        for (root, class, signature) in [
+            (
+                rotation.old_root,
+                ORG_ROOT_ROTATION,
+                &self.old_root_signature,
+            ),
+            (
+                rotation.new_root,
+                ORG_ROOT_ROTATION_NEW,
+                &self.new_root_signature,
+            ),
+        ] {
+            root.verify(class, rotation, signature)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+        }
+        let signers = &rotation.agreed_by;
+        let mut agreed = std::collections::BTreeSet::new();
+        for (key, signature) in &self.signer_signatures {
+            // The named keys are few, so this ends before a long list costs anything.
+            if !signers.keys.contains(key) || !agreed.insert(key.to_bytes()) {
+                return Err(IdentityError::PolicyDenied);
+            }
+            key.verify(ORG_ROOT_ROTATION_SIGNER, rotation, signature)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+        }
         if agreed.len() < usize::from(signers.threshold) {
             return Err(IdentityError::PolicyDenied);
         }

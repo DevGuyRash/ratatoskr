@@ -548,3 +548,75 @@ async fn move_waits_for_source_wal_cleanup_before_activation() {
         );
     }
 }
+
+/// A moved space's route is an absolute path: a copy of the databases must not follow it back
+/// into the ones it was made from.
+#[tokio::test]
+async fn a_copy_of_moved_databases_refuses_to_open_the_originals() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let space = SpaceId::from_bytes([21; 16]);
+    let place = |at: &std::path::Path| {
+        let shared = SqlitePrimaryStore::open(at.join("shared.db")).unwrap();
+        let hot = SqlitePrimaryStore::open(at.join("hot.db")).unwrap();
+        SqliteShardRouter::new(vec![shared])
+            .unwrap()
+            .with_placements(
+                [(
+                    space,
+                    SpacePlacement {
+                        database: Some(hot),
+                        weight: std::num::NonZeroU16::MIN,
+                    },
+                )]
+                .into(),
+            )
+            .unwrap()
+    };
+    let original = dir.path().join("original");
+    std::fs::create_dir(&original).unwrap();
+    let router = place(&original);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([22; 32]));
+    router
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let mut tx = router.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([23; 32]), vec![1])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let from = std::fs::canonicalize(&original).unwrap();
+    assert_eq!(
+        SqlitePrimaryStore::open(original.join("shared.db"))
+            .unwrap()
+            .relocated_to(space)
+            .await
+            .unwrap(),
+        Some(from.join("hot.db"))
+    );
+    drop(router);
+    let copy = dir.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    for name in ["shared.db", "hot.db"] {
+        rusqlite::Connection::open(original.join(name))
+            .unwrap()
+            .execute(
+                "VACUUM INTO ?1",
+                [copy.join(name).to_str().unwrap().to_owned()],
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        place(&copy).read_space_from(space, Seq(0), 1).await,
+        Err(StoreError::Invalid(reason)) if reason.contains("their own paths")
+    ));
+    assert_eq!(
+        place(&original)
+            .read_space_from(space, Seq(0), 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -41,77 +41,6 @@ fn approvals_satisfied(right: &str) -> bool {
     })
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct RevocationIntent {
-    request: rtk_broker::wire::RevokeSubmit,
-    position: Option<u64>,
-}
-
-impl crate::BrokerClient {
-    /// Commit through the broker's existing owner-policy revocation service before marking
-    /// local state. The durable request ID and timestamp survive a lost reply; a refusal never
-    /// becomes a local-only revocation advertised as an authority-journal commit.
-    pub async fn revoke_secret(
-        &self,
-        space: SpaceId,
-        handle: rtk_types::SecretHandleId,
-    ) -> Result<u64> {
-        self.endpoint
-            .secret_gate_state(space, "secret:create".into())
-            .await?
-            .require()?;
-        let key = [space.as_bytes().as_slice(), handle.as_bytes().as_slice()].concat();
-        let storage_key = key.clone();
-        let mut intent = self
-            .endpoint
-            .run(move |ctx| {
-                if let Some(intent) = ctx
-                    .tx
-                    .get::<RevocationIntent>("native-secret-revoke-intent", &storage_key)?
-                {
-                    return Ok(intent);
-                }
-                let intent = RevocationIntent {
-                    request: rtk_broker::wire::RevokeSubmit {
-                        id: rtk_proto::RevocationId::from_bytes(ctx.random()),
-                        target: rtk_proto::RevocationTarget::Secret { space, handle },
-                        compromised_since: None,
-                        requested_at: ctx.now,
-                    },
-                    position: None,
-                };
-                ctx.tx
-                    .put("native-secret-revoke-intent", &storage_key, &intent)?;
-                Ok(intent)
-            })
-            .await?;
-        if let Some(position) = intent.position {
-            return Ok(position);
-        }
-        let ack: rtk_broker::wire::AuthorityAck = self
-            .request(&intent.request, std::time::Duration::from_secs(30))
-            .await?;
-        if ack.position == 0 {
-            return Err(Outcome::Malformed.into());
-        }
-        intent.position = Some(ack.position);
-        self.endpoint
-            .run(move |ctx| {
-                ctx.tx.put("native-secret-revoke-intent", &key, &intent)?;
-                ctx.tx
-                    .put("native-secret-revoked", handle.as_bytes(), &true)
-            })
-            .await?;
-        Ok(ack.position)
-    }
-}
-
-fn revoked(tx: &crate::store::Tx<'_>, handle: rtk_types::SecretHandleId) -> Result<bool> {
-    Ok(tx
-        .get::<bool>("native-secret-revoked", handle.as_bytes())?
-        .unwrap_or(false))
-}
-
 /// The gate facts for `right` in `space`, read in the caller's transaction: the endpoint's
 /// current authenticated rights, feed freshness, restore and andon gates.
 pub(crate) fn gate_state(
@@ -127,7 +56,7 @@ pub(crate) fn gate_state(
     // A closed space starts nothing, a use of its secrets included (§8.4).
     let authority_allowed = record.state != crate::SpaceState::Closed
         && record.policy.holds_at(principal, right, ctx.now);
-    let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
+    let andon_clear = !crate::andon::on_own_work(ctx, space)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
     let (_, revocation_as_of) = marks
@@ -163,24 +92,6 @@ impl Endpoint {
         right: String,
     ) -> Result<SecretGateState> {
         self.run(move |ctx| gate_state(ctx, space, &right)).await
-    }
-
-    /// Read the handle and gate facts in one transaction for a single mounted use.
-    /// The custodian still verifies the request and enforces the creator's policy.
-    pub async fn secret_use_state(
-        &self,
-        space: SpaceId,
-        handle: rtk_types::SecretHandleId,
-    ) -> Result<SecretGateState> {
-        self.run(move |ctx| {
-            if revoked(ctx.tx, handle)? {
-                return Err(Outcome::SecretUseDenied { reason: None }.into());
-            }
-            let state = gate_state(ctx, space, "secret:use")?;
-            state.require()?;
-            Ok(state)
-        })
-        .await
     }
 
     /// Activation accepts only an active, separately enrolled device of this principal, which its
@@ -293,10 +204,6 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
         Ok((key, controllers))
     }
-    /// Durable handle revocations observed in the authenticated native feed.
-    pub async fn secret_is_revoked(&self, handle: rtk_types::SecretHandleId) -> Result<bool> {
-        self.run(move |ctx| revoked(ctx.tx, handle)).await
-    }
     /// The pinned key the space sequencer signs delivery annotations with: what a custodian
     /// verifies a sequenced budget's spend-register prefix under (§6.13, §7.11).
     pub fn secret_sequencer_key(&self) -> VerifyingKey {
@@ -346,17 +253,9 @@ impl Endpoint {
                 let opening = if held.header.statement.kind == rtk_types::Kind::State {
                     let body = crate::receive::message_body(ctx.tx, space, Seq(seq))?
                         .ok_or_else(unreachable)?;
-                    // A sent message keeps its unpadded body; the signed bucket restores the
-                    // zero padding its commitment and size were taken over.
-                    let bucket = usize::try_from(held.header.statement.size_bucket.0)
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-                    if body.len() > bucket {
-                        return Err(Outcome::Malformed.into());
-                    }
-                    let mut padded = Zeroizing::new(Vec::with_capacity(bucket));
-                    padded.extend_from_slice(&body);
-                    padded.resize(bucket, 0);
-                    size = size.saturating_add(bucket);
+                    let padded = crate::receive::as_sent(&held.header.statement, &body)
+                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                    size = size.saturating_add(padded.len());
                     Some(padded)
                 } else {
                     None
@@ -565,11 +464,33 @@ fn apply_feed_snapshot(
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
+        let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
         crate::facts::apply_scoped_feeds(ctx, feeds)?;
+        if snapshot
+            .logs
+            .iter()
+            .map(|(space, _)| space)
+            .ne(&query.spaces)
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        if let Some(at) = read_at {
+            for (space, head) in &snapshot.logs {
+                crate::secret_standing::read_through(ctx, *space, at, *head)?;
+            }
+        }
     }
-    for handle in &snapshot.revoked_secrets {
-        ctx.tx
-            .put("native-secret-revoked", handle.as_bytes(), &true)?;
+    for revoked in &snapshot.revoked_secrets {
+        if !query.spaces.contains(&revoked.space) {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        crate::secret_standing::revoked(
+            ctx,
+            revoked.space,
+            revoked.handle,
+            revoked.issuer,
+            revoked.through,
+        )?;
     }
     for burn in &snapshot.burns {
         if !query.spaces.contains(&burn.space) {

@@ -84,10 +84,9 @@ fn host(arguments: &[&str]) {
         ("rtk-cli", "rtk"),
         ("rtk-broker", "rtk-broker"),
     ] {
-        let built = rtk_testkit::bin_path(package, name);
-        std::fs::copy(built, bin.join(name)).unwrap();
+        stage(&rtk_testkit::bin_path(package, name), &bin.join(name));
     }
-    std::fs::copy(std::env::current_exe().unwrap(), bin.join("program")).unwrap();
+    stage(&std::env::current_exe().unwrap(), &bin.join("program"));
     // The veiled cell's init ships beside `rtkd` (§7.11).
     std::fs::copy(
         rtk_testkit::bin_path_with_features("rtk-custodian", "rtk-cell-init", &["cell-hypervisor"]),
@@ -112,7 +111,7 @@ fn host(arguments: &[&str]) {
         std::fs::rename(share.join("base.tar"), &base).unwrap();
         std::fs::write(&builds, digests).unwrap();
     }
-    // Each guest has five gigabytes: two at a time.
+    // Each guest has four gigabytes: two at a time.
     let waiting = std::sync::Mutex::new(parts.into_iter());
     let next = || waiting.lock().unwrap().next();
     let finished: Vec<_> = std::thread::scope(|scope| {
@@ -161,6 +160,18 @@ fn host(arguments: &[&str]) {
         proof["steps"].as_array().map_or(0, Vec::len),
         proof_file.display()
     );
+}
+
+/// Put `built` at `to` without its symbols. They are nearly half of it, and the guest reads, hashes
+/// and copies each program many times.
+fn stage(built: &Path, to: &Path) {
+    let stripped = std::process::Command::new("strip")
+        .arg("--strip-all")
+        .arg("-o")
+        .args([to, built])
+        .status()
+        .unwrap();
+    assert!(stripped.success(), "strip {}", built.display());
 }
 
 /// The directory the guest of `part` sees at `/proof`: the builds, and what the base left.

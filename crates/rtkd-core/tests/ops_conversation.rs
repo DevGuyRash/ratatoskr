@@ -97,12 +97,15 @@ impl Pair {
         }
     }
 
-    /// Send as Alice and wait until both daemons hold the message.
+    /// Send as Alice and wait until both daemons hold the message. One that asks to wake somebody
+    /// is answered with what came of it.
     async fn send(&self, message: &MessageSendRequest) -> MessageRef {
-        assert_eq!(
-            outcome(self.alice.call::<ops::MessageSend>(message).await),
-            Outcome::DurablyQueued
-        );
+        let reply = self.alice.call::<ops::MessageSend>(message).await;
+        if message.wake == WakeLevel::None {
+            assert_eq!(outcome(reply), Outcome::DurablyQueued);
+        } else {
+            assert_eq!(completed(reply).requested, message.wake);
+        }
         let found = self.held(&self.alice, &message.text).await;
         assert_eq!(self.held(&self.bob, &message.text).await, found);
         found
@@ -399,6 +402,7 @@ async fn only_the_named_writers_write_a_restricted_register() {
                 witnesses: None,
                 kt_max_staleness: None,
                 verified_within: None,
+                goes_public: false,
                 register_writers: Some([("plan".to_owned(), writers)].into()),
             })
             .await
@@ -513,6 +517,7 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
     let elsewhere = rtk_broker::wire::QuietHoursSubmit {
         at: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(1)),
         hours: None,
+        tighten: false,
     };
     let client = p.fixture.members[1].sequencer().await.unwrap();
     let _: rtk_broker::wire::AuthorityAck = client
@@ -548,6 +553,22 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
         Some(Outcome::WakeDenied {
             reason: Some(rtk_types::WakeReason::RecipientPolicy)
         })
+    );
+    // The answer to the send itself says so too, on a broker that is not this daemon's own.
+    let mut wake = p.message(p.main, "still asleep?");
+    wake.wake = WakeLevel::Normal;
+    wake.wake_targets = vec![bob];
+    let sent = completed(p.alice.call::<ops::MessageSend>(&wake).await);
+    assert_eq!(
+        (sent.granted, &sent.wake_outcome),
+        (WakeLevel::None, &held.outcome)
+    );
+    wake.text = "is anybody else there?".into();
+    wake.idempotency_key = RequestId::from_bytes([77; 16]);
+    wake.wake_targets.push(PrincipalId::from_bytes([9; 16]));
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&wake).await),
+        Outcome::NotAdmitted
     );
     completed(p.bob.call::<ops::QuietHoursSet>(&request(None)).await);
     let woken = explained("awake?").await;

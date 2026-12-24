@@ -12,6 +12,19 @@ use rtk_testkit::TestCa;
 use rtk_types::KeyCustody;
 use std::sync::Arc;
 
+/// Takes every member for the owner of the secret it revokes.
+struct AnySecret;
+impl rtk_broker::SecretRevocations for AnySecret {
+    fn authorize(
+        &self,
+        _: rtk_types::PrincipalId,
+        _: rtk_types::SpaceId,
+        _: rtk_types::SecretHandleId,
+    ) -> rtk_broker::Pending<'_, rtk_broker::BrokerResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 pub struct Deployment {
     pub pki: sdk::Pki,
     pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
@@ -21,6 +34,36 @@ pub struct Deployment {
     pub hook_port: u16,
     pub dir: tempfile::TempDir,
 }
+/// The key the broker of `seed` signs with.
+fn broker_signer(seed: &[u8; 32]) -> SigningKey {
+    let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        seed,
+        b"ratatoskr.broker.signing",
+        &mut *signing_seed,
+    )
+    .unwrap();
+    SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker)
+}
+const SEED: [u8; 32] = [61; 32];
+/// The position of the last feeds any endpoint was served; held while they are applied, so that
+/// none goes back.
+static FEEDS: tokio::sync::Mutex<u64> = tokio::sync::Mutex::const_new(1);
+/// Serve fresh feed heads to `endpoints`, as a running broker does.
+#[allow(dead_code)]
+pub async fn serve_feeds(
+    endpoints: &[rtk_sdk::Endpoint],
+    clock: &dyn rtk_env::Clock,
+) -> rtk_sdk::Result<()> {
+    let mut position = FEEDS.lock().await;
+    *position += 1;
+    let feeds = sdk::Pki::feeds_at(&broker_signer(&SEED), clock.now(), *position);
+    for endpoint in endpoints {
+        endpoint.apply_feeds(feeds.clone()).await?;
+    }
+    Ok(())
+}
 impl Deployment {
     pub async fn start() -> Self {
         Self::start_on(Arc::new(rtk_env::SystemClock)).await
@@ -28,19 +71,10 @@ impl Deployment {
     /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
     pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
         let mut pki = sdk::Pki::new(clock);
-        let seed = [61; 32];
+        let seed = SEED;
         let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
         // The members pin exactly the broker that serves them.
-        let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
-        rtk_crypto::hkdf_sha256(
-            b"ratatoskr.broker.keys/1",
-            &seed,
-            b"ratatoskr.broker.signing",
-            &mut *signing_seed,
-        )
-        .unwrap();
-        pki.broker =
-            SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
+        pki.broker = broker_signer(&seed);
         assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
         let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();
@@ -88,6 +122,7 @@ impl Deployment {
             signers: None,
         }])
         .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
+        .secret_revocations(Arc::new(AnySecret))
         .start()
         .await
         .unwrap();
@@ -107,15 +142,17 @@ impl Deployment {
         self.register(&member).await;
         member
     }
-    /// Publish an enrolled member's identity in the key-transparency log.
+    /// Publish an enrolled member's identity, with every device it knows its principal to have, in
+    /// the key-transparency log. The broker serves no device that is not listed there.
     pub async fn register(&self, member: &sdk::Member) {
         let identity = member.endpoint.identity().await.unwrap();
+        let chain = member.facts.chain.iter();
         self.broker
             .kt_append(
                 rtk_kt::LookupIdentifier::Principal(member.principal),
                 rtk_kt::KtEntry {
                     principal: member.principal,
-                    devices: vec![identity.certificate.statement.clone()],
+                    devices: chain.map(|c| c.certificate.statement.clone()).collect(),
                     custodian_keys: Vec::new(),
                     credentials: vec![identity.credential.statement.clone()],
                     controller_set: identity.credential.statement.controller_set.clone(),
@@ -123,6 +160,7 @@ impl Deployment {
                 },
                 self.pki.now(),
             )
+            .await
             .unwrap();
     }
     pub fn connector(&self) -> WssConnector {
@@ -192,6 +230,59 @@ impl Deployment {
 }
 
 impl Deployment {
+    /// A team space of `owner` with `members`, each of whom took note of everybody in it: content is
+    /// sent only to a membership its sender knows.
+    pub async fn team(
+        &self,
+        owner: (&sdk::Member, &BrokerClient),
+        members: &[(&sdk::Member, &BrokerClient)],
+    ) -> rtk_types::SpaceId {
+        let space = owner
+            .0
+            .endpoint
+            .create_space(
+                self.pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        self.publish(owner.0, owner.1, space).await;
+        for (member, client) in members {
+            client.flush();
+            self.join(owner.0, owner.1, member, space).await;
+        }
+        for (member, _) in members.iter().chain([&owner]) {
+            sdk::eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(space).await.unwrap();
+                info.devices.len() == members.len() + 1
+            })
+            .await;
+            sdk::confirm_growth(member, space).await;
+            member
+                .endpoint
+                .acknowledge_membership(space, None)
+                .await
+                .unwrap();
+        }
+        space
+    }
+
+    /// Take `device` out of `space`, as `space.remove` does: the broker learns whom the commit removes,
+    /// which it cannot read in an ordinary message.
+    pub async fn remove(
+        &self,
+        owner: (&sdk::Member, &BrokerClient),
+        space: rtk_types::SpaceId,
+        device: rtk_types::DeviceId,
+    ) {
+        let endpoint = &owner.0.endpoint;
+        let removal = endpoint.queue_native_removal(space, device).await.unwrap();
+        endpoint
+            .commit_native_change(owner.1, removal)
+            .await
+            .unwrap();
+    }
+
     /// Publish a newly created space to the broker and let every client pick it up.
     pub async fn publish(
         &self,

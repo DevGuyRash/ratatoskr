@@ -31,7 +31,7 @@ pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
 pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 #[cfg(feature = "object-journal")]
-pub use object_journal::{MAX_OBJECT_BYTES, ObjectJournalStore};
+pub use object_journal::{MAX_OBJECT_BYTES, ObjectJournalStore, ObjectKey};
 #[cfg(feature = "object-journal")]
 pub use object_qualification::{ObjectJournalDeployment, StoreResources};
 pub use primary_sqlite::{
@@ -126,6 +126,10 @@ pub enum StoreError {
     /// A journal or database failed an integrity check.
     #[error("invalid storage state: {0}")]
     Invalid(String),
+    /// An object of the journal does not carry the MAC of this broker, or of its cluster, for the
+    /// place it was read from.
+    #[error("the journal object {0} was not written with this broker's key")]
+    Forged(String),
     /// A bounded configuration was rejected.
     #[error("bound-violated:{parameter}")]
     BoundViolated { parameter: Param },
@@ -153,7 +157,7 @@ impl HasOutcome for StoreError {
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Invalid(_) | Self::Backend(_) => Outcome::Failed,
+            Self::Invalid(_) | Self::Forged(_) | Self::Backend(_) => Outcome::Failed,
         }
     }
 }
@@ -270,6 +274,13 @@ pub trait PrimaryStore: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
         async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
     }
+
+    /// Reads what a recipient acknowledged last, without the space's writer session.
+    fn read_cursor(
+        &self,
+        space: SpaceId,
+        recipient: DeviceId,
+    ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
 
     /// Locks/checks the space's fence and returns a live transaction. The final check is
     /// repeated while committing, so a succession racing with a paused writer cannot be passed.

@@ -105,7 +105,7 @@ pub(super) async fn dispatch(
                     return crate::api::completed(
                         operation,
                         LocatorView::Space {
-                            space: space_view(&info),
+                            space: Box::new(space_view(&info)),
                         },
                     );
                 }
@@ -318,6 +318,7 @@ fn link_view(
             guests: Vec::new(),
         }),
         enrolling: None,
+        enroll_problem: None,
     }
 }
 
@@ -343,6 +344,10 @@ async fn add_redeemers(
             .await
             .map_err(domain)?
             .map(redeemer_view);
+        view.enroll_problem = endpoint
+            .enrollment_link_problem(view.link)
+            .await
+            .map_err(domain)?;
     }
     Ok(())
 }
@@ -351,6 +356,7 @@ pub(super) fn party_view(party: rtk_sdk::LinkParty) -> rtk_api::dto::LinkPartyVi
     rtk_api::dto::LinkPartyView {
         principal: party.principal,
         handle: party.handle,
+        who: party.who.to_string(),
         org: party.org,
         kind: super::governance::requester_kind(party.kind),
     }
@@ -378,6 +384,7 @@ pub(crate) async fn redeemable(
     endpoint: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Redeemable> {
+    admission_links()?;
     let transfer = Some(input.credential_transfer);
     let url = holder_url(endpoint, context, input.link, transfer).await?;
     let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
@@ -412,6 +419,20 @@ pub(super) async fn join(
         .redeem_join_ticket(ticket)
         .await
         .map_err(domain)
+}
+
+/// Whether join and enrollment links work (§13.5). While they do not, this daemon neither makes
+/// nor redeems one, and says so. What is left to repair is in `docs/FOLLOWUPS.md`, Links.
+const ADMISSION_LINKS_READY: bool = false;
+
+fn admission_links() -> Result<()> {
+    if ADMISSION_LINKS_READY {
+        return Ok(());
+    }
+    Err(Error::refused(
+        Outcome::CapabilityAbsent,
+        "joining and enrolling by link come in a later release; no such link is made or redeemed yet",
+    ))
 }
 
 /// A shortener is called with the creator's own shlink key, held as a sealed secret and used
@@ -460,6 +481,12 @@ async fn create(
     }
     let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
+    if matches!(
+        input.verb,
+        rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll
+    ) {
+        admission_links()?;
+    }
     let drop = match input.verb {
         rtk_policy::LinkVerb::View if input.uses.is_none() && input.secret_intake.is_none() => None,
         rtk_policy::LinkVerb::Post => Some(
@@ -470,9 +497,21 @@ async fn create(
         rtk_policy::LinkVerb::View => return Err(Error::malformed("a quota is for a drop box")),
         rtk_policy::LinkVerb::JoinGuest | rtk_policy::LinkVerb::Enroll => None,
     };
+    // A link that names no thread lets its guests write in the space's main thread.
+    let main_thread = match &input.join {
+        Some(join) if join.threads.is_empty() => Some(
+            endpoint
+                .endpoint()
+                .space_info(input.space)
+                .await
+                .map_err(domain)?
+                .main_thread,
+        ),
+        _ => None,
+    };
     let join = match (input.verb, &input.join) {
         (rtk_policy::LinkVerb::JoinGuest, Some(join)) => Some(rtk_sdk::links::JoinSpec {
-            threads: join.threads.iter().copied().collect(),
+            threads: join.threads.iter().copied().chain(main_thread).collect(),
             approve_on_redeem: join.approve_on_redeem,
             uses: input.uses.unwrap_or(1),
             projection: join.projection,
@@ -486,8 +525,6 @@ async fn create(
     let enroll = match &input.enroll {
         None => None,
         Some(enroll) => {
-            // Only who keeps the org's identity authority can enroll whoever redeems it.
-            crate::identity::org_authority(&endpoint).await?;
             let (kind, custody) = crate::identity::ticket_principal(enroll.principal.clone())?;
             // A link names no operator, and a service is enrolled only with one.
             if custody != rtk_types::KeyCustody::PrincipalHeld {
@@ -496,9 +533,18 @@ async fn create(
                     "a service enrolls by ticket and not by link",
                 ));
             }
+            let org_ticket = match &enroll.org_ticket {
+                Some(input) => Some(hold_org_ticket(input, endpoint, context).await?),
+                None => {
+                    // Only who keeps the org's identity authority can enroll whoever redeems it.
+                    crate::identity::org_authority(endpoint).await?;
+                    None
+                }
+            };
             Some(rtk_sdk::EnrollSpec {
                 kind,
                 approve_on_redeem: enroll.approve_on_redeem,
+                org_ticket,
             })
         }
     };
@@ -543,6 +589,29 @@ async fn create(
         context,
     )
     .await
+}
+
+/// Keep the org's ticket that an enrollment link is to hand over, once its secret opens it.
+async fn hold_org_ticket(
+    input: &rtk_api::dto::OrgTicketInput,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<rtk_identity::EnrollmentTicketId> {
+    let ticket = input
+        .ticket
+        .decode()
+        .map_err(|_| Error::malformed("org enrollment ticket"))?;
+    let bearer = super::transfer::read_completed(context, input.bearer_transfer, 32).await?;
+    let token = crate::roles::enrollment::bearer_token(&bearer)?;
+    endpoint
+        .endpoint()
+        .enrollment_proof(&ticket, &token)
+        .map_err(domain)?;
+    endpoint
+        .endpoint()
+        .hold_org_ticket(ticket, bearer)
+        .await
+        .map_err(domain)
 }
 
 /// The gateway an L3 request names, with the declaration its creator gives (§13.8).

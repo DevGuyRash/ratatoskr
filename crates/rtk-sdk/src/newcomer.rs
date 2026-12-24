@@ -2,8 +2,8 @@
 //! §6.14, §4.10).
 //!
 //! The members of a space hold state that is a function of its sequenced log: the policy bundle
-//! with its authority snapshots, named roles, grants and revocations, the andons in force, and in
-//! a space with calls the call and the speaking policy. A device admitted later cannot read that
+//! with its authority snapshots, named roles, grants and revocations, the andons in force, the
+//! attached bridges, and in a space with calls the call and the speaking policy. A device admitted later cannot read that
 //! log, so its committer hands it the state with the Welcome. This module owns that handoff and
 //! the rule that keeps one member's word from standing for the group's. The design, and every
 //! adversary and absence case walked through it, is in `docs/notes/newcomer-state.md`.
@@ -121,6 +121,8 @@ struct State {
     #[serde(with = "serde_bytes")]
     calls: Option<Vec<u8>>,
     admissions: BTreeMap<DeviceId, Admission>,
+    /// The bridges attached to the space, and those whose attachment ended before its expiry.
+    bridges: BTreeMap<rtk_types::RegistrationId, crate::bridge_approval::HeldAttachment>,
 }
 impl State {
     fn digest(&self) -> Result<[u8; 32]> {
@@ -254,6 +256,13 @@ pub(crate) fn misses_any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.all().next().is_some())
 }
 
+/// Whether this device missed a control of `space` and nobody has been seen to hold the same state
+/// since. Any member can cause that by one control that opens for nobody. It ends when the members
+/// compare after the next membership change, the removal of that member among them.
+pub(crate) fn may_be_behind(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(gaps(tx, space)?.open().is_some())
+}
+
 /// This device's own bookkeeping, which no digest covers.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct View {
@@ -349,6 +358,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         #[cfg(not(feature = "calls"))]
         calls: None,
         admissions: admissions(ctx.tx, space)?,
+        bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
         policy: record.policy,
     })
@@ -427,12 +437,13 @@ fn put_admissions(
 
 /// A commit was applied in full: follow the admissions it opened and closed, and keep the digest
 /// of the state that starts the new epoch. A device readmitted with a fresh leaf (§4.6) is in both
-/// `adds` and `removes`.
+/// `adds` and `removes`. `own` is the commit's entry if this device made it.
 pub(crate) fn epoch_started(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     (seq, at): (Seq, Timestamp),
     committer: &DeviceCertificate,
+    own: Option<crate::OutboxId>,
     adds: &[DeviceId],
     removes: &[DeviceCertificate],
 ) -> Result<()> {
@@ -447,6 +458,7 @@ pub(crate) fn epoch_started(
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
     for device in adds {
+        crate::join_flow::came_in(ctx, space, *device)?;
         open.insert(
             *device,
             Admission {
@@ -459,16 +471,19 @@ pub(crate) fn epoch_started(
             },
         );
     }
+    crate::secret_standing::roster_changed(ctx, space, seq, &group.members, adds)?;
     let mut record = space::load(ctx.tx, space)?;
     settle(
         &crate::join_link::holders(&record.policy, &group.members),
         &mut open,
     );
     put_admissions(ctx, space, &open)?;
-    crate::governance::follow_roster(ctx, space, &mut record.policy, &group.members, removes, at)?;
+    crate::governance::follow_roster(ctx, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
+    crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
+    crate::permission::follow_roster(ctx, space, own, &group.members, removes)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
-    crate::space_management::drop_left(ctx.tx, space, &group.members)?;
+    crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);
@@ -603,6 +618,7 @@ pub(crate) fn accept(
     crate::space_management::check_leaving(&state.leaving, &group.members)?;
     check_documents(ctx, space, &state)?;
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
+    crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
 
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::andon::replace(ctx.tx, space, &state.andons)?;
@@ -613,6 +629,7 @@ pub(crate) fn accept(
         }
     }
     crate::space_management::replace_leaving(ctx.tx, space, &state.leaving)?;
+    crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
     let revoked = state.policy.all_revoked();
     crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
     let mut record = space::load(ctx.tx, space)?;
@@ -737,7 +754,7 @@ pub(crate) fn receive_anchor(
     let complete = anchor.missed.is_empty();
     if agrees == Some(false) && complete {
         if gaps.before(anchor.epoch).is_empty() {
-            return conflict(ctx, space, anchor.epoch);
+            return conflict(ctx, space, author.principal, anchor.epoch);
         }
         // This device misses a control and cannot say who is right. It stops, and states nothing
         // that would halt the others.
@@ -775,10 +792,11 @@ pub(crate) fn receive_anchor(
 /// committer signed) and the anchor just received, which stays in the history naming its signer.
 /// The space is contradicted here (§7.7). A device whose own state is confirmed first states its
 /// side, because a newcomer that was misled may have heard only the other.
-fn conflict(ctx: &mut Ctx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
+fn conflict(ctx: &mut Ctx<'_>, space: SpaceId, signer: PrincipalId, epoch: u64) -> Result<()> {
     if space::load(ctx.tx, space)?.state != SpaceState::Active {
         return Ok(());
     }
+    crate::contradiction::concerns(ctx, space, signer)?;
     if admission(ctx.tx, space, ctx.inner.device)?.is_some() {
         return space::contradict_with(ctx, space, "newcomer-state");
     }

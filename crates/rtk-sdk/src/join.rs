@@ -36,14 +36,8 @@ pub(crate) fn verify_intent(
     if value.space != space || value.requester != requester || value.expires <= now {
         return Err(Outcome::NotAdmitted.into());
     }
-    intent.verify(&crate::facts::device_key(
-        tx,
-        now,
-        trust,
-        requester,
-        value.device,
-    )?)?;
-    Ok(())
+    let keys = crate::facts::device_keys_at(tx, now, trust, requester, value.device)?;
+    crate::facts::verify_with_one(intent, &keys)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,15 +68,47 @@ pub(crate) fn requested_package(
 }
 
 pub(crate) fn forget_own(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+    if let Some((_, package)) = requested_package(ctx, request)? {
+        crate::join_packages::end(ctx, package)?;
+    }
     ctx.tx.delete(OWN_REQUEST, request.as_bytes())?;
     ctx.tx.delete(REQUESTED_PACKAGE, request.as_bytes())
 }
 
-pub(crate) fn pending_request(ctx: &Ctx<'_>, request: RequestId) -> Result<PendingJoinRequest> {
-    let pending: PendingJoinRequest = ctx
+/// Where a request waits. Its requester chose the ID, and everybody in the space sees it, so the
+/// same one can name somebody else's request into another space.
+pub(crate) fn request_key(space: SpaceId, request: RequestId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), request.as_bytes()].concat()
+}
+/// The stored request `request` names, in `space` if that is given. An ID that names several is
+/// not guessed at.
+pub(crate) fn find(
+    ctx: &Ctx<'_>,
+    space: Option<SpaceId>,
+    request: RequestId,
+) -> Result<Option<PendingJoinRequest>> {
+    if let Some(space) = space {
+        return ctx.tx.get(kind::JOIN_REQUEST, &request_key(space, request));
+    }
+    let mut named = ctx
         .tx
-        .get(kind::JOIN_REQUEST, request.as_bytes())?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        .scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])?
+        .into_iter()
+        .map(|(_, asked)| asked)
+        .filter(|asked| asked.request == request);
+    let found = named.next();
+    if named.next().is_some() {
+        return Err(Outcome::CasConflict.into());
+    }
+    Ok(found)
+}
+
+pub(crate) fn pending_request(
+    ctx: &Ctx<'_>,
+    space: Option<SpaceId>,
+    request: RequestId,
+) -> Result<PendingJoinRequest> {
+    let pending = find(ctx, space, request)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let record = crate::space::load(ctx.tx, pending.space)?;
     if !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
         && !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
@@ -109,6 +135,8 @@ pub struct JoinRequestInfo {
     pub request: RequestId,
     pub space: SpaceId,
     pub requester: PrincipalId,
+    /// Who that is, for the person who decides.
+    pub who: crate::Who,
     /// The org that vouches for the requester.
     pub org: rtk_types::OrgId,
     pub device: DeviceId,
@@ -121,9 +149,12 @@ pub struct JoinRequestInfo {
     /// Where the device declares it sends what it reads, and whether the host operates it as far
     /// as this endpoint knows (§3.4 path 4).
     pub destinations: Vec<(rtk_labels::inventory::Destination, bool)>,
-    /// This endpoint approved it, and nobody came in by it yet. A decline takes that back until
+    /// Somebody approved it, and nobody came in by it yet. A decline takes that back until
     /// the requester's answer is being carried out.
     pub approved: bool,
+    /// Whose device approved it, this one or another. That device takes it back at once; its owner's
+    /// other devices and a holder of `space:admin` do so through the space.
+    pub approved_by: Option<(PrincipalId, DeviceId)>,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
     let facts = crate::facts::load(ctx.tx, pending.requester)?
@@ -132,12 +163,18 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         .entry(pending.device)
         .ok_or_else(|| crate::store::missing("join requester's device"))?;
     let credential = &facts.credential.statement;
+    let approved_by = match crate::join_flow::decision(ctx, pending.space, pending.request)? {
+        Decision::Approved | Decision::Admitting => Some((ctx.principal()?, ctx.inner.device)),
+        Decision::Elsewhere(principal, device) => Some((principal, device)),
+        Decision::None | Decision::Final => None,
+    };
     // The requester does not know yet who the host of the space is.
     let host = match crate::space::find(ctx.tx, pending.space)? {
         Some(record) => crate::label_state::host_parties(ctx, pending.space, &record.policy)?,
         None => Default::default(),
     };
     Ok(JoinRequestInfo {
+        who: crate::Who::of(ctx, pending.requester)?,
         org: credential.org,
         kind: credential.kind,
         key_custody: device.certificate.statement.key_custody.clone(),
@@ -158,10 +195,8 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         client_class: pending.client_class,
         note: pending.note,
         expires: pending.expires,
-        approved: matches!(
-            crate::join_flow::decision(ctx, pending.request)?,
-            Decision::Approved | Decision::Admitting
-        ),
+        approved: approved_by.is_some(),
+        approved_by,
     })
 }
 
@@ -209,14 +244,13 @@ impl Endpoint {
             .run_changed(move |ctx| {
                 let identity = ctx.identity()?;
                 let certificate = identity.certificate.statement.clone();
-                // It has to live as long as the request may wait for an approver.
                 let window = ctx.operational()?.airlock_window;
                 let (encoded, key_package) = with_mls(ctx, |provider, validation| {
                     let key_package = KeyPackage::generate(
                         provider,
                         ctx.inner.keys().mls(),
                         &certificate,
-                        window.saturating_add(rtk_types::DurationMs::from_days(1)),
+                        rtk_mls::KEY_PACKAGE_LIFETIME,
                         validation,
                     )?;
                     Ok((key_package.encode()?, key_package.reference()))
@@ -271,9 +305,9 @@ impl Endpoint {
             if request.request == RequestId::from_bytes([0; 16]) {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
-            let id = request.request;
+            let (space, id) = (request.sealed.key.space, request.request);
             open_and_store_join_request(ctx, request)?;
-            let pending = pending_request(ctx, id)?;
+            let pending = pending_request(ctx, Some(space), id)?;
             info(ctx, pending)
         })
         .await
@@ -290,13 +324,17 @@ impl Endpoint {
             let mut requests = Vec::new();
             for (_key, pending) in ctx.tx.scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])? {
                 if space.is_some_and(|space| space != pending.space)
-                    || crate::join_flow::decision(ctx, pending.request)? == Decision::Final
+                    || crate::join_flow::decision(ctx, pending.space, pending.request)?
+                        == Decision::Final
                 {
                     continue;
                 }
                 // One that lapsed, or that this principal may no longer decide, is not shown.
-                if let Ok(pending) = crate::receive::verdict(pending_request(ctx, pending.request))?
-                {
+                if let Ok(pending) = crate::receive::verdict(pending_request(
+                    ctx,
+                    Some(pending.space),
+                    pending.request,
+                ))? {
                     requests.push(info(ctx, pending)?);
                 }
             }
@@ -309,7 +347,7 @@ impl Endpoint {
     /// Read one pending request by its stable surface identity.
     pub async fn join_request_info(&self, request: RequestId) -> Result<JoinRequestInfo> {
         self.run(move |ctx| {
-            let pending = pending_request(ctx, request)?;
+            let pending = pending_request(ctx, None, request)?;
             info(ctx, pending)
         })
         .await
@@ -324,7 +362,7 @@ impl Endpoint {
             {
                 return info(ctx, own);
             }
-            let pending = pending_request(ctx, request)?;
+            let pending = pending_request(ctx, None, request)?;
             info(ctx, pending)
         })
         .await
@@ -333,20 +371,21 @@ impl Endpoint {
     /// Remove a request after the broker has durably accepted its decision. Until this point the
     /// airlock entry remains retryable across a daemon restart.
     pub async fn finish_join_request(&self, request: RequestId) -> Result<()> {
-        self.run_changed(move |ctx| ctx.tx.delete(kind::JOIN_REQUEST, request.as_bytes()))
-            .await
+        self.run_changed(move |ctx| {
+            let Some(asked) = find(ctx, None, request)? else {
+                return Ok(());
+            };
+            ctx.tx
+                .delete(kind::JOIN_REQUEST, &request_key(asked.space, request))
+        })
+        .await
     }
 
     /// Create the signed invitation that a controller sends back to the requester.
     pub async fn approve_join_request(&self, request: RequestId) -> Result<JoinHandoff> {
         self.run(move |ctx| {
-            let pending = pending_request(ctx, request)?;
-            let invitation = crate::space::invite_requested(
-                ctx,
-                pending.space,
-                pending.requester,
-                pending.intent,
-            )?;
+            let pending = pending_request(ctx, None, request)?;
+            let invitation = crate::space::invite_requested(ctx, pending)?;
             let cards = crate::identity_card::for_invitation(ctx, &invitation.statement)?;
             Ok(JoinHandoff::Invitation(invitation, cards))
         })
@@ -403,12 +442,18 @@ pub(crate) fn store_join_request(
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     // What was decided stays as it was when it was decided.
-    if crate::join_flow::decision(ctx, request)? != Decision::None {
+    if crate::join_flow::decision(ctx, data.space, request)? != Decision::None {
         return Ok(());
+    }
+    // Nor does an ID that somebody else's request holds here name another one.
+    if find(ctx, Some(data.space), request)?
+        .is_some_and(|held| (held.requester, held.device) != (data.requester, data.device))
+    {
+        return Err(Outcome::NotAdmitted.into());
     }
     ctx.tx.put(
         kind::JOIN_REQUEST,
-        request.as_bytes(),
+        &request_key(data.space, request),
         &PendingJoinRequest {
             request,
             space: data.space,
@@ -607,17 +652,16 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     let devices = owner.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let signed = owner.chain.iter().any(|entry| {
         let certificate = &entry.certificate.statement;
-        certificate.issued_at <= value.issued_at
-            && devices.device(certificate.device).is_some_and(|device| {
-                // A rotation leaves what the device signed before it in force (§4.5).
-                device.is_active()
-                    && [
-                        &certificate.device_key,
-                        &device.current_certificate().device_key,
-                    ]
-                    .into_iter()
-                    .any(|key| card.verify(key).is_ok())
-            })
+        devices.device(certificate.device).is_some_and(|device| {
+            // A rotation leaves what the device signed before it in force (§4.5).
+            device.is_active()
+                && [
+                    &certificate.device_key,
+                    &device.current_certificate().device_key,
+                ]
+                .into_iter()
+                .any(|key| card.verify(key).is_ok())
+        })
     });
     card_is_genuine(ctx, card, listed, signed)
 }
@@ -762,7 +806,7 @@ fn space_card(
 /// The broker space policy this endpoint last saw, from the broker's authenticated notices.
 pub(crate) const BROKER_POLICY: &str = "native-broker-policy";
 
-/// Changing a listing requires both rights. An Unlisted handle only needs administration.
+/// Changing a listing takes `list`. An Unlisted handle takes administration.
 pub(crate) fn may_publish(
     policy: &rtk_broker::SpacePolicy,
     visibility: Discoverability,
@@ -770,9 +814,9 @@ pub(crate) fn may_publish(
 ) -> bool {
     use rtk_broker::policy::{holds, rights};
     let held = policy.rights_of(principal);
-    holds(&held, rights::ADMIN)
-        && ((policy.visibility != Discoverability::Listed && visibility != Discoverability::Listed)
-            || holds(&held, rights::LIST))
+    let listing =
+        policy.visibility == Discoverability::Listed || visibility == Discoverability::Listed;
+    holds(&held, if listing { rights::LIST } else { rights::ADMIN })
 }
 
 /// Whether the published `card` still says what this endpoint derives. The label's strength and
@@ -812,11 +856,13 @@ pub(crate) fn apply_listing(
 ) -> Result<()> {
     policy.join_mode = record.policy.policy.join_mode;
     policy.card = None;
+    policy.awaiting_card = false;
     let visibility = record.policy.policy.discoverability;
     if visibility == Discoverability::Private {
         return Ok(());
     }
     policy.visibility = Discoverability::Unlisted;
+    policy.awaiting_card = visibility == Discoverability::Listed;
     let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
         return Ok(());
     };
@@ -841,6 +887,7 @@ pub(crate) fn apply_listing(
     }
     if policy.card.is_some() {
         policy.visibility = visibility;
+        policy.awaiting_card = false;
     }
     Ok(())
 }

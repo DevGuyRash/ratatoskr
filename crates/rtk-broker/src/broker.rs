@@ -283,8 +283,8 @@ where
         self
     }
 
-    /// Run inside a member's own daemon (§5.1): restored over `LocalOnly` journals, it keeps
-    /// messages flowing for its owner and refuses effects and authority changes.
+    /// Run inside a member's own daemon (§5.1): restored over journals without an independent store,
+    /// it keeps messages flowing for its owner and refuses effects and authority changes.
     pub fn embedded(mut self, embedded: bool) -> Self {
         self.embedded = embedded;
         self
@@ -346,19 +346,26 @@ where
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
         let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
-        let report = journals
+        let mut report = journals
             .restore(
                 self.restored,
                 self.embedded,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
-            .await;
+            .await?;
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
         for (space, gap) in &report.evidence_gaps {
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
+        }
+        for (kind, scope) in &report.unwitnessed {
+            tracing::warn!(
+                ?kind,
+                ?scope,
+                "restored a scope newer than the witnessed heads"
+            );
         }
         tracing::info!(mode = ?report.mode, "journals checked");
         std::fs::create_dir_all(&self.state_dir).map_err(|e| {
@@ -368,6 +375,7 @@ where
             &self.state_dir.join("kt.db"),
             &self.kt_origin,
             self.keys.kt_vrf(),
+            self.restored,
         )?;
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
         let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
@@ -489,6 +497,7 @@ where
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
+            renewed: Default::default(),
             tracker: TaskTracker::new(),
             cancel: CancellationToken::new(),
             revoked: Default::default(),
@@ -512,12 +521,12 @@ where
             ),
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
+        crate::org_root::check(&shared).await?;
         #[cfg(feature = "gateway-links")]
         {
             gateway.attach(&shared)?;
             link_service.attach(&shared)?;
         }
-        crate::witnessing::start(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
             .leases
@@ -534,11 +543,14 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
+        report.kt_complete = crate::kt::recover(&shared).await;
+        crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         shared.tracker.spawn(crate::device_sessions::run(
             shared.clone(),
             sessions.clone(),
         ));
+        shared.tracker.spawn(crate::blob::run(shared.clone()));
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
         for _ in 0..PUSH_WORKERS.get() {
             shared
@@ -882,17 +894,27 @@ where
     }
 
     /// Append a principal's state to the hosted KT log (the identity authority's path).
-    pub fn kt_append(
+    pub async fn kt_append(
         &self,
         identifier: LookupIdentifier,
         entry: rtk_kt::KtEntry,
         at: Timestamp,
     ) -> BrokerResult<LogAppend> {
-        self.shared.kt.append(identifier, entry, at)
+        crate::kt::publish(
+            &self.shared,
+            crate::kt::Replaces::Any,
+            identifier,
+            entry,
+            at,
+        )
+        .await
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.
-    pub fn kt_entry(&self, principal: rtk_types::PrincipalId) -> Option<rtk_kt::KtEntry> {
+    pub fn kt_entry(
+        &self,
+        principal: rtk_types::PrincipalId,
+    ) -> BrokerResult<Option<rtk_kt::KtEntry>> {
         self.shared.kt.entry(principal)
     }
 

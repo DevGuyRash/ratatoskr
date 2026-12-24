@@ -63,8 +63,8 @@ impl Hypervisor {
     /// The backend this host can construct, or why it cannot. `init` is the `rtk-cell-init`
     /// binary; `programs` holds each veiled program in a directory named by its SHA-256, as
     /// `program` plus any files it needs at their absolute paths.
-    /// With `expected`, the cell init's bytes must hash to it: the digest its signed
-    /// distribution artifact names (§7.11, §20.1).
+    /// With `expected`, the cell init's bytes must hash to it: the digest that
+    /// the release channel accepted or the conformance record names (§7.11, §20.1).
     pub fn detect(
         init: &Path,
         programs: &Path,

@@ -203,6 +203,7 @@ where
             envelope,
         }],
         policy: vec![1, 2, 3],
+        authority: None,
     };
     let id = alice
         .endpoint

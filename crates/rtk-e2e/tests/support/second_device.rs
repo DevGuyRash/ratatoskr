@@ -52,6 +52,10 @@ pub struct SecondDevice {
     boot: PathBuf,
     /// The account it runs under; the caller's own when it is not root.
     user: Option<u32>,
+    /// What starts each of its programs, as one that moves their clock.
+    under: Vec<std::ffi::OsString>,
+    /// The recovery code it showed when it was linked.
+    code: std::sync::OnceLock<String>,
 }
 
 impl SecondDevice {
@@ -76,7 +80,20 @@ impl SecondDevice {
             boot: beside(".boot-id", format!("{}\n", &hex[32..])),
             state: state.to_owned(),
             user,
+            under: Vec::new(),
+            code: Default::default(),
         }
+    }
+
+    /// The recovery code its person wrote down.
+    pub fn code(&self) -> &str {
+        self.code.get().expect("linking the device showed the code")
+    }
+
+    /// The same machine, with every program started by `starter`.
+    pub fn under(mut self, starter: Vec<std::ffi::OsString>) -> Self {
+        self.under = starter;
+        self
     }
 
     fn identity(&self) -> MachineId {
@@ -109,16 +126,21 @@ impl SecondDevice {
                 .arg(format!("--regid={user}"))
                 .arg("--clear-groups");
         }
-        command.arg(rtkd).args(arguments);
+        command.args(&self.under).arg(rtkd).args(arguments);
         command
     }
 
-    /// One step that reads `input` and prints one JSON line.
+    /// One step of `rtkd device` that reads `input` and prints one JSON line.
     pub fn step(&self, rtkd: &Path, step: &str, input: &str) -> serde_json::Value {
+        self.run(rtkd, ["device", step], input)
+    }
+
+    /// The same for any command that keeps its state here.
+    pub fn run(&self, rtkd: &Path, [group, step]: [&str; 2], input: &str) -> serde_json::Value {
         let mut child = self
             .command(
                 rtkd,
-                &["device", step, "--state-dir", self.state.to_str().unwrap()],
+                &[group, step, "--state-dir", self.state.to_str().unwrap()],
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -129,7 +151,7 @@ impl SecondDevice {
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
-            "rtkd device {step}: {}",
+            "rtkd {group} {step}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
@@ -202,5 +224,9 @@ impl SecondDevice {
         );
         let finished = self.step(rtkd, "finish", admitted["handover"].as_str().unwrap());
         assert_eq!(finished["controllers"].as_array().unwrap().len(), 2);
+        assert_eq!(finished["other_controllers"], serde_json::json!([]));
+        if let Some(code) = finished["recovery"]["code"].as_str() {
+            let _ = self.code.set(code.to_owned());
+        }
     }
 }

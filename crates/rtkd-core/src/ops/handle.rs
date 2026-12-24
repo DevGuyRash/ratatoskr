@@ -9,6 +9,15 @@ pub(super) async fn target(
     Ok(match target {
         rtk_api::dto::PrincipalTarget::Id { principal } => principal,
         rtk_api::dto::PrincipalTarget::Handle { handle } => {
+            // A name without an `@` is what its user calls an agent of this installation.
+            if crate::api::valid_agent_name(&handle) {
+                return context.agents.principal_named(&handle).await?.ok_or_else(|| {
+                    Error::refused(
+                        Outcome::NotFound,
+                        "no agent of this installation has that name: give a principal ID, a handle such as name@example.org, or the NAME of `rtk up --agent NAME`",
+                    )
+                });
+            }
             let canonical = rtk_identity::normalize_handle(&handle)
                 .map_err(domain)?
                 .as_str();
@@ -42,18 +51,22 @@ pub(super) async fn dispatch(
             let handle = rtk_identity::normalize_handle(&input.handle)
                 .map_err(domain)?
                 .as_str();
-            let handle = crate::identity_authority::handle(
-                &runtime,
-                &context.state_dir,
-                input.principal,
-                rtk_authority::HandleAction::Issue {
-                    principal: input.principal,
-                    handle,
-                },
-                None,
-                None,
-            )
-            .await?;
+            let handle = if local(&handle) {
+                crate::identity_authority::handle(
+                    &runtime,
+                    &context.state_dir,
+                    input.principal,
+                    rtk_authority::HandleAction::Issue {
+                        principal: input.principal,
+                        handle,
+                    },
+                    None,
+                    None,
+                )
+                .await?
+            } else {
+                crate::identity::give_handle(&runtime, input.principal, handle, None).await?
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::HandleResult {
@@ -81,18 +94,28 @@ pub(super) async fn dispatch(
                     "handle forward lifetime",
                 ));
             }
-            let handle = crate::identity_authority::handle(
-                &runtime,
-                &context.state_dir,
-                input.principal,
-                rtk_authority::HandleAction::Rename {
-                    principal: input.principal,
-                    new_handle: new.as_str(),
-                },
-                Some(old.as_str()),
-                input.forward_until,
-            )
-            .await?;
+            let handle = if local(&new.as_str()) {
+                crate::identity_authority::handle(
+                    &runtime,
+                    &context.state_dir,
+                    input.principal,
+                    rtk_authority::HandleAction::Rename {
+                        principal: input.principal,
+                        new_handle: new.as_str(),
+                    },
+                    Some(old.as_str()),
+                    input.forward_until,
+                )
+                .await?
+            } else {
+                crate::identity::give_handle(
+                    &runtime,
+                    input.principal,
+                    new.as_str(),
+                    Some((old.as_str(), input.forward_until)),
+                )
+                .await?
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::HandleResult {
@@ -104,6 +127,11 @@ pub(super) async fn dispatch(
         }
         _ => Err(Error::malformed("handle operation mismatch")),
     }
+}
+
+/// Whether `canonical` is a name of an installation without a domain, which its own daemon keeps.
+fn local(canonical: &str) -> bool {
+    canonical.ends_with("@local.invalid")
 }
 
 /// The principal a normalized handle names: from the KT facts held here, for a name of the org this
@@ -121,7 +149,7 @@ pub(super) async fn resolve(
         Ok(principal) => Ok(principal),
         Err(error)
             if error.outcome() == Outcome::TargetUnavailable
-                && canonical.ends_with("@local.invalid")
+                && local(canonical)
                 && state_dir
                     .join("identity-authority/configuration.rce")
                     .try_exists()? =>
@@ -147,15 +175,26 @@ pub(super) async fn resolve(
                 Outcome::TargetUnavailable | Outcome::PolicyInputStale
             ) =>
         {
-            let (Ok(client), Some(kt)) = (runtime.sequencer().await, runtime.kt_source().await)
-            else {
-                return Err(domain(error));
-            };
+            let offline = "this machine is not connected to its server at the moment, so it cannot look the name up: try again shortly";
+            let unavailable = |reason| Error::refused(Outcome::TargetUnavailable, reason);
+            let client = runtime
+                .sequencer()
+                .await
+                .map_err(|_| unavailable(offline))?;
+            let kt = runtime
+                .kt_reader()
+                .await
+                .map_err(|_| unavailable(offline))?;
             runtime
                 .endpoint()
                 .resolve_handle(&client, &kt, canonical.to_owned())
                 .await
-                .map_err(domain)
+                .map_err(|error| match error.outcome() {
+                    Outcome::TargetUnavailable => unavailable(
+                        "nobody has this name, or whoever has it was not online with it yet: ask them to start their daemon, and try again",
+                    ),
+                    _ => domain(error),
+                })
         }
         Err(error) => Err(domain(error)),
     }

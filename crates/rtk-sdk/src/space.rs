@@ -39,6 +39,7 @@ use crate::error::{Result, SdkError};
 use crate::facts;
 use crate::keys::{SealedLocal, seal_local};
 use crate::outbox::{self, Compose, OutboxId};
+use crate::permission;
 use crate::store::{Tx, kind};
 
 /// What kind of space this is.
@@ -445,7 +446,7 @@ impl SpacePolicy {
     }
 
     // §6.15 narrows §13.2 for Community requests. A direct invitation still needs invite.
-    fn invitation_right(
+    pub(crate) fn invitation_right(
         &self,
         principal: PrincipalId,
         requested: bool,
@@ -1287,8 +1288,8 @@ pub struct AirlockItem {
     pub space: SpaceId,
     /// Who sent it.
     pub inviter: PrincipalId,
-    /// The sender's org, from its authenticated credential.
-    pub org: Option<rtk_types::OrgId>,
+    /// Who that is, as the confirmation names it.
+    pub who: crate::Who,
     /// An introduction from a principal sharing no space with this one; otherwise an `ask`.
     pub introduction: bool,
     /// Whether it opens a direct space with the sender.
@@ -1316,7 +1317,19 @@ struct AirlockEntry {
     invitation: Signed<Invitation>,
     until: Timestamp,
     introduction: bool,
+    /// Who sent it, as the proposal says: the list and the decision show one line.
+    who: crate::Who,
     proposal: rtk_types::ProposalId,
+}
+
+/// Whether this endpoint knows `space` to be sealed: as a member of it, or from an invitation that
+/// waits in its airlock.
+pub(crate) fn known_sealed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    if let Some(record) = find(ctx.tx, space)? {
+        return Ok(!record.group.is_transparent());
+    }
+    let held: Option<AirlockEntry> = ctx.tx.get(kind::AIRLOCK, space.as_bytes())?;
+    Ok(held.is_some_and(|held| !held.invitation.statement.group.is_transparent()))
 }
 
 /// A direct space proposed by this endpoint, created only once the peer's join is admitted.
@@ -1436,6 +1449,8 @@ pub struct SpaceInfo {
     pub auditor: Option<PrincipalId>,
     /// How sure this endpoint is that it holds the space's state as its members do (§7.7).
     pub confirmation: crate::StateConfirmation,
+    /// Its agents start nothing here, because this device may have missed a stop or a changed right.
+    pub agents_held: bool,
     /// Where the comparison with other members stands (§7.7).
     pub verification: rtk_kt::VerificationState,
     /// How recently this device must have verified the space to send content there, if at all, and
@@ -1692,17 +1707,35 @@ impl Endpoint {
 
     /// The pair's most recent active direct space with `peer`, if one exists (`rtk dm` reuses
     /// it, §6.11), whichever of the two opened it. A re-issued principal is a different
-    /// principal, so its old space is never found.
+    /// principal, so its old space is never found. Nor is one that no device of `peer` reads any
+    /// more: they lost every device in it and came back with another (§4.6).
     pub async fn direct_space(&self, peer: PrincipalId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
-            Ok(all(ctx.tx)?
+            let mut open: Vec<_> = all(ctx.tx)?
                 .into_iter()
                 .filter(|record| {
                     record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
                 })
-                .max_by_key(|record| (record.opened_at, record.space))
-                .map(|record| record.space))
+                .collect();
+            open.sort_by_key(|record| (record.opened_at, record.space));
+            let Some(facts) = facts::load(ctx.tx, peer)? else {
+                return Ok(open.pop().map(|record| record.space));
+            };
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            while let Some(record) = open.pop() {
+                let mut theirs = roster(ctx, record.space)?
+                    .into_iter()
+                    .filter(|member| member.principal == peer)
+                    .peekable();
+                // While they have not joined yet, nobody is missing.
+                if theirs.peek().is_none()
+                    || theirs.any(|member| set.active_devices().any(|id| id == member.device))
+                {
+                    return Ok(Some(record.space));
+                }
+            }
+            Ok(None)
         })
         .await
     }
@@ -1719,8 +1752,7 @@ impl Endpoint {
                 items.push(AirlockItem {
                     space: statement.space,
                     inviter: statement.inviter,
-                    org: facts::load(ctx.tx, statement.inviter)?
-                        .map(|facts| facts.credential.statement.org),
+                    who: entry.who.clone(),
                     introduction: entry.introduction,
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
                     name: statement.policy.name.clone(),
@@ -1758,18 +1790,7 @@ impl Endpoint {
     /// §17.6). `None` when no such acceptance waits for its Welcome.
     pub async fn accepted_join_offer(&self, space: SpaceId) -> Result<Option<JoinOffer>> {
         self.run(move |ctx| {
-            let waiting: Vec<(Vec<u8>, PendingJoin)> = ctx.tx.scan(kind::JOIN, &[])?;
-            let Some(pending) = waiting
-                .into_iter()
-                .map(|(_, pending)| pending)
-                .find(|pending| {
-                    pending.accepted_in_ceremony
-                        && pending
-                            .invitation
-                            .as_ref()
-                            .is_some_and(|invitation| invitation.statement.space == space)
-                })
-            else {
+            let Some(pending) = accepted_join(ctx.tx, space)? else {
                 return Ok(None);
             };
             offer_of(ctx, pending)
@@ -1785,6 +1806,23 @@ impl Endpoint {
                 burn(ctx, &key, &entry)?;
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Decline the one invitation `proposal` asks about. Others to the same space, from other
+    /// members, go on waiting.
+    pub async fn decline_invitation(
+        &self,
+        space: SpaceId,
+        proposal: rtk_types::ProposalId,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let (key, entry) = airlock_entries(ctx, space)?
+                .into_iter()
+                .find(|(_, entry)| entry.proposal == proposal)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            burn(ctx, &key, &entry)
         })
         .await
     }
@@ -1962,6 +2000,10 @@ impl Endpoint {
     /// proposal's ID (§20.1); a confirmation from a shell on a CC-3 host is refused where the
     /// space requires a separated channel and labeled otherwise. A confirmation of an earlier
     /// growth covers no later one: the answer is `ceremony-required` with what is pending now.
+    ///
+    /// A transparent space that somebody else made public asks for the same ceremony, and what was
+    /// written before that waits for it. To decline it withdraws those messages, and nothing is
+    /// sent there until it is confirmed after all.
     pub async fn acknowledge_membership(
         &self,
         space: SpaceId,
@@ -1987,7 +2029,23 @@ impl Endpoint {
                         &proposal,
                         &confirmation,
                         growth_separation(&record),
-                    )?;
+                    );
+                    let unpublished = crate::transparent::unpublished(ctx, space)?;
+                    let public = crate::transparent::went_public(ctx, space)?;
+                    let completed = match completed {
+                        Err(declined @ SdkError::Outcome(Outcome::DeclinedByRecipientPolicy))
+                            if public =>
+                        {
+                            // The answer stands: whatever they write next is asked about again,
+                            // until they confirm or the space is public no more.
+                            crate::outbox::withdraw_unsent(ctx, unpublished)?;
+                            return Ok(Err(declined));
+                        }
+                        completed => completed?,
+                    };
+                    crate::outbox::sign_again(ctx, unpublished)?;
+                    record = load(ctx.tx, space)?;
+                    crate::transparent::publish_decided(ctx, space)?;
                     ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
                     label = Some(completed);
                 }
@@ -2134,7 +2192,8 @@ pub struct MembershipChanges {
     pub added: Vec<DeviceCertificate>,
     /// Devices removed since.
     pub removed: Vec<DeviceId>,
-    /// Under `expansion: hold`, the proposal a human confirms in a ceremony before sending.
+    /// Under `expansion: hold`, or once somebody else made the space public, the proposal a human
+    /// confirms in a ceremony before sending.
     pub proposal: Option<rtk_proto::Proposal>,
     /// Exactly what is shown; a ceremony confirmation's digest covers this text.
     pub rendered: String,
@@ -2208,6 +2267,7 @@ fn growth_proposal(
                 })
                 .collect(),
             removed: removed.to_vec(),
+            public: crate::transparent::went_public(ctx, record.space)?,
         });
     // A decision nobody took in its window is asked again in the next one: a human away for
     // longer than one window can still confirm, and until then their sends stay paused.
@@ -2230,7 +2290,8 @@ pub(crate) fn changes(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<Members
     let proposal = growth_proposal(ctx, record, &added, &removed)?;
     let rendered = crate::ceremony::render(&proposal)?.text;
     let held = record.policy.policy.expansion_hold
-        && record.membership_generation > record.acknowledged_generation;
+        && record.membership_generation > record.acknowledged_generation
+        || crate::transparent::went_public(ctx, record.space)?;
     Ok(MembershipChanges {
         added,
         removed,
@@ -2245,8 +2306,9 @@ pub(crate) fn pending_growth(
     id: rtk_types::ProposalId,
 ) -> Result<Option<rtk_proto::Proposal>> {
     for record in all(ctx.tx)? {
-        if record.policy.policy.expansion_hold
+        if (record.policy.policy.expansion_hold
             && record.membership_generation > record.acknowledged_generation
+            || crate::transparent::went_public(ctx, record.space)?)
             && let Some(proposal) = changes(ctx, &record)?.proposal
             && proposal.id == id
         {
@@ -2516,6 +2578,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         policy_statement: planned.statement,
     };
     store(ctx.tx, &record)?;
+    crate::secret_standing::joined(ctx, space, record.cursor)?;
     crate::label_state::record_creator(ctx, &record, &cert)?;
     crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
@@ -2586,8 +2649,12 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
                 &inventories.plaintext,
                 &inventories.exported,
             );
+            let mut shown = lines.label;
+            if crate::transparent::is_public(&record.policy) {
+                shown = format!("{shown} {}", rtk_labels::labels::PUBLIC_TEXT);
+            }
             let label_text = [
-                lines.label,
+                shown,
                 lines.declared_destinations,
                 lines.history,
                 lines.exported_objects,
@@ -2630,6 +2697,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         label_text,
         auditor: record.policy.auditor,
         confirmation: crate::newcomer::confirmation(ctx, space)?,
+        agents_held: crate::newcomer::may_be_behind(ctx.tx, space)?,
         verification: if epoch == 0 && roster.is_empty() {
             rtk_kt::VerificationState::Unchecked
         } else {
@@ -2701,16 +2769,37 @@ pub(crate) fn invite(
     invitee: PrincipalId,
     note: Option<String>,
 ) -> Result<Signed<Invitation>> {
-    invite_with_intent(ctx, space, invitee, note, None, None, false)
+    let way = Way::Person { note, renews: None };
+    invite_by(ctx, space, invitee, way)
 }
-/// The invitation that answers the redemption of `link`: into its guest role (§13.5).
+/// Say what `invitation` said to `invitee` again, to what the space is now. Nobody decides anything
+/// anew: it takes the place of one that still stands, and runs out with it.
+pub(crate) fn invite_again(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    invitee: PrincipalId,
+    note: Option<String>,
+    invitation: &InvitationDigest,
+) -> Result<Signed<Invitation>> {
+    let renews = permission::open_until(ctx, space, invitee, invitation)?;
+    let renews = Some(renews.ok_or(Outcome::NotAdmitted)?);
+    permission::end(
+        ctx,
+        space,
+        permission::Which::Invitation(invitee, invitation),
+    )?;
+    let way = Way::Person { note, renews };
+    invite_by(ctx, space, invitee, way)
+}
+/// The invitation that answers a redemption of a join link, in the exchange `of`: into the link's
+/// guest role (§13.5).
 pub(crate) fn invite_guest(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     invitee: PrincipalId,
-    link: rtk_types::LinkId,
+    of: permission::Exchange,
 ) -> Result<Signed<Invitation>> {
-    invite_with_intent(ctx, space, invitee, None, None, Some(link), false)
+    invite_by(ctx, space, invitee, Way::Link(of))
 }
 /// Whether `space`, where this device has it, takes a principal of the kind `principal` is.
 pub(crate) fn takes(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<bool> {
@@ -2729,14 +2818,22 @@ pub(crate) fn invitation_stands(ctx: &Ctx<'_>, invitation: &Invitation) -> Resul
 }
 pub(crate) fn invite_requested(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    invitee: PrincipalId,
-    intent: Signed<crate::JoinIntent>,
+    asked: crate::join::PendingJoinRequest,
 ) -> Result<Signed<Invitation>> {
-    crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
-    let record = load(ctx.tx, space)?;
-    crate::auto_admit::judge_request(ctx, &record, &intent.statement, &record.policy)?;
-    invite_with_intent(ctx, space, invitee, None, Some(intent), None, false)
+    let (space, requester) = (asked.space, asked.requester);
+    crate::join::verify_intent(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        &asked.intent,
+        space,
+        requester,
+    )?;
+    // Nobody approves by what this device's own change is about to replace.
+    if outbox::change_unapplied(ctx.tx, &load(ctx.tx, space)?)? {
+        return Err(Outcome::CasConflict.into());
+    }
+    invite_by(ctx, space, requester, Way::Request(Box::new(asked)))
 }
 /// The right under which this device readmits a restored device of `returning` (§4.6 step 4).
 pub(crate) fn readmission_right(
@@ -2763,7 +2860,7 @@ pub(crate) fn readmit(
 ) -> Result<PendingAdmission> {
     let space = request.space;
     let certificate = &request.certificate.statement;
-    let invitation = invite_with_intent(ctx, space, certificate.principal, None, None, None, true)?;
+    let invitation = invite_by(ctx, space, certificate.principal, Way::Return)?;
     let egress = ctx.tx.get(
         "admission-egress",
         &[space.as_bytes().as_slice(), certificate.device.as_bytes()].concat(),
@@ -2781,39 +2878,118 @@ pub(crate) fn readmit(
         true,
     )
 }
-fn invite_with_intent(
+/// This device's removal of a device of `person` that is not applied yet.
+fn removal_under_way(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    person: PrincipalId,
+) -> Result<Option<(OutboxId, DeviceId)>> {
+    let Some(commit) = record.pending_commit else {
+        return Ok(None);
+    };
+    let Some(outbox::EntryKind::Commit(purpose)) =
+        outbox::load(ctx.tx, commit)?.map(|entry| entry.kind)
+    else {
+        return Ok(None);
+    };
+    let CommitPurpose::Remove { device } = *purpose else {
+        return Ok(None);
+    };
+    let theirs = roster(ctx, record.space)?
+        .iter()
+        .any(|member| member.device == device && member.principal == person);
+    Ok(theirs.then_some((commit, device)))
+}
+/// `person` asked to leave with a device that is still in, other than `except`, whose removal is
+/// under way here. Any member may carry that out, by a commit that says no more than an
+/// administrator's removal does, and an invitation from before ends with it. So nobody is told
+/// that they are invited until they are out.
+fn require_no_leave(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    person: PrincipalId,
+    except: Option<DeviceId>,
+) -> Result<()> {
+    for member in roster(ctx, record.space)? {
+        if member.principal == person
+            && Some(member.device) != except
+            && crate::space_management::self_remove_requested(
+                ctx.tx,
+                record.space,
+                person,
+                member.device,
+            )?
+        {
+            return Err(Outcome::LeavePending.into());
+        }
+    }
+    Ok(())
+}
+/// By which way an invitation lets its invitee in.
+enum Way {
+    /// It goes to the person, whichever of its devices answers.
+    Person {
+        note: Option<String>,
+        /// When it runs out, and which removal it outlasts, where that is decided already.
+        renews: Option<(Timestamp, Option<OutboxId>)>,
+    },
+    Request(Box<crate::join::PendingJoinRequest>),
+    Link(permission::Exchange),
+    /// A restored member device returns (§4.6 step 4).
+    Return,
+}
+fn invite_by(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     invitee: PrincipalId,
-    note: Option<String>,
-    join_intent: Option<Signed<crate::JoinIntent>>,
-    link: Option<rtk_types::LinkId>,
-    readmission: bool,
+    way: Way,
 ) -> Result<Signed<Invitation>> {
-    let identity = ctx.identity()?;
-    let me = identity.certificate.statement.principal;
+    let me = ctx.principal()?;
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
-    if readmission {
+    let exchange = match &way {
+        Way::Person { .. } | Way::Return => None,
+        Way::Request(asked) => Some(permission::Exchange {
+            request: asked.request,
+            device: asked.device,
+            key_package: Some(asked.key_package),
+            link: None,
+            until: asked.expires,
+        }),
+        Way::Link(of) => Some(*of),
+    };
+    let by_rule = matches!(way, Way::Request(_)) && crate::auto_admit::is_agent(&record.policy, me);
+    if matches!(way, Way::Return) {
         readmission_right(ctx, &record, invitee)?;
     } else {
-        record
-            .policy
-            .invitation_right(me, join_intent.is_some(), ctx.now)?;
+        permission::stands(ctx, &record, invitee, exchange.as_ref(), by_rule)?;
     }
     // `invite` and `admit` are withheld while this principal's recovery window is open (§4.6).
     crate::identity_journal::require_high_risk(ctx)?;
-    if record
-        .policy
-        .recovery
-        .as_ref()
-        .is_some_and(|r| r.excluded == invitee)
-    {
-        return Err(Outcome::PolicyDenied.into());
+    let recorded = !matches!(way, Way::Return);
+    let mut expires = ctx.now.saturating_add(ctx.operational()?.airlock_window);
+    let (mut note, mut join_intent, mut link, mut ordered) = (None, None, None, None);
+    match way {
+        Way::Person { note: said, renews } => {
+            note = said;
+            ordered = match renews {
+                Some((until, ordered)) => {
+                    expires = expires.min(until);
+                    ordered
+                }
+                // This is the later decision, and a removal that is under way is what comes first.
+                None => {
+                    let under_way = removal_under_way(ctx, &record, invitee)?;
+                    require_no_leave(ctx, &record, invitee, under_way.map(|(_, device)| device))?;
+                    under_way.map(|(commit, _)| commit)
+                }
+            };
+        }
+        Way::Request(asked) => join_intent = Some(asked.intent),
+        Way::Link(of) => link = of.link,
+        Way::Return => {}
     }
-    if !admission_lock(&record.group).permits(invitee) {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
+    check_note(note.as_deref())?;
     let mut policy = record.policy.clone();
     let mut label_snapshot = Default::default();
     if link.is_some() {
@@ -2842,7 +3018,7 @@ fn invite_with_intent(
         policy,
         group: record.group.clone(),
         main_thread: record.main_thread,
-        expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
+        expires,
         note,
         policy_statement: record.policy_statement.clone(),
         revoked_grants: Vec::new(),
@@ -2852,73 +3028,10 @@ fn invite_with_intent(
         link,
     };
     let invitation = Signed::sign(invitation, ctx.inner.keys().signing())?;
-    keep_open(ctx, &invitation)?;
+    if recorded {
+        permission::give(ctx, &invitation, exchange, by_rule, ordered)?;
+    }
     Ok(invitation)
-}
-
-/// The invitations of this device that still let somebody in, by space, invitee and digest.
-const OPEN_INVITATION: &str = "open-invitation";
-fn open_key(space: SpaceId, invitee: PrincipalId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), invitee.as_bytes()].concat()
-}
-fn invitation_key(invitation: &Signed<Invitation>) -> Result<Vec<u8>> {
-    let statement = &invitation.statement;
-    let mut key = open_key(statement.space, statement.invitee);
-    key.extend(invitation_digest(invitation)?);
-    Ok(key)
-}
-fn keep_open(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
-    let statement = &invitation.statement;
-    let held = ctx.tx.scan::<Timestamp>(
-        OPEN_INVITATION,
-        &open_key(statement.space, statement.invitee),
-    )?;
-    for (key, expires) in held {
-        if expires <= ctx.now {
-            ctx.tx.delete(OPEN_INVITATION, &key)?;
-        }
-    }
-    ctx.tx.put(
-        OPEN_INVITATION,
-        &invitation_key(invitation)?,
-        &statement.expires,
-    )
-}
-/// An offer comes in by an invitation of this device's that nothing ended since.
-fn require_open(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
-    let expires: Option<Timestamp> = ctx.tx.get(OPEN_INVITATION, &invitation_key(invitation)?)?;
-    if expires.is_none_or(|expires| expires <= ctx.now) {
-        return Err(Outcome::NotAdmitted.into());
-    }
-    Ok(())
-}
-/// End one invitation of this device: nothing that answers it lets anybody in from now on.
-pub(crate) fn end_invitation(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    invitee: PrincipalId,
-    invitation: &InvitationDigest,
-) -> Result<()> {
-    let mut key = open_key(space, invitee);
-    key.extend(invitation);
-    ctx.tx.delete(OPEN_INVITATION, &key)
-}
-/// End every way into `space` this device still holds open: for `principal`, which lost a device
-/// or all of them there, or
-/// for everybody, when this device was away from the space and cannot tell who did.
-pub(crate) fn end_admissions(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    principal: Option<PrincipalId>,
-) -> Result<()> {
-    let prefix = match principal {
-        Some(principal) => open_key(space, principal),
-        None => space.as_bytes().to_vec(),
-    };
-    for (key, _) in ctx.tx.scan::<Timestamp>(OPEN_INVITATION, &prefix)? {
-        ctx.tx.delete(OPEN_INVITATION, &key)?;
-    }
-    crate::join_flow::end_requests(ctx, space, principal)
 }
 
 /// Propose a direct space to `peer` (§6.11): plan it and sign the invitation, but create no
@@ -2929,6 +3042,9 @@ fn propose_direct(
     peer: PrincipalId,
     note: Option<String>,
 ) -> Result<(SpaceId, Signed<Invitation>)> {
+    // It invites the peer, whom this device could not admit either (§4.6): said now, and not once
+    // the peer has answered.
+    crate::identity_journal::require_high_risk(ctx)?;
     let planned = plan_space(ctx, template, SpaceKind::Direct { peer }, None)?;
     let invitation = invite_planned(ctx, &planned, peer, note)?;
     ctx.tx
@@ -2943,6 +3059,7 @@ pub(crate) fn invite_planned(
     invitee: PrincipalId,
     note: Option<String>,
 ) -> Result<Signed<Invitation>> {
+    check_note(note.as_deref())?;
     let mut policy = planned.policy.clone();
     policy
         .rights
@@ -2966,7 +3083,29 @@ pub(crate) fn invite_planned(
         join_intent: None,
         link: None,
     };
-    Ok(Signed::sign(invitation, ctx.inner.keys().signing())?)
+    let invitation = Signed::sign(invitation, ctx.inner.keys().signing())?;
+    permission::give(ctx, &invitation, None, false, None)?;
+    Ok(invitation)
+}
+
+/// The most a note may be, as for every other note between principals.
+const MAX_NOTE: usize = 4096;
+fn check_note(note: Option<&str>) -> Result<()> {
+    if note.is_some_and(|note| note.len() > MAX_NOTE) {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+/// A space that another broker than this endpoint's own sequences is not joined in this build
+/// (§18.1): the endpoint pins one org's root and log and its own broker's key, so it could check
+/// neither the members of another org nor what that broker signs. Said before anything of the
+/// invitation is taken up, so that nobody consents to a space they would then wait for in vain.
+fn require_own_sequencer(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<()> {
+    let own = rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker);
+    match invitation.sequencer {
+        Some(sequencer) if sequencer != own => Err(Outcome::CapabilityAbsent.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Verify an invitation's signature under its inviter device's recorded key.
@@ -2986,6 +3125,7 @@ fn verify_invitation_signature(
     invitation: &Signed<Invitation>,
 ) -> Result<AdmissionRight> {
     let statement = &invitation.statement;
+    require_own_sequencer(ctx, statement)?;
     let key = facts::device_key(
         ctx.tx,
         ctx.now,
@@ -3004,7 +3144,14 @@ fn verify_invitation_signature(
         .policy
         .kind
         .verify_membership(statement.policy.creator, &statement.group)?;
-    crate::transparent::check_agreement(&statement.policy, &statement.group)?;
+    // What the invitee is told of the space, in the airlock and in a ceremony, is read from these:
+    // they have to be what a space can be, and agree with each other (§20.1).
+    if statement.policy.kind == SpaceKind::Group {
+        crate::space_management::policy_shape(&statement.policy, &statement.group)?;
+    } else {
+        crate::transparent::check_agreement(&statement.policy, &statement.group)?;
+    }
+    check_note(statement.note.as_deref())?;
     // Whoever returns to a space returns to the same kind of space (§6.2).
     if find(ctx.tx, statement.space)?
         .is_some_and(|known| known.group.is_transparent() != statement.group.is_transparent())
@@ -3085,6 +3232,7 @@ fn admission_world(
     let credential = facts::load(ctx.tx, inviter)?.map(|f| f.credential.statement);
     let world = rtk_policy::ConsentWorld {
         sender: Some(inviter),
+        sender_roles: crate::consent::named_roles(ctx, inviter)?,
         sender_org: credential.as_ref().map(|c| c.org),
         sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(space),
@@ -3253,6 +3401,24 @@ pub(crate) struct PendingJoin {
     pub accepted_in_ceremony: bool,
 }
 
+/// The join of `space` this principal accepted in a ceremony, while it waits for its Welcome.
+fn accepted_join(tx: &Tx<'_>, space: SpaceId) -> Result<Option<PendingJoin>> {
+    let waiting: Vec<(Vec<u8>, PendingJoin)> = tx.scan(kind::JOIN, &[])?;
+    Ok(waiting
+        .into_iter()
+        .map(|(_, pending)| pending)
+        .find(|pending| {
+            pending.accepted_in_ceremony
+                && pending
+                    .invitation
+                    .as_ref()
+                    .is_some_and(|invitation| invitation.statement.space == space)
+        }))
+}
+pub(crate) fn accepted_in_ceremony(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(accepted_join(tx, space)?.is_some())
+}
+
 pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Result<JoinDecision> {
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
@@ -3286,13 +3452,12 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
             // controller decides in a ceremony over the typed proposal kept here.
             let statement = &invitation.statement;
             let direct = matches!(statement.group.membership, MembershipLock::Pair(..));
+            let who = crate::Who::of(ctx, statement.inviter)?;
             let decision = if introduction && direct {
                 crate::ceremony::TypedDecision::IntroductionAccept(
                     crate::ceremony::IntroductionDecision {
-                        sender: statement.inviter,
+                        sender: who.clone(),
                         invitation_digest: invitation_digest(&invitation)?,
-                        org: facts::load(ctx.tx, statement.inviter)?
-                            .map(|facts| facts.credential.statement.org),
                         space: statement.space,
                     },
                 )
@@ -3300,7 +3465,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
                 crate::ceremony::TypedDecision::AirlockAsk(Box::new(
                     crate::ceremony::AirlockDecision {
                         space: statement.space,
-                        inviter: statement.inviter,
+                        inviter: who.clone(),
                         direct,
                         invitation_digest: invitation_digest(&invitation)?,
                         policy: statement.policy.clone(),
@@ -3316,6 +3481,7 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
                     invitation: invitation.clone(),
                     until,
                     introduction,
+                    who,
                     proposal: proposal.id,
                 },
             )?;
@@ -3346,7 +3512,7 @@ pub(crate) fn join_offer(
     let key_package = with_mls(ctx, |p, v| {
         let kp = match &named {
             Some(bytes) => KeyPackage::decode(bytes, p, v)?,
-            None => KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?,
+            None => KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?,
         };
         Ok((kp.encode()?, kp.reference()))
     })?;
@@ -3471,6 +3637,46 @@ pub(crate) fn standing_offer(
     }
 }
 
+/// A direct conversation `peer` started with this principal that is not open here yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomingDirect {
+    /// Its introduction waits for this principal's controller, who decides about this proposal.
+    Held(rtk_types::ProposalId),
+    /// This principal accepted, and the space opens when its Welcome arrives.
+    Opening(SpaceId),
+}
+
+impl Endpoint {
+    /// The direct conversation `peer` started and that this principal would double by starting
+    /// one of its own (§6.11: the pair reuses its direct space).
+    pub async fn incoming_direct(&self, peer: PrincipalId) -> Result<Option<IncomingDirect>> {
+        self.run_changed(move |ctx| {
+            burn_lapsed_airlock(ctx)?;
+            let from_peer = |invitation: &Signed<Invitation>| {
+                let statement = &invitation.statement;
+                statement.inviter == peer
+                    && matches!(statement.group.membership, MembershipLock::Pair(..))
+                    && statement.expires > ctx.now
+            };
+            // A consent whose introduction ended opens nothing any more.
+            let joins = ctx.tx.scan::<PendingJoin>(kind::JOIN, &[])?;
+            for invitation in joins.into_iter().filter_map(|(_, join)| join.invitation) {
+                if from_peer(&invitation)
+                    && crate::contact::carries(ctx, &invitation_digest(&invitation)?)?
+                {
+                    return Ok(Some(IncomingDirect::Opening(invitation.statement.space)));
+                }
+            }
+            let held = ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])?;
+            Ok(held
+                .into_iter()
+                .find(|(_, entry)| from_peer(&entry.invitation))
+                .map(|(_, entry)| IncomingDirect::Held(entry.proposal)))
+        })
+        .await
+    }
+}
+
 /// What names one signed invitation, whoever else invites to the same space.
 pub(crate) type InvitationDigest = [u8; 32];
 pub(crate) fn invitation_digest(invitation: &Signed<Invitation>) -> Result<InvitationDigest> {
@@ -3575,6 +3781,46 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Decide again what waits in the airlock, by the consent in force now: what it allows joins, and
+/// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
+fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
+    burn_lapsed_airlock(ctx)?;
+    for (_, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
+        let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
+        if decision == rtk_proto::ConsentDecision::Ask {
+            continue;
+        }
+        let space = entry.invitation.statement.space;
+        // A decision that fails halfway leaves the invitation as it was: it goes on waiting, and
+        // neither it nor what it had begun is lost. The others are decided all the same.
+        ctx.tx.raw().execute_batch("SAVEPOINT airlock_item")?;
+        let decided = consider(ctx, entry.invitation);
+        if decided.is_err() {
+            ctx.tx.raw().execute_batch("ROLLBACK TO airlock_item")?;
+        }
+        ctx.tx.raw().execute_batch("RELEASE airlock_item")?;
+        if let Err(error) = decided {
+            if !crate::receive::item_error(&error) {
+                return Err(error);
+            }
+            tracing::debug!(target: "rtk_sdk", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a held invitation could not be decided again");
+        }
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Decide again what waits in the airlock after the consent in force changed.
+    ///
+    /// The consent it follows from stands already: an invitation this endpoint can no longer read
+    /// goes on waiting, and never keeps a person from blocking somebody.
+    pub async fn reconsider_airlock(&self) {
+        if let Err(error) = self.run_changed(reconsider_airlock).await {
+            tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "what waits in the airlock could not be decided again");
+        }
+    }
+}
+
 fn accept_from_airlock(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -3587,17 +3833,11 @@ fn accept_from_airlock(
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let proposal = crate::ceremony::pending(ctx.tx, entry.proposal)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let me = ctx.principal()?;
-    let devices = facts::load(ctx.tx, me)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    crate::ceremony::complete(
-        &proposal,
-        &confirmation,
-        &devices,
-        separation_for(&entry.invitation.statement.policy),
-        ctx.now,
-    )?;
+    // The inviter's policy says what the space asks of its members. It takes nothing from an
+    // invitee that has a separated device to decide on (§20.1).
+    let asked = separation_for(&entry.invitation.statement.policy);
+    let separation = crate::ceremony::own_separation(ctx, asked)?;
+    crate::ceremony::complete_own(ctx, &proposal, &confirmation, separation)?;
     verify_invitation(ctx, &entry.invitation)?;
     burn(ctx, &key, &entry)?;
     // A deny since the entry was held still declines.
@@ -3681,7 +3921,7 @@ pub(crate) fn check_admission(
         .policy
         .recovery
         .as_ref()
-        .is_some_and(|r| r.excluded == candidate.principal)
+        .is_some_and(|r| r.excluded == Some(candidate.principal))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -3696,23 +3936,22 @@ pub(crate) fn check_admission(
     let entry = candidate_facts
         .entry(candidate.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    // Fresh when the commit was sequenced, as the members that were there judged it; or fresh now,
-    // for a member that had to read the log again.
-    let kt_trust = crate::space_management::admission_trust(&trust.kt, record)?;
-    let evidence = |judged_at| {
-        candidate_facts.kt_evidence(
-            tx,
-            candidate.device,
-            &kt_trust,
-            trust,
-            (now, judged_at),
-            record.policy.kt_max_staleness,
-        )
-    };
-    let (kt, judged_at) = match evidence(at) {
-        Ok(kt) => (kt, at),
-        Err(_) => (evidence(now)?, now),
-    };
+    // What was sequenced is judged as things stood then, by every member and however late one reads
+    // it: the commit counted for the others, and only the root of an org is asked how it stands now.
+    let candidate_set = candidate_facts
+        .clone()
+        .device_set_naming(tx, at, trust, candidate)?;
+    let certificate = candidate_set
+        .device(candidate.device)
+        .map(rtk_identity::Device::current_certificate)
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let kt = candidate_facts.kt_evidence_at(
+        data.candidate.as_ref().map(IdentityCard::lookups),
+        &certificate,
+        &crate::space_management::admission_trust(&trust.kt, record)?,
+        (now, at),
+        record.policy.kt_max_staleness,
+    )?;
     let committer_facts = facts::load(tx, committer.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let committer_entry = committer_facts
@@ -3741,19 +3980,14 @@ pub(crate) fn check_admission(
     }
     // A committer whose principal is inside a recovery window, or whose recovered device was
     // vetoed, holds no `invite` or `admit` until the window closes (§4.6).
-    if crate::identity_journal::withheld_from(
-        tx,
-        trust,
-        now,
-        committer.principal,
-        committer.device,
-    )? {
+    if crate::identity_journal::withheld_from(tx, trust, at, committer.principal, committer.device)?
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     // An org whose root is compromised has its admissions treated as stale until it is
     // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
     for facts in [&candidate_facts, &committer_facts] {
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+        facts::standing_at(tx, trust, facts, now, at)?;
     }
     let join_consent = rtk_identity::VerifiedJoinConsent::verify(
         &data.consent,
@@ -3767,7 +4001,7 @@ pub(crate) fn check_admission(
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
-        device_set: candidate_facts.device_set_with_trust(tx, now, trust)?,
+        device_set: candidate_set,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
         // The deployment's own log may have no witnesses for the space to require (§7.6).
@@ -3778,8 +4012,10 @@ pub(crate) fn check_admission(
         },
         policy_generation: authorization.statement.policy_generation,
         committer: authorization,
-        committer_device_set: committer_facts.device_set_with_trust(tx, now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
+        committer_device_set: committer_facts
+            .clone()
+            .device_set_naming(tx, at, trust, committer)?,
         committer_device_key: committer.device_key,
         label: record.policy.label,
         lock: admission_lock(&record.group),
@@ -3802,15 +4038,17 @@ pub(crate) fn check_admission(
         candidate,
         record.space,
         &record.policy,
-        now,
+        at,
     )?;
     let mut policy = policy.clone();
     if let Some(intent) = tx.get::<Signed<crate::JoinIntent>>(
         "approved-join-intent",
         &rtk_codec::to_vec(&(record.space, key_package_ref))?,
     )? {
-        crate::join::verify_intent(tx, now, trust, &intent, record.space, candidate.principal)?;
+        crate::join::verify_intent(tx, at, trust, &intent, record.space, candidate.principal)?;
         if intent.statement.device != candidate.device
+            // Nobody enters an invite-only space by asking (§13.2).
+            || record.policy.policy.join_mode == rtk_proto::JoinMode::InviteOnly
             || (record.policy.template == SpaceTemplate::Community
                 && request.committer.statement.right == AdmissionRight::Invite)
             // The admission agent answers requests by the rule, and in no other way.
@@ -3850,7 +4088,7 @@ pub(crate) fn check_admission(
         )
         .map(Some);
     }
-    rtk_identity::validate_add_commit(&request, &policy, judged_at)?;
+    rtk_identity::validate_add_commit(&request, &policy, at)?;
     Ok(None)
 }
 
@@ -3898,8 +4136,9 @@ struct Staged {
     admission: AdmissionData,
     /// Who its Welcome introduces.
     introduced: crate::identity_card::Introductions,
-    /// When the link or the approval behind it runs out.
-    until: Option<Timestamp>,
+    /// When the first runs out of what it rests on: this device's yes, the newcomer's consent, and
+    /// the link with its approval.
+    until: Timestamp,
 }
 fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Staged> {
     // Admitting a device is never done on stale authority (§5.1).
@@ -3919,7 +4158,6 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
         ctx.tx.delete(kind::DIRECT_PROPOSAL, space.as_bytes())?;
         materialize(ctx, planned)?;
-        keep_open(ctx, &offer.invitation)?;
     }
     if offer.invitation.statement.sequencer.is_some() && offer.permission.is_none() {
         return Err(Outcome::CapabilityAbsent.into());
@@ -3969,7 +4207,10 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
-    require_open(ctx, &offer.invitation)?;
+    let mut until = offer.consent.statement.expiry;
+    if !readmission {
+        until = until.min(permission::take(ctx, &record, offer)?);
+    }
     let requested = offer.invitation.statement.join_intent.as_ref();
     let candidate = &offer.certificate.statement;
     let admission_right = if readmission {
@@ -3990,16 +4231,6 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             intent,
             space,
             offer.certificate.statement.principal,
-        )?;
-        if intent.statement.device != offer.certificate.statement.device {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        // The invitation may have waited for days; it carries the policy it was approved under.
-        crate::auto_admit::judge_request(
-            ctx,
-            &record,
-            &intent.statement,
-            &offer.invitation.statement.policy,
         )?;
     }
     // The floor for that right (§25 F1): this device holds itself to it, and presents the posture the
@@ -4047,22 +4278,27 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         .link
         .map(|link| crate::link_join::redeemed(ctx, link, offer.certificate.statement.device))
         .transpose()?;
-    let (redemption, approval, until) = match link {
-        Some(link) => (Some(link.redemption), link.approval, Some(link.until)),
-        None => (None, None, None),
+    let (redemption, approval) = match link {
+        Some(link) => {
+            until = until.min(link.until);
+            (Some(link.redemption), link.approval)
+        }
+        None => (None, None),
     };
     // Everybody has to be able to authenticate everybody once the Add is sequenced, so whatever
-    // that takes is in hand before it. A readmitted device and the members met before.
-    let newcomer = candidate.principal;
-    let introduced = crate::identity_card::introductions(ctx, space, newcomer);
-    let card = IdentityCard::candidate(ctx, newcomer);
-    let (introduced, card) = if readmission {
+    // that takes is in hand before it. A readmitted device met the members before, and so did the
+    // survivors of a space (§7.7).
+    let introduced = crate::identity_card::introductions(ctx, space, candidate.principal);
+    let card = IdentityCard::candidate(ctx, candidate);
+    let (introduced, card) = if readmission || record.policy.recovery.is_some() {
         let introduced = crate::receive::verdict(introduced)?;
         let card = crate::receive::verdict(card)?;
         (introduced.unwrap_or_default(), card.ok())
     } else {
         (introduced?, Some(card?))
     };
+    #[cfg(feature = "test-support")]
+    let card = card.filter(|_| !matches!(ctx.tx.exists(CARDLESS, space.as_bytes()), Ok(true)));
     let admission = AdmissionData {
         redemption,
         approval,
@@ -4085,7 +4321,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             ctx.inner.keys().signing(),
         )?,
     };
-    facts::record_committer_admission(ctx, admission.committer.clone())?;
+    facts::record_committer_admission(ctx, ctx.now, admission.committer.clone())?;
     if let Some(intent) = &admission.join_intent {
         ctx.tx.put(
             "approved-join-intent",
@@ -4134,6 +4370,18 @@ pub(crate) fn link_grant(
         &staged.committer,
     )?
     .ok_or_else(|| Outcome::NotAdmitted.into())
+}
+
+#[cfg(feature = "test-support")]
+const CARDLESS: &str = "admits-without-card";
+#[cfg(feature = "test-support")]
+impl crate::Endpoint {
+    /// Test support: from now on admit to `space` without saying who the newcomer is, as happens
+    /// where this device cannot prove it.
+    pub async fn admit_without_card(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(CARDLESS, space.as_bytes(), &()))
+            .await
+    }
 }
 
 pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmission> {
@@ -4234,7 +4482,7 @@ fn admit_device(
     )?;
     crate::identity_card::hold(ctx, space, commit, &offer.invitation, mls, &introduced)?;
     let right = right_name(admission.committer.statement.right);
-    outbox::commit_rests_on(ctx, &record, commit, right, until)?;
+    outbox::commit_rests_on(ctx, &record, commit, right, Some(until))?;
     record.pending_commit = Some(commit);
     store(ctx.tx, &record)?;
     Ok(PendingAdmission {
@@ -4242,6 +4490,26 @@ fn admit_device(
         admission_data,
         commit,
     })
+}
+
+/// The right that a removal of the device `target` by `remover` rests on, or `None` where it takes
+/// none. Refused where `remover` may not remove it.
+pub(crate) fn removal_right(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    remover: PrincipalId,
+    (principal, device): (PrincipalId, DeviceId),
+) -> Result<Option<&'static str>> {
+    if principal == remover
+        || crate::join_link::may_remove(&record.policy, remover, principal)
+        || crate::space_management::self_remove_requested(ctx.tx, record.space, principal, device)?
+    {
+        Ok(None)
+    } else if record.policy.holds_at(remover, "space:admin", ctx.now) {
+        Ok(Some("space:admin"))
+    } else {
+        Err(SdkError::Outcome(Outcome::PolicyDenied))
+    }
 }
 
 pub(crate) fn remove_device(
@@ -4267,17 +4535,7 @@ pub(crate) fn remove_device(
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    // The right it rests on, if it takes one.
-    let right = if target_principal == me
-        || crate::join_link::may_remove(&record.policy, me, target_principal)
-        || crate::space_management::self_remove_requested(ctx.tx, space, target_principal, device)?
-    {
-        None
-    } else if record.policy.holds_at(me, "space:admin", ctx.now) {
-        Some("space:admin")
-    } else {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    };
+    let right = removal_right(ctx, &record, me, (target_principal, device))?;
     if let Some(right) = right {
         outbox::require_lasting(ctx, &record, right)?;
     }
@@ -4297,8 +4555,9 @@ pub(crate) fn remove_device(
 }
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<SpaceId> {
+    let introduced = crate::identity_card::introduced(ctx, &welcome)?;
     for card in std::mem::take(&mut welcome.introductions) {
-        card.take(ctx)?;
+        card.take_member(ctx)?;
     }
     let identity = ctx.identity()?;
     let invitation = welcome.invitation.clone();
@@ -4315,6 +4574,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
     let commit = welcome.commit.verify(&ctx.inner.trust.broker)?.clone();
+    crate::receive::dated(ctx.tx, &welcome.commit)?;
     let inviter_key = facts::device_key(
         ctx.tx,
         ctx.now,
@@ -4336,19 +4596,28 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let mut returns = false;
     if let Some(record) = &previous {
         // A device that left or was removed may be invited again (§4.3); a direct space ended for
-        // both when one of them left it (§6.11). The Add has to come after what this device
-        // applied: one from before its removal admits it to nothing.
+        // both when one of them left it (§6.11).
         returns = record.state == SpaceState::Removed
-            && !matches!(record.group.membership, MembershipLock::Pair(..))
-            && commit_seq > record.cursor;
-        if record.state != SpaceState::Rejoining && !returns {
+            && !matches!(record.group.membership, MembershipLock::Pair(..));
+        // The Add has to come after what this device applied. One from before its removal admits it
+        // to nothing, and a position it passed already would be signed for twice, as an epoch would.
+        if (record.state != SpaceState::Rejoining && !returns) || commit_seq <= record.cursor {
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
         if returns {
             outbox::abandon(ctx, statement.space)?;
+            crate::links::abandon_deposits(ctx, statement.space)?;
         }
         // Whoever left meanwhile did so without this device seeing it.
-        end_admissions(ctx, statement.space, None)?;
+        permission::ended_for(ctx, statement.space, None)?;
+    }
+    // Epochs only grow. A Welcome into one this device was in or past already is of another history
+    // of the space, which a broker's lost record made possible. What this device signed of that
+    // epoch and what it would sign now could not both be true, and would convict it (§7.7).
+    if crate::verification::last_epoch(ctx.tx, statement.space)?
+        .is_some_and(|(last, _)| commit.epoch < last)
+    {
+        return Err(Outcome::EpochStale.into());
     }
     // A mechanism withdrawn since the invitation was considered stops the join here, before
     // the group is joined (§23.4).
@@ -4424,6 +4693,18 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         tracing::warn!(target: "rtk_sdk", "Welcome discarded unprocessed");
         return Err(error);
     }
+    // Whoever admits a newcomer introduces every member. One it leaves out would be judged by what
+    // this device happens to hold, however old. A device that returns met them before, and so did the
+    // survivors of a space (§7.7).
+    if previous.is_none() && statement.policy.recovery.is_none() {
+        let me = ctx.principal()?;
+        for member in roster(ctx, space)? {
+            if member.principal != me && !introduced.contains(&member.principal) {
+                tracing::warn!(target: "rtk_sdk", principal = %member.principal, "a Welcome does not introduce a member");
+                return Err(Outcome::NotAdmitted.into());
+            }
+        }
+    }
     // The group joined is at the epoch the authenticated commit produced.
     let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
     if Some(epoch) != commit.epoch.checked_add(1) {
@@ -4441,9 +4722,12 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     }
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
+    crate::join_packages::joined(ctx, space)?;
     // Every sender chain continues from the committer's checkpoint at the commit; a device in
     // the roster without a head there has not sent yet and starts at genesis.
     crate::space_archive::joined(ctx, space, &welcome.checkpoint.statement.chain_heads)?;
+    // What was sequenced of this device's own chain, as far as it knows.
+    let own_sequenced = crate::chain::load(ctx.tx, space, ctx.inner.device)?;
     crate::chain::accept_checkpoint(ctx, &welcome.checkpoint, &inviter_key, space, commit_seq)?;
     let roster = roster_devices(ctx, space)?;
     for device in &roster {
@@ -4457,11 +4741,43 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         .chain_heads
         .iter()
         .find(|head| head.sender == ctx.inner.device)
-        .copied();
+        .map(|head| crate::chain::ChainState {
+            position: head.position,
+            link: head.link,
+        });
     let rejoined = previous.is_some();
-    // A restored device may have lost what the space last saw of its chain, or be ahead of it. A
-    // device that comes back after its removal has nothing in flight: the space's word is all.
+    // A returning device was in the space with the policy it still holds. Anybody else's human saw
+    // the invitation's; an agent saw none.
+    let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+    let known = match &previous {
+        Some(record) if !returns => Some(record.policy.clone()),
+        _ => human.then(|| statement.policy.clone()),
+    };
+    // A restored device may have lost what the space last saw of its chain, or know more of it than
+    // the checkpoint says. What it only signed is no part of it: nobody else saw that, and it is
+    // signed anew. A device that comes back after its removal has nothing in flight: the space's word
+    // is all.
     let own = previous.as_ref().filter(|_| !returns);
+    let chain = [own.and(own_sequenced), own_head]
+        .into_iter()
+        .flatten()
+        .max_by_key(|head| head.position)
+        .unwrap_or(crate::chain::ChainState::GENESIS);
+    // Nor did its human agree to anybody by its return: who came since they last did is growth like
+    // any other (§4.3), and one they had not agreed to yet stays open.
+    let (acknowledged_devices, membership_generation, acknowledged_generation, grown_at) = match own
+    {
+        Some(own) => {
+            let grew = !roster.is_subset(&own.acknowledged_devices);
+            (
+                own.acknowledged_devices.clone(),
+                own.membership_generation.saturating_add(grew.into()),
+                own.acknowledged_generation,
+                if grew { Some(ctx.now) } else { own.grown_at },
+            )
+        }
+        None => (roster, 0, 0, None),
+    };
     let record = SpaceRecord {
         space,
         policy: statement.policy.clone(),
@@ -4470,23 +4786,14 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         main_thread: statement.main_thread,
         cursor: commit_seq,
         joined_at: commit_seq,
-        // A rejoining device continues its own chain from wherever the space last saw it.
-        chain_position: own_head
-            .map(|head| head.position)
-            .max(own.map(|p| p.chain_position))
-            .unwrap_or(0),
-        chain_link: match (own_head, own) {
-            (Some(head), Some(p)) if head.position >= p.chain_position => head.link,
-            (_, Some(p)) => p.chain_link,
-            (Some(head), None) => head.link,
-            (None, None) => rtk_proto::ChainLink::GENESIS,
-        },
+        chain_position: chain.position,
+        chain_link: chain.link,
         pending_commit: None,
         issuer: previous.and_then(|p| p.issuer),
-        membership_generation: 0,
-        acknowledged_generation: 0,
-        acknowledged_devices: roster,
-        grown_at: None,
+        membership_generation,
+        acknowledged_generation,
+        acknowledged_devices,
+        grown_at,
         erasure_pending: false,
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),
@@ -4506,10 +4813,13 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     );
     ctx.now = local_now;
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
-    crate::contradiction::administrators(ctx, space, commit.delivered_at, true)?;
+    crate::secret_standing::joined(ctx, space, commit_seq)?;
     let record = load(ctx.tx, space)?;
+    crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
+        // Whether its right went and came back meanwhile, the state it was handed does not say.
+        crate::links::left(ctx, space)?;
     }
     crate::label_state::accept_snapshot(ctx, space, &labels)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
@@ -4657,6 +4967,7 @@ pub(crate) fn commit_accepted(
             };
             if *device == me.device || leaving_direct {
                 record.state = SpaceState::Removed;
+                crate::links::left(ctx, space)?;
             }
         }
         CommitPurpose::Update => {}
@@ -4688,8 +4999,15 @@ pub(crate) fn commit_accepted(
             let removes: Vec<DeviceId> = removes.iter().map(|m| m.device).collect();
             crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         }
-        crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
-        crate::contradiction::administrators(ctx, space, at, true)?;
+        crate::newcomer::epoch_started(
+            ctx,
+            space,
+            (seq, at),
+            &me,
+            Some(entry.id),
+            &adds,
+            &removes,
+        )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             let by_link = welcome.invitation.statement.link.is_some();
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, by_link)?;
@@ -4809,22 +5127,6 @@ fn removes_unasked(tx: &Tx<'_>, record: &SpaceRecord, summary: &CommitSummary) -
     Ok(false)
 }
 
-/// Whether a commit does what only an administrator may, and its committer was none at `at`. The
-/// commit and the sequenced state decide that alone, so every member that holds the state sees
-/// the same (§7.7). Other refusals rest on what this device was sent or knows locally.
-pub(crate) fn oversteps(
-    tx: &Tx<'_>,
-    record: &SpaceRecord,
-    at: Timestamp,
-    summary: &CommitSummary,
-) -> Result<bool> {
-    let committer = summary.committer.principal;
-    let administers = record.policy.holds_at(committer, "space:admin", at)
-        || (record.policy.kind == SpaceKind::Solo && record.policy.creator == committer);
-    Ok(!administers
-        && (summary.previous_policy != summary.policy || removes_unasked(tx, record, summary)?))
-}
-
 /// How a device came into the space, as every member records it, whether it committed the Add,
 /// received it or joined by it: a readmitter's view must agree with the restored device's own.
 fn admission_path(requested: bool) -> &'static str {
@@ -4906,6 +5208,7 @@ pub(crate) fn record_commit(
     }
     if summary.self_removed || summary.removes.iter().any(|r| r.device == me) || leaving_direct {
         record.state = SpaceState::Removed;
+        crate::links::left(ctx, space)?;
     }
     record.cursor = record.cursor.max(seq);
     crate::space_management::commit_applied(
@@ -4924,8 +5227,7 @@ pub(crate) fn record_commit(
     if record.state != SpaceState::Removed {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
-        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, &adds, removes)?;
-        crate::contradiction::administrators(ctx, space, admitted_at, true)?;
+        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
     }
     Ok(())
 }
@@ -4956,11 +5258,14 @@ pub(crate) fn contradict_after(
 fn note_contradiction(ctx: &Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&ctx.now.as_millis().to_be_bytes());
-    ctx.tx.put(kind::CONTRADICTION, &key, &evidence.to_owned())
+    ctx.tx
+        .put(kind::CONTRADICTION, &key, &evidence.to_owned())?;
+    crate::contradiction::mark(ctx, space, false)
 }
 
 /// Move a space to `contradicted`: stop sending and automation there, keep the evidence (§7.7).
 pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    crate::contradiction::mark(ctx, space, false)?;
     let mut record = load(ctx.tx, space)?;
     record.state = SpaceState::Contradicted;
     store(ctx.tx, &record)?;
@@ -5028,18 +5333,19 @@ pub(crate) fn check_admission_data(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    data.committer.verify(&facts::device_key(
+    let keys = facts::device_keys_at(
         ctx.tx,
-        ctx.now,
+        at,
         &ctx.inner.trust,
         claim.committer_principal,
         sender,
-    )?)?;
+    )?;
+    facts::verify_with_one(&data.committer, &keys)?;
     let held = load(ctx.tx, space)?;
     if let Some(intent) = &data.join_intent {
         crate::join::verify_intent(
             ctx.tx,
-            ctx.now,
+            at,
             &ctx.inner.trust,
             intent,
             space,
@@ -5089,14 +5395,14 @@ pub(crate) fn check_admission_data(
         certificate,
         space,
         &held.policy,
-        ctx.now,
+        at,
     )?;
     // The committer says who the newcomer is. That is checked here like any other source's word.
     if let Some(card) = &data.candidate {
         if card.principal() != certificate.principal {
             return Err(Outcome::PolicyDenied.into());
         }
-        card.clone().take(ctx)?;
+        card.clone().take_at(ctx, at)?;
     }
     let candidate = facts::load(ctx.tx, certificate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -5128,7 +5434,7 @@ pub(crate) fn record_admission_data(
     {
         return Ok(());
     }
-    facts::record_committer_admission(ctx, data.committer.clone())?;
+    facts::record_committer_admission(ctx, at, data.committer.clone())?;
     if let Some(d) = &data.egress {
         let key = [
             space.as_bytes().as_slice(),

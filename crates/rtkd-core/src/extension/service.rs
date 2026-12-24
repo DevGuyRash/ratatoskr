@@ -346,6 +346,19 @@ impl Extensions {
         keep: &[Destination],
     ) -> Result<()> {
         let _declaring = self.declaring.lock().await;
+        self.settle_declared(endpoint, client, space, id, keep)
+            .await
+    }
+
+    /// [`Self::settle`] under the `declaring` lock the caller holds.
+    async fn settle_declared(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        space: SpaceId,
+        id: RegistrationId,
+        keep: &[Destination],
+    ) -> Result<()> {
         let held = Self::state(endpoint, space, id).await?.declared;
         let others = Self::declared_by_others(endpoint, space, id).await?;
         let retire: Vec<Destination> = held
@@ -422,6 +435,17 @@ impl Extensions {
         self.recover(endpoint, client).await;
         let instance = self.instance(endpoint.device(), space, namespace).await?;
         let _lifecycle = instance.lifecycle.lock().await;
+        let held = self.instances.lock().await;
+        if !held
+            .get(&(space, namespace.to_owned()))
+            .is_some_and(|kept| Arc::ptr_eq(kept, &instance))
+        {
+            return Err(Error::refused(
+                Outcome::CasConflict,
+                "the extension was removed meanwhile; install it again",
+            ));
+        }
+        drop(held);
         if let Some(live) = instance.running() {
             return Ok(Installation {
                 instance: instance.id,
@@ -1000,8 +1024,12 @@ impl Extensions {
         } = plan;
         let namespace = namespace.as_str();
         require_install_right(endpoint, space, principal).await?;
-        let (instance, live) = self.running(space, namespace).await?;
+        let (instance, _) = self.running(space, namespace).await?;
         let _lifecycle = instance.lifecycle.lock().await;
+        // A removal or another swap may have gone first.
+        let live = instance.running().ok_or_else(|| {
+            Error::refused(Outcome::TargetUnavailable, "extension process was replaced")
+        })?;
         // The pinned catalog is the only source of code; a hash it does not hold is not found.
         let candidate = self
             .catalog
@@ -1239,40 +1267,65 @@ impl Extensions {
     /// starts from the operator's catalog. The operator's module stays in the catalog, and an
     /// effect it began stays in the journal and the reconciliation inbox. An extension that this
     /// daemon has not started again since a restart is removed the same way.
+    ///
+    /// Whoever runs this endpoint may stop what runs on it: no right in the space is asked for,
+    /// and the process has ended before `client`, the broker session, is waited for. Without a
+    /// session what it declared stands until this is asked again.
     pub async fn remove(
         &self,
         endpoint: &Endpoint,
-        client: &BrokerClient,
-        principal: PrincipalId,
+        client: impl Future<Output = Result<Arc<BrokerClient>>>,
         space: SpaceId,
         namespace: &str,
     ) -> Result<RegistrationId> {
-        require_install_right(endpoint, space, principal).await?;
         let id = Self::instance_id(endpoint.device(), space, namespace)?;
         let key = (space, namespace.to_owned());
-        let instance = self.instances.lock().await.get(&key).cloned();
-        let held = Self::state(endpoint, space, id).await?;
-        if instance.is_none() && held.module_hash.is_none() && held.declared.is_empty() {
-            return Err(Error::refused(Outcome::NotFound, "extension installation"));
-        }
-        let _stopped = match &instance {
-            Some(instance) => {
-                let lifecycle = instance.lifecycle.lock().await;
-                let resume = self.quiesce(instance).await;
-                instance.role.clone().stop().await?;
-                *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                Some((lifecycle, resume))
+        let instances = self.instances.lock().await;
+        let Some(instance) = instances.get(&key).cloned() else {
+            let held = Self::state(endpoint, space, id).await?;
+            if held.module_hash.is_none() && held.declared.is_empty() {
+                return Err(Error::refused(Outcome::NotFound, "extension installation"));
             }
-            None => None,
+            // Nothing of it runs. It is forgotten before the map is free for a first
+            // installation, which writes its own record; the broker is waited for after that.
+            self.forget(endpoint, space, id).await?;
+            drop(instances);
+            let taken_back = async {
+                let client = client.await?;
+                let _declaring = self.declaring.lock().await;
+                // An installation that came meanwhile declares next, and settles what is left.
+                if self.instances.lock().await.contains_key(&key) {
+                    return Ok(());
+                }
+                self.settle_declared(endpoint, &client, space, id, &[])
+                    .await
+            };
+            return taken_back.await.map_err(still_declared).map(|()| id);
         };
-        // Its process is gone, so nothing receives anything any more: only now is that said.
-        self.settle(endpoint, client, space, id, &[]).await?;
+        drop(instances);
+        let lifecycle = instance.lifecycle.lock().await;
+        let resume = self.quiesce(&instance).await;
+        instance.role.clone().stop().await?;
+        *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.forget(endpoint, space, id).await?;
+        let taken_back = async { self.settle(endpoint, &*client.await?, space, id, &[]).await };
+        taken_back.await.map_err(still_declared)?;
+        // Its place is free for another extension.
+        self.instances.lock().await.remove(&key);
+        if let Some(supervisor) = instance.supervisor.lock().await.take() {
+            let _ = supervisor.shutdown().await;
+        }
+        drop((resume, lifecycle));
+        Ok(id)
+    }
+
+    /// Forget an instance that no longer runs, so that no start of the daemon installs it again.
+    async fn forget(&self, endpoint: &Endpoint, space: SpaceId, id: RegistrationId) -> Result<()> {
         self.update(endpoint, space, id, |state| {
             state.module_hash = None;
             state.checkpoint = None;
         })
-        .await?;
-        Ok(id)
+        .await
     }
 
     /// What the guest has committed, once no invocation is running.
@@ -1330,7 +1383,10 @@ impl Extensions {
     async fn checkpoint(&self, endpoint: &Endpoint, instance: &Instance) -> Result<()> {
         let checkpoint = Self::settled_checkpoint(endpoint, instance).await?;
         self.update(endpoint, instance.space, instance.id, |state| {
-            state.checkpoint = Some(checkpoint)
+            // One that was removed while its last invocation ended keeps nothing.
+            if state.module_hash.is_some() {
+                state.checkpoint = Some(checkpoint)
+            }
         })
         .await
     }
@@ -1460,6 +1516,13 @@ impl Extensions {
             }
         }
     }
+}
+
+fn still_declared(error: Error) -> Error {
+    Error::refused(
+        error.outcome(),
+        "the extension is stopped and removed here; remove it again to take back what it declared",
+    )
 }
 
 async fn require_install_right(

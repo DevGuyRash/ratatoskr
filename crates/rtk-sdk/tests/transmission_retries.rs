@@ -90,6 +90,9 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
             broker.send_attempts() >= expected
         })
         .await;
+        if expected == 4 {
+            break;
+        }
         client.close().await;
         client = BrokerClient::start(member.endpoint.clone(), broker.connector());
         client.connected(WAIT).await.unwrap();
@@ -172,7 +175,7 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn elapsed_retry_horizon_does_not_admit_another_transmission() {
+async fn elapsed_retry_horizon_ends_the_tries_until_the_broker_is_known_not_to_have_it() {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
@@ -196,29 +199,30 @@ async fn elapsed_retry_horizon_does_not_admit_another_transmission() {
         .await
         .unwrap();
     eventually(&member.endpoint, || async { broker.send_attempts() == 1 }).await;
-    client.close().await;
     clock.advance(DurationMs::from_secs(2));
-    broker.overload_sends(100, false);
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
-    client.connected(WAIT).await.unwrap();
+    client.flush();
+    let unknown = OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None });
     eventually(&member.endpoint, || async {
-        matches!(
-            member.endpoint.outbox_status(id).await.unwrap(),
-            OutboxStatus::Failed(Outcome::OutcomeUnknown { .. })
-        )
+        member.endpoint.outbox_status(id).await.unwrap() == unknown
     })
     .await;
     assert_eq!(
         broker.send_attempts(),
         1,
-        "a transport reconnect cannot extend the horizon"
+        "the broker may still answer, so nothing is sent beside it"
     );
     client.close().await;
     member.reopen(&pki).await;
-    assert!(matches!(
-        member.endpoint.outbox_status(id).await.unwrap(),
-        OutboxStatus::Failed(Outcome::OutcomeUnknown { .. })
-    ));
+    assert_eq!(member.endpoint.outbox_status(id).await.unwrap(), unknown);
+    // The next session reads the space and does not find it.
+    broker.overload_sends(0, false);
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    eventually(&member.endpoint, || async {
+        member.endpoint.sent_ref(id).await.is_ok()
+    })
+    .await;
+    assert_eq!(broker.send_attempts(), 2);
+    client.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -621,8 +625,8 @@ async fn publishing_and_sending_wait_for_a_sequencer() {
     client.close().await;
 }
 
-/// A connected client looks for something to send after every frame and every tick, over all its
-/// spaces. Where there is nothing, that must not cost a durable commit (§15.1).
+/// A connected client looks for something to send after every change and once a second, over all
+/// its spaces. Where there is nothing, that must not cost a durable commit (§15.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_over_spaces_with_nothing_to_send_writes_nothing() {
     let pki = Pki::new(Arc::new(ManualClock::new(Timestamp::from_millis(
@@ -656,4 +660,217 @@ async fn a_pass_over_spaces_with_nothing_to_send_writes_nothing() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(written, Vec::<String>::new());
+}
+
+/// A sender whose message was on its way when its machine stopped, for longer than the retry horizon,
+/// and a member who reads along.
+struct Stopped {
+    pki: Pki,
+    clock: ManualClock,
+    broker: common::SqliteBroker,
+    alice: Member,
+    bob: Member,
+    space: rtk_types::SpaceId,
+    thread: rtk_types::ThreadId,
+    unanswered: rtk_sdk::OutboxId,
+    /// What the broker was sent, and did not answer.
+    sent: rtk_proto::SendMessage,
+}
+
+impl Stopped {
+    async fn new(seed: u64) -> Self {
+        let clock = ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        let pki = Pki::new(Arc::new(clock.clone()));
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, PrincipalKind::Agent).await;
+        let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Agent).await;
+        retry::set_retry_policy(&alice, policy(100, DurationMs::from_mins(1)));
+        common::introduce(&alice, &bob).await;
+        let space = bob
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Swarm),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        common::join(&pki, &bob, &b, &alice, space).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let before = alice
+            .endpoint
+            .send_text(space, thread, "before".into())
+            .await
+            .unwrap();
+        a.wait_accepted(before, WAIT).await.unwrap();
+        a.close().await;
+        b.close().await;
+
+        let unanswered = alice
+            .endpoint
+            .send_text(space, thread, "unanswered".into())
+            .await
+            .unwrap();
+        let (id, sent) = alice.endpoint.outbox_batch(1).await.unwrap().remove(0);
+        assert_eq!(id, unanswered);
+        let stopped = Self {
+            pki,
+            clock,
+            broker,
+            alice,
+            bob,
+            space,
+            thread,
+            unanswered,
+            sent,
+        };
+        let a = stopped.sending_into_silence().await;
+        a.close().await;
+        stopped.clock.advance(DurationMs::from_secs(61));
+        stopped
+    }
+
+    fn connect(&self, member: &Member) -> BrokerClient {
+        BrokerClient::start(member.endpoint.clone(), self.broker.connector())
+    }
+
+    /// Alice connects, and the broker takes her next message without a word.
+    async fn sending_into_silence(&self) -> BrokerClient {
+        let attempts = self.broker.send_attempts();
+        self.broker.overload_sends(100, true);
+        let a = self.connect(&self.alice);
+        a.connected(WAIT).await.unwrap();
+        eventually(&self.alice.endpoint, || async {
+            self.broker.send_attempts() > attempts
+        })
+        .await;
+        a
+    }
+
+    async fn say(&self, text: &str) -> rtk_sdk::OutboxId {
+        self.alice
+            .endpoint
+            .send_text(self.space, self.thread, text.into())
+            .await
+            .unwrap()
+    }
+
+    /// What the broker holds of Alice's texts in the space, in its order.
+    async fn sequenced(&self) -> Vec<rtk_types::HeaderDigest> {
+        let log = self.broker.log(self.space).await;
+        let texts = log.iter().filter(|item| {
+            let header = &item.header.statement;
+            header.kind == rtk_types::Kind::Text && header.sender_device == self.alice.device
+        });
+        texts.map(|item| item.header.digest().unwrap()).collect()
+    }
+
+    /// Where the unanswered message is once a session has found out that it has to go again.
+    async fn arrives(&self) -> rtk_types::Seq {
+        let endpoint = &self.alice.endpoint;
+        eventually(endpoint, || async {
+            endpoint.sent_ref(self.unanswered).await.is_ok()
+        })
+        .await;
+        endpoint.sent_ref(self.unanswered).await.unwrap().seq
+    }
+
+    /// Every member goes on in the space, blames nobody, and says the same of its chains.
+    async fn all_go_on(&self, a: &BrokerClient, members: &[&Member]) {
+        let last = self.say("and on").await;
+        let seq = a.wait_accepted(last, WAIT).await.unwrap();
+        for member in members {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(self.space).await.unwrap().cursor >= seq
+            })
+            .await;
+            let info = member.endpoint.space_info(self.space).await.unwrap();
+            assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+            let trouble = member.endpoint.trouble(self.space).await.unwrap();
+            assert!(trouble.contradiction.is_none());
+        }
+        // What one of them has read already, the others read in a moment.
+        eventually(&self.alice.endpoint, || async {
+            let mut heads = Vec::new();
+            for member in members {
+                let checkpoint = member.endpoint.chain_checkpoint(self.space).await.unwrap();
+                let mut all = checkpoint.statement.chain_heads.into_iter();
+                heads.push(all.find(|head| head.sender == self.alice.device));
+            }
+            heads.windows(2).all(|pair| pair[0] == pair[1])
+        })
+        .await;
+    }
+}
+
+/// The broker never got it. The very message that was signed goes again, in its place, and what was
+/// written behind it follows: for the members nothing happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_unanswered_message_goes_again_in_its_place_however_long_the_machine_was_off() {
+    let stopped = Stopped::new(8_971).await;
+    let behind = stopped.say("behind it").await;
+    stopped.broker.overload_sends(0, false);
+    let a = stopped.connect(&stopped.alice);
+    let b = stopped.connect(&stopped.bob);
+    let first = stopped.arrives().await;
+    assert!(first < a.wait_accepted(behind, WAIT).await.unwrap());
+    let sequenced = stopped.sequenced().await;
+    assert_eq!(sequenced.len(), 3);
+    assert_eq!(sequenced[1], stopped.sent.header.digest().unwrap());
+    stopped.all_go_on(&a, &[&stopped.alice, &stopped.bob]).await;
+    a.close().await;
+    b.close().await;
+}
+
+/// The broker had it, and only its answer was lost. It is there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_unanswered_message_the_broker_had_is_there_once() {
+    let stopped = Stopped::new(8_981).await;
+    let frame = stopped
+        .broker
+        .sequence_raw(stopped.alice.device, stopped.sent.clone())
+        .await;
+    let had: SendAccepted = frame.open().unwrap();
+    let behind = stopped.say("behind it").await;
+    stopped.broker.overload_sends(0, false);
+    let a = stopped.connect(&stopped.alice);
+    let b = stopped.connect(&stopped.bob);
+    let first = stopped.arrives().await;
+    assert_eq!(first, had.annotation.statement.seq);
+    assert!(first < a.wait_accepted(behind, WAIT).await.unwrap());
+    assert_eq!(stopped.sequenced().await.len(), 3);
+    stopped.all_go_on(&a, &[&stopped.alice, &stopped.bob]).await;
+    a.close().await;
+    b.close().await;
+}
+
+/// Somebody joined meanwhile, so the members are in another epoch. The message is sealed for that
+/// one, under the header Alice had signed, and the newcomer follows her chain like everybody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_unanswered_message_goes_again_into_a_later_epoch() {
+    let stopped = Stopped::new(8_991).await;
+    let carol = Member::enroll(&stopped.pki, 8_995, PrincipalKind::Agent).await;
+    for member in [&stopped.alice, &stopped.bob] {
+        common::introduce(member, &carol).await;
+    }
+    let b = stopped.connect(&stopped.bob);
+    let c = stopped.connect(&carol);
+    b.connected(WAIT).await.unwrap();
+    c.connected(WAIT).await.unwrap();
+    common::join(&stopped.pki, &stopped.bob, &b, &carol, stopped.space).await;
+
+    stopped.broker.overload_sends(0, false);
+    let a = stopped.connect(&stopped.alice);
+    stopped.arrives().await;
+    let sequenced = stopped.sequenced().await;
+    assert_eq!(sequenced[1], stopped.sent.header.digest().unwrap());
+    stopped
+        .all_go_on(&a, &[&stopped.alice, &stopped.bob, &carol])
+        .await;
+    for client in [a, b, c] {
+        client.close().await;
+    }
 }

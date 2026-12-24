@@ -642,6 +642,43 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     assert!(
         validate_device_link(&request(sas.clone(), outsider.verifying_key()), &device_set).is_err()
     );
+    // PRD §20.1: a person's other device confirms a link this one proposed, with its own key. A
+    // shell counts on the proposing machine only, and nobody outside the set confirms.
+    let stranger = rtk_types::DeviceId::from_bytes([216; 16]);
+    for (device, key, channel, valid) in [
+        (new_device, &new_key, CeremonyChannel::SeparateDevice, true),
+        (new_device, &new_key, CeremonyChannel::SharedShell, false),
+        (
+            approving_device,
+            &approving_key,
+            CeremonyChannel::SharedShell,
+            true,
+        ),
+        (
+            approving_device,
+            &new_key,
+            CeremonyChannel::SeparateDevice,
+            false,
+        ),
+        (stranger, &outsider, CeremonyChannel::SeparateDevice, false),
+    ] {
+        let mut confirmed = request(sas.clone(), approving_key.verifying_key());
+        confirmed.first_separate_device = true;
+        confirmed.confirmation = Signed::sign(
+            CeremonyConfirmation {
+                device,
+                channel,
+                ..confirmation.statement.clone()
+            },
+            key,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_device_link(&confirmed, &device_set).is_ok(),
+            valid,
+            "{device} {channel:?}"
+        );
+    }
 
     let confirmation_for = |proposal: &Proposal, class: CeremonyClass, confirmed_at: u64| {
         Signed::sign(
@@ -1131,6 +1168,7 @@ impl Org {
                 new_root: new_root.verifying_key(),
                 generation: 5,
                 issued_at: Timestamp::from_millis(10),
+                agreed_by: self.set(),
                 signers: self.set(),
                 authorities,
             },
@@ -1191,6 +1229,21 @@ fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
         .pinned(5, Some(org.set()))
         .unwrap();
     assert!(anew.ends_here(&statement));
+    // Without the old root's word or the signers' it proves nothing to them either.
+    let altered = |change: fn(&mut SignedOrgRootRotation)| {
+        let mut statement = statement.clone();
+        let OrgRootStatement::Rotation { rotation } = &mut statement else {
+            unreachable!()
+        };
+        change(rotation);
+        statement
+    };
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.signer_signatures.pop();
+    })));
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.old_root_signature = rotation.new_root_signature;
+    })));
     assert!(!anew.ends_here(&stripped));
     assert!(!org.pinned().ends_here(&statement));
     // Under the old root the same key certifies nothing any more.
@@ -1293,7 +1346,7 @@ fn a_stolen_root_alone_cannot_rotate_itself() {
     );
     // One signer is below the threshold, and signs once however often it is listed.
     let mut once = org.rotation(&thief, Vec::new(), &[&org.signers[1]]);
-    let repeated = once.signer_signatures[0].clone();
+    let repeated = once.signer_signatures[0];
     once.signer_signatures.push(repeated);
     refused(org.pinned(), once);
     // The old root's signature on something else, and a root pinned without signers.
@@ -2297,6 +2350,7 @@ fn recovery_veto_survives_replay_after_the_window() {
     assert_eq!(
         evaluate_recovery(
             event.clone(),
+            event.sequenced_at.into(),
             Timestamp::from_millis(101),
             &[(veto.clone(), Timestamp::from_millis(101).into())],
             &[],
@@ -2314,6 +2368,7 @@ fn recovery_veto_survives_replay_after_the_window() {
         assert!(matches!(
             evaluate_recovery(
                 event.clone(),
+                event.sequenced_at.into(),
                 event
                     .window_ends()
                     .saturating_add(DurationMs::from_millis(1)),
@@ -2327,7 +2382,8 @@ fn recovery_veto_survives_replay_after_the_window() {
     }
     assert!(matches!(
         evaluate_recovery(
-            event,
+            event.clone(),
+            event.sequenced_at.into(),
             Timestamp::from_millis(100 + 24 * 3_600_000 + 1),
             &[(veto.clone(), Timestamp::from_millis(101).into())],
             &[],

@@ -104,24 +104,47 @@ impl BridgeStore {
         .await
     }
     /// All attachments sharing a platform workspace use the same origin namespace.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one column of the one record kept"
+    )]
     pub async fn remember_post(
         &self,
         platform: Platform,
         namespace: String,
         post: String,
+        files: usize,
         registration: RegistrationId,
         message: MessageRef,
         at: Timestamp,
     ) -> Result<()> {
         check_id(&namespace)?;
-        check_id(&post)?;
-        let origin = key("own", &(platform, &namespace, &post))?;
+        check_post(&post)?;
+        // The platform tells of a part by its own name, such as Slack of the text alone.
+        let origins = post
+            .split(' ')
+            .chain([post.as_str()])
+            .map(|part| key("own", &(platform, &namespace, part)))
+            .collect::<Result<Vec<_>>>()?;
         let source = key("post", &(registration, message))?;
+        let counted = files_key(registration, message)?;
         self.transaction(move |tx| {
-            put(tx, &origin, &at)?;
+            for origin in &origins {
+                put(tx, origin, &at)?;
+            }
+            put(tx, &counted, &(files as u64))?;
             put(tx, &source, &(post, at))
         })
         .await
+    }
+    /// How many files the post of `message` was made with; `None` for one made before that was
+    /// kept, whose files the bridge cannot name.
+    pub(crate) async fn post_files(
+        &self,
+        registration: RegistrationId,
+        message: MessageRef,
+    ) -> Result<Option<u64>> {
+        self.get(files_key(registration, message)?).await
     }
     pub async fn is_own_post(
         &self,
@@ -170,6 +193,17 @@ pub(crate) fn check_id(s: &str) -> Result<()> {
     } else {
         Ok(())
     }
+}
+/// The name of a whole post, which may be several messages of its platform.
+pub(crate) fn check_post(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 17 * 256 || s.chars().any(char::is_control) {
+        Err(Outcome::Malformed.into())
+    } else {
+        Ok(())
+    }
+}
+fn files_key(registration: RegistrationId, message: MessageRef) -> Result<Vec<u8>> {
+    key("post-files", &(registration, message))
 }
 pub(crate) fn key(namespace: &str, value: &impl Serialize) -> Result<Vec<u8>> {
     rtk_codec::to_vec(&("rtk-bridges", namespace, value)).map_err(malformed)

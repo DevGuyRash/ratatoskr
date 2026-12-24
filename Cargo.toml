@@ -59,6 +59,7 @@ rtk-ffi = { path = "crates/rtk-ffi" }
 rtk-harness = { path = "crates/rtk-harness" }
 rtk-testkit = { path = "crates/rtk-testkit" }
 rtk-e2e = { path = "crates/rtk-e2e" }
+xtask = { path = "xtask" }
 
 # External crates. Versions verified to build together and to pass `cargo deny check licenses`.
 # Every entry is justified in docs/DEPENDENCIES.md.

@@ -215,6 +215,7 @@ async fn authorized_reads_checkpoint_and_missing_message_outcomes_use_the_sdk() 
                 message: missing,
                 text: "edit".into(),
                 idempotency_key: RequestId::from_bytes([18; 16]),
+                automatic: None,
             })
             .await,
         Outcome::NotFound,

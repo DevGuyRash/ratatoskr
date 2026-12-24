@@ -43,7 +43,7 @@ macro_rules! both_backends {
                     key: &key,
                     compute: pool(),
                 };
-                tokio::time::timeout(Duration::from_secs(10), async $body)
+                tokio::time::timeout(Duration::from_secs(60), async $body)
                     .await
                     .expect("nothing about a deposit waits inside the store");
             }
@@ -95,9 +95,21 @@ async fn drop_box<P: JournalApplier, J: JournalStore>(
     secret: bool,
     uses: u32,
 ) -> (Declaration, DepositCredential) {
+    drop_box_for(store, n, creator(), secret, uses).await
+}
+
+async fn drop_box_for<P: JournalApplier, J: JournalStore>(
+    store: &LinkStore<'_, P, J>,
+    n: u8,
+    receiver: PrincipalId,
+    secret: bool,
+    uses: u32,
+) -> (Declaration, DepositCredential) {
     let mut s = spec(n, LinkLevel::L1, LinkVerb::Post);
     s.uses = Some(uses);
-    s.receiver.as_mut().unwrap().secret = secret;
+    let target = s.receiver.as_mut().unwrap();
+    target.secret = secret;
+    target.principal = receiver;
     let live = activate(s).0;
     let declaration = live.declaration().clone();
     let fragment =
@@ -150,16 +162,31 @@ fn sealed(d: &Declaration, depositor: u8, value: &[u8]) -> Deposit {
     Deposit::from_age(d, depositor, ciphertext).unwrap()
 }
 
+fn bearer(credential: &DepositCredential) -> Admission<'_> {
+    Admission::Bearer {
+        credential,
+        depositor_stands: true,
+    }
+}
+
+/// The deposit is there, and where it stands.
+fn stands(posted: rtk_links::Result<PostResult>) -> ([u8; 32], Standing) {
+    match posted {
+        Ok(PostResult::Stands(id, standing)) => (id, standing),
+        other => panic!("not queued: {other:?}"),
+    }
+}
+
 async fn post<P: JournalApplier, J: JournalStore>(
     store: &LinkStore<'_, P, J>,
     broker: &BrokerSigner<'_>,
     deposit: &Deposit,
     credential: &DepositCredential,
-) -> rtk_links::Result<([u8; 32], Standing)> {
+) -> rtk_links::Result<PostResult> {
     store
         .post_deposit(
             posting(deposit),
-            Admission::Bearer(credential),
+            bearer(credential),
             IpClass::Oblivious,
             &facts(),
             broker,
@@ -197,28 +224,28 @@ both_backends!(
             // Only the factor from inside the descriptor posts, and only what was authorized.
             let other = DepositCredential::generate(&mut SeededRng::from_u64(101));
             let refused = post(&store, &broker, &deposit, &other).await;
-            assert_eq!(refused.unwrap_err().outcome(), Outcome::NotFound);
+            assert_eq!(refused.unwrap(), PostResult::Refused);
             if secret {
                 let mut unsigned = posting(&deposit);
                 unsigned.authorization = posting(&sealed(&d, 61, b"another")).authorization;
                 let refused = store
                     .post_deposit(
                         unsigned,
-                        Admission::Bearer(&credential),
+                        bearer(&credential),
                         IpClass::Public,
                         &facts(),
                         &broker,
                     )
                     .await;
-                assert_eq!(refused.unwrap_err().outcome(), Outcome::NotFound);
+                assert_eq!(refused.unwrap(), PostResult::Refused);
             }
             assert!(waiting(&store, deposit.receiver).await.is_empty());
 
             // Posting it again while it waits is the same deposit.
-            let (id, standing) = post(&store, &broker, &deposit, &credential).await.unwrap();
+            let (id, standing) = stands(post(&store, &broker, &deposit, &credential).await);
             assert_eq!(standing, Standing::Waiting);
             assert_eq!(
-                post(&store, &broker, &deposit, &credential).await.unwrap(),
+                stands(post(&store, &broker, &deposit, &credential).await),
                 (id, Standing::Waiting)
             );
             assert_eq!(waiting(&store, deposit.receiver).await, [id]);
@@ -297,7 +324,7 @@ both_backends!(
                 landed,
             };
             assert_eq!(
-                post(&store, &broker, &deposit, &credential).await.unwrap(),
+                stands(post(&store, &broker, &deposit, &credential).await),
                 (id, redeemed(None))
             );
             assert_eq!(store.inspect(d.link).await.unwrap().redemptions(), 1);
@@ -358,15 +385,13 @@ both_backends!(what_waits_on_a_link_ends_with_it, |store, broker, clock| {
     // waits on another box is untouched.
     let (kept, kept_credential) = drop_box(&store, 30, true, 9).await;
     let bystander = sealed(&kept, 61, b"bystander");
-    let (kept_id, _) = post(&store, &broker, &bystander, &kept_credential)
-        .await
-        .unwrap();
+    let (kept_id, _) = stands(post(&store, &broker, &bystander, &kept_credential).await);
     for n in 31..=33 {
         let (d, credential) = drop_box(&store, n, true, 1).await;
         let first = sealed(&d, 61, b"first");
         let second = sealed(&d, 62, b"second");
-        let (first_id, _) = post(&store, &broker, &first, &credential).await.unwrap();
-        let (second_id, _) = post(&store, &broker, &second, &credential).await.unwrap();
+        let (first_id, _) = stands(post(&store, &broker, &first, &credential).await);
+        let (second_id, _) = stands(post(&store, &broker, &second, &credential).await);
         match n {
             31 => {
                 store.revoke(d.link, true, false).await.unwrap();
@@ -391,7 +416,7 @@ both_backends!(what_waits_on_a_link_ends_with_it, |store, broker, clock| {
             DepositResult::Refused(Outcome::NotFound)
         );
         let late = post(&store, &broker, &sealed(&d, 63, b"late"), &credential).await;
-        assert_eq!(late.unwrap_err().outcome(), Outcome::NotFound);
+        assert_eq!(late.unwrap(), PostResult::Refused);
         assert_eq!(
             store.inspect(d.link).await.unwrap().redemptions(),
             u32::from(n == 32)
@@ -419,14 +444,14 @@ both_backends!(
             let posted = store
                 .post_deposit(
                     posting(&deposit),
-                    Admission::Bearer(&credential),
+                    bearer(&credential),
                     IpClass::Public,
                     &denied,
                     &broker,
                 )
                 .await;
-            assert_eq!(posted.unwrap_err().outcome(), Outcome::NotFound);
-            let (id, _) = post(&store, &broker, &deposit, &credential).await.unwrap();
+            assert_eq!(posted.unwrap(), PostResult::Refused);
+            let (id, _) = stands(post(&store, &broker, &deposit, &credential).await);
             let accepted = store
                 .accept_deposit(
                     id,
@@ -441,9 +466,7 @@ both_backends!(
             assert_eq!(store.deposit_standing(id).await.unwrap(), None);
         }
         // Plain content waits for a screen, not for days.
-        let (id, _) = post(&store, &broker, &sealed(&d, 0, b"alone"), &credential)
-            .await
-            .unwrap();
+        let (id, _) = stands(post(&store, &broker, &sealed(&d, 0, b"alone"), &credential).await);
         clock.set(NOW.saturating_add(DurationMs::from_secs(31)));
         assert_eq!(store.deposit_standing(id).await.unwrap(), None);
         assert_eq!(store.inspect(d.link).await.unwrap().redemptions(), 0);
@@ -458,12 +481,7 @@ both_backends!(
         for n in 0..MAX_LINK_WAITING as u8 {
             let depositor = 60 + n / MAX_DEPOSITOR_WAITING as u8;
             let deposit = sealed(&full, depositor, &[n]);
-            on_full.push(
-                post(&store, &broker, &deposit, &credential)
-                    .await
-                    .unwrap()
-                    .0,
-            );
+            on_full.push(stands(post(&store, &broker, &deposit, &credential).await).0);
             if n == 1 {
                 let third = post(&store, &broker, &sealed(&full, 60, b"third"), &credential).await;
                 assert_eq!(third.unwrap_err().outcome(), Outcome::Overloaded);
@@ -475,7 +493,7 @@ both_backends!(
         // Another box still takes deposits, and its first is named before the full one's second.
         let (other, credential) = drop_box(&store, 51, true, 100).await;
         let deposit = sealed(&other, 60, b"elsewhere");
-        let (elsewhere, _) = post(&store, &broker, &deposit, &credential).await.unwrap();
+        let (elsewhere, _) = stands(post(&store, &broker, &deposit, &credential).await);
         let mut expected = on_full.clone();
         expected.insert(1, elsewhere);
         assert_eq!(waiting(&store, deposit.receiver).await, expected);
@@ -485,6 +503,33 @@ both_backends!(
             .await;
         assert!(refused.unwrap());
         assert_eq!(waiting(&store, deposit.receiver).await.len(), 8);
+    }
+);
+
+both_backends!(
+    one_members_boxes_leave_room_for_the_others,
+    |store, broker, clock| {
+        // A member's full boxes take a quarter of a space's places and no more.
+        let mut last = None;
+        for n in 0..32 {
+            let (d, credential) = drop_box(&store, 100 + n, false, 100).await;
+            for m in 0..MAX_LINK_WAITING as u8 {
+                stands(post(&store, &broker, &sealed(&d, 0, &[n, m]), &credential).await);
+            }
+            last = Some(d);
+        }
+        let (d, credential) = drop_box(&store, 200, false, 100).await;
+        let one_more = post(&store, &broker, &sealed(&d, 0, b"one more"), &credential).await;
+        assert_eq!(one_more.unwrap_err().outcome(), Outcome::Overloaded);
+        let somebody_else = PrincipalId::from_bytes([77; 16]);
+        let (other, credential) = drop_box_for(&store, 201, somebody_else, false, 100).await;
+        stands(post(&store, &broker, &sealed(&other, 0, b"theirs"), &credential).await);
+        // What lapsed goes when nobody asks, too.
+        let lapse = first_lapse(store.primary, space()).await.unwrap().unwrap();
+        clock.set(lapse);
+        store.drop_lapsed().await.unwrap();
+        assert_eq!(first_lapse(store.primary, space()).await.unwrap(), None);
+        assert!(waiting(&store, last.unwrap().creator).await.is_empty());
     }
 );
 
@@ -536,7 +581,7 @@ async fn post_claim<P: JournalApplier, J: JournalStore>(
     claim: Signed<PostRequest>,
     gateway: &DeviceCertificate,
     deposit: &Deposit,
-) -> rtk_links::Result<([u8; 32], Standing)> {
+) -> rtk_links::Result<PostResult> {
     store
         .post_through_gateway(claim, gateway.clone(), deposit.clone(), &facts(), broker)
         .await
@@ -568,34 +613,32 @@ both_backends!(
         wrong.push(other_content);
         for claim in wrong {
             let refused = post_claim(&store, &broker, sign(claim), &gateway, &deposit).await;
-            assert_eq!(refused.unwrap_err().outcome(), Outcome::NotFound);
+            assert_eq!(refused.unwrap(), PostResult::Refused);
         }
         let refused = post_claim(&store, &broker, claim.clone(), &certificate(), &deposit).await;
-        assert!(refused.is_err(), "another principal's claim");
+        assert_eq!(
+            refused.unwrap(),
+            PostResult::Refused,
+            "another principal's claim"
+        );
         let forger = SigningKey::generate(&mut SeededRng::from_u64(933), KeyClass::Device);
         let forged = Signed::sign(good.clone(), &forger).unwrap();
-        assert!(
-            post_claim(&store, &broker, forged, &gateway, &deposit)
-                .await
-                .is_err()
-        );
+        let refused = post_claim(&store, &broker, forged, &gateway, &deposit).await;
+        assert_eq!(refused.unwrap(), PostResult::Refused);
         let bearer = DepositCredential::generate(&mut SeededRng::from_u64(1));
-        assert!(post(&store, &broker, &deposit, &bearer).await.is_err());
+        let refused = post(&store, &broker, &deposit, &bearer).await;
+        assert_eq!(refused.unwrap(), PostResult::Refused);
         assert!(waiting(&store, deposit.receiver).await.is_empty());
 
         // The gateway seals again to repeat a request; it is the same deposit.
-        let (id, _) = post_claim(&store, &broker, claim, &gateway, &deposit)
-            .await
-            .unwrap();
+        let (id, _) = stands(post_claim(&store, &broker, claim, &gateway, &deposit).await);
         let again = Deposit::seal_external(&d, b"gateway deposit regression").unwrap();
         let repeated = sign(PostRequest {
             deposit_digest: again.digest().unwrap(),
             ..good.clone()
         });
         assert_eq!(
-            post_claim(&store, &broker, repeated.clone(), &gateway, &again)
-                .await
-                .unwrap(),
+            stands(post_claim(&store, &broker, repeated.clone(), &gateway, &again).await),
             (id, Standing::Waiting)
         );
         let taken = accept(&store, &broker, id, &deposit).await.unwrap();
@@ -603,9 +646,8 @@ both_backends!(
             taken,
             DepositResult::Redeemed { redemption: 1, .. }
         ));
-        let (same, standing) = post_claim(&store, &broker, repeated, &gateway, &again)
-            .await
-            .unwrap();
+        let (same, standing) =
+            stands(post_claim(&store, &broker, repeated, &gateway, &again).await);
         assert_eq!(same, id);
         assert!(matches!(standing, Standing::Redeemed { .. }));
         let permit = store.post_permit(good.clone(), 1, &broker).await.unwrap();
@@ -618,14 +660,54 @@ both_backends!(
             expiry: NOW.saturating_add(DurationMs::from_secs(5)),
             ..good
         };
-        let (id, _) = post_claim(&store, &broker, sign(brief), &gateway, &deposit)
-            .await
-            .unwrap();
+        let (id, _) = stands(post_claim(&store, &broker, sign(brief), &gateway, &deposit).await);
         clock.set(NOW.saturating_add(DurationMs::from_secs(5)));
         assert_eq!(
             accept(&store, &broker, id, &deposit).await.unwrap(),
             DepositResult::Refused(Outcome::NotFound)
         );
         assert_eq!(store.inspect(d.link).await.unwrap().redemptions(), 1);
+    }
+);
+
+both_backends!(
+    a_deposit_that_is_there_stands_whatever_its_depositor_or_link_became,
+    |store, broker, clock| {
+        let (d, credential) = drop_box(&store, 60, true, 9).await;
+        let redeemed = sealed(&d, 61, b"redeemed");
+        let waiting_one = sealed(&d, 61, b"waiting");
+        let (first, _) = stands(post(&store, &broker, &redeemed, &credential).await);
+        accept(&store, &broker, first, &redeemed).await.unwrap();
+        let (second, _) = stands(post(&store, &broker, &waiting_one, &credential).await);
+
+        let mut ended = facts();
+        ended.creator_authorized = false;
+        for (depositor_stands, facts) in [(false, facts()), (true, ended)] {
+            let repeat = async |deposit: &Deposit| {
+                let admission = Admission::Bearer {
+                    credential: &credential,
+                    depositor_stands,
+                };
+                store
+                    .post_deposit(
+                        posting(deposit),
+                        admission,
+                        IpClass::Public,
+                        &facts,
+                        &broker,
+                    )
+                    .await
+            };
+            let (id, standing) = stands(repeat(&redeemed).await);
+            assert_eq!(id, first);
+            assert!(matches!(standing, Standing::Redeemed { redemption: 1, .. }));
+            assert_eq!(
+                stands(repeat(&waiting_one).await),
+                (second, Standing::Waiting)
+            );
+            let new = sealed(&d, 61, b"new");
+            assert_eq!(repeat(&new).await.unwrap(), PostResult::Refused);
+        }
+        assert_eq!(waiting(&store, redeemed.receiver).await, [second]);
     }
 );

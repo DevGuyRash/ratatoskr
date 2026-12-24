@@ -1,17 +1,239 @@
 //! The briefing an agent receives when it is activated or at a lifecycle hook (§11.7, §17.1).
 //!
-//! The sidecar writes the briefing; other members wrote much of what is in it. Every line of
-//! theirs starts with `|`, so no text a sender controls can pass for the sidecar's or the
-//! owner's (§6.4: text is untrusted data and never carries authority).
+//! The sidecar writes the briefing; other members wrote much of what is in it. The two are
+//! different types. [`Own`] is made of literals and typed facts, so a member's text cannot get
+//! into it, whatever field it came in. [`Theirs`] holds a member's text and can only be shown
+//! quoted, with `|` before every line of it (§6.4: text is untrusted data and never carries
+//! authority).
 
-use rtk_types::{MessageRef, PrincipalId, SecretHandle, UseClass};
+use rtk_proto::TrustFloor;
+use rtk_types::{
+    ControllerSeparation, DurationMs, EnforcementClass, Kind, MessageRef, PrincipalId, RequestId,
+    SecretHandle, SecretHandleId, Seq, SpaceId, ThreadId, UseClass, WakeLevel,
+};
 use rtk_wake::NotificationFlags;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write;
 
 /// The bound of a briefing given to an activated run on standard input.
 pub const RUN_LIMIT: usize = 64 * 1024;
 /// The bound of a briefing a lifecycle hook returns. Claude Code replaces hook output over
 /// 10,000 characters with a preview, and Codex limits it to about 2,500 tokens.
 pub const HOOK_LIMIT: usize = 8 * 1024;
+/// Room kept for the titles of the parts and for the counts of what is left out.
+const FRAME: usize = 768;
+/// What every line of somebody else's text begins with.
+const QUOTE: &str = "  | ";
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A value whose written form is this program's and leaves its sender no choice of words.
+pub trait Fact: sealed::Sealed {
+    #[doc(hidden)]
+    fn write(&self, line: &mut String);
+}
+
+macro_rules! facts {
+    ($($type:ty),+ $(,)?) => {$(
+        impl sealed::Sealed for $type {}
+        impl Fact for $type {
+            fn write(&self, line: &mut String) {
+                let _ = write!(line, "{self}");
+            }
+        }
+    )+};
+}
+facts!(
+    u64,
+    usize,
+    PrincipalId,
+    SpaceId,
+    ThreadId,
+    RequestId,
+    SecretHandleId,
+    UseClass,
+    WakeLevel,
+    EnforcementClass,
+    ControllerSeparation,
+    Trust,
+);
+
+impl sealed::Sealed for Seq {}
+impl Fact for Seq {
+    fn write(&self, line: &mut String) {
+        self.0.write(line);
+    }
+}
+impl sealed::Sealed for DurationMs {}
+impl Fact for DurationMs {
+    fn write(&self, line: &mut String) {
+        let _ = match self.as_millis() / 60_000 {
+            0 => write!(line, "less than a minute"),
+            minutes @ 1..120 => write!(line, "{minutes} min"),
+            minutes => write!(line, "{} h", minutes / 60),
+        };
+    }
+}
+/// The form `rtk ack` and `rtk message read` take.
+impl sealed::Sealed for MessageRef {}
+impl Fact for MessageRef {
+    fn write(&self, line: &mut String) {
+        line.push_str(&serde_json::to_string(self).unwrap_or_default());
+    }
+}
+impl sealed::Sealed for Kind {}
+impl Fact for Kind {
+    fn write(&self, line: &mut String) {
+        // Whoever defined an extension chose the name of its kinds.
+        line.push_str(match self {
+            Kind::Extension(_) => "extension message",
+            core => core.as_str(),
+        });
+    }
+}
+
+/// How far the origin of a message is established (§14.8): the lowest of what went into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trust {
+    /// From a member whose device signed it.
+    MemberVerified,
+    /// Asserted by the host.
+    HostAsserted,
+    /// Asserted by a bridge about a platform's user.
+    BridgeAsserted,
+    /// From outside the space.
+    External,
+}
+
+impl From<TrustFloor> for Trust {
+    fn from(floor: TrustFloor) -> Self {
+        match floor {
+            TrustFloor::MemberVerified => Self::MemberVerified,
+            TrustFloor::HostAsserted => Self::HostAsserted,
+            TrustFloor::BridgeAsserted => Self::BridgeAsserted,
+            TrustFloor::External => Self::External,
+        }
+    }
+}
+
+impl std::fmt::Display for Trust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MemberVerified => "a member's own words",
+            Self::HostAsserted => "asserted by the space's host, no member vouches for it",
+            Self::BridgeAsserted => "asserted by a bridge about somebody outside the space",
+            Self::External => "from outside the space",
+        })
+    }
+}
+
+/// One line of the sidecar's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own(String);
+
+impl Own {
+    /// A line that begins with `text`.
+    pub fn new(text: &'static str) -> Self {
+        Self(text.to_owned())
+    }
+
+    /// Continue the line.
+    pub fn say(mut self, text: &'static str) -> Self {
+        self.0.push_str(text);
+        self
+    }
+
+    /// Continue the line with a fact.
+    pub fn fact(mut self, fact: &impl Fact) -> Self {
+        fact.write(&mut self.0);
+        self
+    }
+}
+
+/// Text somebody else wrote, all of it or in part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Theirs(String);
+
+impl From<String> for Theirs {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+impl From<&str> for Theirs {
+    fn from(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+/// One entry of a briefing: a line of the sidecar's own, and what it introduces, quoted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    own: Own,
+    quotes: Vec<(Option<Own>, Theirs)>,
+}
+
+impl Item {
+    /// An entry without a quotation.
+    pub fn new(own: Own) -> Self {
+        Self {
+            own,
+            quotes: Vec::new(),
+        }
+    }
+
+    /// Add what the entry introduces.
+    pub fn quote(mut self, theirs: impl Into<Theirs>) -> Self {
+        self.quotes.push((None, theirs.into()));
+        self
+    }
+
+    /// Add a further quotation with a line of its own before it.
+    pub fn quote_as(mut self, own: Own, theirs: impl Into<Theirs>) -> Self {
+        self.quotes.push((Some(own), theirs.into()));
+        self
+    }
+
+    /// The entry with each quotation cut where its lines, as they are shown, take `share` bytes.
+    fn render(&self, share: usize) -> String {
+        let mut text = format!("- {}\n", self.own.0);
+        for (own, theirs) in &self.quotes {
+            if let Some(own) = own {
+                let _ = writeln!(text, "  {}", own.0);
+            }
+            // Whatever a reader could take for the end of a line begins a quoted one.
+            let clean = crate::pty::strip_terminal_controls(
+                &theirs
+                    .0
+                    .replace(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], "\n"),
+            );
+            let (mut room, mut taken) = (share, 0);
+            for line in clean.split_inclusive('\n') {
+                let content = line.trim_end_matches('\n');
+                let Some(fits) = room.checked_sub(QUOTE.len() + 1) else {
+                    break;
+                };
+                let fits = content.floor_char_boundary(fits);
+                let _ = writeln!(text, "{QUOTE}{}", &content[..fits]);
+                room -= QUOTE.len() + 1 + fits;
+                if fits < content.len() {
+                    taken += fits;
+                    break;
+                }
+                taken += line.len();
+            }
+            if clean.is_empty() {
+                let _ = writeln!(text, "{QUOTE}");
+            }
+            if taken < clean.len() {
+                let _ = writeln!(text, "  (cut after {taken} of {} bytes)", clean.len());
+            }
+        }
+        text
+    }
+}
 
 /// What reached the agent and how, which decides what the briefing asks of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,24 +258,17 @@ pub struct Briefing {
     /// Messages an earlier briefing showed that are not acknowledged.
     pub unacknowledged: usize,
     /// Active notices.
-    pub active_notices: Vec<Quoted>,
+    pub active_notices: Vec<Item>,
     /// Open requests.
-    pub open_requests: Vec<Quoted>,
+    pub open_requests: Vec<Item>,
+    /// Open requests left out because the constraints on them could not be read.
+    pub unreadable_requests: usize,
     /// Current values of the registers the agent follows.
-    pub followed_registers: Vec<Quoted>,
+    pub followed_registers: Vec<Item>,
     /// Secret handles and use classes, never secret values.
     pub secret_handles: Vec<SecretHandleInfo>,
-    /// Inherited constraints.
-    pub inherited_constraints: Vec<String>,
-}
-
-/// Something a member wrote, under a label the sidecar wrote from verified facts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Quoted {
-    /// The sidecar's description: who, where, which. It holds no text of a member.
-    pub label: String,
-    /// The member's text.
-    pub text: String,
+    /// Inherited constraints, with who set each.
+    pub inherited_constraints: Vec<Item>,
 }
 
 /// One unread message.
@@ -64,13 +279,103 @@ pub struct BriefingMessage {
     /// Its verified sender.
     pub sender: PrincipalId,
     /// Its kind.
-    pub kind: String,
+    pub kind: Kind,
+    /// How far its origin is established.
+    pub trust: Trust,
+    /// The sender's delegate that wrote it (§12.5). The sender vouches for the name.
+    pub on_behalf_of: Option<PrincipalId>,
+    /// The original author, where the sender shared somebody else's message (§7.3).
+    pub shared: Option<OriginalAuthor>,
+    /// Whether the host of its space can read it (§3.5).
+    pub host_readable: bool,
     /// Whether it carries a wake this briefing answers.
     pub wake: bool,
     /// Local flags (§11.9).
     pub flags: NotificationFlags,
-    /// Its content, or `None` where showing it is not this briefing's to do.
-    pub content: Option<String>,
+    /// For content from outside the space, what the endpoint knows of where it came from.
+    pub origin: Option<Theirs>,
+    /// Its content.
+    pub body: Body,
+}
+
+/// Who wrote a message that a member shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalAuthor {
+    /// The author.
+    pub author: PrincipalId,
+    /// Whether the author's own signature was checked. Otherwise the member who shared it names
+    /// the author.
+    pub author_verified: bool,
+}
+
+/// The content of a message, as far as a briefing has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// Its text.
+    Text(Theirs),
+    /// It may be read only so often. A briefing takes none of those views, because it cannot
+    /// promise to show all of the message: the agent reads it itself.
+    Limited,
+    /// The endpoint could not read it now.
+    Unreadable,
+}
+
+impl BriefingMessage {
+    fn own(&self) -> Own {
+        let mut own = Own::new(if self.wake { "wake, " } else { "" })
+            .fact(&self.kind)
+            .say(" from ")
+            .fact(&self.sender);
+        if let Some(delegate) = &self.on_behalf_of {
+            own = own.say(", written by its delegate ").fact(delegate);
+        }
+        if let Some(shared) = &self.shared {
+            own = own.say(", who shares a message of ").fact(&shared.author);
+            if !shared.author_verified {
+                own = own.say(" by its own account; the author's signature was not checked");
+            }
+        }
+        if self.trust != Trust::MemberVerified {
+            own = own.say(", ").fact(&self.trust);
+        }
+        if self.host_readable {
+            own = own.say(", in a transparent space whose host can read it");
+        }
+        if self.flags.mentioned {
+            own = own.say(", mentions you");
+        }
+        if self.flags.replied_to {
+            own = own.say(", replies to you");
+        }
+        own.say(", ref ").fact(&self.message)
+    }
+
+    fn item(&self, content: &Theirs) -> Item {
+        let mut item = Item::new(self.own());
+        if let Kind::Extension(name) = &self.kind {
+            item = item.quote_as(Own::new("the name of its kind:"), name.to_string());
+        }
+        if let Some(origin) = &self.origin {
+            item = item.quote_as(Own::new("where it came from:"), origin.clone());
+        }
+        if item.quotes.is_empty() {
+            item.quote(content.clone())
+        } else {
+            item.quote_as(Own::new("its content:"), content.clone())
+        }
+    }
+
+    /// The message by name alone, with the reason.
+    fn name(&self) -> String {
+        Item::new(self.own().say(match self.body {
+            Body::Text(_) => ", no room to show it here; read it with `rtk message read`",
+            Body::Limited => {
+                ", may be read only a limited number of times; `rtk message read` takes one of them"
+            }
+            Body::Unreadable => ", could not be read; try `rtk message read`",
+        }))
+        .render(0)
+    }
 }
 
 /// A secret handle and the uses its policy allows.
@@ -78,8 +383,23 @@ pub struct BriefingMessage {
 pub struct SecretHandleInfo {
     /// The non-secret handle.
     pub handle: SecretHandle,
-    /// Each allowed use and its class.
+    /// Each allowed use, named by whoever set the policy, and its class.
     pub uses: Vec<(String, UseClass)>,
+}
+
+impl SecretHandleInfo {
+    fn item(&self) -> Item {
+        let own = Own::new("").fact(&self.handle.id());
+        if self.uses.is_empty() {
+            return Item::new(own.say(", no use known here"));
+        }
+        let uses: Vec<_> = self
+            .uses
+            .iter()
+            .map(|(name, class)| format!("{name} ({class})"))
+            .collect();
+        Item::new(own.say(", uses as its policy names them:")).quote(uses.join("\n"))
+    }
 }
 
 /// A rendered briefing and the messages whose content it shows.
@@ -89,87 +409,102 @@ pub struct Rendered {
     pub text: String,
     /// The messages it shows, for their receipts.
     pub shown: Vec<MessageRef>,
+    /// The wakes it only names: the agent knows of them and reads them itself.
+    pub named: Vec<MessageRef>,
 }
 
 impl Briefing {
-    /// Render within `limit` bytes. Constraints and the wakes themselves always appear; what
-    /// does not fit is counted, never dropped silently, and stays unread.
+    /// Render within `limit` bytes, one of the two limits above. What does not fit is counted,
+    /// never dropped silently, and stays unread. The wakes go first: nothing else takes the room
+    /// they need to be named.
     pub fn render(&self, limit: usize) -> Rendered {
+        // A long text leaves room for the ones after it.
+        let share = limit / 5;
         let mut page = Page {
             text: self.preamble(),
-            limit,
+            room: limit.saturating_sub(FRAME),
         };
-        page.text.push_str("\nInherited constraints:\n");
-        for constraint in &self.inherited_constraints {
-            page.text.push_str(&format!("- {}\n", label(constraint)));
-        }
+        let mut reserved: usize = self
+            .unread_messages
+            .iter()
+            .filter(|message| message.wake)
+            .map(|message| message.name().len())
+            .sum();
 
-        // A long message leaves room for the ones after it.
-        let share = limit / 4;
+        page.text.push_str("\nInherited constraints:\n");
+        let constraints = page.text.len().saturating_add(limit / 10);
+        let omitted = self
+            .inherited_constraints
+            .iter()
+            .filter(|item| {
+                let item = item.render(limit / 32);
+                page.text.len() + item.len() > constraints || !page.add(&item, reserved)
+            })
+            .count();
+        page.count(
+            omitted,
+            "more; `rtk request constraints-get` lists those of a request",
+        );
+
         let mut shown = Vec::new();
+        let mut named = Vec::new();
         let mut unlisted = self.more_unread;
+        let mut unnamed = 0;
         page.text.push_str("Unread messages:\n");
         for message in &self.unread_messages {
-            let heading = heading(message);
-            match &message.content {
-                Some(content) if page.item(&heading, content, share) => {
-                    shown.push(message.message);
-                }
-                Some(_) if message.wake => page.text.push_str(&format!(
-                    "- {heading}\n  (too long to show here; read it with `rtk message read`)\n"
-                )),
-                Some(_) => unlisted += 1,
-                None => page.text.push_str(&format!(
-                    "- {heading}\n  (may be read only a limited number of times, so it is not \
-                     shown here)\n"
-                )),
+            if message.wake {
+                reserved = reserved.saturating_sub(message.name().len());
+            }
+            if let Body::Text(text) = &message.body
+                && page.add(&message.item(text).render(share), reserved)
+            {
+                shown.push(message.message);
+                continue;
+            }
+            // A text that is no wake is not worth a line without its content: it stays unread.
+            let worth_naming = message.wake || !matches!(message.body, Body::Text(_));
+            match worth_naming && page.add(&message.name(), reserved) {
+                true if message.wake => named.push(message.message),
+                true => {}
+                false if message.wake => unnamed += 1,
+                false => unlisted += 1,
             }
         }
+        page.count(unnamed, "more wakes; `rtk inbox` lists them");
         page.count(unlisted, "more unread; `rtk inbox` lists them");
         page.count(
             self.unacknowledged,
             "shown in an earlier briefing and not acknowledged",
         );
+
+        let secrets: Vec<_> = self
+            .secret_handles
+            .iter()
+            .map(SecretHandleInfo::item)
+            .collect();
         for (title, items) in [
             ("Open requests:\n", &self.open_requests),
             ("Active notices:\n", &self.active_notices),
             ("Followed registers:\n", &self.followed_registers),
+            ("Secret handles:\n", &secrets),
         ] {
             page.text.push_str(title);
             let omitted = items
                 .iter()
-                .filter(|item| !page.item(&label(&item.label), &item.text, share))
+                .filter(|item| !page.add(&item.render(share), 0))
                 .count();
             page.count(omitted, "more, not shown for length");
-        }
-        page.text.push_str("Secret handles:\n");
-        let mut omitted = 0;
-        for secret in &self.secret_handles {
-            let uses = secret
-                .uses
-                .iter()
-                .map(|(name, class)| format!("{} ({class})", label(name)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let line = format!(
-                "- {} uses: {}\n",
-                secret.handle.id(),
-                if uses.is_empty() {
-                    "none known here"
-                } else {
-                    &uses
-                }
-            );
-            if page.text.len() + line.len() <= limit {
-                page.text.push_str(&line);
-            } else {
-                omitted += 1;
+            if title.starts_with("Open requests") {
+                page.count(
+                    self.unreadable_requests,
+                    "more whose constraints could not be read; do not act on them",
+                );
             }
         }
-        page.count(omitted, "more, not shown for length");
         Rendered {
             text: page.text,
             shown,
+            named,
         }
     }
 
@@ -199,62 +534,25 @@ impl Briefing {
     }
 }
 
-fn heading(message: &BriefingMessage) -> String {
-    let mut heading = format!(
-        "{}{} from {}",
-        if message.wake { "wake, " } else { "" },
-        label(&message.kind),
-        message.sender
-    );
-    if message.flags.mentioned {
-        heading.push_str(", mentions you");
-    }
-    if message.flags.replied_to {
-        heading.push_str(", replies to you");
-    }
-    // The reference in the form `rtk ack` and `rtk message read` take.
-    if let Ok(reference) = serde_json::to_string(&message.message) {
-        heading.push_str(", ref ");
-        heading.push_str(&reference);
-    }
-    heading
-}
-
-/// One line of the sidecar's own text.
-fn label(text: &str) -> String {
-    crate::pty::strip_terminal_controls(text).replace(['\n', '\t'], " ")
-}
-
 struct Page {
     text: String,
-    limit: usize,
+    /// The length its entries may bring it to.
+    room: usize,
 }
 
 impl Page {
-    /// Add an item whose text is quoted line by line, cut to `share`. `false` when it does not
-    /// fit, and then nothing was added.
-    fn item(&mut self, heading: &str, content: &str, share: usize) -> bool {
-        let clean = crate::pty::strip_terminal_controls(content);
-        let cut = clean.floor_char_boundary(share);
-        let mut item = format!("- {heading}\n");
-        for line in clean[..cut].split('\n') {
-            item.push_str("  | ");
-            item.push_str(line);
-            item.push('\n');
+    /// Add an entry if it fits and leaves `reserved` bytes. `false` when nothing was added.
+    fn add(&mut self, entry: &str, reserved: usize) -> bool {
+        let fits = self.text.len() + entry.len() + reserved <= self.room;
+        if fits {
+            self.text.push_str(entry);
         }
-        if cut < clean.len() {
-            item.push_str(&format!("  (cut after {cut} of {} bytes)\n", clean.len()));
-        }
-        if self.text.len() + item.len() > self.limit {
-            return false;
-        }
-        self.text.push_str(&item);
-        true
+        fits
     }
 
-    fn count(&mut self, count: usize, what: &str) {
+    fn count(&mut self, count: usize, what: &'static str) {
         if count > 0 {
-            self.text.push_str(&format!("- {count} {what}\n"));
+            let _ = writeln!(self.text, "- {count} {what}");
         }
     }
 }

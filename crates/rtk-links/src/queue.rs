@@ -54,7 +54,12 @@ pub struct Posting {
 #[derive(Clone, Copy)]
 pub enum Admission<'a> {
     /// The bearer factor out of the box's sealed descriptor (L1, L2).
-    Bearer(&'a DepositCredential),
+    Bearer {
+        credential: &'a DepositCredential,
+        /// Whether the depositor of a secret is one the log shows, that signed for it and is not
+        /// revoked. This only keeps a new deposit out: one that is there stands.
+        depositor_stands: bool,
+    },
     /// The claim of the link's gateway, whose signature the caller verified (L3).
     Gateway {
         claim: &'a PostRequest,
@@ -64,6 +69,10 @@ pub enum Admission<'a> {
 
 /// Where a deposit stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one is made for each question asked and matched at once"
+)]
 pub enum Standing {
     /// It waits for its receiver.
     Waiting,
@@ -74,6 +83,23 @@ pub enum Standing {
         /// Where the receiver's message was sequenced, once it was.
         landed: Option<SignedAnnotation>,
     },
+}
+
+/// What became of a posting. An error in its place is a fault, never a verdict on the deposit or
+/// its link, and means that this call queued nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one is made for each posting and matched at once"
+)]
+pub enum PostResult {
+    /// The deposit or its link does not allow it: nothing was queued.
+    Refused,
+    /// The commit failed: it may be in the queue.
+    InDoubt,
+    /// The deposit with this ID is there, from this call or an earlier one.
+    Stands([u8; 32], Standing),
 }
 
 /// One waiting deposit in its space's queue.
@@ -125,6 +151,14 @@ fn content_key(id: [u8; 32]) -> StoreResult<DedupKey> {
 }
 fn redeemed_key(id: [u8; 32]) -> StoreResult<DedupKey> {
     tagged("ratatoskr.link.deposit-redeemed/1", &id)
+}
+
+/// A gateway's post is named by its request, so that a repeated one is the same deposit.
+fn gateway_key(claim: &PostRequest, gateway: PrincipalId) -> StoreResult<DedupKey> {
+    tagged(
+        "ratatoskr.gateway.post/1",
+        &(claim.link, gateway, claim.request),
+    )
 }
 
 async fn load_queue<T: ApplyTxn>(tx: &mut T, space: SpaceId) -> StoreResult<Queue> {
@@ -191,6 +225,23 @@ async fn save_redeemed<T: ApplyTxn>(
         .await
 }
 
+/// When the first of the deposits that wait in `space` lapses, if any does. This only reads, so it
+/// needs no lease: a broker asks it of every space before it wakes one.
+pub async fn first_lapse<P: JournalApplier>(
+    primary: &P,
+    space: SpaceId,
+) -> Result<Option<Timestamp>> {
+    let mut tx = primary
+        .begin_apply(
+            rtk_store::JournalKind::Authority,
+            rtk_proto::Scope::Space(space),
+            None,
+        )
+        .await?;
+    let queue = load_queue(&mut tx, space).await?;
+    Ok(queue.values().map(|waiting| waiting.expires).min())
+}
+
 impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// The space's queue without what lapsed, whose ciphertext this deletes.
     async fn queue(&self, tx: &mut P::ApplyTxn) -> Result<(Queue, bool)> {
@@ -202,7 +253,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
 
     /// Queue a posting for its receiver. A deposit is named by its content (and one through a
     /// gateway by the gateway's request), so posting it again is the same deposit: the one still
-    /// waiting, or the redemption it already had, which uses the link no second time.
+    /// waiting, or the redemption it already had, which uses the link no second time, whatever
+    /// has become of the link or the depositor since.
     pub async fn post_deposit(
         &self,
         posting: Posting,
@@ -210,7 +262,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         ip: IpClass,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
-    ) -> Result<([u8; 32], Standing)> {
+    ) -> Result<PostResult> {
         if !facts.rate_allowed {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
         }
@@ -223,19 +275,24 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .as_ref()
             .is_some_and(|card| card.len() > MAX_INTRODUCTION)
         {
-            return Err(Error::malformed());
+            return Ok(PostResult::Refused);
         }
-        let row = self.inspect(deposit.link).await?;
+        let Some(row) = self.find(deposit.link).await? else {
+            return Ok(PostResult::Refused);
+        };
         let declaration = row.declaration().clone();
         let level = declaration.level;
         let checked = deposit.clone();
-        let digest = broker
+        let checked = broker
             .compute
             .submit(move || {
                 checked.check(&declaration)?;
                 checked.digest()
             })?
-            .await??;
+            .await?;
+        let Ok(digest) = checked else {
+            return Ok(PostResult::Refused);
+        };
         if deposit.secret != authorization.is_some()
             || deposit.secret != introduction.is_some()
             || authorization.as_ref().is_some_and(|authorization| {
@@ -245,32 +302,34 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                     || a.digest != digest
             })
         {
-            return Err(Error::hidden());
+            return Ok(PostResult::Refused);
         }
         let mut tx = self.current().await?;
         let now = self.clock.now();
-        let row: LinkRecord = decode(
-            &tx.get_sequenced(StateTable::Registers, row_key(deposit.link))
-                .await?
-                .ok_or_else(Error::hidden)?,
-        )?;
-        if row.declaration().verb != LinkVerb::Post {
-            return Err(Error::hidden());
-        }
-        let (id, claimed) = match admission {
-            Admission::Bearer(credential)
-                if matches!(level, LinkLevel::L1 | LinkLevel::L2)
-                    && row
-                        .credential_hash
-                        .is_some_and(|hash| credential.matches(&hash)) =>
+        let Some(row) = tx
+            .get_sequenced(StateTable::Registers, row_key(deposit.link))
+            .await?
+        else {
+            return Ok(PostResult::Refused);
+        };
+        let row: LinkRecord = decode(&row)?;
+        let (id, claimed, depositor_stands) = match admission {
+            Admission::Bearer {
+                credential,
+                depositor_stands,
+            } if row
+                .deposit_credential()
+                .is_some_and(|hash| credential.matches(&hash)) =>
             {
                 (
                     tagged("ratatoskr.link.deposit-id/1", &(deposit.link, digest))?.0,
                     row.declaration().expiry,
+                    depositor_stands,
                 )
             }
             Admission::Gateway { claim, principal }
-                if level == LinkLevel::L3
+                if row.declaration().verb == LinkVerb::Post
+                    && level == LinkLevel::L3
                     && claim.space == self.space
                     && claim.link == deposit.link
                     && claim.deposit_digest == digest
@@ -282,71 +341,71 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                         .as_ref()
                         .is_some_and(|gateway| gateway.principal == principal) =>
             {
-                (
-                    tagged(
-                        "ratatoskr.gateway.post/1",
-                        &(deposit.link, principal, claim.request),
-                    )?
-                    .0,
-                    claim.expiry,
-                )
+                (gateway_key(claim, principal)?.0, claim.expiry, true)
             }
-            _ => return Err(Error::hidden()),
+            _ => return Ok(PostResult::Refused),
         };
         if let Some(redeemed) = load_redeemed(&mut tx, id).await? {
-            return Ok((id, redeemed.standing()));
+            return Ok(PostResult::Stands(id, redeemed.standing()));
         }
-        row.check(facts, now)?;
         let (mut queue, _) = self.queue(&mut tx).await?;
-        if !queue.contains_key(&id) {
-            let on_link = queue
-                .values()
-                .filter(|waiting| waiting.link == deposit.link);
-            let for_receiver = queue
-                .values()
-                .filter(|waiting| waiting.receiver == deposit.receiver)
-                .count();
-            if queue.len() >= MAX_SPACE_WAITING
-                || for_receiver >= MAX_RECEIVER_WAITING
-                || on_link.clone().count() >= MAX_LINK_WAITING
-                || (deposit.secret
-                    && on_link
-                        .filter(|waiting| waiting.depositor == deposit.depositor)
-                        .count()
-                        >= MAX_DEPOSITOR_WAITING)
-            {
-                return Err(Error::new(Outcome::Overloaded, "waiting deposits"));
-            }
-            queue.insert(
-                id,
-                Waiting {
-                    link: deposit.link,
-                    receiver: deposit.receiver,
-                    depositor: deposit.depositor,
-                    secret: deposit.secret,
-                    digest,
-                    ip,
-                    posted: now,
-                    expires: if deposit.secret {
-                        claimed
-                    } else {
-                        claimed.min(now.saturating_add(PLAIN_WAIT))
-                    },
-                },
-            );
-            let task = DepositTask {
-                id,
-                declaration: row.declaration().clone(),
-                deposit,
-                authorization,
-                introduction,
-            };
-            tx.put_sequenced(StateTable::Registers, content_key(id)?, encode(&task)?)
-                .await?;
+        if queue.contains_key(&id) {
+            return Ok(PostResult::Stands(id, Standing::Waiting));
         }
+        if !depositor_stands || row.check(facts, now).is_err() {
+            return Ok(PostResult::Refused);
+        }
+        let on_link = queue
+            .values()
+            .filter(|waiting| waiting.link == deposit.link);
+        let for_receiver = queue
+            .values()
+            .filter(|waiting| waiting.receiver == deposit.receiver)
+            .count();
+        if queue.len() >= MAX_SPACE_WAITING
+            || for_receiver >= MAX_RECEIVER_WAITING
+            || on_link.clone().count() >= MAX_LINK_WAITING
+            || (deposit.secret
+                && on_link
+                    .filter(|waiting| waiting.depositor == deposit.depositor)
+                    .count()
+                    >= MAX_DEPOSITOR_WAITING)
+        {
+            return Err(Error::new(Outcome::Overloaded, "waiting deposits"));
+        }
+        queue.insert(
+            id,
+            Waiting {
+                link: deposit.link,
+                receiver: deposit.receiver,
+                depositor: deposit.depositor,
+                secret: deposit.secret,
+                digest,
+                ip,
+                posted: now,
+                expires: if deposit.secret {
+                    claimed
+                } else {
+                    claimed.min(now.saturating_add(PLAIN_WAIT))
+                },
+            },
+        );
+        let task = DepositTask {
+            id,
+            declaration: row.declaration().clone(),
+            deposit,
+            authorization,
+            introduction,
+        };
+        tx.put_sequenced(StateTable::Registers, content_key(id)?, encode(&task)?)
+            .await?;
         save_queue(&mut tx, self.space, &queue).await?;
-        tx.commit().await?;
-        Ok((id, Standing::Waiting))
+        let committed =
+            tx.commit().await.is_ok() && rtk_env::failpoint!("links.after_deposit_commit").is_ok();
+        Ok(match committed {
+            true => PostResult::Stands(id, Standing::Waiting),
+            false => PostResult::InDoubt,
+        })
     }
 
     /// [`Self::post_deposit`] of a gateway: its device-signed claim names the ciphertext, and
@@ -358,16 +417,21 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         deposit: Deposit,
         facts: &ActionFacts,
         broker: &BrokerSigner<'_>,
-    ) -> Result<([u8; 32], Standing)> {
+    ) -> Result<PostResult> {
         uniform(async {
             let principal = gateway.principal;
-            let claim = broker
+            let verified = broker
                 .compute
                 .submit(move || {
-                    claim.verify(&gateway.device_key)?;
-                    Ok::<_, Error>(claim.statement)
+                    claim
+                        .verify(&gateway.device_key)
+                        .is_ok()
+                        .then_some(claim.statement)
                 })?
-                .await??;
+                .await?;
+            let Some(claim) = verified else {
+                return Ok(PostResult::Refused);
+            };
             let ip = claim.ip;
             self.post_deposit(
                 Posting {
@@ -426,6 +490,15 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .map(|_| Standing::Waiting))
     }
 
+    /// Where the post of `gateway` stands that `claim` names, whose signature the caller verified.
+    pub async fn gateway_standing(
+        &self,
+        claim: &PostRequest,
+        gateway: PrincipalId,
+    ) -> Result<Option<Standing>> {
+        self.deposit_standing(gateway_key(claim, gateway)?.0).await
+    }
+
     /// What waits for `receiver`, oldest first within a link and every link in turn, so that a
     /// full box never hides another one's deposits. This also deletes what lapsed.
     pub async fn waiting_deposits(&self, receiver: PrincipalId) -> Result<Vec<DepositHead>> {
@@ -462,16 +535,15 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .collect())
     }
 
-    /// Delete what lapsed, for a space whose boxes nobody asks about any more. Whether anything
-    /// still waits.
-    pub async fn drop_lapsed(&self) -> Result<bool> {
+    /// Delete what lapsed, for a space whose boxes nobody asks about any more.
+    pub async fn drop_lapsed(&self) -> Result<()> {
         let mut tx = self.current().await?;
         let (queue, lapsed) = self.queue(&mut tx).await?;
         if lapsed {
             save_queue(&mut tx, self.space, &queue).await?;
             tx.commit().await?;
         }
-        Ok(!queue.is_empty())
+        Ok(())
     }
 
     /// The waiting deposit `id` for its receiver.

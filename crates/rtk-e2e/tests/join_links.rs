@@ -110,6 +110,7 @@ async fn inbox_has(daemon: &Daemon, space: SpaceId, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, _broker, remote) = strangers(&env, &["", ""]).await;
@@ -266,6 +267,91 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     .await;
 }
 
+/// The way a person takes it: one short command for the link, `rtk` for every step after, and the
+/// confirmation signed for the creator's human as their other device would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
+async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (mut daemons, _broker, remote) = strangers(&env, &["", "", ""]).await;
+    let late = daemons.remove(2);
+    let guest = daemons.remove(1);
+    let mut host = daemons.remove(0);
+    let key = device_key(&mut host).await;
+    let mut people = Vec::new();
+    for daemon in [&host, &guest, &late] {
+        let up = rtk(daemon, &["up", "--broker", &remote]).await;
+        people.push(serde_json::from_value::<DeviceId>(up["device"].clone()).unwrap());
+    }
+    let space = team(&host).await;
+    let id = space.to_string();
+
+    // What the creator reads: the URL, who may come in by it and as what, until when, and what to
+    // do when somebody redeems it.
+    let (status, told) = host.cli_human(&["invite", &id, "--link"]).await;
+    assert!(status.success(), "{told}");
+    let url = told.lines().next().unwrap().to_owned();
+    assert!(url.starts_with("https://"), "{told}");
+    let link = told
+        .split_once("rtk link get ")
+        .and_then(|(_, rest)| rest.split('`').next())
+        .unwrap()
+        .to_owned();
+    for said in [
+        "one person",
+        "guest",
+        "main thread",
+        "24h from now",
+        "rtk join",
+        "rtkd device confirm",
+        "rtk link revoke",
+    ] {
+        assert!(told.contains(said), "{said}: {told}");
+    }
+
+    let redeem = |daemon: &Daemon| {
+        let file = daemon.state.path().join("captures/url");
+        support::private(&file, url.as_bytes());
+        format!("@{}", file.display())
+    };
+    let joining = rtk(&guest, &["join", &redeem(&guest)]).await;
+    let waiting = until("the redeemer reaches the creator", async || {
+        let view = rtk(&host, &["link", "get", &link]).await;
+        view["join"]["redeemers"].get(0).cloned()
+    })
+    .await;
+    assert_eq!(waiting["code"], joining["code"], "both sides show one code");
+    confirm(&host, &key, people[0], &waiting).await;
+    until("the guest is in the space", async || {
+        let found = guest
+            .call::<ops::SpaceGet>(&SpaceRequest { space })
+            .await
+            .reply;
+        matches!(found, Reply::Completed { .. }).then_some(())
+    })
+    .await;
+
+    for (daemon, text) in [(&guest, "hello from outside"), (&host, "welcome in")] {
+        let (_, sent) = daemon
+            .cli(&["send", "--space", &id, "--text", text], None)
+            .await;
+        assert_eq!(sent["reply"]["outcome"], "durably-queued", "{sent}");
+    }
+    inbox_has(&host, space, "hello from outside").await;
+    inbox_has(&guest, space, "welcome in").await;
+
+    // The link admits one: whoever holds the URL afterwards is refused.
+    let (status, refused) = late.cli(&["join", &redeem(&late)], None).await;
+    assert!(!status.success(), "{refused}");
+
+    rtk(&host, &["link", "revoke", &link, "--remove-guests"]).await;
+    until("the guest is out", async || {
+        let view = rtk(&host, &["link", "get", &link]).await;
+        (view["join"]["guests"] == json!([])).then_some(())
+    })
+    .await;
+}
+
 /// The creator's human compares the code and confirms exactly what is rendered, on another
 /// device: `waiting` is the redeemer as `rtk link get` shows it.
 async fn confirm(host: &Daemon, key: &rtk_crypto::SigningKey, device: DeviceId, waiting: &Value) {
@@ -371,6 +457,7 @@ async fn enrolled(machine: &mut Daemon, at: &str) -> rtk_proto::PrincipalCredent
 /// A machine that holds nothing but the org's public trust becomes somebody by a link: it shows a
 /// code, the link's creator compares it, and the machine takes on the identity the link made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, _broker, remote) = strangers(&env, &[""]).await;
@@ -418,6 +505,7 @@ async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
 /// authenticate with their passkey, and only then does the link's creator see them and compare
 /// the code. Without the first ceremony nothing reaches the creator, and the link stays unused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "join and enrollment links are held back; docs/FOLLOWUPS.md, Links"]
 async fn an_enrollment_link_gives_a_person_their_first_device() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let webauthn = format!(

@@ -30,9 +30,16 @@ pub struct DelegateFile {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkFile {
+    /// The creation its creator signed, as `rtk link create` prints it.
     pub creation: PathBuf,
+    /// A private file with the `Authorization` value its readers send.
     pub credential: PathBuf,
-    pub delegate: DelegateFile,
+    /// The assistant the link is for, if it reads through one that has to be examined.
+    #[serde(default)]
+    pub assistant: Option<crate::classification::Assistant>,
+    /// Services besides the gateway that see what the link's readers fetch (§13.6).
+    #[serde(default)]
+    pub services: Vec<crate::DelegateService>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -249,25 +256,20 @@ async fn run_owned(
         &endpoint,
         installation.trust.connector(clock.clone())?,
         &observer,
+        &declaration.placement(),
     )
     .await?;
     let store = EndpointStore::open(config.state.join("gateway.db"))?;
     let auth = AuthStore::new(store, pool.clone(), endpoint.clone());
     for path in &config.examinations {
-        examine(&auth, &config, public_file(path)?).await?;
-    }
-    for delegate in config
-        .delegates
-        .iter()
-        .chain(config.links.iter().map(|link| &link.delegate))
-    {
-        // One that expired or was revoked since is out of service; the others are not.
-        let registered = match token(&delegate.token_file) {
-            Ok(token) => auth.register(delegate.registration.clone(), token).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = registered {
-            report("a configured delegate was not accepted", &error.outcome);
+        let record: crate::classification::ExaminationRecord = public_file(path)?;
+        // A file may stay listed after a newer record was accepted, from a file or from
+        // `rtk gateway examine`.
+        if !auth
+            .superseded(&record.classification.assistant, &record.release)
+            .await?
+        {
+            examine(&auth, &config, record).await?;
         }
     }
     let listener = tokio::net::TcpListener::bind(config.listen)
@@ -356,6 +358,21 @@ async fn serve(
         )
         .await?,
     );
+    // The members are told of a configured delegate before it can read, like of any other.
+    for delegate in &config.delegates {
+        // One that expired or was revoked since is out of service; the others are not.
+        let admitted = match token(&delegate.token_file) {
+            Ok(token) => {
+                gateway
+                    .admit_delegate(delegate.registration.clone(), token)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = admitted {
+            report("a configured delegate was not accepted", &error.outcome);
+        }
+    }
     install_links(config, &gateway, service.installation.trust.broker_key()).await;
     let shutdown = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -472,11 +489,20 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
     loop {
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
+            () = gateway.changed.notified() => {
+                note("members were not told of a change", gateway.publish_inventory().await);
+            }
             _ = feeds.tick() => {
                 note(
                     "revocations and burns were not refreshed",
                     gateway.broker.refresh_authority().await.map_err(Error::from),
                 );
+                let placement = gateway.declaration.placement();
+                note(
+                    "spaces were not reviewed",
+                    crate::inventory::leave_unfit_spaces(&gateway.endpoint, &placement).await,
+                );
+                gateway.broker.flush();
                 note("delegates were not reviewed", gateway.end_orphans().await);
                 note("members were not told of a change", gateway.publish_inventory().await);
                 let directory = handoffs.clone();
@@ -493,6 +519,10 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                 note(
                     "key transparency was not refreshed",
                     session::observe(&gateway.endpoint, &gateway.observer).await,
+                );
+                note(
+                    "the organization's root was not read",
+                    session::root(&gateway.endpoint, &gateway.broker).await,
                 );
                 note(
                     "member identities were not refreshed",
@@ -528,26 +558,20 @@ async fn install_link(
 ) -> Result<()> {
     let credential = private_file(&link.credential)?;
     let credential = Zeroizing::new(
-        String::from_utf8(credential.to_vec()).map_err(|_| Error::from(Outcome::Malformed))?,
+        std::str::from_utf8(&credential)
+            .map_err(|_| Error::from(Outcome::Malformed))?
+            .trim_end()
+            .to_owned(),
     );
     let installed = gateway
         .broker
         .import_gateway_link(public_file(&link.creation)?, credential)
         .await?;
-    let registration = &link.delegate.registration;
-    let context = rtk_sdk::DelegateContext::new(
-        registration.principal,
-        token(&link.delegate.token_file)?,
-        registration.holder,
-        true,
-        rtk_sdk::services::types::RequestId::from_bytes([0; 16]),
-    );
     gateway
         .install_link(
             installed,
-            context,
-            registration.assistant.clone(),
-            registration.services.clone(),
+            link.assistant.clone(),
+            link.services.clone(),
             EndpointStore::open(config.state.join("link-reads.db"))?,
             broker_key,
         )

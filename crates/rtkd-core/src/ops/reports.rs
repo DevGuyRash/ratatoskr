@@ -59,8 +59,7 @@ pub(super) async fn dispatch(
             };
             changed(&context);
             // Every member holds `report` while a moderator is declared, at the sequencer too.
-            super::governance::align_sequencer(&runtime, input.space, Some(queued)).await;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            super::governance::change_answer(operation, &runtime, input.space, queued).await
         }
         (OperationId::ReportRecipients, Request::ReportRecipients(input)) => {
             let policy = endpoint.managed_policy(input.space).await.map_err(domain)?;

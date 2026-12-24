@@ -106,8 +106,9 @@ pub enum OutboxStatus {
     /// Durably queued, not yet prepared or not yet accepted (`durably-queued`).
     Queued,
     /// Durably queued, and not sealed or sent until what the outcome names is resolved:
-    /// `verification-stale` until a comparison verifies the space again (§7.7). It then leaves
-    /// without being queued again.
+    /// `verification-stale` until a comparison verifies the space again (§7.7), or
+    /// `ceremony-required` until its author decides about what was written before a space became
+    /// public (§6.2). It then leaves without being queued again.
     Held(Outcome),
     /// Accepted and sequenced by the broker.
     Accepted {
@@ -265,6 +266,11 @@ pub(crate) struct OutboxEntry {
 }
 
 impl OutboxEntry {
+    /// Whether it was neither accepted nor given up.
+    pub fn waits(&self) -> bool {
+        matches!(self.state, EntryState::Queued | EntryState::Prepared { .. })
+    }
+
     pub fn status(&self) -> OutboxStatus {
         match &self.state {
             EntryState::Queued | EntryState::Prepared { .. } => OutboxStatus::Queued,
@@ -317,9 +323,38 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     ) {
         tx.put(kind::OUTBOX_OPEN, &key, &())
     } else {
+        if matches!(entry.state, EntryState::Failed(_))
+            && let Some(bytes) = body(tx, entry)?
+        {
+            crate::derivation::forget_draft(tx, &crate::store::stored_body(&bytes)?)?;
+        }
         crate::transmission::clear(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
+}
+
+/// Put `entries`, which are all queued, into the places they hold together, in the order given. This
+/// alone changes an entry's place. Its text lies beside it under that place, where [`store`] leaves
+/// whatever is there, so entry and text move as one, and every text is read before any is written.
+fn rearrange(tx: &Tx<'_>, entries: Vec<OutboxEntry>) -> Result<()> {
+    let mut places: Vec<_> = entries.iter().map(|entry| entry.order).collect();
+    places.sort_unstable();
+    let mut moved = Vec::with_capacity(entries.len());
+    for (mut entry, place) in entries.into_iter().zip(places) {
+        let text = body(tx, &entry)?;
+        entry.order = place;
+        moved.push((entry, text));
+    }
+    for (entry, text) in moved {
+        tx.put_with_secret(
+            kind::OUTBOX,
+            &entry_key(entry.space, entry.order),
+            &entry,
+            text.as_ref().map(|text| text.as_slice()),
+        )?;
+        store(tx, &entry)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn body(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Zeroizing<Vec<u8>>>> {
@@ -475,19 +510,66 @@ pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxE
     }
 }
 
-/// Whether `entry` is content nothing of which was sealed yet. A sealed message was verified when
-/// it was sealed, and what follows is that send repeated.
+/// Whether `entry` is content nothing of which was sealed yet.
 fn unsealed_content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    if !matches!(
-        (&entry.kind, &entry.state),
-        (EntryKind::Message, EntryState::Queued)
-    ) {
+    Ok(matches!(entry.state, EntryState::Queued) && content(tx, entry)?)
+}
+
+/// Whether `entry` is content no transport was given yet. Once one was, the space was verified when
+/// it left, and what follows is that send repeated.
+fn unsent_content(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(entry.waits() && !crate::transmission::attempted(ctx, entry.id)? && content(ctx.tx, entry)?)
+}
+
+fn content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    if !matches!(entry.kind, EntryKind::Message) {
         return Ok(false);
     }
     match body(tx, entry)? {
         Some(bytes) => carries_content(&crate::store::stored_body(&bytes)?.payload),
         None => Ok(true),
     }
+}
+
+/// Sealing is not sending: content sealed while `space` was verified, and given to no transport
+/// since, waits as unsealed content does once the verification ran out (§7.7). It leaves the chain,
+/// so that what verifies the space again can go before it.
+fn hold_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    if crate::verification::hold(ctx, &record)?.is_none() {
+        return Ok(());
+    }
+    for entry in entries(ctx.tx, space)? {
+        if matches!(entry.state, EntryState::Prepared { .. }) && unsent_content(ctx, &entry)? {
+            // This queues every later one again.
+            return queue_again(ctx, entry);
+        }
+    }
+    Ok(())
+}
+
+/// The broker refused the message `entry` because the space's policy changed since it was signed,
+/// and looked before that whether it has it. It is signed anew under the policy of now. `false` where
+/// this device knows of no newer one.
+pub(crate) fn signed_before_change(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    let (EntryKind::Message, EntryState::Prepared { header, .. }) = (&entry.kind, &entry.state)
+    else {
+        return Ok(false);
+    };
+    let record = space::load(ctx.tx, entry.space)?;
+    if header.statement.policy_generation >= space::header_generation(ctx.tx, &record)? {
+        return Ok(false);
+    }
+    crate::transmission::clear(ctx.tx, entry.id)?;
+    queue_again(ctx, entry.clone())?;
+    Ok(true)
+}
+
+/// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
+fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
+    unlink_refused(ctx, &entry)?;
+    entry.state = EntryState::Queued;
+    store(ctx.tx, &entry)
 }
 
 /// Whether `payload` says something to the members, as opposed to maintaining the space: who is
@@ -538,7 +620,34 @@ fn next_order(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 
 /// Queue a composed message. The body is sealed into the outbox's secret column; nothing is
 /// encrypted to the group until the entry is prepared.
-pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+pub(crate) fn queue(ctx: &mut Ctx<'_>, compose: Compose) -> Result<OutboxId> {
+    check_wake_targets(ctx, compose.space, &compose.wake_targets)?;
+    queue_checked(ctx, compose)
+}
+
+/// Only members of the space are woken (§11.2): the sender learns now of one that is not.
+pub(crate) fn check_wake_targets(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    targets: &BTreeSet<PrincipalId>,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let members: BTreeSet<_> = space::roster(ctx, space)?
+        .iter()
+        .map(|member| member.principal)
+        .collect();
+    if targets.is_subset(&members) {
+        Ok(())
+    } else {
+        Err(Outcome::NotAdmitted.into())
+    }
+}
+
+/// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
+/// names one that has left since.
+pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);
@@ -621,6 +730,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
         pre_send(ctx, compose.space)?;
+        tell_agent(ctx, compose.space, &compose.payload.kind())?;
     }
     if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
@@ -664,6 +774,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     let default_class = default_op_class(&compose.payload);
     let mut body = SealedBody::new(compose.payload, franking);
     body.lineage = lineage;
+    if crate::transparent::travels(&record, &kind)? {
+        // What everyone can read names no other space.
+        body.lineage
+            .derived_from
+            .retain(|source| source.space == compose.space);
+    }
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
@@ -783,13 +899,22 @@ pub(crate) enum SendGate {
 /// last acknowledged it, a human's endpoint shows exactly what changed and, under
 /// `expansion: hold`, pauses outbound sends until the human confirms it in a ceremony; an
 /// agent's endpoint applies its policy, which validates (acknowledging it) or refuses.
+///
+/// Becoming public is the same to a transparent space (§6.2), whatever its policy says of
+/// expansion: a human confirms it before they send again.
 pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
     let mut record = space::load(ctx.tx, space)?;
-    if record.membership_generation <= record.acknowledged_generation {
+    let grew = record.membership_generation > record.acknowledged_generation;
+    if !grew && !crate::transparent::went_public(ctx, space)? {
         return Ok(SendGate::Open);
     }
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
     if !human {
+        // What an agent wrote before its space became public is refused by itself (`entry_gate`),
+        // and it is told before it writes there again (`tell_agent`).
+        if !grew {
+            return Ok(SendGate::Open);
+        }
         if !space::agent_policy_validates(ctx, &record)? {
             return Ok(SendGate::Refused);
         }
@@ -807,11 +932,57 @@ pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
     })
 }
 
+/// Refuse once what an agent writes to a space that is public since it last wrote there, so that
+/// it knows. Only what it writes itself: a result or a receipt answers somebody else, and nobody
+/// would send it a second time. What it wrote before stays refused.
+fn tell_agent(ctx: &mut Ctx<'_>, space: SpaceId, kind: &Kind) -> Result<()> {
+    if !matches!(kind, Kind::Text | Kind::Notice | Kind::Request)
+        || !crate::transparent::went_public(ctx, space)?
+        || ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human
+    {
+        return Ok(());
+    }
+    // The refusal rolls the transaction back, so that it was told is kept beside it.
+    let first = {
+        let told = ctx.inner.told_public.lock();
+        let mut told = told.unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = told.insert(space);
+        if !first {
+            told.remove(&space);
+        }
+        first
+    };
+    if first {
+        return Err(SdkError::SpaceIsPublic);
+    }
+    let unpublished = crate::transparent::unpublished(ctx, space)?;
+    withdraw_unsent(ctx, unpublished)?;
+    crate::transparent::publish_decided(ctx, space)
+}
+
 fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     match send_gate(ctx, space)? {
         SendGate::Open => Ok(()),
         SendGate::Paused(proposal) => Err(SdkError::CeremonyRequired(proposal)),
         SendGate::Refused => Err(SdkError::Outcome(Outcome::PolicyDenied)),
+    }
+}
+
+/// Whether `payload` only stops content from leaving the space: the end of a bridge's attachment, or an
+/// author's withdrawal of a consent. Nothing holds it up.
+fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
+    match payload {
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
+            if name == crate::bridge_approval::DETACHED =>
+        {
+            Ok(true)
+        }
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::derivation::CONSENT_CONTROL =>
+        {
+            crate::derivation::withdraws(ctx, space, body)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -822,31 +993,33 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
     let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload else {
         return Ok(false);
     };
-    Ok(if name == crate::space_management::LEAVE_CONTROL {
-        true
-    } else if name == space::ADMISSION_CONTROL {
-        verdict(space::check_admission_data(
-            ctx,
-            space,
-            ctx.inner.device,
-            ctx.now,
-            body,
-        ))?
-        .is_ok()
-    } else {
-        // An anchor or a request for one says nothing a member of the group could not compute, and
-        // leaving or still serving a call is no content.
-        #[cfg(feature = "calls")]
-        if crate::calls::without_content(name, body) {
-            return Ok(true);
-        }
-        [
-            crate::newcomer::ANCHOR_CONTROL,
-            crate::newcomer::REQUEST_CONTROL,
-            crate::space_close::CONTROL,
-        ]
-        .contains(&name.as_str())
-    })
+    Ok(
+        if name == crate::space_management::LEAVE_CONTROL || takes_back(ctx, space, payload)? {
+            true
+        } else if name == space::ADMISSION_CONTROL {
+            verdict(space::check_admission_data(
+                ctx,
+                space,
+                ctx.inner.device,
+                ctx.now,
+                body,
+            ))?
+            .is_ok()
+        } else {
+            // An anchor or a request for one says nothing a member of the group could not compute, and
+            // leaving or still serving a call is no content.
+            #[cfg(feature = "calls")]
+            if crate::calls::without_content(name, body) {
+                return Ok(true);
+            }
+            [
+                crate::newcomer::ANCHOR_CONTROL,
+                crate::newcomer::REQUEST_CONTROL,
+                crate::space_close::CONTROL,
+            ]
+            .contains(&name.as_str())
+        },
+    )
 }
 
 /// Sealed controls carry content too. Only authenticated admission protocol facts and
@@ -893,6 +1066,13 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         if verdict(crate::derivation::send_check(ctx, &body.payload))?.is_err() {
             return Ok(SendGate::Refused);
         }
+    }
+    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
+        && crate::transparent::unpublished(ctx, entry.space)?
+            .iter()
+            .any(|unpublished| unpublished.id == entry.id)
+    {
+        return Ok(SendGate::Refused);
     }
     send_gate(ctx, entry.space)
 }
@@ -1119,13 +1299,70 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() {
         return Ok(());
     }
-    // Every outbound pass comes here for every space: one with nothing to send must not make the
-    // pass a durable commit.
-    let Some(entry) = next_open(ctx, &record)? else {
+    // Every outbound pass comes here for a space with an open entry: one that can send nothing
+    // now must not make the pass a durable commit.
+    let Some(mut entry) = next_open(ctx, &record)? else {
         return Ok(());
     };
-    prepare_entry(ctx, &mut record, entry)?;
-    space::store(ctx.tx, &record)
+    if lift_urgent(ctx, &entry)? {
+        record = space::load(ctx.tx, space)?;
+        let Some(first) = next_open(ctx, &record)? else {
+            return Ok(());
+        };
+        entry = first;
+    }
+    if prepare_entry(ctx, &mut record, entry)? {
+        space::store(ctx.tx, &record)?;
+    }
+    Ok(())
+}
+
+/// `first` is next to be sent. While it waits for a person to confirm who joined, whatever takes
+/// something back ([`takes_back`]) goes ahead of it and of everything that waits with it: it is no
+/// use to anybody later. What waits is not sealed, so no link of the sender's chain changes place.
+/// Returns whether the queue changed, and with it the space's record.
+fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
+    let space = first.space;
+    if !held_by_pre_send(ctx, first)?
+        || !matches!(send_gate(ctx, space)?, SendGate::Paused(_))
+        // What was written before the space became public is known by its place in the queue, and
+        // must not lose it before its author decided.
+        || crate::transparent::went_public(ctx, space)?
+    {
+        return Ok(false);
+    }
+    let mut urgent = Vec::new();
+    let mut waiting = Vec::new();
+    for entry in entries(ctx.tx, space)? {
+        let ahead = entry.meta.kind == Kind::Control
+            && matches!(entry.state, EntryState::Queued)
+            && match body(ctx.tx, &entry)? {
+                Some(text) => {
+                    let payload = crate::store::stored_body(&text)?.payload;
+                    takes_back(ctx, space, &payload)?
+                }
+                None => false,
+            };
+        if ahead { &mut urgent } else { &mut waiting }.push(entry.id);
+    }
+    if urgent.is_empty() {
+        return Ok(false);
+    }
+    // One sealed for the members of before cannot be sent any more, and waits like the rest.
+    defer_held_prepared(ctx, space)?;
+    let mut order = Vec::new();
+    for id in urgent.into_iter().chain(waiting) {
+        order.push(load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("outbox entry"))?);
+    }
+    // One that failed as it was taken back is not in the queue any more.
+    order.retain(|entry| !matches!(entry.state, EntryState::Failed(_)));
+    if order
+        .iter()
+        .all(|entry| matches!(entry.state, EntryState::Queued))
+    {
+        rearrange(ctx.tx, order)?;
+    }
+    Ok(true)
 }
 
 /// The next entry of a space that may leave it. In a contradicted space that is only this
@@ -1151,6 +1388,7 @@ pub(crate) fn prepare_queued(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> 
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(false);
     }
+    hold_unsent(ctx, space)?;
     let mut record = space::load(ctx.tx, space)?;
     if record.pending_commit.is_some() || !record.is_operational() {
         return Ok(false);
@@ -1201,7 +1439,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
         return Ok(());
     }
-    if let Some(mut entry) = first_open(ctx, space)?
+    if let Some(entry) = first_open(ctx, space)?
         && held_by_pre_send(ctx, &entry)?
         && matches!(entry.state, EntryState::Prepared { .. })
     {
@@ -1209,9 +1447,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         // Its old ciphertext can no longer be accepted; any earlier accepted send was
         // already applied before that commit by the contiguous receive cursor. Relink the
         // unsent suffix only after maintenance, without sealing it to the larger audience.
-        unlink_refused(ctx, &entry)?;
-        entry.state = EntryState::Queued;
-        store(ctx.tx, &entry)?;
+        queue_again(ctx, entry)?;
     }
     Ok(())
 }
@@ -1242,7 +1478,11 @@ pub(crate) fn prepare_entry(
     // (§4.3): held under `expansion: hold` until confirmed, failed if the agent's policy
     // refuses it. Nothing after it is sealed either, so the send order stays the chain order.
     if held_by_pre_send(ctx, &entry)? {
-        space::store(ctx.tx, record)?;
+        // The gate reads the stored record; only entries sealed before this one in the same
+        // transaction can have moved past it.
+        if space::load(ctx.tx, space)?.chain_position != record.chain_position {
+            space::store(ctx.tx, record)?;
+        }
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
             SendGate::Paused(_) => return Ok(false),
@@ -1344,6 +1584,24 @@ fn burn_refusal(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
     Ok(None)
 }
 
+/// A waiting `secret` message whose secret ended since it was queued is not sent (§7.11). One that
+/// was handed to the broker before may be sequenced already, so it stays in the sender chain and
+/// goes out again: its readers learn the end from the journal.
+fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
+    if entry.meta.kind != Kind::Secret
+        || !matches!(entry.kind, EntryKind::Message)
+        || crate::transmission::attempted(ctx, entry.id)?
+    {
+        return Ok(None);
+    }
+    let body = crate::store::stored_body(&pending_body(ctx.tx, entry)?)?;
+    let Payload::Secret(secret) = &body.payload else {
+        return Ok(None);
+    };
+    Ok(crate::secret_standing::over_unsent(ctx, secret)?
+        .then_some(Outcome::SecretUseDenied { reason: None }))
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
@@ -1353,7 +1611,10 @@ pub(crate) fn for_release(
     if crate::contradiction::lost(ctx.tx, entry.space)? {
         return Ok(None);
     }
-    let mut refusal = burn_refusal(ctx.tx, &entry)?;
+    let mut refusal = match burn_refusal(ctx.tx, &entry)? {
+        Some(outcome) => Some(outcome),
+        None => secret_refusal(ctx, &entry)?,
+    };
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
@@ -1522,15 +1783,53 @@ pub(crate) struct PreparationFault {
     pub error: SdkError,
 }
 
+/// What the session under way knows of the spaces it sends to.
+#[derive(Default)]
+pub(crate) struct Reading {
+    /// Spaces this device has not read up to where they stand.
+    pub unread: BTreeSet<SpaceId>,
+    /// Spaces this session read to their end.
+    pub read: BTreeSet<SpaceId>,
+    /// What this session sent: the broker may still answer for it.
+    pub sent: BTreeSet<OutboxId>,
+}
+
+/// The first message of a space was tried until its retry horizon ended, and a later session read
+/// the space to its end without it: the broker does not have it. The same signed message goes again,
+/// in its place and ahead of what was written after it, however long this device was off. Should the
+/// broker have it all the same, it is one message still, and counts once (§8.6, §10.1). `false`
+/// while the broker may still answer.
+fn missing(ctx: &Ctx<'_>, entry: &OutboxEntry, reading: &Reading) -> Result<bool> {
+    let missing = reading.read.contains(&entry.space)
+        && !reading.sent.contains(&entry.id)
+        && crate::transmission::exhausted(ctx, entry.id)?;
+    if missing {
+        crate::transmission::again(ctx, entry.id)?;
+    }
+    Ok(missing)
+}
+
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
+///
+/// Each space is released on its own. One that is `unread`, which this device has not read up to
+/// where it stands, sends nothing, and neither does one whose record the broker lost. Two things wait
+/// for another space: a disclosing copy for the record of the disclosure in its source space, and
+/// any copy until its source space is read, because a burn of the source or its author's
+/// withdrawn consent may be what was not read (§8.8). Everything else that has an order, burns,
+/// endings and this device's own statements included, has it within one space. Only the loss of
+/// the broker's record of this device itself holds every space (§4.6).
 pub(crate) fn sendable(
     ctx: &mut Ctx<'_>,
     limit: usize,
     working: &Working,
+    reading: &Reading,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    let unread = &reading.unread;
+    if crate::recovery_evidence::require_ready(ctx).is_err()
+        || crate::contradiction::device_lost(ctx.tx)?
+    {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -1547,12 +1846,14 @@ pub(crate) fn sendable(
         {
             continue;
         }
+        if unread.contains(&space.space) || crate::contradiction::lost(ctx.tx, space.space)? {
+            continue;
+        }
+        hold_unsent(ctx, space.space)?;
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
-        if crate::device_rotation::holds(ctx.tx, space.space)?
-            || crate::contradiction::lost(ctx.tx, space.space)?
-        {
+        if crate::device_rotation::holds(ctx.tx, space.space)? {
             continue;
         }
         working.space(space.space);
@@ -1576,6 +1877,7 @@ pub(crate) fn sendable(
         erase(ctx, space.space)?;
         if let Some(entry) = first_open(ctx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
+            && !missing(ctx, &entry, reading)?
         {
             continue;
         }
@@ -1583,6 +1885,11 @@ pub(crate) fn sendable(
         let record = space::load(ctx.tx, space.space)?;
         let next = next_open(ctx, &record)?;
         working.entry(next.as_ref().map(|entry| entry.id));
+        if let Some(entry) = &next
+            && crate::derivation::copied_from(ctx.tx, entry, unread)?
+        {
+            continue;
+        }
         if let Some(entry) = &next
             && let Some(carrier) = ctx
                 .tx
@@ -1620,6 +1927,31 @@ pub(crate) fn sendable(
     Ok(out)
 }
 
+/// Send `released`, which this device has not sent, under the space's policy of now. A header
+/// signed under an earlier one would be refused for good.
+pub(crate) fn sign_again(ctx: &mut Ctx<'_>, released: Vec<OutboxEntry>) -> Result<()> {
+    let signed = |entry: &OutboxEntry| matches!(entry.state, EntryState::Prepared { .. });
+    released
+        .into_iter()
+        .find(signed)
+        .map_or(Ok(()), |first| queue_again(ctx, first))
+}
+
+/// Withdraw `withdrawn`, which this device has not sent.
+pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) -> Result<()> {
+    for entry in withdrawn.into_iter().rev() {
+        // To unlink a later one queued this one again.
+        let Some(mut entry) = load(ctx.tx, entry.id)?.filter(OutboxEntry::waits) else {
+            continue;
+        };
+        unlink_refused(ctx, &entry)?;
+        entry.state = EntryState::Failed(Outcome::BurnedBeforeDelivery);
+        store(ctx.tx, &entry)?;
+        forget_body(ctx.tx, entry.id.key())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
         if matches!(
@@ -1635,6 +1967,28 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Take back a queued entry that never left this device: it fails with `reason` and is not sent any
+/// more. `false` if it may have been sequenced.
+pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Result<bool> {
+    let Some(mut entry) = load(ctx.tx, id)? else {
+        return Ok(false);
+    };
+    let unsent = match entry.state {
+        EntryState::Queued => true,
+        EntryState::Prepared { .. } => {
+            matches!(entry.kind, EntryKind::Message) && !crate::transmission::attempted(ctx, id)?
+        }
+        _ => false,
+    };
+    if unsent {
+        unlink_refused(ctx, &entry)?;
+        entry.state = EntryState::Failed(reason);
+        store(ctx.tx, &entry)?;
+        forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;
+    }
+    Ok(unsent)
 }
 
 /// The broker finally refused a prepared entry (§8.6): it was never sequenced, so this device's
@@ -1683,14 +2037,14 @@ impl Endpoint {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
-        self.run(move |ctx| sendable(ctx, limit, &Working::default()))
+        self.run(move |ctx| sendable(ctx, limit, &Working::default(), &Reading::default()))
             .await
     }
 
     /// [`outbox_batch`](Self::outbox_batch) for the broker client, which bounds its retries of a
     /// message it fails to prepare: a failure names the space and the entry it was working on. A
     /// pass that went on without a space's self-removes, because of a fault of this endpoint,
-    /// returns what it prepared with that fault.
+    /// returns what it prepared with that fault. Spaces in `unread` send nothing yet.
     pub(crate) async fn prepare_sends(
         &self,
         limit: usize,
@@ -1698,6 +2052,7 @@ impl Endpoint {
         ids: std::collections::BTreeSet<OutboxId>,
         pending: Vec<OutboxId>,
         subscribed: Option<std::collections::BTreeSet<SpaceId>>,
+        unread: std::collections::BTreeSet<SpaceId>,
     ) -> std::result::Result<
         (
             Vec<OutboxId>,
@@ -1708,6 +2063,7 @@ impl Endpoint {
     > {
         let working = std::sync::Arc::new(Working::default());
         let at = working.clone();
+        let read = self.read_to_end().clone();
         self.run(move |ctx| {
             let prepared = (|| {
                 // Redrive intent and admission share the fence: no later pass can discard
@@ -1718,7 +2074,12 @@ impl Endpoint {
                 if slots == 0 {
                     return Ok((redrives, Vec::new()));
                 }
-                let candidates = sendable(ctx, limit, &at)?
+                let reading = Reading {
+                    unread,
+                    read,
+                    sent: ids.iter().chain(&pending).copied().collect(),
+                };
+                let candidates = sendable(ctx, limit, &at, &reading)?
                     .into_iter()
                     .filter(|(id, message)| {
                         subscribed
@@ -1780,9 +2141,15 @@ impl Endpoint {
             // The entry stands whatever became of the space's record.
             if let Ok(record) = space::load(ctx.tx, entry.space)
                 && let Some(outcome) = crate::verification::hold(ctx, &record)?
-                && unsealed_content(ctx.tx, &entry)?
+                && unsent_content(ctx, &entry)?
             {
                 return Ok(OutboxStatus::Held(outcome));
+            }
+            if crate::transparent::unpublished(ctx, entry.space)?
+                .iter()
+                .any(|unpublished| unpublished.id == id)
+            {
+                return Ok(OutboxStatus::Held(Outcome::CeremonyRequired));
             }
             let status = entry.status();
             if status == OutboxStatus::Queued && crate::transmission::exhausted(ctx, id)? {
@@ -1849,6 +2216,9 @@ pub(crate) fn burn_derived_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
         EntryState::Accepted { .. } | EntryState::Failed(_)
     ) {
         return Ok(());
+    }
+    if let Some(bytes) = body(ctx.tx, &entry)? {
+        crate::derivation::forget_draft(ctx.tx, &crate::store::stored_body(&bytes)?)?;
     }
     forget_body(ctx.tx, id.key())?;
     if matches!(entry.state, EntryState::Queued) {

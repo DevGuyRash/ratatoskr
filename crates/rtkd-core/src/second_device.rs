@@ -6,12 +6,25 @@
 //! device the agent cannot reach. Nothing connects the two: each step's result is text the
 //! person carries over, and no private key is ever in it.
 //!
+//! The way between them is a clipboard, a file or a terminal, and an agent may change what passes
+//! there. So nothing carried is believed for having arrived:
+//!
+//! - the invitation is signed by the daemon's device, and comes back inside the answer: the daemon
+//!   goes on only with one it signed itself, whatever the second device was shown;
+//! - the code the person reads on the second device and types on the daemon's machine is a digest of
+//!   every byte of the answer, long enough that no other answer with the same code can be searched
+//!   for, and the answer has a random number of the second device in it;
+//! - the hand-over is signed by the daemon's device over everything in it and names the answer it
+//!   belongs to. The second device takes it on only from the daemon that signed the invitation it
+//!   answered, and says it is done only once its own keys are the controllers in force.
+//!
 //! 1. The daemon: [`invite`] shows an invitation with the public broker trust.
 //! 2. The second device: [`join`] makes its device key and as many controller keys as the daemon
 //!    holds, states where they are, and prepares the change of the controller set to them.
 //! 3. The daemon: [`admit`], once the person typed the code the second device shows, links it,
 //!    changes the set, and destroys its own controller keys.
-//! 4. The second device: [`finish`] takes on its identity. From then on it confirms proposals
+//! 4. The second device: [`finish`] takes on its identity, and shows the recovery code it made in the
+//!    place of the daemon's, which nobody wrote down (§4.6). From then on it confirms proposals
 //!    ([`crate::secret_confirmation`]) and signs controller statements ([`sign_statement`]).
 //!
 //! The second device's directory is marked as one: no daemon serves an agent from it.
@@ -22,15 +35,15 @@ use crate::{
     ops::domain,
     secret_confirmation::DeviceInput,
 };
-use rtk_crypto::{KeyStore, SigningKey};
+use rtk_crypto::{KeyClass, KeyStore, SigningKey, StatementClass};
 use rtk_identity::{DeviceStanding, HostMark, LinkApproval, LinkInvitation, LinkOffer};
 use rtk_proto::{
     CeremonyChannel, CeremonyConfirmation, CeremonyDecision, ControllerKeyId, ControllerSet,
     ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial, Signed,
-    SignedControllerStatement,
+    SignedControllerStatement, Statement,
 };
 use rtk_sdk::{ControllerWrite, IdentityOutcome, LinkProposal};
-use rtk_types::{Outcome, PrincipalId};
+use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
 
@@ -39,49 +52,163 @@ pub(crate) const CONTROLLER_KEYS: [&str; 2] =
     ["daemon-working-controller", "daemon-recovery-controller"];
 /// Marks a state directory as a person's second device.
 const MARKER: &str = "second-device";
+/// The answer this second device gave, beside it.
+const ANSWERED: &str = "second-device-answer.rce";
 /// The longest text one step carries.
 const MAX_TEXT: usize = 512 * 1024;
 
-/// What the daemon shows the second device. All of it is public.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Invitation {
-    link: LinkInvitation,
-    broker: RemoteBrokerProvision,
-    /// The set in force, and which of its keys the daemon holds and would replace.
-    controllers: Option<(ControllerSet, Vec<ControllerKeyId>)>,
-}
+/// What the daemon's device signs of an [`Invitation`].
+const INVITATION: StatementClass = StatementClass::new(
+    "ratatoskr.daemon.second-device.invitation",
+    KeyClass::Device,
+);
+/// What the daemon's device signs of a [`Handover`].
+const HANDOVER: StatementClass =
+    StatementClass::new("ratatoskr.daemon.second-device.handover", KeyClass::Device);
 
-impl Invitation {
-    /// Read the text the daemon showed.
-    pub fn read(text: &str) -> Result<Self> {
-        parse(text, "device invitation")
+/// What the daemon shows the second device. All of it is public.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invitation {
+    pub link: LinkInvitation,
+    pub broker: RemoteBrokerProvision,
+    /// The log the identity it gets is proved in.
+    pub log: rtk_sdk::KtTrust,
+    /// The set in force, and which of its keys the daemon holds and would replace.
+    pub controllers: Option<(ControllerSet, Vec<ControllerKeyId>)>,
+}
+impl Statement for Invitation {
+    fn statement_class(&self) -> StatementClass {
+        INVITATION
     }
 }
 
-/// What the second device answers. Every statement in it is signed.
+/// Read the invitation the daemon showed, as its device signed it.
+pub fn invitation(text: &str) -> Result<Signed<Invitation>> {
+    let invitation: Signed<Invitation> = parse(text, "device invitation")?;
+    invitation
+        .verify(&invitation.statement.link.approving_key)
+        .map_err(|_| Error::refused(Outcome::SignatureInvalid, "device invitation"))?;
+    Ok(invitation)
+}
+
+/// What the second device answers. The person's code covers all of it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Answer {
-    link: LinkInvitation,
-    offer: Signed<LinkOffer>,
-    standing: Signed<DeviceStanding>,
+pub struct Answer {
+    /// The invitation as the second device was shown it.
+    pub invitation: Signed<Invitation>,
+    pub offer: Signed<LinkOffer>,
+    pub standing: Signed<DeviceStanding>,
     /// The change of the set, one key at a time: each is signed here with the keys the changes
     /// before it put in the set, and by the daemon with those it still holds.
-    changes: Vec<SignedControllerStatement>,
+    pub changes: Vec<SignedControllerStatement>,
+    /// The recovery code made here, which takes the place of the one the daemon made and nobody
+    /// wrote down (§4.6).
+    pub recovery: rtk_crypto::VerifyingKey,
+}
+impl Answer {
+    /// Its digest, which the hand-over names and whose beginning is the code.
+    fn digest(&self) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest("ratatoskr.daemon.second-device.answer", self).map_err(domain)
+    }
+    /// The code the person carries by eye: 80 bits of the digest, in groups of four.
+    pub fn code(&self) -> Result<String> {
+        let code = crate::ceremony::code(&self.digest()?[..10]);
+        Ok(code
+            .as_bytes()
+            .chunks(4)
+            .map(String::from_utf8_lossy)
+            .collect::<Vec<_>>()
+            .join("-"))
+    }
+    /// Refuse an answer that is not, in each of its parts, one to an invitation of the device with
+    /// `key`, from a device that serves no agent and holds every key it asks to make a controller.
+    fn check(&self, key: &rtk_crypto::VerifyingKey) -> Result<()> {
+        let denied = |what| Error::refused(Outcome::PolicyDenied, what);
+        let invitation = self
+            .invitation
+            .verify(key)
+            .map_err(|_| denied("this daemon did not make the invitation that was answered"))?;
+        let principal = invitation.link.principal;
+        let offer = self
+            .offer
+            .verify(&self.offer.statement.device_key)
+            .map_err(|_| denied("second device offer"))?;
+        if invitation.link.approving_key != *key
+            || offer.invitation != invitation.link.digest().map_err(domain)?
+        {
+            return Err(denied("second device offer"));
+        }
+        let standing = DeviceStanding::verify(&self.standing, principal, &offer.device_key)
+            .map_err(|_| denied("second device standing"))?;
+        if standing.device != offer.device || standing.serves_agents {
+            return Err(denied("second device standing"));
+        }
+        let (version, replaced) = match &invitation.controllers {
+            Some((set, replaced)) => (set.version(), replaced.as_slice()),
+            None => (0, [].as_slice()),
+        };
+        if self.changes.len() != replaced.len() {
+            return Err(denied("second device controller changes"));
+        }
+        for ((change, replaced), version) in self.changes.iter().zip(replaced).zip(version..) {
+            let ControllerStatementBody::ControllerChange {
+                base_version,
+                change: ControllerSetChange::ReplaceKey { old, new },
+                ..
+            } = &change.statement.body
+            else {
+                return Err(denied("second device controller changes"));
+            };
+            if change.statement.principal != principal
+                || *base_version != version
+                || old != replaced
+                || !standing.holds(new)
+            {
+                return Err(denied(
+                    "a new controller key is not one the second device holds",
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// The keys it asks to make controllers.
+    fn keys(&self) -> impl Iterator<Item = &KeyMaterial> {
+        self.changes
+            .iter()
+            .filter_map(|change| match &change.statement.body {
+                ControllerStatementBody::ControllerChange {
+                    change: ControllerSetChange::ReplaceKey { new, .. },
+                    ..
+                } => Some(new),
+                _ => None,
+            })
+    }
 }
 
 /// What the daemon hands back once it admitted the device: the approval of its identity, and the
 /// principal's identity journal, from which the device knows that its keys are the controllers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Handover {
-    approval: LinkApproval,
-    journal: Vec<rtk_sdk::IdentityNotice>,
+pub struct Handover {
+    /// The answer it belongs to.
+    pub answer: [u8; 32],
+    pub approval: LinkApproval,
+    pub journal: Vec<rtk_sdk::IdentityNotice>,
+    /// While the change of the set waits out its objection window: when that ends.
+    pub pending: Option<rtk_types::Timestamp>,
+}
+impl Statement for Handover {
+    fn statement_class(&self) -> StatementClass {
+        HANDOVER
+    }
 }
 
-fn text<T: Serialize>(value: &T) -> Result<String> {
+/// The text that carries `value`.
+pub fn text<T: Serialize>(value: &T) -> Result<String> {
     Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?))
 }
 
-fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
+/// Read a text another step carried.
+pub fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
     let text: String = text.split_whitespace().collect();
     if text.len() > MAX_TEXT {
         return Err(Error::malformed(what));
@@ -120,7 +247,7 @@ pub fn require_not_second_device(state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
+pub(crate) fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
     let keys = runtime.identity_keys()?;
     let mut held = Vec::new();
     for name in CONTROLLER_KEYS {
@@ -129,11 +256,11 @@ fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
     Ok(held)
 }
 
-fn material(key: &SigningKey) -> KeyMaterial {
+pub(crate) fn material(key: &SigningKey) -> KeyMaterial {
     KeyMaterial::Ed25519(key.verifying_key())
 }
 
-fn id(key: &SigningKey) -> Result<ControllerKeyId> {
+pub(crate) fn id(key: &SigningKey) -> Result<ControllerKeyId> {
     material(key).id().map_err(domain)
 }
 
@@ -143,7 +270,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     if endpoint.had_separate_device().await.map_err(domain)? {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "this principal's own device confirms new ones: link another with `rtk enroll --args` and confirm it there (PRD §20.1)",
+            "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1)",
         ));
     }
     let controllers = match endpoint.controller_set().await {
@@ -158,17 +285,51 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
         Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => None,
         Err(error) => return Err(domain(error)),
     };
-    text(&Invitation {
+    let invitation = Invitation {
         link: endpoint.link_invitation().await.map_err(domain)?,
         broker: runtime.broker_provision().await?,
+        log: endpoint.kt_trust().clone(),
         controllers,
-    })
+    };
+    text(&Signed::sign(invitation, &device_key(runtime)?).map_err(domain)?)
+}
+
+pub(crate) fn device_key(runtime: &EndpointRuntime) -> Result<SigningKey> {
+    runtime
+        .identity_keys()?
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "device key"))
 }
 
 /// On the second device: make its keys and answer the daemon's invitation. Prints the answer to
 /// carry back and the code the person types on the daemon's machine.
 pub async fn join(state: &Path) -> Result<()> {
-    let invitation = Invitation::read(&read().await?)?;
+    if let Some(answered) = answered(state)? {
+        eprintln!(
+            "rtkd: this device answered an invitation before, and this is that answer again; to answer another one, use a new --state-dir"
+        );
+        let (answer, code) = again(&answered)?;
+        return print(&serde_json::json!({ "handover": answer, "code": code }));
+    }
+    let invitation = invitation(&read().await?)?;
+    let runtime = begin(
+        state,
+        &invitation.statement.broker,
+        &invitation.statement.log,
+    )
+    .await?;
+    let host = host_mark(invitation.statement.link.principal);
+    let (answer, code) = answer(&runtime, invitation, host).await?;
+    print(&serde_json::json!({ "handover": answer, "code": code }))
+}
+
+/// Open `state` as a person's own device, which no daemon ever serves an agent from.
+pub(crate) async fn begin(
+    state: &Path,
+    broker: &RemoteBrokerProvision,
+    log: &rtk_sdk::KtTrust,
+) -> Result<EndpointRuntime> {
     if state.join("endpoint.db").try_exists()? && !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -179,33 +340,56 @@ pub async fn join(state: &Path) -> Result<()> {
     std::fs::write(state.join(MARKER), b"")?;
     std::fs::write(
         state.join("remote-broker.rce"),
-        rtk_codec::to_vec(&invitation.broker).map_err(domain)?,
+        rtk_codec::to_vec(broker).map_err(domain)?,
     )?;
-    let runtime = EndpointRuntime::open(state).await?;
-    let host = host_mark(invitation.link.principal);
-    let (answer, code) = answer(&runtime, invitation, host).await?;
-    print(&serde_json::json!({ "handover": answer, "code": code }))
+    std::fs::write(
+        state.join("kt-trust.rce"),
+        rtk_codec::to_vec(log).map_err(domain)?,
+    )?;
+    EndpointRuntime::open(state).await
+}
+
+/// The answer the second device in `state` gave, if it gave one.
+fn answered(state: &Path) -> Result<Option<Answer>> {
+    match std::fs::read(state.join(ANSWERED)) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| Error::malformed("second device answer")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The answer given before, whatever this device is asked now. It is never replaced: the daemon may
+/// have made the keys in it the controllers already, and what comes back belongs to it alone. The
+/// daemon takes it only as the answer to its own invitation, so nothing is won by asking twice.
+fn again(answered: &Answer) -> Result<(String, String)> {
+    Ok((text(answered)?, answered.code()?))
 }
 
 /// This device's answer to `invitation`, a device on the machine `host` marks, and the code that
 /// goes with it.
 pub async fn answer(
     runtime: &EndpointRuntime,
-    invitation: Invitation,
+    invitation: Signed<Invitation>,
     host: HostMark,
 ) -> Result<(String, String)> {
+    if let Some(answered) = answered(runtime.state_directory())? {
+        return again(&answered);
+    }
     let endpoint = runtime.endpoint();
-    let principal = invitation.link.principal;
-    let (offer, code) = endpoint
-        .link_offer(invitation.link.clone())
+    let shown = &invitation.statement;
+    let principal = shown.link.principal;
+    // The offer has fresh randomness of this device, so nobody can prepare for the code.
+    let (offer, _) = endpoint
+        .link_offer(shown.link.clone())
         .await
         .map_err(domain)?;
     let keys = held(runtime)?;
     let mut changes = Vec::new();
     let mut made = Vec::new();
-    if let Some((set, replaced)) = &invitation.controllers {
-        let mut version = set.version();
-        for (old, new) in replaced.iter().zip(&keys) {
+    if let Some((set, replaced)) = &shown.controllers {
+        for ((old, new), version) in replaced.iter().zip(&keys).zip(set.version()..) {
             let now = endpoint.now();
             changes.push(
                 SignedControllerStatement::sign_ed25519(
@@ -225,7 +409,6 @@ pub async fn answer(
                 )
                 .map_err(domain)?,
             );
-            version += 1;
             made.push(new);
         }
     }
@@ -234,68 +417,125 @@ pub async fn answer(
         .standing_for(principal, host, stated)
         .await
         .map_err(domain)?;
-    let answer = text(&Answer {
-        link: invitation.link,
+    let answer = Answer {
+        invitation,
         offer,
         standing,
         changes,
-    })?;
-    Ok((answer, code))
-}
-
-/// Whether this daemon is an installed service, whose first second device only root admits.
-fn root_admits(runtime: &EndpointRuntime) -> bool {
-    #[cfg(target_os = "linux")]
-    let installed = runtime.installed_custodian().is_some();
-    #[cfg(not(target_os = "linux"))]
-    let installed = {
-        let _ = runtime;
-        false
+        recovery: endpoint
+            .make_recovery_code(principal)
+            .await
+            .map_err(domain)?,
     };
-    installed
+    // The hand-over is checked against what was answered here, not against what comes with it.
+    runtime.save_public(ANSWERED, &rtk_codec::to_vec(&answer).map_err(domain)?)?;
+    Ok((text(&answer)?, answer.code()?))
 }
 
-/// As root, admit the first device of the installed `service` (§17.5): the answer that device
-/// printed comes on the input, and what to carry back is printed. This executable is root's own,
-/// where `rtk` may lie in a directory the agents write to.
+/// The local API of the installed `service`, for root alone.
 #[cfg(target_os = "linux")]
-pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
-    use rtk_api::{dto::EnrollLink, ops::Enroll};
+fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
     if !nix::unistd::geteuid().is_root() {
         return Err(Error::denied(
-            "only root admits a system install's first device",
+            "only root decides this about a system install",
         ));
     }
-    let answer = read().await?;
     let access = crate::service::Access::load(service)?;
     let mut client = rtk_api::LocalClient::new(access.socket, access.server_uid);
     client.set_token(rtk_ipc::BearerToken::from_authorization(
         access.authorization,
     )?);
-    let request = rtk_api::dto::EnrollRequest {
-        new_device: false,
-        principal: None,
-        display_name: String::new(),
-        org: None,
-        link: Some(EnrollLink::AdmitDevice { answer, code }),
-    };
-    let response = client
-        .call::<Enroll>(&request, std::time::Duration::from_secs(120))
+    Ok(client)
+}
+
+/// What the service completed, or its refusal with the reason on the error output.
+#[cfg(target_os = "linux")]
+async fn asked_as_root<O: rtk_api::Operation>(
+    service: crate::service::Service,
+    request: &O::Request,
+) -> Result<O::Result> {
+    let response = as_root(service)?
+        .call::<O>(request, std::time::Duration::from_secs(120))
         .await
         .map_err(|_| Error::refused(Outcome::TargetUnavailable, "the installed service"))?;
     match response.reply {
-        rtk_api::dto::Reply::Completed { result } => {
-            print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
-        }
+        rtk_api::dto::Reply::Completed { result } => Ok(result),
         rtk_api::dto::Reply::Reported {
             outcome, reason, ..
         } => {
             if let Some(reason) = reason {
                 eprintln!("rtkd: {reason}");
             }
-            Err(Error::refused(outcome, "second device admission"))
+            Err(Error::refused(outcome, "the installed service"))
         }
     }
+}
+
+/// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
+/// device printed comes on the input, and what to carry back is printed. This executable is root's
+/// own, where `rtk` may lie in a directory the agents write to.
+#[cfg(target_os = "linux")]
+pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
+    let answer = read().await?;
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(rtk_api::dto::EnrollLink::AdmitDevice { answer, code }),
+    };
+    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
+}
+
+/// As root, remove a device of the installed `service`'s own principal, also the one its person
+/// decides on: when that is lost, nobody else could.
+#[cfg(target_os = "linux")]
+pub async fn revoke_as_root(
+    service: crate::service::Service,
+    device: rtk_types::DeviceId,
+) -> Result<()> {
+    let request = rtk_api::dto::DeviceRequest { device };
+    asked_as_root::<rtk_api::ops::DeviceRevoke>(service, &request).await?;
+    print(&serde_json::json!({ "removed": device }))
+}
+
+/// As root, expel `member` from the organization that the installed `service` runs.
+#[cfg(target_os = "linux")]
+pub async fn expel_as_root(
+    service: crate::service::Service,
+    member: rtk_types::PrincipalId,
+) -> Result<()> {
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(rtk_api::dto::EnrollLink::Expel { principal: member }),
+    };
+    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    print(&serde_json::json!({ "expelled": member, "note": result.note }))
+}
+
+/// As root, object to the recovery of the installed `service`'s principal that is shown under
+/// `proposal` (§4.6). An objection stops whoever recovered from deciding for good, so on a system
+/// install it is root's or the person's own device's, and no agent's.
+#[cfg(target_os = "linux")]
+pub async fn object_as_root(
+    service: crate::service::Service,
+    proposal: rtk_types::ProposalId,
+) -> Result<()> {
+    let request = rtk_api::dto::IdentityVetoRequest {
+        proposal,
+        recovery: None,
+    };
+    match asked_as_root::<rtk_api::ops::IdentityVeto>(service, &request).await {
+        Ok(_) => {}
+        // The journal holds it.
+        Err(error) if error.outcome() == Outcome::DurablyQueued => {}
+        Err(error) => return Err(error),
+    }
+    print(&serde_json::json!({ "objected": proposal }))
 }
 
 /// How the admission of a second device left the principal's controllers.
@@ -310,31 +550,43 @@ pub(crate) struct Admitted {
 /// it, and destroy the ones held here. `code` is what the person read on the second device.
 /// Repeating it with the same answer goes on where it stopped.
 pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -> Result<Admitted> {
-    let answer: Answer = parse(answer, "second device answer")?;
-    let shown = rtk_identity::link_comparison(&answer.link, &answer.offer.statement);
-    if shown != code.trim() {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "the code differs from the one this answer makes: compare both devices again",
-        ));
-    }
     let endpoint = runtime.endpoint();
-    // Nothing but this machine's word says who holds the first device. On a system install the
-    // operator's credential is their agents' too, so the word has to be root's (§17.5, §20.1): an
-    // agent that linked its own would decide everything from then on.
-    if root_admits(runtime)
-        && !endpoint.had_separate_device().await.map_err(domain)?
-        && !crate::api::by_administrator()
-    {
+    // Nothing but this machine's word says who holds a device. On a system install the operator's
+    // credential is their agents' too, so the word has to be root's (§17.5, §20.1), also when an
+    // admission that was cut off is finished: an agent that linked its own would decide everything
+    // from then on.
+    if runtime.is_installed() && !crate::api::by_administrator() {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "the first device of a system install is admitted by root: `sudo /opt/ratatoskr/rtkd device admit --service NAME --code CODE`, with the answer on its input",
+            "root admits the device of a system install: `sudo /opt/ratatoskr/rtkd device admit --service NAME --code CODE`, with the answer on its input",
         ));
     }
+    let answer: Answer = parse(answer, "second device answer")?;
+    let plain = |code: &str| {
+        code.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    if plain(&answer.code()?) != plain(code) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the code differs from the one this answer makes: something changed it on its way, or it is another device's",
+        ));
+    }
+    // Everything is checked before anything is journaled.
+    answer.check(&endpoint.device_key())?;
+    let proposal = endpoint
+        .propose_link(
+            answer.invitation.statement.link.clone(),
+            answer.offer.clone(),
+        )
+        .await
+        .map_err(domain)?;
     let client = runtime.sequencer().await?;
     // The keys held here are stated before they are replaced, so they never count as separated.
     crate::identity::state_custody(runtime, &client).await?;
-    let approval = link(runtime, &answer).await?;
+    let approval = link(runtime, proposal).await?;
     endpoint
         .submit_device_set_changes(&client)
         .await
@@ -346,9 +598,19 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         )
         .await
         .map_err(domain)?;
-    let mut note = "The device is linked.".to_owned();
+    let (mut note, mut pending) = ("The device is linked.".to_owned(), None);
     if !answer.changes.is_empty() {
-        note = change_controllers(runtime, &client, &answer.changes).await?;
+        (note, pending) = change_controllers(runtime, &client, &answer.changes).await?;
+        if pending.is_none() {
+            let set = endpoint.controller_set().await.map_err(domain)?;
+            let stayed = strangers(&set, &answer.keys().cloned().collect::<Vec<_>>())?;
+            if !stayed.is_empty() {
+                note.push_str(&format!(
+                    " These controller keys were there before and stay in force: {}. Whoever holds one decides as you do. Remove each you do not know: sign the change on your device with `rtkd device sign` and hand it to `rtk controller change`.",
+                    stayed.join(", ")
+                ));
+            }
+        }
     }
     // The class of every device is declared anew, at the next round if another device of the
     // principal is publishing now.
@@ -357,33 +619,39 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     {
         tracing::warn!(target: "rtk_service", %error, "the controllers' new class waits for the next maintenance round");
     }
+    if pending.is_none() {
+        // Whoever can read this machine's key store could recover with the code made here, and make
+        // keys of their own the controllers (§12.9).
+        let replaced = endpoint
+            .replace_unreleased_code(&client, answer.recovery)
+            .await
+            .map_err(domain)?;
+        if replaced {
+            note.push_str(" The recovery code this machine made is destroyed. The new device shows you another in the next step: write it down.");
+        }
+    }
+    let handover = Handover {
+        answer: answer.digest()?,
+        approval,
+        journal: endpoint.identity_notices().await.map_err(domain)?,
+        pending,
+    };
     Ok(Admitted {
-        handover: text(&Handover {
-            approval,
-            journal: endpoint.identity_notices().await.map_err(domain)?,
-        })?,
+        handover: text(&Signed::sign(handover, &device_key(runtime)?).map_err(domain)?)?,
         note,
     })
 }
 
 /// Link the device: the person compared the codes in this machine's shell, which counts for the
 /// principal's first separate device only, and is labeled for what it is (§20.1).
-async fn link(runtime: &EndpointRuntime, answer: &Answer) -> Result<LinkApproval> {
+async fn link(runtime: &EndpointRuntime, proposed: LinkProposal) -> Result<LinkApproval> {
     let endpoint = runtime.endpoint();
-    let proposal = match endpoint
-        .propose_link(answer.link.clone(), answer.offer.clone())
-        .await
-        .map_err(domain)?
-    {
+    let proposal = match proposed {
         LinkProposal::Approved(approval) => return Ok(*approval),
         LinkProposal::Pending(proposal) => proposal,
     };
     let rendered = endpoint.proposal(proposal).await.map_err(domain)?;
-    let key = runtime
-        .identity_keys()?
-        .signing_key(rtk_sdk::DEVICE_KEY)
-        .map_err(domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotAdmitted, "device key"))?;
+    let key = device_key(runtime)?;
     let confirmation = Signed::sign(
         CeremonyConfirmation {
             proposal,
@@ -412,7 +680,7 @@ async fn change_controllers(
     runtime: &EndpointRuntime,
     client: &rtk_sdk::BrokerClient,
     changes: &[SignedControllerStatement],
-) -> Result<String> {
+) -> Result<(String, Option<rtk_types::Timestamp>)> {
     let endpoint = runtime.endpoint();
     let holding = held(runtime)?;
     // This daemon's own org adopts its principal with a controller key, while one is still here.
@@ -444,9 +712,12 @@ async fn change_controllers(
         {
             ControllerWrite::Applied => {}
             ControllerWrite::Pending(pending) => {
-                return Ok(format!(
-                    "The device is linked. The change of the controller set waits out its objection window until {}; repeat this step then. Until then the controller keys on this machine stay in force.",
-                    pending.window_ends.rfc3339()
+                return Ok((
+                    format!(
+                        "The device is linked. The change of the controller set waits out its objection window until {}; repeat this step then. Until then the controller keys on this machine stay in force.",
+                        pending.window_ends.rfc3339()
+                    ),
+                    Some(pending.window_ends),
                 ));
             }
             ControllerWrite::Vetoed | ControllerWrite::Contested => {
@@ -459,10 +730,10 @@ async fn change_controllers(
     }
     drop_replaced(runtime).await?;
     let mut note = "The device is linked, by a comparison made in this machine's shell. The controllers of this principal are keys made on it, and the ones on this machine are destroyed.".to_owned();
-    if !root_admits(runtime) {
-        note.push_str(" Your agents run under this same account, so one of them could have linked a device of its own before you did, and every class that rests on this device says it is this installation's own word. A system install (`rtkd install --system`) takes the first device from root alone.");
+    if !runtime.is_installed() {
+        note.push_str(" Your agents run under this same account, so one of them could have linked a device of its own before you did, and every class that rests on this device says it is this installation's own word. A system install (`rtkd install --system`) takes a device from root alone.");
     }
-    Ok(note)
+    Ok((note, None))
 }
 
 /// Destroy the controller keys held here that are in the set no more.
@@ -479,40 +750,125 @@ async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
     Ok(())
 }
 
+/// The keys of `set` that are none of `known`, as a person can compare them: an agent may have put
+/// one of its own there before the controllers moved, and it stays.
+fn strangers(set: &ControllerSet, known: &[KeyMaterial]) -> Result<Vec<String>> {
+    set.keys()
+        .iter()
+        .filter(|key| !known.contains(key))
+        .map(|key| rtk_policy::render_key(key).map_err(domain))
+        .collect()
+}
+
 /// On the second device: take on the identity the daemon's approval admits it to, and print which
-/// of its keys are controllers in force.
+/// of its keys are controllers in force, and which others are.
 pub async fn finish(state: &Path) -> Result<()> {
-    let text = read().await?;
+    let mut input = DeviceInput::stdin();
+    let text = carried(&mut input).await?;
     let runtime = second_device(state).await?;
     take_on(&runtime, &text).await?;
-    let set = runtime.endpoint().controller_set().await;
-    print(&serde_json::json!({
-        "principal": runtime.endpoint().identity().await.map_err(domain)?.certificate.statement.principal,
+    let endpoint = runtime.endpoint();
+    let set = endpoint.controller_set().await;
+    let own: Vec<_> = held(&runtime)?.iter().map(material).collect();
+    let principal = endpoint
+        .identity()
+        .await
+        .map_err(domain)?
+        .certificate
+        .statement
+        .principal;
+    let mut done = serde_json::json!({
+        "other_controllers": set.as_ref().map_or(Ok(Vec::new()), |set| strangers(set, &own))?,
+        "principal": principal,
         "device": runtime.device(),
         "controllers": held(&runtime)?
             .iter()
             .filter(|key| set.as_ref().is_ok_and(|set| set.keys().contains(&material(key))))
             .map(|key| Ok(rtk_api::dto::ControllerKeyId::from(id(key)?)))
             .collect::<Result<Vec<_>>>()?,
-    }))
+    });
+    let Some(code) = endpoint.unsaved_recovery_code().await.map_err(domain)? else {
+        return print(&done);
+    };
+    done["recovery"] = crate::recovery::sheet_of(principal, &code)?;
+    done["rendered"] = "This is your recovery code. Write it down with the principal, and confirm once you have. It is shown again each time you repeat this step without confirming, and never after that.".into();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    let written = input
+        .confirmed_by_human(deadline, |confirm| {
+            done["code"] = confirm.into();
+            print(&done)
+        })
+        .await;
+    if written.is_err() {
+        eprintln!(
+            "rtkd: the recovery code is not confirmed and stays on this device. Repeat this step with the same text to write it down"
+        );
+        return Ok(());
+    }
+    endpoint.recovery_code_saved().await.map_err(domain)
 }
 
-/// Take on the identity and the journal in `handover`, the text [`admit`] gave.
+/// Take on the identity and the journal in `handover`, the text [`admit`] gave for this device's own
+/// answer. It is refused before anything changes unless the daemon that made the invitation
+/// signed it, and unless this device's keys are the controllers in force.
 pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
-    let handover: Handover = parse(handover, "device approval")?;
+    let answered = answered(runtime.state_directory())?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
+    let invited = &answered.invitation.statement;
+    let handover: Signed<Handover> = parse(handover, "device approval")?;
+    let handover = handover
+        .verify(&invited.link.approving_key)
+        .map_err(|_| {
+            Error::refused(
+                Outcome::SignatureInvalid,
+                "the daemon this device answered did not sign this: something changed it on its way. Repeat the admission there with the same answer and code, and carry the result again",
+            )
+        })?
+        .clone();
+    if handover.answer != answered.digest()? {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this belongs to another answer than the one this device gave: repeat the admission with this device's answer and code, which `rtkd device join` prints again",
+        ));
+    }
+    if let Some(until) = handover.pending {
+        eprintln!(
+            "rtkd: the change of the controllers waits until {}; repeat the admission then",
+            until.rfc3339()
+        );
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this device's keys are not the controllers yet",
+        ));
+    }
     let endpoint = runtime.endpoint();
-    let identity = endpoint
-        .install_link(handover.approval)
-        .await
-        .map_err(domain)?;
+    // A run that was cut off after this step finds the identity installed, and goes on.
+    let identity = match endpoint.identity().await {
+        Ok(identity) if identity.certificate == handover.approval.certificate => identity,
+        _ => endpoint
+            .install_link(handover.approval)
+            .await
+            .map_err(domain)?,
+    };
     runtime.save_bootstrap(identity)?;
     endpoint
         .take_identity_notices(handover.journal)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    if answered.changes.is_empty() {
+        return Ok(());
+    }
+    let set = endpoint.controller_set().await.map_err(domain)?;
+    if !answered.keys().all(|key| set.keys().contains(key)) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this device's keys are not the controllers of this principal",
+        ));
+    }
+    Ok(())
 }
 
-async fn second_device(state: &Path) -> Result<EndpointRuntime> {
+pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {
     if !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
             Outcome::NotAdmitted,
@@ -583,14 +939,18 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
 }
 
 async fn read() -> Result<String> {
-    let bytes = DeviceInput::stdin()
+    carried(&mut DeviceInput::stdin()).await
+}
+
+async fn carried(input: &mut DeviceInput) -> Result<String> {
+    let bytes = input
         .text(MAX_TEXT, "text carried from the other device")
         .await?;
     String::from_utf8(bytes.to_vec())
         .map_err(|_| Error::malformed("text carried from the other device"))
 }
 
-fn print(value: &serde_json::Value) -> Result<()> {
+pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
     use std::io::Write;
     let mut output = std::io::stdout().lock();
     writeln!(output, "{value}")?;

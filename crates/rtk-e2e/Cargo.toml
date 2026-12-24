@@ -27,12 +27,14 @@ rtk-ipc.workspace = true
 rtkd-core = { workspace = true, features = ["notify", "test-support"] }
 rtk-gateway.workspace = true
 rtk-calls.workspace = true
-rtk-custodian.workspace = true
+rtk-custodian = { workspace = true, features = ["test-support"] }
 rtk-webhooks.workspace = true
 rtk-bridges = { workspace = true, features = ["slack"] }
 hmac.workspace = true
 age.workspace = true
 rtk-testkit.workspace = true
+# The packages a release ships, for the installation from one.
+xtask.workspace = true
 rtk-sdk = { workspace = true, features = ["gateway", "ohttp", "test-support"] }
 rtk-broker = { workspace = true, features = ["postgres"] }
 rtk-types.workspace = true
@@ -63,7 +65,7 @@ rand_core.workspace = true
 rand_chacha.workspace = true
 tokio-util.workspace = true
 tracing-subscriber.workspace = true
-nix = { workspace = true, features = ["signal", "process", "ptrace", "term", "uio"] }
+nix = { workspace = true, features = ["inotify", "signal", "process", "ptrace", "term", "uio"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 bytes.workspace = true
 http.workspace = true

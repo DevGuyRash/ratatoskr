@@ -68,7 +68,7 @@ impl Fixture {
     }
 
     fn launch(&self, name: &str, settings: RunSettings, briefing: &str) -> Run {
-        let wake = common::text("wake", WakeLevel::Normal);
+        let wake = common::text("wake", WakeLevel::Normal).wake();
         Activation::authorize(
             AGENT,
             [&wake],
@@ -76,6 +76,7 @@ impl Fixture {
             &Rendered {
                 text: briefing.into(),
                 shown: Vec::new(),
+                named: Vec::new(),
             },
             self.path(name),
         )
@@ -166,10 +167,15 @@ fn every_failure_says_what_happened() {
     let mut run = f.launch("signal", f.settings("kill -9 $$"), "briefing");
     assert_eq!(ended(&mut run), RunEnd::Killed);
 
-    // More than a pipe holds, and nobody reads it.
-    let unread = "x".repeat(1 << 20 >> 1);
-    let mut run = f.launch("unread", f.settings("exec <&-; exit 0"), &unread);
-    assert_eq!(ended(&mut run), RunEnd::BriefingUnread);
+    // Nobody reads it, whether or not a pipe can hold it, or only its beginning is read.
+    for (name, script, briefing) in [
+        ("unread-short", "exit 0", "briefing".to_owned()),
+        ("unread-long", "exec <&-; exit 0", "x".repeat(1 << 20 >> 1)),
+        ("unread-rest", "head -c 4 > /dev/null", "x".repeat(100_000)),
+    ] {
+        let mut run = f.launch(name, f.settings(script), &briefing);
+        assert_eq!(ended(&mut run), RunEnd::BriefingUnread, "{name}");
+    }
 
     let mut missing = f.settings("");
     missing.command = vec!["/nonexistent/agent".into()].try_into().unwrap();
@@ -297,8 +303,9 @@ fn only_wakes_that_reached_this_agent_authorize_a_run() {
     let rendered = Rendered {
         text: String::new(),
         shown: Vec::new(),
+        named: Vec::new(),
     };
-    let authorize = |agent, wakes: &[&rtk_proto::DispatchableMessage]| {
+    let authorize = |agent, wakes: &[&rtk_proto::WakeCleared]| {
         Activation::authorize(
             agent,
             wakes.iter().copied(),
@@ -309,8 +316,8 @@ fn only_wakes_that_reached_this_agent_authorize_a_run() {
         .map(|_| ())
         .map_err(|error| error.outcome())
     };
-    let wake = common::text("wake", WakeLevel::Normal);
-    let quiet = common::text("flag only", WakeLevel::None);
+    let wake = common::text("wake", WakeLevel::Normal).wake();
+    let quiet = common::text("flag only", WakeLevel::None).wake();
     assert_eq!(authorize(AGENT, &[&wake]), Ok(()));
     for wakes in [&[][..], &[&quiet], &[&wake, &quiet]] {
         assert_eq!(authorize(AGENT, wakes), Err(Outcome::PolicyDenied));

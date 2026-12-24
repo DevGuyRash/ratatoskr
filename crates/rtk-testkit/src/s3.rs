@@ -22,6 +22,10 @@ pub struct FakeStore {
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
     pub omit_head_put_tag: Arc<std::sync::atomic::AtomicBool>,
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
+    /// The next head write's connection closes at once; the write is decided half a second later.
+    pub delay_head_write: Arc<std::sync::atomic::AtomicBool>,
+    /// Objects hidden behind a delete marker: their locked versions stay, a read finds nothing.
+    pub hidden: Arc<Mutex<std::collections::HashSet<String>>>,
     pub retention_override: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<RetentionRecords>>,
     requested_retention: Arc<Mutex<HashMap<String, String>>>,
@@ -208,6 +212,11 @@ pub async fn serve_s3(
                     let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 }
+                if method == "PUT" && path.ends_with("/head") && state.delay_head_write.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = socket.shutdown().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                let hidden = method == "GET" && state.hidden.lock().unwrap().contains(&path);
                 let (status, response_body, tag) = {
                     let mut objects = state.objects.lock().unwrap();
                     let mut response_body = Vec::new();
@@ -230,7 +239,7 @@ pub async fn serve_s3(
                                     *version = "successor-version".into();
                                 }
                             }
-                            if let Some((value, current_tag)) = objects.get(&path) {
+                            if let Some((value, current_tag)) = objects.get(&path).filter(|_| !hidden) {
                                 response_body = value.clone();
                                 tag = Some(current_tag.clone());
                                 "200 OK"
@@ -307,6 +316,9 @@ pub async fn serve_s3(
                 }
                 if let Some(until) = state.requested_retention.lock().unwrap().get(&path) {
                     response.push_str(&format!("x-amz-meta-rtk-retain-until: {until}\r\n"));
+                }
+                if hidden {
+                    response.push_str("x-amz-delete-marker: true\r\n");
                 }
                 response.push_str("\r\n");
                 let _ = socket.write_all(response.as_bytes()).await;

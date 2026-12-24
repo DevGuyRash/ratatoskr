@@ -515,6 +515,7 @@ impl Team {
                     },
                     pki.now(),
                 )
+                .await
                 .unwrap();
         }
         let port = broker.local_addr().port();
@@ -1717,6 +1718,32 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
         team.bob.endpoint.space_info(source).await.unwrap().cursor >= seq
     })
     .await;
+    // The space's state and keys are never copied, whatever their sender allows.
+    let mut state = Compose::new(
+        source,
+        team.alice
+            .endpoint
+            .space_info(source)
+            .await
+            .unwrap()
+            .main_thread,
+        Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "example.space-key".into(),
+            body: vec![7; 32],
+        }),
+    );
+    state.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    let id = team.alice.endpoint.send(state).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let state = MessageCopyRequest {
+        sources: vec![team.alice.endpoint.sent_ref(id).await.unwrap()],
+        idempotency_key: RequestId::from_bytes([130; 16]),
+        ..input.clone()
+    };
+    refused(
+        a.call::<ops::MessageCrossPost>(&state).await,
+        Outcome::PolicyDenied,
+    );
     let proposal = match a.call::<ops::MessageCrossPost>(&input).await.reply {
         Reply::Reported {
             outcome: Outcome::CeremonyRequired,
@@ -1763,6 +1790,62 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
     );
     assert_eq!(view.text.as_deref(), Some("said among ourselves"));
     assert_eq!(view.host_readable, Some(true));
+    // In the open the copy names neither where it came from nor who is there. The members know.
+    let body = team.bob.endpoint.body(copy).await.unwrap();
+    let Payload::External(public) = &body.payload else {
+        panic!("a copy: {body:?}");
+    };
+    let shown = rtk_codec::to_vec(public).unwrap();
+    let names = |id: &str| shown.windows(id.len()).any(|part| part == id.as_bytes());
+    assert!(!names(&source.to_string()));
+    assert!(!names(&team.alice.principal.to_string()));
+    assert!(!names(&team.bob.principal.to_string()));
+    assert!(names(&forum.to_string()), "identifiers are written out");
+    assert!(body.lineage.derived_from.is_empty());
+    eventually(&team.bob.endpoint, || async {
+        let told = team.bob.endpoint.projection_manifest(copy).await.unwrap();
+        told.statement.selection.sources == input.sources
+            && told
+                .statement
+                .selection
+                .audience
+                .contains(&team.bob.principal)
+    })
+    .await;
+    // The note that told them ends with the copy, and the copy with its source: nobody can say any
+    // more what it was made from.
+    let notes = async || {
+        let mut notes = Vec::new();
+        for entry in team.bob.endpoint.history(forum).await.unwrap() {
+            if let Ok(body) = team.bob.endpoint.body(entry.message).await
+                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) =
+                    body.payload
+                && name == "rtk-sdk.copy-provenance"
+            {
+                notes.push(entry.message);
+            }
+        }
+        notes
+    };
+    let told = notes().await;
+    assert_eq!(told.len(), 1);
+    assert!(told[0].seq > copy.seq, "there is no note before the copy");
+    completed(
+        a.call::<ops::Burn>(&BurnRequest {
+            message: input.sources[0],
+            preserve_for_report: None,
+        })
+        .await,
+    );
+    // The copy's broker is asked as well: it would go on showing the words, and members who are
+    // not in the source's space would keep them.
+    assert_eq!(team.a.burn_copies().await.unwrap(), 1);
+    assert_eq!(team.a.burn_copies().await.unwrap(), 0);
+    eventually(&team.bob.endpoint, || async {
+        team.bob.endpoint.projection_manifest(copy).await.is_err()
+    })
+    .await;
+    assert!(notes().await.is_empty());
     // The source keeps the mark, whatever is changed afterwards.
     for allowed in [true, false] {
         if !allowed {

@@ -101,6 +101,7 @@ impl Endpoint {
                     handle: secret.handle.clone(),
                     envelopes: Vec::new(),
                     policy: Vec::new(),
+                    authority: None,
                 }),
                 other => other.clone(),
             };
@@ -283,13 +284,28 @@ pub struct BridgeCandidate {
     pub platform: String,
     pub operator: String,
 }
+impl BridgeCandidate {
+    /// A bridge whose attacher named no operator counts as the host's (PRD §17.6).
+    pub fn new(registration: rtk_types::RegistrationId, platform: String, operator: &str) -> Self {
+        Self {
+            registration,
+            platform,
+            operator: if operator.is_empty() {
+                "host-operated".into()
+            } else {
+                operator.into()
+            },
+        }
+    }
+}
 
 impl Endpoint {
-    /// The verifying key of an active device of `principal` and how long the principal's
-    /// credential holds, from the authenticated device-set chain this endpoint already has
-    /// (PRD §20.1: a ceremony confirmation is checked against the principal's enrolled
-    /// devices, never against a key the confirming party supplies).
-    pub async fn principal_device(
+    /// The verifying key of the device `principal` confirmed a decision on and how long the
+    /// principal's credential holds, from the authenticated device-set chain this endpoint already
+    /// has (PRD §20.1: a ceremony confirmation is checked against the principal's enrolled
+    /// devices, never against a key the confirming party supplies). A device within reach of the
+    /// principal's agents is `separation-required`.
+    pub async fn confirming_device(
         &self,
         principal: PrincipalId,
         device: rtk_types::DeviceId,
@@ -302,19 +318,28 @@ impl Endpoint {
                 .device(device)
                 .filter(|held| held.is_active())
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            crate::ceremony::separated_device(ctx, principal, device)?;
             Ok((held.current_key(), facts.credential.statement.expiry))
         })
         .await
     }
 
-    /// Whether `principal` has an enrolled device that is still active, on which they can decide.
-    pub async fn has_enrolled_device(&self, principal: PrincipalId) -> Result<bool> {
+    /// Whether `principal` has an active device that [`Self::confirming_device`] accepts.
+    pub async fn has_confirming_device(&self, principal: PrincipalId) -> Result<bool> {
         self.run(move |ctx| {
             let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
                 return Ok(false);
             };
-            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            Ok(devices.active_devices().next().is_some())
+            for device in facts
+                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
+                .active_devices()
+            {
+                let separated = crate::ceremony::separated_device(ctx, principal, device);
+                if crate::receive::verdict(separated)?.is_ok() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
         .await
     }
@@ -388,6 +413,41 @@ impl Endpoint {
                 }
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Where `space` holds a control message this endpoint can no longer read, or never could: one
+    /// that burned, that was refused, or whose content did not come. What it said is unknown, and may have mattered.
+    pub async fn unreadable_controls(&self, space: SpaceId) -> Result<Vec<rtk_types::Seq>> {
+        self.run(move |ctx| {
+            let mut out = Vec::new();
+            let mut cursor = crate::store::seq_key(space, rtk_types::Seq(0));
+            loop {
+                let page = ctx.tx.scan_after::<crate::receive::MessageRecord>(
+                    crate::store::kind::MESSAGE,
+                    space.as_bytes(),
+                    Some(&cursor),
+                    CONTROL_PAGE,
+                )?;
+                let Some((last, _)) = page.last() else {
+                    return Ok(out);
+                };
+                cursor = last.clone();
+                out.extend(
+                    page.iter()
+                        .filter(|(_, held)| {
+                            held.header.statement.kind == Kind::Control
+                                && matches!(
+                                    held.status,
+                                    crate::receive::MessageStatus::Burned
+                                        | crate::receive::MessageStatus::Denied(_)
+                                        | crate::receive::MessageStatus::Withheld
+                                )
+                        })
+                        .map(|(_, held)| held.annotation.statement.seq),
+                );
+            }
         })
         .await
     }
@@ -577,25 +637,15 @@ impl Endpoint {
     pub async fn sync_bridge_consent(
         &self,
         space: SpaceId,
-        candidates: Vec<BridgeCandidate>,
+        mut candidates: Vec<BridgeCandidate>,
     ) -> Result<Option<crate::OutboxId>> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            let manifest = ctx.tx.get::<rtk_proto::ConsentManifest>(
-                crate::store::kind::SINGLETON,
-                b"consent-manifest",
-            )?;
-            let named: BTreeSet<rtk_types::RegistrationId> = candidates
-                .iter()
-                .filter(|candidate| {
-                    manifest.as_ref().is_some_and(|manifest| {
-                        manifest
-                            .rules
-                            .iter()
-                            .any(|rule| names_bridge(rule, space, ctx.now, candidate))
-                    })
-                })
+            // The bridge of a bridged pair is its member from the start, and is announced nowhere.
+            candidates.extend(pair_of(ctx, space)?.map(|pair| pair.candidate()));
+            let named: BTreeSet<rtk_types::RegistrationId> = opted_in(ctx, space, candidates)?
+                .into_iter()
                 .map(|candidate| candidate.registration)
                 .collect();
             let old = crate::derivation::latest_own_projection(ctx, space, me)?;
@@ -628,6 +678,179 @@ impl Endpoint {
         })
         .await
     }
+
+    /// What a message of this principal in `space` says about derivatives when they say nothing
+    /// (PRD §8.8: the consent manifest sets the default): the general default, and the platforms of
+    /// the attached bridges their manifest opts in to now. Their projection is brought up to date
+    /// first, so that the bridge reads of a new opt-in before it reads the message.
+    pub async fn default_derivative_policy(
+        &self,
+        space: SpaceId,
+    ) -> Result<rtk_proto::DerivativePolicy> {
+        let candidates = self
+            .run(move |ctx| {
+                let attached = crate::bridge_approval::standing(ctx, space)?
+                    .into_iter()
+                    .map(|row| {
+                        let attachment = row.attachment;
+                        BridgeCandidate::new(
+                            attachment.registration,
+                            attachment.platform,
+                            &attachment.operator,
+                        )
+                    });
+                let pair = pair_of(ctx, space)?.map(|pair| pair.candidate());
+                Ok(attached.chain(pair).collect::<Vec<_>>())
+            })
+            .await?;
+        let mut policy = rtk_proto::DerivativePolicy::default();
+        if candidates.is_empty() {
+            return Ok(policy);
+        }
+        // A message is sent whether or not the projection can be; without it the bridge withholds.
+        if let Err(error) = self.sync_bridge_consent(space, candidates.clone()).await {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "bridge consent not published before a message");
+        }
+        policy.bridge_platforms = self
+            .run(move |ctx| opted_in(ctx, space, candidates))
+            .await?
+            .into_iter()
+            .map(|candidate| candidate.platform)
+            .collect();
+        Ok(policy)
+    }
+}
+
+/// The bridge of a bridged pair this principal is the counterpart of (PRD §6.11).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PairBridge {
+    registration: rtk_types::RegistrationId,
+    platform: String,
+    operator: String,
+    /// The person accepted the conversation in a ceremony that said what they write goes to the
+    /// platform: their opt-in, for this pair alone (PRD §12.9 "For a human, the endpoint offers the
+    /// opt-in as a ceremony").
+    accepted: bool,
+}
+impl PairBridge {
+    fn candidate(&self) -> BridgeCandidate {
+        BridgeCandidate::new(self.registration, self.platform.clone(), &self.operator)
+    }
+}
+const PAIR_BRIDGE: &str = "bridged-pair-bridge";
+
+fn pair_of(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<Option<PairBridge>> {
+    let me = ctx.principal()?;
+    let Some(crate::SpaceKind::BridgedPair {
+        platform,
+        counterpart,
+        ..
+    }) = crate::space::find(ctx.tx, space)?.map(|record| record.policy.kind)
+    else {
+        return Ok(None);
+    };
+    Ok(ctx
+        .tx
+        .get::<PairBridge>(PAIR_BRIDGE, space.as_bytes())?
+        .filter(|pair| counterpart == me && pair.platform == platform))
+}
+
+impl Endpoint {
+    /// Keep which bridge carries the bridged pair `pair`, whose invitation `bridge`, attached to
+    /// `via`, made under `registration`, and whether this principal accepted it in a ceremony. Call
+    /// it while the acceptance waits for its Welcome: it is read from there.
+    pub async fn keep_bridged_pair(
+        &self,
+        pair: SpaceId,
+        registration: rtk_types::RegistrationId,
+        via: SpaceId,
+        bridge: PrincipalId,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let attachment = crate::bridge_approval::standing(ctx, via)?
+                .into_iter()
+                .find(|row| row.attachment.bridge == bridge)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?
+                .attachment;
+            // An agent's opt-in is a rule its controller signed, and nothing else (PRD §25 F3).
+            let human =
+                ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+            let accepted = human && crate::space::accepted_in_ceremony(ctx.tx, pair)?;
+            ctx.tx.put(
+                PAIR_BRIDGE,
+                pair.as_bytes(),
+                &PairBridge {
+                    registration,
+                    platform: attachment.platform,
+                    operator: attachment.operator,
+                    accepted,
+                },
+            )
+        })
+        .await
+    }
+}
+
+/// Those of `candidates` this principal opts in to: a live rule of their manifest names the bridge,
+/// or they accepted the bridged pair it carries, and no rule withholds it. A withdrawal stands
+/// beside the opt-in it takes back, and it wins (PRD §12.9 "deny over ask over allow").
+fn opted_in(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    candidates: Vec<BridgeCandidate>,
+) -> Result<Vec<BridgeCandidate>> {
+    let rules = ctx
+        .tx
+        .get::<rtk_proto::ConsentManifest>(crate::store::kind::SINGLETON, b"consent-manifest")?
+        .map_or_else(Vec::new, |manifest| manifest.rules);
+    let accepted = pair_of(ctx, space)?
+        .filter(|pair| pair.accepted)
+        .map(|pair| pair.registration);
+    let any = |judge: fn(&rtk_proto::ConsentRule, SpaceId, Timestamp, &BridgeCandidate) -> bool,
+               candidate: &BridgeCandidate| {
+        rules
+            .iter()
+            .any(|rule| judge(rule, space, ctx.now, candidate))
+    };
+    Ok(candidates
+        .into_iter()
+        .filter(|candidate| {
+            (any(names_bridge, candidate) || accepted == Some(candidate.registration))
+                && !any(withholds_bridge, candidate)
+        })
+        .collect())
+}
+
+/// Whether a live manifest rule keeps this author's words from the candidate bridge: a `deny` or
+/// `ask` of derivatives to `via-bridge` contact that reaches into this space and names the bridge,
+/// or no bridge in particular.
+fn withholds_bridge(
+    rule: &rtk_proto::ConsentRule,
+    space: SpaceId,
+    now: Timestamp,
+    candidate: &BridgeCandidate,
+) -> bool {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
+    *rule.subject() == ConsentSubject::ViaBridge
+        && rule.action() == ConsentAction::Derivatives
+        && rule.decision() != ConsentDecision::Allow
+        && rule.expiry().is_none_or(|expiry| now < expiry)
+        && match rule.scope() {
+            ConsentScope::Global => true,
+            ConsentScope::Space(scoped) | ConsentScope::Thread(scoped, _) => scoped == space,
+        }
+        && rule
+            .bridge()
+            .is_none_or(|target| names_candidate(target, candidate))
+}
+
+fn names_candidate(target: &rtk_proto::BridgeTarget, candidate: &BridgeCandidate) -> bool {
+    match target {
+        rtk_proto::BridgeTarget::Attachment(id) => *id == candidate.registration,
+        rtk_proto::BridgeTarget::Platform { platform, operator } => {
+            *platform == candidate.platform && *operator == candidate.operator
+        }
+    }
 }
 
 /// Whether a live manifest rule is this author's opt-in for the candidate bridge (PRD §12.9):
@@ -640,7 +863,7 @@ fn names_bridge(
     now: Timestamp,
     candidate: &BridgeCandidate,
 ) -> bool {
-    use rtk_proto::{BridgeTarget, ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
     *rule.subject() == ConsentSubject::ViaBridge
         && rule.action() == ConsentAction::Derivatives
         && rule.decision() == ConsentDecision::Allow
@@ -650,11 +873,7 @@ fn names_bridge(
             ConsentScope::Space(scoped) => scoped == space,
             ConsentScope::Thread(..) => false,
         }
-        && match rule.bridge() {
-            Some(BridgeTarget::Attachment(id)) => *id == candidate.registration,
-            Some(BridgeTarget::Platform { platform, operator }) => {
-                *platform == candidate.platform && *operator == candidate.operator
-            }
-            None => false,
-        }
+        && rule
+            .bridge()
+            .is_some_and(|target| names_candidate(target, candidate))
 }

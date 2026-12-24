@@ -149,6 +149,7 @@ async fn pending_join_reacquires_a_replaced_broker_without_another_requester_api
     assert!(matches!(
         approver
             .call::<ops::JoinApprove>(&JoinDecisionRequest {
+                space: None,
                 request: pending.request,
                 approve: false,
                 proposal: None,

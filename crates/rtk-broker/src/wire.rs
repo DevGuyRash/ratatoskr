@@ -69,6 +69,8 @@ pub mod ops {
     pub const READMITTERS_READ: &str = "space.readmitters";
     /// [`Readmitters`](super::Readmitters).
     pub const READMITTERS: &str = "space.readmitters-list";
+    /// [`SpaceLeave`](super::SpaceLeave).
+    pub const LEAVE: &str = "space.leave";
     /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
     pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
     /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
@@ -117,6 +119,8 @@ pub mod ops {
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
     pub const AUTHORITY_ACK: &str = "authority.ack";
+    /// [`SecretRevocationAck`](super::SecretRevocationAck).
+    pub const SECRET_REVOCATION_ACK: &str = "authority.secret-revocation-ack";
     /// [`PushRegister`](super::PushRegister).
     pub const PUSH_REGISTER: &str = "push.register";
     /// [`CardPublish`](super::CardPublish).
@@ -151,6 +155,8 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    /// [`BlobExpire`](crate::blob::BlobExpire).
+    pub const BLOB_EXPIRE: &str = "blob.expire";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
@@ -201,6 +207,10 @@ pub mod ops {
     pub const KT_READ: &str = "authority.kt-read";
     /// [`KtCurrent`](super::KtCurrent).
     pub const KT_CURRENT: &str = "authority.kt-current";
+    /// [`MemberRevoke`](super::MemberRevoke).
+    pub const REVOKE_MEMBER: &str = "authority.revoke-member";
+    /// [`DecidedRemoval`](super::DecidedRemoval).
+    pub const REMOVE_DECIDED: &str = "authority.remove-decided";
     /// [`EnrollmentExchange`](super::EnrollmentExchange).
     pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
     /// [`EnrollmentPage`](super::EnrollmentPage).
@@ -604,6 +614,16 @@ pub struct JoinCardRead {
 pub struct ReadmittersRead {
     pub space: SpaceId,
 }
+/// The calling member device leaves the space (PRD §12.4). A commit can't remove its own sender, so
+/// another member makes it: once asked, the sequencer takes the removal of that device from any of
+/// them, until it is out. It answers [`Accepted`] without a position, and the same to a repetition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceLeave {
+    pub space: SpaceId,
+    /// How far the device has read the space. A request from before its present stay began, which
+    /// arrives late, is refused: it ended with the stay it was made in.
+    pub read: Seq,
+}
 /// The principals to ask, best first; empty when the space has no other device that could.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Readmitters {
@@ -673,12 +693,34 @@ pub enum PostOrder {
     Reactions,
 }
 
-/// A post a search found, as a member would receive it, so that its author, order and content are
-/// checked and never believed.
+/// How a post is shown to whoever searched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShownPost {
+    /// As a member would receive it, so that its author, order and content are checked and never
+    /// believed.
+    Signed(Box<rtk_proto::Deliver>),
+    /// Its words, on the broker's word. A reader who is no member gets this where the signed
+    /// message says more than they do: whom it wakes or mentions, which are members, or what it
+    /// quotes, which they may not be shown.
+    Told {
+        /// The post.
+        message: MessageRef,
+        /// Its thread.
+        thread: rtk_types::ThreadId,
+        /// The device that sent it.
+        device: DeviceId,
+        /// Its text.
+        text: String,
+        /// When it was sequenced.
+        at: Timestamp,
+    },
+}
+
+/// A post a search found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundPost {
     /// The post.
-    pub post: rtk_proto::Deliver,
+    pub post: ShownPost,
     /// The broker's count of the reactions to it, in a Listed space.
     pub reactions: BTreeMap<rtk_proto::ReactionToken, u32>,
 }
@@ -739,6 +781,45 @@ pub struct RevokeSubmit {
     pub requested_at: Timestamp,
 }
 
+/// An org's identity authority expels a principal it certified (§4.1, §4.7). Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRevoke {
+    /// Signed by the authority, for the principal it expels.
+    pub access: AuthorityAccess,
+    /// That principal's credential, which tells other brokers whose member it was.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+    /// The revocation of exactly that principal.
+    pub revocation: RevokeSubmit,
+}
+
+/// The removal of a device by another one of its principal (§4.6, §4.7). Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidedRemoval {
+    /// The revocation of exactly that device.
+    pub revocation: RevokeSubmit,
+    /// Who decided it, which the broker asks for where the device holds the principal's controllers.
+    pub ground: Option<RemovalGround>,
+    /// The removal as the caller signed it for the principal's journal. The broker journals it with
+    /// the revocation, so that no objection comes between the two.
+    pub removal: Option<Signed<rtk_identity::DeviceSetRemoval>>,
+}
+
+/// Who decided that a device is removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemovalGround {
+    /// Its person, on that device itself.
+    Confirmed(Box<Signed<rtk_proto::CeremonyConfirmation>>),
+    /// The administrator of an installed service, on the word of that service: the device whose
+    /// statement of itself is the first in the principal's identity journal.
+    Administrator,
+    /// A device that no recovery brought, together with the recovery code: the settlement that says
+    /// so is in the principal's identity journal (§4.6).
+    RecoveryCode,
+}
+
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
 /// An enrollment-link issuer records `probationary = true` before releasing the credential;
 /// only a later authority-signed version may end that probation.
@@ -786,11 +867,18 @@ pub struct OrgRootRead {
     pub org: OrgId,
 }
 
-/// The statements about an org's root, oldest first; the reader checks each itself.
+/// The statements about an org's root, oldest first, and the root the broker stands on with them.
+/// The reader checks each statement itself, and tells whoever runs it where the two disagree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgRoots {
     /// The statements.
     pub statements: Vec<rtk_identity::OrgRootStatement>,
+    /// The root the broker checks everybody of the org under.
+    pub root: rtk_crypto::VerifyingKey,
+    /// Its generation.
+    pub generation: u64,
+    /// Whether the broker knows it as compromised.
+    pub compromised: bool,
 }
 
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published
@@ -810,6 +898,9 @@ pub struct QuietHoursSubmit {
     pub at: Timestamp,
     /// The hours, or none.
     pub hours: Option<rtk_types::QuietHours>,
+    /// Take them only if they let no wake through that the ones in force hold back: the choice
+    /// of an agent, which may not loosen what its controller set meanwhile (§12.9).
+    pub tighten: bool,
 }
 
 /// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
@@ -821,7 +912,16 @@ pub struct QuietHoursRead {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuietHoursCurrent {
     /// The choice.
-    pub choice: Option<QuietHoursSubmit>,
+    pub choice: Option<QuietHoursChoice>,
+}
+
+/// A principal's choice of quiet hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursChoice {
+    /// When it was made.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
 }
 
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
@@ -879,6 +979,21 @@ pub struct AuthorityAck {
     pub position: u64,
     /// Whether it had already committed (a retry with the same deduplication key).
     pub deduplicated: bool,
+}
+
+/// The answer to a revocation of a secret (§7.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretRevocationAck {
+    /// The end is in the space's authority journal, at this position.
+    Committed {
+        /// The journal position.
+        position: u64,
+    },
+    /// No device of the asking principal is in the space, so nothing is journaled: what it gave
+    /// there ended for each holder with the removal. An answer, so that no refusal, whatever its
+    /// cause, can be taken for it.
+    NoneOfYours,
 }
 
 /// A push platform.
@@ -1014,7 +1129,11 @@ pub enum IntroductionStep {
     Refuse(serde_bytes::ByteBuf),
     /// The sender's Welcome for the join it admitted.
     Welcome(serde_bytes::ByteBuf),
-    /// Either party is done: the content is deleted, and the introduction cannot be sent again.
+    /// The recipient took the Welcome and is in: the content is deleted.
+    Joined,
+    /// Either party ends it without a join: the content is deleted, and the introduction cannot be
+    /// sent again. Not for a recipient that was handed a Welcome: it is a member by then, and says
+    /// `Joined` or `Refuse`.
     End,
 }
 /// Submit one step of the introduction of the calling principal, or to it.
@@ -1057,6 +1176,8 @@ pub struct IntroductionContent {
     pub answer: Option<serde_bytes::ByteBuf>,
     pub welcome: Option<serde_bytes::ByteBuf>,
     pub ended: bool,
+    /// It ended because the recipient took the Welcome.
+    pub joined: bool,
 }
 frame_body!(
     IntroductionCardPublish,
@@ -1107,6 +1228,7 @@ frame_body!(
     ops::READMITTERS_READ
 );
 frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
+frame_body!(SpaceLeave, caps::SIGNATURE_BINDING, ops::LEAVE);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
 frame_body!(
@@ -1346,10 +1468,13 @@ pub struct BridgeRemove {
 pub struct BridgeGet {
     pub space: SpaceId,
     pub registration: rtk_types::RegistrationId,
+    /// The registrant's device that declared it, as the space's state names it.
+    pub device: DeviceId,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeStatus {
     pub registrant: PrincipalId,
+    /// It was removed, or its registrant or the device that declared it is revoked.
     pub removed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1431,6 +1556,8 @@ frame_body!(
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(MemberRevoke, AUTHORITY_CAP, ops::REVOKE_MEMBER);
+frame_body!(DecidedRemoval, AUTHORITY_CAP, ops::REMOVE_DECIDED);
 frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
 frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
@@ -1444,6 +1571,11 @@ frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
 frame_body!(QuietHoursRead, AUTHORITY_CAP, ops::QUIET_HOURS_READ);
 frame_body!(QuietHoursCurrent, AUTHORITY_CAP, ops::QUIET_HOURS_CURRENT);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
+frame_body!(
+    SecretRevocationAck,
+    AUTHORITY_CAP,
+    ops::SECRET_REVOCATION_ACK
+);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
 frame_body!(CardRead, AUTHORITY_CAP, ops::CARD_READ);
@@ -1599,6 +1731,46 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
             space: fields.space.0,
             org: fields.org.0,
         })
+    }
+}
+
+/// What a device may send without a session about a recovery of its principal (§4.6): the one that the
+/// recovered device removed, whose sessions the broker ended, and the person's own device, which
+/// reads no broker. Each proves itself against the devices the principal had immediately before the
+/// recovery was announced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoveryAppeal {
+    /// Read the recoveries it can object to, or whose contest it can settle.
+    Read(Signed<RecoveryRead>),
+    /// Object to one of them.
+    Object(Signed<rtk_identity::DeviceControllerVeto>),
+    /// Remove the device that a contested recovery brought, as a device that holds the controllers
+    /// in force.
+    Remove {
+        removal: Signed<rtk_identity::DeviceSetRemoval>,
+        /// The principal's, by which this broker's peers know whose device they shut out (§18.6).
+        credential: Box<Signed<rtk_proto::PrincipalCredential>>,
+    },
+}
+
+/// The read of [`RecoveryAppeal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRead {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// The journal position after which to read. The answer is one page; an empty one is the end.
+    pub after: u64,
+    /// When it was signed; it is good for the broker's replay window.
+    pub at: Timestamp,
+}
+
+impl rtk_proto::Statement for RecoveryRead {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.recovery-read",
+            rtk_crypto::KeyClass::Device,
+        )
     }
 }
 
@@ -1899,6 +2071,16 @@ impl TrustAnchor {
             let _ = root.recertify(authority.clone());
         }
         Ok(root)
+    }
+}
+
+impl TrustAnchor {
+    /// Whether `certificate` is one pinned here, or renews one (§4.1). That the root signed it is
+    /// for the caller to verify.
+    pub fn names(&self, certificate: &rtk_identity::IdentityAuthorityKeyCertificate) -> bool {
+        self.authorities
+            .iter()
+            .any(|pinned| pinned == certificate || certificate.renews(pinned))
     }
 }
 

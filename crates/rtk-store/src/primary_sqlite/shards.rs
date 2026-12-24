@@ -286,12 +286,10 @@ impl SqliteShardRouter {
         Ok(shards)
     }
     /// Mark every surviving claim copy, including a prepared destination interrupted mid-move.
-    pub async fn mark_evidence_gaps<J: crate::JournalStore>(
+    pub async fn mark_evidence_gaps(
         &self,
-        journal: &J,
         space: SpaceId,
         since: rtk_types::Timestamp,
-        witness: Option<JournalHead>,
     ) -> StoreResult<Vec<crate::EvidenceGap>> {
         let mut gaps = BTreeMap::new();
         for shard in self.shards(None).await? {
@@ -301,8 +299,7 @@ impl SqliteShardRouter {
                 .iter()
                 .any(|(s, _)| *s == space)
             {
-                for gap in crate::mark_evidence_gaps(&shard, journal, space, since, witness).await?
-                {
+                for gap in crate::mark_evidence_gaps(&shard, space, since).await? {
                     gaps.insert(gap.request_id, gap);
                 }
             }
@@ -360,6 +357,9 @@ impl PrimaryStore for SqliteShardRouter {
             shard.read_register(space, key).await
         })
         .await
+    }
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.route(space).await?.read_cursor(space, recipient).await
     }
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         self.routed(
@@ -449,17 +449,22 @@ impl SqlitePrimaryStore {
     }
     /// Recorded route after cutover. Source transactions remain permanently fenced.
     pub async fn relocated_to(&self, space: SpaceId) -> StoreResult<Option<PathBuf>> {
+        let own = self.file_path()?.to_owned();
         self.database
             .read(move |db| {
-                let path: Option<String> = db
+                let moved: Option<(String, String)> = db
                     .query_row(
-                        "SELECT target FROM space_moves WHERE space_id=?1 AND phase='retired'",
+                        "SELECT source,target FROM space_moves WHERE space_id=?1 AND phase='retired'",
                         [space.as_bytes()],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(sqlite_error)?;
-                Ok(path.map(PathBuf::from))
+                let Some((source, target)) = moved else {
+                    return Ok(None);
+                };
+                own_path(space, &own, &source, &target)?;
+                Ok(Some(PathBuf::from(target)))
             })
             .await
     }
@@ -468,15 +473,21 @@ impl SqlitePrimaryStore {
         let own = self.file_path()?.to_owned();
         self.database
             .read(move |db| {
-                let target: Option<String> = db
+                let moving: Option<(String, String)> = db
                     .query_row(
-                        "SELECT target FROM space_moves WHERE space_id=?1 AND phase='active'",
+                        "SELECT source,target FROM space_moves WHERE space_id=?1 AND phase='active'",
                         [space.as_bytes()],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(sqlite_error)?;
-                Ok(target.map(PathBuf::from).filter(|target| *target != own))
+                match moving {
+                    Some((source, target)) if Path::new(&target) != own => {
+                        own_path(space, &own, &source, &target)?;
+                        Ok(Some(PathBuf::from(target)))
+                    }
+                    _ => Ok(None),
+                }
             })
             .await
     }
@@ -592,6 +603,18 @@ impl SqlitePrimaryStore {
             Ok(())
         }).await
     }
+}
+
+/// Refuse to follow a move out of a copied database. A route is an absolute path, so in a copy of
+/// the databases it leads out of the copy, into the ones it was made from.
+fn own_path(space: SpaceId, own: &Path, source: &str, target: &str) -> StoreResult<()> {
+    if Path::new(source) == own {
+        return Ok(());
+    }
+    Err(StoreError::Invalid(format!(
+        "{space} was moved to {target} while this database was {source}: databases with moved \
+         spaces are restored to their own paths"
+    )))
 }
 
 fn purge_moved_space(db: &Connection, space: SpaceId) -> StoreResult<()> {

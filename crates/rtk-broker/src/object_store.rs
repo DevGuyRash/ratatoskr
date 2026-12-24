@@ -12,15 +12,17 @@ use std::sync::Arc;
 use http::{Request, Response};
 use rtk_env::Clock;
 use rtk_net::sigv4;
-use rtk_store::{JournalStore, ObjectJournalDeployment, ObjectJournalStore, StoreError};
+use rtk_store::{JournalStore, ObjectJournalDeployment, ObjectJournalStore, ObjectKey, StoreError};
 use zeroize::Zeroizing;
 
 use crate::config::{BrokerConfig, ObjectStoreConfig};
 use crate::error::{BrokerError, BrokerResult};
+use crate::keys::BrokerKeys;
 
 /// Three fields of at most 128, 256 and 16 384 bytes, their separators and a final newline.
 const MAX_CREDENTIALS: u64 = 17 * 1024;
 
+type ObjectSecret = Zeroizing<[u8; 32]>;
 type Reply = Pin<Box<dyn Future<Output = Result<Response<Vec<u8>>, StoreError>> + Send>>;
 
 struct Client {
@@ -44,6 +46,52 @@ fn read_credentials(path: &std::path::Path) -> Option<Zeroizing<Vec<u8>>> {
     let end = bytes.trim_ascii_end().len();
     bytes.truncate(end);
     Some(bytes)
+}
+
+/// The secret the keys of both journals are derived from: the cluster's key file, or this
+/// broker's seed.
+fn master_key(
+    config: &BrokerConfig,
+    store: &ObjectStoreConfig,
+    restored: bool,
+) -> BrokerResult<ObjectSecret> {
+    let Some(path) = &store.key else {
+        if restored && !crate::keys::has_seed(&config.state.dir) {
+            // A new seed would call everything in the journals forged.
+            return Err(BrokerError::Config(format!(
+                "{} holds no broker.seed: a restore needs the one that the journals were written \
+                 with, from the copy kept apart from the disk",
+                config.state.dir.display()
+            )));
+        }
+        let keys = BrokerKeys::load_or_create(&config.state.dir, crate::launch::KT_KEY_NAME)?;
+        return Ok(keys.object_journal().clone());
+    };
+    let path = config.state_path(path);
+    let read = || {
+        let mut text = Zeroizing::new(Vec::with_capacity(67));
+        rtk_crypto::private_fs::open(&path)
+            .ok()?
+            .take(67)
+            .read_to_end(&mut text)
+            .ok()?;
+        let mut key = Zeroizing::new([0; 32]);
+        let digits = text.trim_ascii_end();
+        if digits.len() != 64 {
+            return None;
+        }
+        data_encoding::HEXLOWER_PERMISSIVE
+            .decode_mut(digits, key.as_mut())
+            .ok()?;
+        Some(key)
+    };
+    read().ok_or_else(|| {
+        BrokerError::Config(format!(
+            "object store: expected a private file with 64 hex digits at {}. {}",
+            path.display(),
+            crate::config::MAKE_KEY
+        ))
+    })
 }
 
 impl Client {
@@ -126,6 +174,7 @@ impl Client {
 pub(crate) async fn journals(
     config: &BrokerConfig,
     store: &ObjectStoreConfig,
+    restored: bool,
     clock: Arc<dyn Clock>,
 ) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
     let ca = match &store.ca {
@@ -191,14 +240,19 @@ pub(crate) async fn journals(
         compliance_retention_days: store.retention_days,
     };
     let endpoint = store.endpoint.trim_end_matches('/');
+    let master = master_key(config, store, restored)?;
     let open = |name: &str| {
+        let key = ObjectKey::new(Zeroizing::new(rtk_crypto::hmac_sha256(
+            master.as_slice(),
+            name.as_bytes(),
+        )));
         let client = client.clone();
         let transport = move |request| -> Reply { Box::pin(client.clone().send(request)) };
         let endpoint = format!("{endpoint}/{name}");
         let deployment = deployment.clone();
         let clock = clock.clone();
         async move {
-            ObjectJournalStore::new_independent(&endpoint, transport, deployment, clock)
+            ObjectJournalStore::new_independent(&endpoint, transport, key, deployment, clock)
                 .await
                 .map_err(|error| match error {
                     StoreError::Invalid(reason) => {

@@ -5,13 +5,15 @@ use crate::endpoint::EndpointRuntime;
 use crate::ops::DispatchContext;
 use crate::{Error, Result};
 use rtk_adapters::briefing::{
-    Briefing, BriefingMessage, Occasion, Quoted, Rendered, SecretHandleInfo,
+    Body, Briefing, BriefingMessage, Item, Occasion, OriginalAuthor, Own, Rendered,
+    SecretHandleInfo, Trust,
 };
 use rtk_api::dto::TrustFloorView;
-use rtk_sdk::Dispatched;
-use rtk_types::{HasOutcome, Outcome};
+use rtk_policy::Constraint;
+use rtk_sdk::{InboxEntry, WokenMessage};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId};
 use rtk_wake::NotificationFlags;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Items of one part a briefing considers. Its length bounds it further.
@@ -23,159 +25,243 @@ pub(crate) async fn assemble(
     runtime: &EndpointRuntime,
     state_dir: &Path,
     occasion: Occasion,
-    wakes: &[Dispatched],
+    wakes: &[WokenMessage],
     limit: usize,
 ) -> Result<Rendered> {
     let endpoint = runtime.endpoint();
     let mut messages = Vec::new();
-    // A message with limited views was opened for this briefing and for nothing else: it goes
-    // first, so that it is never left out for length.
-    let limited = |wake: &&Dispatched| {
-        wake.message_value
-            .message()
-            .header()
-            .statement
-            .burn_class
-            .is_per_principal()
-    };
-    let (first, rest): (Vec<_>, Vec<_>) = wakes.iter().partition(limited);
-    for wake in first.into_iter().chain(rest) {
+    for wake in wakes {
         let entry = endpoint
             .inbox_entry(wake.message)
             .await
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotFound, "woken message"))?;
-        let content = if limited(&wake) {
-            Content {
-                kind: entry.kind.to_string(),
-                text: opened(wake)?,
+        let (content, body) = match content(runtime, wake.message).await {
+            Ok(Some(mut content)) => {
+                let text = std::mem::take(&mut content.text);
+                let body = if wake.limited_views {
+                    Body::Limited
+                } else {
+                    Body::Text(text.into())
+                };
+                (content, body)
             }
-        } else {
-            match content(runtime, wake.message).await? {
-                Some(content) => content,
-                // Burned between the gate and here.
-                None => continue,
+            // Burned between the gate and here.
+            Ok(None) => continue,
+            Err(error) => {
+                unreadable(&error);
+                // What the gate verified holds whatever else can be learned of it now.
+                let known = Content {
+                    text: String::new(),
+                    trust: wake.trust.into(),
+                    origin: None,
+                    host_readable: None,
+                    on_behalf_of: None,
+                    shared: None,
+                };
+                (known, Body::Unreadable)
             }
         };
-        messages.push(BriefingMessage {
-            message: wake.message,
-            sender: wake.sender,
-            kind: content.kind,
-            wake: true,
-            flags: NotificationFlags {
-                mentioned: entry.mentioned,
-                replied_to: entry.replied_to,
-            },
-            content: Some(content.text),
-        });
+        messages.push(content.shown(&entry, true, body));
     }
     let woken: BTreeSet<_> = wakes.iter().map(|wake| wake.message).collect();
     let unread = endpoint.unread(MAX_ITEMS).await.map_err(domain)?;
+    let mut skipped = 0;
     for unread in unread.messages {
-        let entry = unread.entry;
-        if woken.contains(&entry.message) {
+        if woken.contains(&unread.entry.message) {
             continue;
         }
-        let (kind, content) = if unread.limited_views {
-            (entry.kind.to_string(), None)
-        } else {
-            match content(runtime, entry.message).await? {
-                Some(content) => (content.kind, Some(content.text)),
-                None => continue,
+        // One message that cannot be read costs the others nothing.
+        let mut content = match content(runtime, unread.entry.message).await {
+            Ok(Some(content)) => content,
+            Ok(None) => continue,
+            Err(error) => {
+                unreadable(&error);
+                skipped += 1;
+                continue;
             }
         };
-        messages.push(BriefingMessage {
-            message: entry.message,
-            sender: entry.sender,
-            kind,
-            wake: false,
-            flags: NotificationFlags {
-                mentioned: entry.mentioned,
-                replied_to: entry.replied_to,
-            },
-            content,
-        });
+        let body = if unread.limited_views {
+            Body::Limited
+        } else {
+            Body::Text(std::mem::take(&mut content.text).into())
+        };
+        messages.push(content.shown(&unread.entry, false, body));
     }
 
     let now = endpoint.now();
-    let mut constraints: BTreeSet<_> = wakes
-        .iter()
-        .flat_map(|wake| wake.inherited_constraints.as_set().iter().cloned())
-        .collect();
+    let mut transparent = Transparent {
+        runtime,
+        known: BTreeMap::new(),
+    };
+    let mut constraints: BTreeMap<Constraint, Own> = BTreeMap::new();
     let mut open_requests = Vec::new();
+    let mut unreadable_requests = 0;
     for request in endpoint.open_requests(MAX_ITEMS).await.map_err(domain)? {
-        let inherited = endpoint
+        // Shown without its restrictions it would ask for more than it may.
+        let inherited = match endpoint
             .inherited_constraints(request.space, request.request)
             .await
-            .map_err(domain)?;
-        constraints.extend(inherited.as_set().iter().cloned());
-        open_requests.push(Quoted {
-            label: format!(
-                "{} in {} from {}, due in {}{}; the operation it asks for",
-                request.request,
-                request.space,
-                request.requester,
-                remaining(now, request.deadline),
-                if request.claimed {
-                    ", claimed by you"
-                } else {
-                    ""
-                },
-            ),
-            text: request.op,
-        });
+        {
+            Ok(inherited) => inherited,
+            Err(error) => {
+                unreadable(&domain(error));
+                unreadable_requests += 1;
+                continue;
+            }
+        };
+        for constraint in inherited.as_set() {
+            constraints.entry(constraint.clone()).or_insert_with(|| {
+                Own::new("with request ")
+                    .fact(&request.request)
+                    .say(" of ")
+                    .fact(&request.requester)
+            });
+        }
+        let own = Own::new("")
+            .fact(&request.request)
+            .say(" in ")
+            .fact(&request.space);
+        let own = transparent
+            .name(request.space, own)
+            .await?
+            .say(" from ")
+            .fact(&request.requester)
+            .say(", due in ")
+            .fact(&request.deadline.saturating_since(now))
+            .say(if request.claimed {
+                ", claimed by you"
+            } else {
+                ""
+            })
+            .say("; the operation it asks for:");
+        open_requests.push(Item::new(own).quote(request.op));
     }
-    let active_notices = endpoint
+    for wake in wakes {
+        for constraint in wake.inherited_constraints.as_set() {
+            constraints.entry(constraint.clone()).or_insert_with(|| {
+                Own::new("with the message ")
+                    .fact(&wake.message)
+                    .say(" of ")
+                    .fact(&wake.sender)
+            });
+        }
+    }
+    let mut active_notices = Vec::new();
+    for (space, notice) in endpoint
         .briefing_notices()
         .await
         .map_err(domain)?
         .into_iter()
         .take(MAX_ITEMS)
-        .map(|(space, notice)| Quoted {
-            label: format!(
-                "from {} in {space}, in force for {}",
-                notice.author,
-                remaining(now, notice.expiry)
-            ),
-            text: format!("{}: {}", notice.scope, notice.text),
-        })
-        .collect();
-    let followed_registers = endpoint
+    {
+        let own = Own::new("from ")
+            .fact(&notice.author)
+            .say(" in ")
+            .fact(&space);
+        let own = transparent
+            .name(space, own)
+            .await?
+            .say(", in force for ")
+            .fact(&notice.expiry.saturating_since(now));
+        active_notices.push(Item::new(own).quote(format!("{}: {}", notice.scope, notice.text)));
+    }
+    let mut followed_registers = Vec::new();
+    for register in endpoint
         .followed_registers(MAX_ITEMS)
         .await
         .map_err(domain)?
-        .into_iter()
-        .map(|register| Quoted {
-            label: format!("in {}, set at sequence {}", register.space, register.seq.0),
-            text: format!("{} = {}", register.register, register_text(&register.value)),
-        })
-        .collect();
+    {
+        let own = Own::new("in ").fact(&register.space);
+        let own = transparent
+            .name(register.space, own)
+            .await?
+            .say(", set at sequence ")
+            .fact(&register.seq);
+        followed_registers.push(Item::new(own).quote(format!(
+            "{} = {}",
+            register.register,
+            register_text(&register.value)
+        )));
+    }
     Ok(Briefing {
         agent: runtime.principal(),
         occasion,
         unread_messages: messages,
-        more_unread: unread.more,
+        more_unread: unread.more + skipped,
         unacknowledged: unread.presented,
         active_notices,
         open_requests,
+        unreadable_requests,
         followed_registers,
         secret_handles: secret_handles(context, runtime, state_dir).await,
         inherited_constraints: constraints
-            .iter()
-            .map(|constraint| {
-                serde_json::to_string(constraint)
-                    .map_err(|_| Error::malformed("inherited constraint"))
-            })
-            .collect::<Result<_>>()?,
+            .into_iter()
+            .map(|(constraint, source)| constraint_item(constraint, source))
+            .collect(),
     }
     .render(limit))
 }
 
-fn remaining(now: rtk_types::Timestamp, until: rtk_types::Timestamp) -> String {
-    match until.saturating_since(now).as_millis() / 60_000 {
-        0 => "less than a minute".into(),
-        minutes @ 1..120 => format!("{minutes} min"),
-        minutes => format!("{} h", minutes / 60),
+fn unreadable(error: &Error) {
+    tracing::warn!(outcome = %error.outcome(), "a message could not be read for a briefing");
+}
+
+/// A constraint that arrived with `source`. The ones with words of their own are quoted: whoever
+/// asks for something may add one to it, and chooses the words.
+fn constraint_item(constraint: Constraint, source: Own) -> Item {
+    let own = source.say(": ");
+    match constraint {
+        Constraint::Space(space) => Item::new(own.say("stay in ").fact(&space)),
+        Constraint::Thread(space, thread) => {
+            Item::new(own.say("stay in ").fact(&thread).say(" of ").fact(&space))
+        }
+        Constraint::Operation(name) => Item::new(own.say("only this operation:")).quote(name),
+        Constraint::Target(principal) => Item::new(own.say("act only on ").fact(&principal)),
+        Constraint::WakeCeiling(level) => Item::new(own.say("wake at most ").fact(&level)),
+        Constraint::RateLimit { maximum, window } => Item::new(
+            own.say("at most ")
+                .fact(&maximum)
+                .say(" requests in ")
+                .fact(&window),
+        ),
+        Constraint::MinimumEnforcement(class) => {
+            Item::new(own.say("enforcement at least ").fact(&class))
+        }
+        Constraint::MinimumControllerSeparation(class) => {
+            Item::new(own.say("controller separation at least ").fact(&class))
+        }
+        Constraint::NoExternalEffects => Item::new(own.say("no effects outside")),
+        Constraint::Named(text) => Item::new(own.say("a restriction in its words:")).quote(text),
+    }
+}
+
+/// Says of a space that its host can read it, wherever the space is named (§6.2).
+struct Transparent<'a> {
+    runtime: &'a EndpointRuntime,
+    known: BTreeMap<SpaceId, bool>,
+}
+impl Transparent<'_> {
+    async fn name(&mut self, space: SpaceId, own: Own) -> Result<Own> {
+        let transparent = match self.known.get(&space) {
+            Some(known) => *known,
+            None => {
+                let info = self
+                    .runtime
+                    .endpoint()
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?;
+                let transparent = info.confidentiality == rtk_types::Confidentiality::Transparent;
+                self.known.insert(space, transparent);
+                transparent
+            }
+        };
+        Ok(if transparent {
+            own.say(" (transparent: its host can read it)")
+        } else {
+            own
+        })
     }
 }
 
@@ -191,11 +277,40 @@ fn register_text(value: &[u8]) -> String {
     }
 }
 
-/// A message as an agent is shown it.
+/// A message as an agent is shown it: its sender's text, and what the endpoint says about it.
 pub(super) struct Content {
-    /// Its kind and, where it is not a member's own word, how far its origin is established.
-    pub kind: String,
+    /// Everything somebody else wrote. Empty for a message with limited views, which is not
+    /// opened here.
     pub text: String,
+    pub trust: Trust,
+    /// Where content from outside the space came from.
+    pub origin: Option<String>,
+    pub host_readable: Option<bool>,
+    /// The sender's delegate that wrote it.
+    pub on_behalf_of: Option<PrincipalId>,
+    /// Who wrote what the sender only shared.
+    pub shared: Option<OriginalAuthor>,
+}
+
+impl Content {
+    fn shown(self, entry: &InboxEntry, wake: bool, body: Body) -> BriefingMessage {
+        BriefingMessage {
+            message: entry.message,
+            sender: entry.sender,
+            kind: entry.kind.clone(),
+            trust: self.trust,
+            on_behalf_of: self.on_behalf_of,
+            shared: self.shared,
+            host_readable: self.host_readable == Some(true),
+            wake,
+            flags: NotificationFlags {
+                mentioned: entry.mentioned,
+                replied_to: entry.replied_to,
+            },
+            origin: self.origin.map(Into::into),
+            body,
+        }
+    }
 }
 
 /// A message as the local API shows it, or `None` when it is gone.
@@ -244,36 +359,30 @@ pub(super) async fn content(
         .superseded_by
         .map(|_| "A later message of its author replaced this one.".to_owned());
     Ok(Some(Content {
-        kind: match view.trust {
-            TrustFloorView::MemberVerified => view.kind.to_string(),
-            TrustFloorView::HostAsserted => format!("{}, asserted by the host", view.kind),
-            TrustFloorView::BridgeAsserted => format!("{}, asserted by a bridge", view.kind),
-            TrustFloorView::External => format!("{}, from outside the space", view.kind),
-        },
         text: view
             .text
             .into_iter()
             .chain(secret)
             .chain(content)
             .chain(attachments)
-            .chain(view.provenance)
             .chain(reply)
             .chain(superseded)
             .collect::<Vec<_>>()
             .join("\n"),
+        trust: match view.trust {
+            TrustFloorView::MemberVerified => Trust::MemberVerified,
+            TrustFloorView::HostAsserted => Trust::HostAsserted,
+            TrustFloorView::BridgeAsserted => Trust::BridgeAsserted,
+            TrustFloorView::External => Trust::External,
+        },
+        origin: view.provenance,
+        host_readable: view.host_readable,
+        on_behalf_of: view.on_behalf_of,
+        shared: view.shared.map(|shared| OriginalAuthor {
+            author: shared.author,
+            author_verified: shared.author_verified,
+        }),
     }))
-}
-
-/// The content the dispatch gate opened, for a message that may be shown only so often.
-pub(super) fn opened(wake: &Dispatched) -> Result<String> {
-    use rtk_proto::{DispatchPayload, Payload};
-    match wake.message_value.payload() {
-        DispatchPayload::Secret(handle) => Ok(format!("secret handle: {}", handle.id())),
-        DispatchPayload::Content(Payload::Text(text)) => Ok(text.text.clone()),
-        DispatchPayload::Content(payload) => {
-            serde_json::to_string(payload).map_err(|_| Error::malformed("message content"))
-        }
-    }
 }
 
 /// Handles of the secrets available to the agent, with their use classes (§7.11).

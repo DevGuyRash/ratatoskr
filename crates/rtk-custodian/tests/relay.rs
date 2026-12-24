@@ -82,7 +82,9 @@ impl Party {
         }
     }
     async fn open(env: &Env) -> Custodian {
-        Self::claiming(env, CustodianClass::Sc1).await
+        let custodian = Self::claiming(env, CustodianClass::Sc1).await;
+        custodian.vouch_for_recipients();
+        custodian
     }
     async fn claiming(env: &Env, class: CustodianClass) -> Custodian {
         let mut config = env.config();
@@ -249,7 +251,9 @@ fn authority(creator: &Creator, policy: &UsePolicy) -> Signed<SecretAuthority> {
         SecretAuthority {
             creator: creator.principal,
             device: DeviceId::from_bytes([0xCD; 16]),
-            handle: policy.handle,
+            nonce: [7; 32],
+            generation: policy.generation,
+            after: rtk_types::Seq(0),
             space: space(),
             origin: IngestOrigin::Generate,
             root: *creator.root.as_bytes(),
@@ -270,15 +274,16 @@ async fn seal(creator: &Creator, policy: &UsePolicy, recipients: &[&Party]) -> S
         home.env.now(),
     );
     request.recipients = recipients.iter().map(|party| party.target()).collect();
-    let mut bundle = PolicyBundle::decode(&request.policy).unwrap();
-    bundle.authority = Some(authority(creator, policy));
-    request.policy = bundle.encode().unwrap();
     match home
         .custodian
         .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
         .await
     {
-        IngestAnswer::Sealed { payload, .. } => payload,
+        // The creator's daemon adds its statement before the message goes out.
+        IngestAnswer::Sealed { mut payload, .. } => {
+            payload.authority = Some(authority(creator, policy));
+            payload
+        }
         other => panic!("sealed, got {other:?}"),
     }
 }
@@ -449,7 +454,10 @@ async fn a_policy_its_creator_did_not_sign_is_refused_at_receipt() {
     // The value sealed again under a wider policy, with the creator's signature of the first.
     let mut wider = policy.clone();
     wider.budget = partitioned(vec![slice(b.id(), 9_000)]);
-    let forged = seal(&Creator::new(1), &wider, &[&b]).await;
+    // Somebody else's issuer, under the creator's name.
+    let mut other = Creator::new(2);
+    other.principal = creator.principal;
+    let forged = seal(&other, &wider, &[&b]).await;
     let mut bundle = PolicyBundle::decode(&forged.policy).unwrap();
     bundle.token = PolicyBundle::decode(&honest.policy).unwrap().token;
     let mut swapped = forged.clone();
@@ -510,14 +518,14 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
     assert!(denied(
         &refused(&|call| call.facts.revoked = vec![creator.principal.as_bytes().to_vec()]).await
     ));
-    assert_eq!(
-        b.custodian
+    // More uses than the parent has is a wider policy; the daemon asks first and says so in words.
+    assert!(denied(
+        &b.custodian
             .relay(b.relay(&policy, &child_of(&policy, &c, 11), &c))
             .await
             .unwrap_err()
-            .outcome(),
-        Outcome::SecretBudgetExhausted
-    );
+            .outcome()
+    ));
     let mut wider = first.clone();
     wider.expires = policy.expires.saturating_add(DurationMs::from_mins(1));
     assert!(denied(
@@ -713,23 +721,37 @@ async fn relay_child() {
 }
 
 /// §7.11 zero-trust table ("breached gate"): whom a value is sealed to is the endpoint's word, so a
-/// custodian installed to hold against its endpoint seals to nobody else, whether its class is
-/// in force or withheld. What it may still do for itself is unchanged.
+/// custodian that stands apart from its endpoint seals to nobody else, whatever class it states
+/// and whether that is in force or withheld. What it may still do for itself is unchanged.
 #[tokio::test]
-async fn an_installed_custodian_seals_to_no_other_on_its_endpoints_word() {
+async fn a_custodian_apart_from_its_endpoint_seals_to_no_other_on_its_word() {
     let creator = Creator::new(1);
-    let env = Env::new();
-    let installed = Party {
-        custodian: Party::claiming(&env, CustodianClass::Sc2).await,
-        env,
-        principal: principal(3),
-        seed: random32(),
-    };
     let other = Party::new(4).await;
-    let policy = policy_for(&creator, &[(&installed, 2)], &[&other], 1);
-    let relay = installed.relay(&policy, &child_of(&policy, &other, 1), &other);
+    // SC-1 and SC-2 as they state themselves, and an installation whose record no longer covers
+    // its build, which states SC-3.
+    for (claimed, stands_apart) in [
+        (CustodianClass::Sc1, false),
+        (CustodianClass::Sc2, false),
+        (CustodianClass::Sc3, true),
+    ] {
+        let env = Env::new();
+        let installed = Party {
+            custodian: Party::claiming(&env, claimed).await,
+            env,
+            principal: principal(3),
+            seed: random32(),
+        };
+        if stands_apart {
+            installed.custodian.stand_apart();
+        }
+        releases_nothing(&creator, &installed, &other).await;
+    }
+}
+async fn releases_nothing(creator: &Creator, installed: &Party, other: &Party) {
+    let policy = policy_for(creator, &[(installed, 2)], &[other], 1);
+    let relay = installed.relay(&policy, &child_of(&policy, other, 1), other);
     let generate = async |recipient: &Party| {
-        let policy = policy_for(&creator, &[(recipient, 2)], &[], 0);
+        let policy = policy_for(creator, &[(recipient, 2)], &[], 0);
         let mut request = creator.request(
             &policy,
             IngestOrigin::Generate,
@@ -764,12 +786,167 @@ async fn an_installed_custodian_seals_to_no_other_on_its_endpoints_word() {
             Outcome::CapabilityAbsent
         );
         assert!(matches!(
-            generate(&other).await,
+            generate(other).await,
             IngestAnswer::Refused(Outcome::CapabilityAbsent)
         ));
         assert!(matches!(
-            generate(&installed).await,
+            generate(installed).await,
             IngestAnswer::Sealed { .. }
         ));
     }
+}
+
+/// SEC-7.11-REVOKE-BURN: a generation that is over for one holder is deleted from its custody and
+/// not used again, however often it is delivered; the handle stays open to a later generation,
+/// which a revocation or a burn would refuse for good. Telling the custodian twice records nothing
+/// twice.
+#[tokio::test]
+async fn a_retired_generation_is_gone_and_only_a_later_one_comes_in() {
+    let creator = Creator::new(1);
+    let b = Party::new(3).await;
+    let first = policy_for(&creator, &[(&b, 2)], &[], 0);
+    let payload = seal(&creator, &first, &[&b]).await;
+    let facts = || b.facts(&creator, &[]);
+    b.custodian.accept(payload.clone(), facts()).await.unwrap();
+    let cell = b.cell().await;
+    done(&b.custodian.use_secret(b.call(&cell, &first)).await);
+
+    for _ in 0..2 {
+        b.custodian
+            .retire(first.handle, first.generation)
+            .await
+            .unwrap();
+        let _ = b.custodian.accept(payload.clone(), facts()).await;
+        let held = b.custodian.explain(first.handle).await.unwrap();
+        assert!(held.burned && !held.revoked, "its envelope is deleted");
+        refusal(&b.custodian.use_secret(b.call(&cell, &first)).await);
+    }
+
+    let mut second = first.clone();
+    second.generation = rtk_types::Generation(2);
+    // A generated value is independent of the one before it, and so is its lineage (R-IND′).
+    second.lineage = rtk_types::LineageId::from_bytes(random16());
+    let renewed = seal(&creator, &second, &[&b]).await;
+    b.custodian.accept(renewed, facts()).await.unwrap();
+    // The end of the first generation, told late, does not touch the second.
+    b.custodian
+        .retire(first.handle, first.generation)
+        .await
+        .unwrap();
+    done(&b.custodian.use_secret(b.call(&cell, &second)).await);
+
+    // Its creator's end is for good, and asking for it again records nothing more.
+    b.custodian.revoke(second.handle).await.unwrap();
+    let recorded = b.custodian.ledger(second.handle, 0).await.unwrap().len();
+    b.custodian.revoke(second.handle).await.unwrap();
+    let ledger = b.custodian.ledger(second.handle, 0).await.unwrap();
+    assert_eq!(ledger.len(), recorded);
+    let mut third = second.clone();
+    third.generation = rtk_types::Generation(3);
+    third.lineage = rtk_types::LineageId::from_bytes(random16());
+    let late = seal(&creator, &third, &[&b]).await;
+    assert!(b.custodian.accept(late, facts()).await.is_err());
+    // One that never came here is its daemon's to keep out: the custodian knows of nothing to end.
+    let never = policy_for(&creator, &[(&b, 1)], &[], 0);
+    let unknown = b.custodian.revoke(never.handle).await.unwrap_err();
+    assert_eq!(unknown.outcome, Outcome::NotFound);
+}
+
+/// SEC-7.11-BUDGET-RESTORE: a custodian that had a secret and lost its store with what was spent of
+/// it gets no counted share again, and an uncounted secret comes back without leakage budget.
+#[tokio::test]
+async fn a_secret_handed_over_again_after_a_loss_brings_no_budget_back() {
+    let creator = Creator::new(1);
+    let b = Party::new(3).await;
+    let again = || AcceptFacts {
+        held_before: true,
+        ..b.facts(&creator, &[])
+    };
+    let counted = policy_for(&creator, &[(&b, 2)], &[], 0);
+    let payload = seal(&creator, &counted, &[&b]).await;
+    // This custodian's store holds nothing of it, and its daemon knows that it did.
+    assert_eq!(
+        b.custodian
+            .accept(payload.clone(), again())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    b.custodian
+        .accept(payload.clone(), b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    // Held, it may be handed over as often as its daemon likes.
+    b.custodian.accept(payload, again()).await.unwrap();
+
+    let mut uncounted = policy_for(&creator, &[(&b, 1)], &[], 0);
+    uncounted.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::None,
+        count: None,
+        slices: Vec::new(),
+    };
+    let payload = seal(&creator, &uncounted, &[&b]).await;
+    b.custodian.accept(payload, again()).await.unwrap();
+    assert_eq!(b.custodian.explain(uncounted.handle).await.unwrap().cap, 0);
+}
+
+/// SEC-7.11-LEDGER, R-IND': a creator that calls a value generated does not win a fresh leakage
+/// budget for one this custodian holds already, whatever lineage the rotation names.
+#[tokio::test]
+async fn a_known_value_called_generated_starts_no_lineage_of_its_own() {
+    let creator = Creator::new(1);
+    let b = Party::new(3).await;
+    let value = random32();
+    let sealed_again = async |policy: &UsePolicy| {
+        let home = Party::new(0xEE).await;
+        let mut request = creator.request(
+            policy,
+            IngestOrigin::ImportFromDevice,
+            home.custodian.identity().custodian_key,
+            value.len(),
+            home.env.now(),
+        );
+        request.recipients = vec![b.target()];
+        let answer = home
+            .custodian
+            .put(
+                &creator.context(),
+                request,
+                zeroize::Zeroizing::new(value.to_vec()),
+            )
+            .await;
+        assert!(
+            matches!(answer, IngestAnswer::PendingActivation { .. }),
+            "{answer:?}"
+        );
+        let device = device_key();
+        sealed(
+            home.custodian
+                .activate(
+                    &creator.context(),
+                    policy.handle,
+                    &creator.confirm(&device, policy.handle, policy.generation, home.env.now()),
+                    &device.verifying_key(),
+                    &[],
+                )
+                .await,
+        )
+    };
+    let first = policy_for(&creator, &[(&b, 2)], &[], 0);
+    let payload = sealed_again(&first).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let mut second = first.clone();
+    second.generation = rtk_types::Generation(2);
+    second.lineage = rtk_types::LineageId::from_bytes(random16());
+    let refused = b
+        .custodian
+        .accept(sealed_again(&second).await, b.facts(&creator, &[]))
+        .await
+        .unwrap_err();
+    assert!(refused.reason.contains("fingerprint"), "{refused:?}");
 }

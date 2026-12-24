@@ -148,17 +148,24 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     assert!(card.admission_key.is_some());
     assert_eq!(card.label, ConfidentialityLabel::Sealed);
 
-    // The owner declares what only members see, before there is another member to see it.
+    // The owner declares what only members see, before there is another member to see it. The
+    // quiet hours shown are the ones that hold wakes back.
+    let _: QuietHoursView = done(
+        owner,
+        &["wake", "set-quiet-hours"],
+        json!({"hours": {"from": "22:30", "until": "07:00", "utc_offset_minutes": 0, "ceiling": "none"}}),
+    )
+    .await;
     let _: AvailabilityView = done(
         owner,
         &["availability", "declare"],
-        json!({"dormant_capable": true, "quiet_hours": {"from": 22, "until": 7}}),
+        json!({"dormant_capable": true, "show_quiet_hours": true}),
     )
     .await;
     let (outcome, _) = rtk(
         owner,
         &["availability", "declare"],
-        json!({"dormant_capable": false, "quiet_hours": null}),
+        json!({"dormant_capable": false}),
     )
     .await;
     assert_eq!(outcome, Some(Outcome::Overloaded), "once an hour");
@@ -265,6 +272,8 @@ async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown()
         json!({"space": space, "note": "hello", "introduction": null}),
     )
     .await;
+    let own = json!({"request": asked.request});
+    let own: JoinRequestView = done(outsider, &["join", "get"], own).await;
     admitted(outsider, space, asked.request).await;
 
     let info: SpaceView = done(owner, &["space", "get"], json!({"space": space})).await;
@@ -279,6 +288,14 @@ async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown()
         ConfidentialityLabel::OpenSealed,
         "the member it let in keeps its mark"
     );
+
+    // There is no ban: removing somebody whom a rule covers says what else it takes.
+    let member = json!({"space": space, "principal": own.requester});
+    let (outcome, _) = choose(Some("open-sealed")).await;
+    assert_eq!(outcome, None);
+    let removed: Removal = done(owner, &["space", "remove"], member).await;
+    let returns = removed.returns_by_rule.expect("the rule covers it");
+    assert!(returns.contains("space.auto_admit"), "{returns}");
     drop(daemons);
     broker.shutdown().await;
 }
@@ -319,7 +336,7 @@ async fn bounced_and_answered(
     let seen = eventually(async || signals(owner).await.pop()).await;
     assert_eq!(
         signals(member).await,
-        [seen.clone()],
+        std::slice::from_ref(&seen),
         "both read one signal"
     );
     assert_eq!(seen.subject, owner_id);

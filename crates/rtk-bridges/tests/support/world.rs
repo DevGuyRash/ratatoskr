@@ -158,29 +158,119 @@ pub struct Base {
     pub store: BridgeStore,
     pub _dir: tempfile::TempDir,
 }
+/// Serves the members fresh feeds until it is dropped.
+pub struct Fresh(tokio::task::JoinHandle<()>);
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 impl Base {
     /// A human who joins `space` only now and can read nothing said there before. Alice confirms
     /// that the audience grew.
     #[allow(dead_code)]
     pub async fn late_member(&self, space: SpaceId) -> (sdk::Member, Arc<BrokerClient>) {
-        let late = self
-            .world
-            .member(9205, PrincipalKind::Human, KeyCustody::PrincipalHeld)
-            .await;
-        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
+        let late = self.joins_late(space, 9205, &[]).await;
+        acknowledge_pending(&self.alice, space).await;
+        late
+    }
+    /// The same, with nothing confirmed yet: what the others send waits. The newcomer's own manifest
+    /// opts in to this world's bridge. `others` are members beside the world's own.
+    #[allow(dead_code)]
+    pub async fn joins_late(
+        &self,
+        space: SpaceId,
+        seed: u64,
+        others: &[&sdk::Member],
+    ) -> (sdk::Member, Arc<BrokerClient>) {
+        self.admits_late(&self.alice, space, seed, others).await
+    }
+    /// The same, admitted by `host`, one of this world's humans: the only one with nothing to
+    /// confirm.
+    #[allow(dead_code)]
+    pub async fn admits_late(
+        &self,
+        host: &sdk::Member,
+        space: SpaceId,
+        seed: u64,
+        others: &[&sdk::Member],
+    ) -> (sdk::Member, Arc<BrokerClient>) {
+        let late = enrollment::enroll_with(
+            &self.world.pki,
+            seed,
+            PrincipalKind::Human,
+            KeyCustody::PrincipalHeld,
+            vec![opt_in_for(self.platform)],
+        )
+        .await;
+        self.world.register(&late).await;
+        for member in [&self.alice, &self.bob, &self.carol, &self.member]
+            .iter()
+            .chain(others)
+        {
             sdk::introduce(member, &late).await;
         }
         let client = self.world.client(&late).await;
-        self.world.join(&self.alice, &self.a, &late, space).await;
+        // It reads nothing before this, and so never learns that it was admitted.
         client.flush();
-        acknowledge_pending(&self.alice, space).await;
+        self.world
+            .join(host, self.client_of(host), &late, space)
+            .await;
         (late, client)
     }
 }
+/// `author` seals `text` in `space` in the format of a bridge to `platform`, as something that a
+/// platform user said.
+#[allow(dead_code)]
+pub async fn seals_as_bridge(
+    author: &sdk::Member,
+    client: &BrokerClient,
+    space: SpaceId,
+    platform: Platform,
+    text: &str,
+) -> MessageRef {
+    acknowledge_pending(author, space).await;
+    let content = serde_json::json!({
+        "account": {"platform": platform.name(), "workspace": "W1", "user": "42"},
+        "text": text,
+        "trust": "BridgeAsserted",
+    });
+    let info = author.endpoint.space_info(space).await.unwrap();
+    let payload = rtk_proto::ExternalPayload {
+        source: format!("{}/W1", platform.name()),
+        event_id: text.into(),
+        received_at: author.endpoint.now(),
+        content: serde_json::to_vec(&content).unwrap(),
+    };
+    let sent = author
+        .endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::External(payload),
+        ))
+        .await
+        .unwrap();
+    client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    author.endpoint.sent_ref(sent).await.unwrap()
+}
+/// What a reader is told of [`seals_as_bridge`] when the bridge vouches for it, and otherwise.
+#[allow(dead_code)]
+pub fn bridges_word(platform: Platform) -> String {
+    format!(
+        "asserted by its bridge: \"42\" on \"{}/W1\"",
+        platform.name()
+    )
+}
+#[allow(dead_code)]
+pub const MEMBERS_WORD: &str = "asserted by the member that brought it in, not by its author";
+
 /// Wait until `reader` is told `expected` of who vouches for the external message that says `text`.
 #[allow(dead_code)]
 pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expected: &str) {
-    sdk::eventually(&reader.endpoint, || async {
+    let mut told = None;
+    // A daemon's worker says it again in one of its rounds.
+    for _ in 0..600 {
         for row in reader.endpoint.history(space).await.unwrap() {
             let Ok(view) = reader.endpoint.bridge_message(row.message).await else {
                 continue;
@@ -190,16 +280,19 @@ pub async fn vouched_as(reader: &sdk::Member, space: SpaceId, text: &str, expect
             };
             let read = reader
                 .endpoint
-                .external(space, view.facts.author, view.facts.at, payload)
+                .external(row.message, view.facts.author, view.facts.at, payload)
                 .await
                 .unwrap();
             if String::from_utf8_lossy(&read.body).contains(text) {
-                return read.statement() == expected;
+                told = Some(read.statement());
             }
         }
-        false
-    })
-    .await;
+        if told.as_deref() == Some(expected) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("{text:?} is told as {told:?}, not {expected:?}");
 }
 /// What the space approves for an attachment: how many of its humans must approve, how many
 /// messages the attachment may carry and for how many hours.
@@ -251,19 +344,38 @@ impl Base {
     /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
     /// every endpoint depends on are delivered afresh, as a live deployment's would be.
     pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
-        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
         clock.advance(by);
-        let position = FEEDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
-            member
-                .endpoint
-                .apply_feeds(self.world.pki.feeds(position))
-                .await
-                .unwrap();
-        }
+        deployment::serve_feeds(&self.endpoints(), clock)
+            .await
+            .unwrap();
+    }
+    fn endpoints(&self) -> [rtk_sdk::Endpoint; 4] {
+        [&self.alice, &self.bob, &self.carol, &self.member].map(|member| member.endpoint.clone())
+    }
+    /// Keep every member's authority fresh for as long as the returned guard lives. A journey on a
+    /// busy machine takes longer than the five minutes a feed is good for (PRD §3.9).
+    #[allow(dead_code)]
+    pub fn stay_fresh(&self) -> Fresh {
+        let endpoints = self.endpoints();
+        let clock = self.world.pki.clock.clone();
+        Fresh(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_mins(1)).await;
+                // An endpoint that is closing takes none.
+                let _ = deployment::serve_feeds(&endpoints, &*clock).await;
+            }
+        }))
     }
     /// A change of the space's policy, published and held by every member.
     pub async fn change_policy(&self, change: rtk_sdk::space_management::PolicyChange) {
+        self.change_policy_at(change, &[&self.bob, &self.carol])
+            .await;
+    }
+    async fn change_policy_at(
+        &self,
+        change: rtk_sdk::space_management::PolicyChange,
+        peers: &[&sdk::Member],
+    ) {
         let info = self.alice.endpoint.space_info(self.space).await.unwrap();
         let (outbox, generation) = self
             .alice
@@ -277,7 +389,7 @@ impl Base {
             .publish_managed_policy(&self.a, self.space)
             .await
             .unwrap();
-        for peer in [&self.bob, &self.carol] {
+        for peer in peers {
             sdk::eventually(&peer.endpoint, || async {
                 peer.endpoint
                     .space_info(self.space)
@@ -332,11 +444,16 @@ impl Base {
     }
     /// The space now requires `threshold` distinct approvers (PRD §6.9).
     pub async fn set_threshold(&self, threshold: usize) {
-        self.change_policy(rtk_sdk::space_management::PolicyChange {
+        self.set_threshold_at(threshold, &[&self.bob, &self.carol])
+            .await;
+    }
+    /// The same, held by `peers`.
+    pub async fn set_threshold_at(&self, threshold: usize, peers: &[&sdk::Member]) {
+        let change = rtk_sdk::space_management::PolicyChange {
             approval_threshold: Some(threshold),
             ..Default::default()
-        })
-        .await;
+        };
+        self.change_policy_at(change, peers).await;
     }
     /// What Alice asks to attach: this world's bridge on its platform, for `hours`.
     pub fn plan(&self, registration: RegistrationId, hours: u64) -> AttachPlan {
@@ -795,9 +912,15 @@ impl Scenario {
             [id]
         );
         assert_eq!(
-            attach::admit_offers(&self.alice.endpoint, &self.a, &self.attacher_store, space)
-                .await
-                .unwrap(),
+            attach::admit_offers(
+                &self.alice.endpoint,
+                &self.a,
+                None,
+                &self.attacher_store,
+                space
+            )
+            .await
+            .unwrap(),
             [id]
         );
         assert!(self.bridge.serve_handoffs(space).await.unwrap().joined);

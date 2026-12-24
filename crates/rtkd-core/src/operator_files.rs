@@ -62,8 +62,12 @@ pub(crate) struct Writer {
     _lock: std::fs::File,
 }
 impl Writer {
-    /// Wait for the file at `path`, whose directory exists.
+    /// Wait for the file at `path`, whose directory exists. A link is refused: replacing it would
+    /// put a file in its place and leave what it leads to as it was.
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        if std::fs::symlink_metadata(path).is_ok_and(|held| !held.is_file()) {
+            return Err(Error::denied("an operator file must be a regular file"));
+        }
         let mut name = path
             .file_name()
             .ok_or_else(|| Error::malformed("operator file name"))?
@@ -186,6 +190,8 @@ impl OperatorFile {
 
     /// Replace the file `shown` was read from with its value, once its reader accepts it.
     pub fn write(self, path: &Path, shown: Shown) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.require_own(path)?;
         let mut value = shown.value;
         text_to_bytes(&mut value)?;
         let bytes = match self {
@@ -211,6 +217,27 @@ impl OperatorFile {
             return Err(Error::refused(Outcome::CasConflict, CHANGED));
         }
         self.replace(&writer, held, &bytes)
+    }
+
+    /// An installed service takes the administrator's copy of some files at every start. A change
+    /// to the service's own copy would be gone then, so it is refused.
+    #[cfg(target_os = "linux")]
+    fn require_own(self, path: &Path) -> Result<()> {
+        let kind = match self {
+            Self::KtTrust => "kt-trust",
+            Self::CustodianNetwork => "network",
+            _ => return Ok(()),
+        };
+        let directory = directory(path);
+        let directory = directory.canonicalize().unwrap_or(directory.into());
+        if crate::service::Service::of_state(&directory)
+            .is_some_and(|service| service.configured(kind, "rce").exists())
+        {
+            return Err(Error::denied(
+                "the administrator's copy in /etc/ratatoskr replaces this file at every start; change it with `rtkd service install`",
+            ));
+        }
+        Ok(())
     }
 
     /// Put `bytes` in the place of `held` after the reading program loaded them from beside it.

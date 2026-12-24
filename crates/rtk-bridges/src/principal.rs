@@ -7,11 +7,11 @@
 use crate::dialogue::{Dialogue, find, only_bridge, read_all, send};
 use crate::error::mapped;
 use crate::identity::{Account, ConfirmedOperation, EnrolledDevice, Operation, confirm};
-use crate::registration::{ATTACHMENT, Attachment, attachment_of};
+use crate::outbound::{CopyFiles, CopyState};
 use crate::store::{BridgeStore, key};
 use crate::{Error, Result};
 use rtk_proto::{CeremonyConfirmation, Proposal, Signed};
-use rtk_sdk::{BrokerClient, ControlRecord, Endpoint};
+use rtk_sdk::{BridgeAttachment, BrokerClient, ControlRecord, Endpoint};
 use rtk_types::{
     DeviceId, MessageRef, Outcome, PrincipalId, ProposalId, RegistrationId, Seq, SpaceId, Timestamp,
 };
@@ -128,6 +128,13 @@ pub async fn operation_proposals(
 ) -> Result<Vec<(Proposal, Operation)>> {
     let me = principal(endpoint).await?;
     let records = read_all(endpoint, space, Seq(0)).await?;
+    let unread = endpoint.unreadable_controls(space).await.map_err(mapped)?;
+    // The bridge says whom the policy names; this member's own view of the policy decides.
+    let named = endpoint
+        .approvers(space, vec![bridge])
+        .await
+        .map_err(mapped)?
+        .contains(&me);
     let mut out = Vec::new();
     for (record, dialogue) in &records {
         let Some(proposal) = dialogue
@@ -144,6 +151,8 @@ pub async fn operation_proposals(
                 .any(|(held, _): &(Proposal, _)| held.id == proposal.id)
             || taken(&records, bridge, proposal.id)
                 .is_some_and(|(by, _)| by != (me, endpoint.device()))
+            || in_doubt(&records, &unread, bridge, proposal.id)
+            || crate::identity::routed(&proposal).map_or(true, |routed| routed && !named)
             || store
                 .get::<bool>(key_of(proposal.id)?)
                 .await?
@@ -156,6 +165,54 @@ pub async fn operation_proposals(
         }
     }
     Ok(out)
+}
+
+/// Whether somebody may have taken `proposal` before the device that [`taken`] names, in a message
+/// this endpoint cannot read: a burn of what they said must not make the operation run again.
+fn in_doubt(
+    records: &[(ControlRecord, Option<Dialogue>)],
+    unread: &[Seq],
+    bridge: PrincipalId,
+    proposal: ProposalId,
+) -> bool {
+    let asked = records.iter().find(|(record, dialogue)| {
+        only_bridge(record.sender, bridge).is_ok()
+            && matches!(dialogue, Some(Dialogue::OperationProposal { proposal: p, .. }) if p.id == proposal)
+    });
+    let Some((asked, _)) = asked else {
+        return false;
+    };
+    let taken = taken(records, bridge, proposal).map(|(_, said)| said.seq);
+    unread
+        .iter()
+        .any(|seq| *seq > asked.message.seq && taken.is_none_or(|taken| *seq < taken))
+}
+
+/// What `bridge` last said became of its copy of `message`, which burned: when it was posted, its
+/// state and its files.
+pub async fn burned_copy(
+    endpoint: &Endpoint,
+    bridge: PrincipalId,
+    registration: RegistrationId,
+    message: MessageRef,
+) -> Result<Option<(Timestamp, CopyState, CopyFiles)>> {
+    // It is said after the message, so nothing earlier is read.
+    let mut last = None;
+    for (record, dialogue) in read_all(endpoint, message.space, message.seq).await? {
+        if let Some(Dialogue::CopyBurned {
+            registration: of,
+            message: burned,
+            posted_at,
+            state,
+            files,
+        }) = dialogue
+            && (of, burned) == (registration, message)
+            && only_bridge(record.sender, bridge).is_ok()
+        {
+            last = Some((posted_at, state, files));
+        }
+    }
+    Ok(last)
 }
 
 /// The device that confirmed `proposal` first in the space's own order, which every member reads
@@ -209,7 +266,7 @@ pub async fn confirm_operation(
         .ok_or(Error(Outcome::NotFound))?;
     let confirmation = confirmation.ok_or(Error(Outcome::CeremonyRequired))?;
     let (key, valid_until) = endpoint
-        .principal_device(found.principal, confirmation.statement.device)
+        .confirming_device(found.principal, confirmation.statement.device)
         .await
         .map_err(mapped)?;
     confirm(
@@ -256,8 +313,10 @@ pub async fn confirm_operation(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let records = read_all(endpoint, space, Seq(0)).await?;
+    let unread = endpoint.unreadable_controls(space).await.map_err(mapped)?;
     if taken(&records, bridge, proposal).map(|(by, _)| by)
         != Some((found.principal, endpoint.device()))
+        || in_doubt(&records, &unread, bridge, proposal)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -289,88 +348,24 @@ fn key_of(proposal: ProposalId) -> Result<Vec<u8>> {
     key("operation-consumed", &proposal)
 }
 
-/// The attachments `endpoint` can see in `space`: the announcement and the state the authority
-/// journal holds for it, so a detached attachment is not listed as live.
+/// The attachments that stand in `space`, as its members agree on them, without those the authority
+/// journal has ended before the space was told.
 pub async fn attachments(
     endpoint: &Endpoint,
     client: &BrokerClient,
     space: SpaceId,
-) -> Result<Vec<(Attachment, bool)>> {
+) -> Result<Vec<BridgeAttachment>> {
     let mut out = Vec::new();
-    let mut after = Seq(0);
-    loop {
-        let page = endpoint
-            .control_records(space, ATTACHMENT.into(), after, 64)
-            .await
-            .map_err(mapped)?;
-        let Some(last) = page.last() else {
-            return Ok(out);
-        };
-        after = last.message.seq;
-        let full = page.len() == 64;
-        for record in page {
-            announced(endpoint, client, space, &record, &mut out).await?;
-        }
-        if !full {
-            return Ok(out);
+    for held in endpoint.bridge_attachments(space).await.map_err(mapped)? {
+        let attachment = held.attachment;
+        let attacher = (attachment.attacher, held.device);
+        match crate::bridge::journal_ended(client, space, attachment.registration, attacher).await {
+            Ok(false) => out.push(attachment),
+            Ok(true) | Err(Error(Outcome::NotFound)) => {}
+            Err(error) => return Err(error),
         }
     }
-}
-
-/// One announcement, listed if the journal agrees with it.
-async fn announced(
-    endpoint: &Endpoint,
-    client: &BrokerClient,
-    space: SpaceId,
-    record: &rtk_sdk::ControlRecord,
-    out: &mut Vec<(Attachment, bool)>,
-) -> Result<()> {
-    let Ok(attachment) = rtk_codec::from_slice::<Attachment>(&record.body) else {
-        return Ok(());
-    };
-    // Only the registrant the journal names announces an attachment.
-    let status: rtk_broker::wire::BridgeStatus = match client
-        .request(
-            &rtk_broker::wire::BridgeGet {
-                space,
-                registration: attachment.declaration.registration,
-            },
-            std::time::Duration::from_secs(30),
-        )
-        .await
-    {
-        Ok(status) => status,
-        Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => return Ok(()),
-        Err(error) => return Err(mapped(error)),
-    };
-    if status.registrant != record.sender
-        || attachment.declaration.registrant != record.sender
-        || attachment.declaration.space != space
-    {
-        return Ok(());
-    }
-    // An attachment the space did not approve is not one an author can opt in to.
-    let Some(approved) = &attachment.approved else {
-        return Ok(());
-    };
-    let typed = match attachment_of(
-        &attachment.declaration,
-        attachment.bridge,
-        approved.reach_bound,
-    ) {
-        Ok(typed) => typed,
-        Err(_) => return Ok(()),
-    };
-    match endpoint
-        .verify_bridge_approval(space, &typed, &approved.approval, record.delivered_at)
-        .await
-    {
-        Ok(()) => out.push((attachment, !status.removed)),
-        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::PolicyDenied => {}
-        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::CeremonyRequired => {}
-        Err(error) => return Err(mapped(error)),
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// Invitations into a bridged pair that `bridge` made for this principal and this endpoint has
@@ -521,6 +516,10 @@ pub async fn serve_pairs(
                 }
                 match endpoint.accepted_join_offer(pair).await.map_err(mapped)? {
                     Some(offer) => {
+                        endpoint
+                            .keep_bridged_pair(pair, registration, space, bridge)
+                            .await
+                            .map_err(mapped)?;
                         send_pair_offer(endpoint, client, space, registration, pair, offer).await?;
                         report.offered.push(registration);
                         Considered::Offered
@@ -529,31 +528,39 @@ pub async fn serve_pairs(
                 }
             }
             Some(_) => continue,
-            None => match answer_pair(endpoint, client, space, registration, invitation).await {
-                Ok(PairAnswer::Offered(_)) => {
-                    report.offered.push(registration);
-                    Considered::Offered
+            None => {
+                // If a standing rule about contact takes it, nobody is told where their words go, and
+                // they cross only if the manifest opts in to this bridge.
+                endpoint
+                    .keep_bridged_pair(pair, registration, space, bridge)
+                    .await
+                    .map_err(mapped)?;
+                match answer_pair(endpoint, client, space, registration, invitation).await {
+                    Ok(PairAnswer::Offered(_)) => {
+                        report.offered.push(registration);
+                        Considered::Offered
+                    }
+                    Ok(PairAnswer::Held) => {
+                        report.held.push(registration);
+                        Considered::Held
+                    }
+                    Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
+                        send(
+                            endpoint,
+                            client,
+                            space,
+                            &Dialogue::PairDeclined {
+                                registration,
+                                space: pair,
+                            },
+                        )
+                        .await?;
+                        report.declined.push(registration);
+                        Considered::Closed
+                    }
+                    Err(error) => return Err(error),
                 }
-                Ok(PairAnswer::Held) => {
-                    report.held.push(registration);
-                    Considered::Held
-                }
-                Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
-                    send(
-                        endpoint,
-                        client,
-                        space,
-                        &Dialogue::PairDeclined {
-                            registration,
-                            space: pair,
-                        },
-                    )
-                    .await?;
-                    report.declined.push(registration);
-                    Considered::Closed
-                }
-                Err(error) => return Err(error),
-            },
+            }
         };
         store.put(seen, now).await?;
     }

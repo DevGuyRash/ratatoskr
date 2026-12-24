@@ -80,6 +80,8 @@ mod implementation {
         policy_keys: Arc<rtk_crypto::FileKeyStore>,
         principal: rtk_types::PrincipalId,
         record: crate::secret_state::Usable,
+        /// Where the daemon keeps the ends of this principal's own secrets.
+        state_dir: PathBuf,
         /// The revoked principals and devices among those the secret descends from.
         revoked: Vec<Vec<u8>>,
         /// The mounted clauses: the mount's own, or every allowed operation of a typed mount's
@@ -129,11 +131,13 @@ mod implementation {
                 .require_mechanisms(crate::ops::withdrawal::use_mechanisms(&clause.form)?)
                 .await
                 .map_err(domain)?;
+            crate::secret_state::require_not_ended(&self.state_dir, self.record.policy.handle)?;
             let state = self
                 .endpoint
-                .secret_use_state(self.record.space, self.record.policy.handle)
+                .secret_use_state(self.record.gift)
                 .await
                 .map_err(domain)?;
+            state.require().map_err(domain)?;
             let mut nonce = [0; 32];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
             let mut parameters = typed.unwrap_or(&self.parameters).clone();
@@ -554,9 +558,7 @@ mod implementation {
             };
             let result = match answer.result {
                 UseResult::Done { .. } => CallResult::Done(response),
-                UseResult::Refused(Outcome::OutcomeUnknown { .. } | Outcome::TimedOut) => {
-                    CallResult::Ambiguous(response)
-                }
+                _ if answer.in_doubt() => CallResult::Ambiguous(response),
                 _ => CallResult::Refused(response),
             };
             (result, Some(answer), started)
@@ -996,6 +998,7 @@ mod implementation {
             .await
             .and_then(|state| state.require())
             .map_err(domain)?;
+        crate::secret_ends::require_standing(&endpoint, record.gift).await?;
         let revoked = endpoint.revoked_among(record.sources.clone()).await?;
         let executable = if Path::new(&input.command[0]).is_absolute() {
             PathBuf::from(&input.command[0])
@@ -1077,7 +1080,8 @@ mod implementation {
         let run_id = random_id();
         let result = async {
             peer.accept_in_cell(payload, record.facts.clone(), cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
+            crate::secret_state::note_held(&context.state_dir, mount.handle, record.policy.generation).await?;
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, principal, record, state_dir: context.state_dir.clone(), revoked, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
             // D4: each mounted pass-through clause's grant is recorded before any use.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;

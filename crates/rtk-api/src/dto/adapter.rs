@@ -90,6 +90,9 @@ pub struct FileDropView {
     pub directory: String,
     /// Messages in the directory now.
     pub messages: u32,
+    /// Unread messages that are not there: held, burned, or readable only a limited number of
+    /// times.
+    pub withheld: u32,
     /// Why nothing is written, for example `policy-denied` where another account could write
     /// to the directory or one above it.
     #[schemars(with = "Option<Via<Outcome>>")]
@@ -124,6 +127,9 @@ pub struct InboxHookResult {
     /// `inbox.presented`.
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub shown: Vec<MessageRef>,
+    /// The wakes it names without their content, for `inbox.presented` too.
+    #[schemars(with = "Vec<Via<MessageRef>>")]
+    pub named: Vec<MessageRef>,
 }
 
 /// The harness took a briefing that shows these messages: the `injected-into-context` claim.
@@ -132,6 +138,10 @@ pub struct InboxHookResult {
 pub struct InboxPresentedRequest {
     #[schemars(with = "Vec<Via<MessageRef>>", length(max = 256))]
     pub messages: Vec<MessageRef>,
+    /// Wakes it named without their content. They stay unread, and no receipt says more of them.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<MessageRef>>", length(max = 256))]
+    pub named: Vec<MessageRef>,
 }
 
 /// Install, inspect or remove the lifecycle hooks of a harness in the user's own settings.

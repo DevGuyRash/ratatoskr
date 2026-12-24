@@ -239,6 +239,7 @@ pub(crate) fn apply_claim(
                     at,
                     expires_at: Some(expires()?),
                 });
+                crate::delegate::claimed(tx, header)?;
             }
         }
         StateChange::Renew | StateChange::RenewFor(_) => {

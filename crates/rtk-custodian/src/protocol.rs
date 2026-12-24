@@ -14,8 +14,8 @@ use rtk_proto::{
 use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
-    ControllerSeparation, EnforcementClass, LineageId, Outcome, PrincipalId, SecretHandle,
-    SecretHandleId, Seq, Timestamp,
+    ControllerSeparation, EnforcementClass, Generation, LineageId, Outcome, PrincipalId,
+    SecretHandle, SecretHandleId, Seq, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,6 +297,10 @@ pub struct AcceptFacts {
     /// its own uses. `None` when the creator's own endpoint hands over its secret.
     #[serde(default)]
     pub recipient_root: Option<CapabilityRoot>,
+    /// This device's custodian had this generation before. One that does not hold it now lost what
+    /// it recorded of its uses, and gives none of them back (§7.11 "Restoration cannot re-spend").
+    #[serde(default)]
+    pub held_before: bool,
 }
 
 /// The activation ceremony that makes an import from another device usable.
@@ -412,10 +416,22 @@ pub struct UseAnswer {
     #[serde(default)]
     pub before_call: bool,
 }
+impl UseAnswer {
+    /// Whether this answer to a use with an external effect leaves open whether the effect happened
+    /// (§10.2). A custodian says `outcome-unknown` once it asked the destination and does not know;
+    /// `failed` and `timed-out` say as little, unless it refused before the call.
+    pub fn in_doubt(&self) -> bool {
+        match &self.result {
+            UseResult::Refused(Outcome::OutcomeUnknown { .. }) => true,
+            UseResult::Refused(Outcome::Failed | Outcome::TimedOut) => !self.before_call,
+            _ => false,
+        }
+    }
+}
 
 /// `secret.relay`. The recipient's custodian key, class, role and consent are what the gate read
-/// from KT and the recipient; the custodian cannot check them, and one that claims SC-2 relays
-/// nothing (`capability-absent`).
+/// from KT and the recipient; the custodian cannot check them, and one that stands apart from its
+/// gate relays nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
     /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
@@ -446,7 +462,8 @@ pub struct RelayCall {
 /// A reveal (§7.11 `reveal`, §20.1): the creator's policy must permit it, and the recipient's
 /// separate device must have confirmed exactly this reveal to its ephemeral key. The custodian
 /// verifies that confirmation itself; the gate supplies the device key from KT and, for a
-/// `controller` reveal, the creator controller's grant with its evidence.
+/// `controller` reveal, the creator controller's grant with its evidence. A custodian that stands
+/// apart from its gate takes no key on that word and reveals nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealCall {
     /// The secret.
@@ -634,6 +651,14 @@ pub enum GateCall {
     Burn {
         /// The secret.
         handle: SecretHandleId,
+    },
+    /// A generation of a secret is over here while the secret itself may go on: delete the
+    /// envelope of that generation, or of an older one, and let only a later one in.
+    Retire {
+        /// The secret.
+        handle: SecretHandleId,
+        /// The generation that is over.
+        generation: Generation,
     },
     /// `rtk explain secret`.
     Explain {

@@ -18,7 +18,9 @@ use rtk_proto::{
     Admitter, CeremonyConfirmation, ControllerSet, DeviceCertificate, PrincipalCredential,
     PrincipalKind, Signed, Statement,
 };
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -137,8 +139,6 @@ impl TicketBearer {
 
 /// The key store name of this endpoint's key for bearer tokens sealed back to it.
 const CLAIM_KEY: &str = "rtk-sdk.enrollment-claim";
-/// How long the identity authority certifies a principal enrolled by ticket.
-const CREDENTIAL_LIFETIME: DurationMs = DurationMs::from_days(30);
 
 /// A refused ticket is `not-admitted` (§4.2): unknown, already redeemed, expired, or presented
 /// without its bearer token.
@@ -146,7 +146,7 @@ fn not_usable() -> SdkError {
     SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable)
 }
 
-fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
+pub(crate) fn claim_key(ctx: &mut Ctx<'_>) -> Result<X25519Secret> {
     Ok(match ctx.inner.keystore.agreement_key(CLAIM_KEY)? {
         Some(key) => key,
         None => {
@@ -282,6 +282,111 @@ pub(crate) fn issue_bearer(
     Ok((ticket, token, claim_key))
 }
 
+/// The recovery signer that `principal`'s first device presents with the ticket, as its binding.
+fn binding_of(
+    principal: PrincipalId,
+    presentation: &TicketPresentation,
+) -> Option<Signed<crate::RecoveryBinding>> {
+    presentation.recovery.as_ref().map(|recovery| Signed {
+        statement: crate::RecoveryBinding {
+            principal,
+            key: recovery.key,
+            bound_at: recovery.bound_at,
+        },
+        signature: recovery.signature,
+    })
+}
+
+/// Everything a claim has to hold before the ticket it names makes a principal: the ticket, used up
+/// by it, whom it enrolls and with which device, as judged at `at`. Nothing is stored.
+pub(crate) fn enrollable(
+    ctx: &mut Ctx<'_>,
+    claim: &TicketClaim,
+    at: Timestamp,
+) -> Result<(EnrollmentTicket, PrincipalId, rtk_identity::EnrollmentClaim)> {
+    let presentation = &claim.presentation;
+    let id = presentation.proof.ticket;
+    let mut ticket: EnrollmentTicket = ctx
+        .tx
+        .get(kind::ENROLLMENT_TICKET, &id.0)?
+        .ok_or_else(not_usable)?;
+    // A re-issuance takes effect only after its objection window closed without a veto
+    // from a surviving device or the recovery signer of the principal it replaces (§4.6).
+    if let Some((previous, announcement)) =
+        ctx.tx
+            .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
+                kind::REISSUE_TICKET,
+                &id.0,
+            )?
+        && !matches!(
+            crate::identity_journal::recovery_state(
+                ctx.tx,
+                &ctx.inner.trust,
+                at,
+                previous,
+                false,
+                &announcement,
+            )?,
+            Some(rtk_identity::RecoveryState::Applied { .. })
+        )
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let key = claim_key(ctx)?;
+    let token = rtk_crypto::hpke_open(
+        &key,
+        rtk_identity::TICKET_CLAIM_CONTEXT,
+        &presentation.digest()?,
+        &claim.sealed_token,
+    )
+    .map_err(|_| not_usable())?;
+    let token = EnrollmentToken::from_bytes(&token)?;
+    // A human's first-device ceremony must name exactly the keys presented; the identity
+    // crate then checks its confirmation against this library's rendering.
+    let rendering = match &presentation.ceremony {
+        Some(ceremony) => {
+            let TypedDecision::FirstDeviceEnrollment(decision) =
+                crate::ceremony::decision(&ceremony.proposal)?
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if decision.ticket != id
+                || decision.device != presentation.proof.device
+                || decision.device_key != presentation.proof.device_key
+                || decision.controllers != presentation.controllers
+                || presentation
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|recovery| recovery.key != decision.recovery_key)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Some(crate::ceremony::render(&ceremony.proposal)?.text)
+        }
+        None => None,
+    };
+    let enrolled = ticket.redeem_presentation(
+        &token,
+        presentation,
+        rendering.as_deref(),
+        ctx.inner.webauthn(),
+        at,
+    )?;
+    let principal = ticket.principal.ok_or_else(not_usable)?;
+    if let Some(binding) = binding_of(principal, presentation) {
+        if binding.statement.bound_at > at {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        crate::facts::check_binding(&binding, principal, &presentation.certificate.statement)?;
+    }
+    if crate::facts::load(ctx.tx, principal)?.is_some()
+        || crate::facts::principal_of(ctx.tx, enrolled.device)?.is_some()
+    {
+        return Err(Outcome::DeviceDuplicate.into());
+    }
+    Ok((ticket, principal, enrolled))
+}
+
 impl Endpoint {
     /// On the enrolling device: present `ticket` with this device's locally generated key, as
     /// the first device of the principal the ticket names, with `controllers` as that
@@ -368,6 +473,9 @@ impl Endpoint {
                 }
                 _ => None,
             };
+            // This machine's clock may be behind the one that issued the ticket. The certificate and
+            // the recovery signer bound under it carry one date.
+            let dated = ctx.now.max(ticket.issued_at);
             let certificate = Signed::sign(
                 DeviceCertificate {
                     device,
@@ -376,18 +484,18 @@ impl Endpoint {
                     client_class: ClientClass::Native,
                     key_custody: ticket.custody.clone(),
                     admitted_by: Admitter::Device(device),
-                    issued_at: ctx.now,
+                    issued_at: dated,
                 },
                 key,
             )?;
             let binding = crate::RecoveryBinding {
                 principal,
                 key: recovery_key,
-                bound_at: ctx.now,
+                bound_at: dated,
             };
             let recovery = RecoverySignerBinding {
                 key: recovery_key,
-                bound_at: ctx.now,
+                bound_at: dated,
                 signature: key.sign(binding.statement_class(), &binding)?,
             };
             let presentation = TicketPresentation {
@@ -425,6 +533,10 @@ impl Endpoint {
             if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
                 return Err(Outcome::NotFound.into());
             }
+            // A link's use may be on its way for it, and nobody could enroll by that link then.
+            if crate::link_enroll::in_use(ctx, id)? {
+                return Err(Outcome::CasConflict.into());
+            }
             ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
             Ok(None)
         })
@@ -442,6 +554,17 @@ impl Endpoint {
         &self,
         claim: TicketClaim,
         authority: rtk_crypto::SigningKey,
+    ) -> Result<LinkApproval> {
+        self.redeem_claim(claim, authority, None).await
+    }
+
+    /// As [`Self::redeem_enrollment_ticket`], with the ticket judged at `at` where its use was
+    /// decided then.
+    pub(crate) async fn redeem_claim(
+        &self,
+        claim: TicketClaim,
+        authority: rtk_crypto::SigningKey,
+        at: Option<Timestamp>,
     ) -> Result<LinkApproval> {
         self.run_changed(move |ctx| {
             let identity = ctx.identity()?;
@@ -462,78 +585,7 @@ impl Endpoint {
                     Err(not_usable())
                 };
             }
-            let mut ticket: EnrollmentTicket = ctx
-                .tx
-                .get(kind::ENROLLMENT_TICKET, &id.0)?
-                .ok_or_else(not_usable)?;
-            // A re-issuance takes effect only after its objection window closed without a veto
-            // from a surviving device or the recovery signer of the principal it replaces (§4.6).
-            if let Some((previous, announcement)) =
-                ctx.tx
-                    .get::<(PrincipalId, Signed<rtk_identity::RecoveryAnnouncement>)>(
-                        kind::REISSUE_TICKET,
-                        &id.0,
-                    )?
-                && !matches!(
-                    crate::identity_journal::recovery_state(
-                        ctx.tx,
-                        &ctx.inner.trust,
-                        ctx.now,
-                        previous,
-                        false,
-                        &announcement,
-                    )?,
-                    Some(rtk_identity::RecoveryState::Applied { .. })
-                )
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let key = claim_key(ctx)?;
-            let token = rtk_crypto::hpke_open(
-                &key,
-                rtk_identity::TICKET_CLAIM_CONTEXT,
-                &presentation.digest()?,
-                &claim.sealed_token,
-            )
-            .map_err(|_| not_usable())?;
-            let token = EnrollmentToken::from_bytes(&token)?;
-            // A human's first-device ceremony must name exactly the keys presented; the identity
-            // crate then checks its confirmation against this library's rendering.
-            let rendering = match &presentation.ceremony {
-                Some(ceremony) => {
-                    let TypedDecision::FirstDeviceEnrollment(decision) =
-                        crate::ceremony::decision(&ceremony.proposal)?
-                    else {
-                        return Err(Outcome::PolicyDenied.into());
-                    };
-                    if decision.ticket != id
-                        || decision.device != presentation.proof.device
-                        || decision.device_key != presentation.proof.device_key
-                        || decision.controllers != presentation.controllers
-                        || presentation
-                            .recovery
-                            .as_ref()
-                            .is_none_or(|recovery| recovery.key != decision.recovery_key)
-                    {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    Some(crate::ceremony::render(&ceremony.proposal)?.text)
-                }
-                None => None,
-            };
-            let enrolled = ticket.redeem_presentation(
-                &token,
-                presentation,
-                rendering.as_deref(),
-                ctx.inner.webauthn(),
-                ctx.now,
-            )?;
-            let principal = ticket.principal.ok_or_else(not_usable)?;
-            if crate::facts::load(ctx.tx, principal)?.is_some()
-                || crate::facts::principal_of(ctx.tx, enrolled.device)?.is_some()
-            {
-                return Err(Outcome::DeviceDuplicate.into());
-            }
+            let (ticket, principal, enrolled) = enrollable(ctx, &claim, at.unwrap_or(ctx.now))?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
@@ -548,19 +600,11 @@ impl Endpoint {
                     issued_at: ctx.now,
                     expiry: ctx
                         .now
-                        .saturating_add(CREDENTIAL_LIFETIME)
+                        .saturating_add(rtk_identity::CREDENTIAL_LIFETIME)
                         .min(identity.authority.expiry),
                 },
                 &authority,
             )?;
-            let recovery_binding = presentation.recovery.as_ref().map(|recovery| Signed {
-                statement: crate::RecoveryBinding {
-                    principal,
-                    key: recovery.key,
-                    bound_at: recovery.bound_at,
-                },
-                signature: recovery.signature,
-            });
             let facts = PrincipalFacts {
                 credential: credential.clone(),
                 authority: identity.authority.clone(),
@@ -569,7 +613,7 @@ impl Endpoint {
                     signer: enrolled.device_key,
                 }],
                 recovery_key: presentation.recovery.as_ref().map(|recovery| recovery.key),
-                recovery_binding,
+                recovery_binding: binding_of(principal, presentation),
                 recovery_changes: Vec::new(),
                 kt: Vec::new(),
                 removals: Vec::new(),

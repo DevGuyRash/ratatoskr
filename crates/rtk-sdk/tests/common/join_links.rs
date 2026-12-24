@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use crate::common::{self, Member, WAIT, eventually};
 use crate::world::*;
 use rtk_crypto::KeyStore;
-use rtk_policy::Right;
+use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{CeremonyDecision, Payload, PrincipalKind, Signed};
 use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
 use rtk_sdk::{BrokerClient, Compose, Endpoint, JoinStatus, LinkRedemption, SdkError};
@@ -50,16 +50,32 @@ pub async fn create(world: &World, input: LinkCreate) -> (LinkId, String) {
     (created.summary.declaration.link, url)
 }
 
-/// A space of Alice's with a second thread, and Bob in it.
+/// A team space of Alice's with a second thread, and Bob in it. It has to stay host-confidential,
+/// so its join links need approval (§13.5).
 pub async fn room(world: &World) -> (SpaceId, ThreadId, Member, BrokerClient) {
-    let space = bare_space(world).await;
-    let thread = world
-        .alice
-        .endpoint
-        .create_thread(space, "guests".into())
-        .await
-        .unwrap();
+    room_of(world, SpaceTemplate::Team).await
+}
+
+/// The same in a community, which may have join links without approval.
+pub async fn open_room(world: &World) -> (SpaceId, ThreadId, Member, BrokerClient) {
+    room_of(world, SpaceTemplate::Community).await
+}
+
+async fn room_of(
+    world: &World,
+    template: SpaceTemplate,
+) -> (SpaceId, ThreadId, Member, BrokerClient) {
+    let space = bare_space_of(world, template).await;
     let (bob, client) = second_member(world, space, 312).await;
+    // A newcomer is not told of the threads there were, so this one comes after Bob.
+    let alice = &world.alice.endpoint;
+    let thread = alice.create_thread(space, "guests".into()).await.unwrap();
+    world.client.flush();
+    eventually(&bob.endpoint, || async {
+        let threads = bob.endpoint.threads(space).await.unwrap();
+        threads.iter().any(|(known, _)| *known == thread)
+    })
+    .await;
     (space, thread, bob, client)
 }
 
@@ -202,4 +218,35 @@ pub fn rights(names: &[&str]) -> BTreeSet<Right> {
 
 pub fn refused<T>(result: Result<T, SdkError>) -> Outcome {
     result.err().expect("refused").outcome()
+}
+
+/// The space's owner gives `who` the rights `names` on top of its own, at the broker too.
+pub async fn empower(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
+    let alice = &world.alice.endpoint;
+    let given = alice
+        .extend_authority(&world.client, space, who.principal, rights(names))
+        .await
+        .unwrap();
+    applied(world, space, who, given).await;
+}
+
+/// The space's owner states `who`'s rights anew: exactly `names`.
+pub async fn restate(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights(names)),
+        ..Default::default()
+    };
+    let alice = &world.alice.endpoint;
+    let stated = alice.publish_authority(space, who.principal, rules).await;
+    applied(world, space, who, stated.unwrap()).await;
+}
+
+async fn applied(world: &World, space: SpaceId, who: &Member, sent: rtk_sdk::OutboxId) {
+    let seq = world.client.wait_accepted(sent, WAIT).await.unwrap();
+    for at in [&who.endpoint, &world.alice.endpoint] {
+        eventually(at, || async {
+            at.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
 }

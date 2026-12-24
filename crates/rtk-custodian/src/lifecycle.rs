@@ -14,7 +14,8 @@ use rtk_secrets::epoch::{OperatorGuarantee, operator_guarantee};
 use rtk_secrets::labels::{HandleEvidence, handle_panel};
 use rtk_secrets::policy::UseForm;
 use rtk_types::{
-    CustodianClass, EnforcementClass, EvidenceStatus, Outcome, SecretHandle, SecretHandleId,
+    CustodianClass, EnforcementClass, EvidenceStatus, Generation, Outcome, SecretHandle,
+    SecretHandleId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +103,45 @@ impl Custodian {
         self.lifecycle(handle, LedgerEvent::Burn).await
     }
 
+    /// Retire: delete the envelope of `generation`, or of an older one, whose value is over for
+    /// this holder alone (its creator rotated without it, or a stay in the space ended). Unlike a
+    /// burn this leaves the handle open to a later generation. Another generation, or none held,
+    /// changes nothing.
+    pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
+        let now = self.now();
+        let keys = &self.inner.keys;
+        self.transact(|txn, _| {
+            let Some(record) = txn.handle_mut(&handle).filter(|record| {
+                record.envelope.is_some() && record.bundle.policy.generation <= generation
+            }) else {
+                return Ok(());
+            };
+            record.envelope = None;
+            txn.record(
+                keys,
+                UseLedgerEntry {
+                    seq: 0,
+                    use_class: None,
+                    handle,
+                    event: LedgerEvent::Rotation,
+                    use_name: String::new(),
+                    destination: String::new(),
+                    stamp: None,
+                    at: now,
+                    outcome: None,
+                    reveal_equivalent: false,
+                    echo_detected: false,
+                    attempt: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await?;
+        #[cfg(feature = "adapter-platform")]
+        self.inner.platform_sessions.retire(handle).await?;
+        Ok(())
+    }
+
     async fn lifecycle(&self, handle: SecretHandleId, event: LedgerEvent) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
@@ -112,6 +152,8 @@ impl Custodian {
                 // or burn is recorded as terminal, so that envelope is never accepted here.
                 if txn.pending(&handle).is_some() {
                     txn.remove_pending(handle);
+                } else if txn.registry().slot_terminated(handle) {
+                    return Ok(());
                 } else {
                     txn.registry_mut().terminate_slot(handle)?;
                 }
@@ -134,6 +176,13 @@ impl Custodian {
                 )?;
                 return Ok(());
             };
+            // Asked again, as its daemon may, it is over already and there is nothing to record.
+            if match event {
+                LedgerEvent::Burn => record.envelope.is_none(),
+                _ => record.revoked,
+            } {
+                return Ok(());
+            }
             match event {
                 LedgerEvent::Burn => {
                     record.state.burn();

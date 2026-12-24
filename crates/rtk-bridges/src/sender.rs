@@ -314,8 +314,8 @@ impl<T: PlatformTransport> Sender<T> {
         Ok(observed)
     }
 
-    /// Whether this control proposes a typed operation from a platform for this principal to
-    /// confirm (PRD §17.6): a decision that waits, like an approval someone asked for.
+    /// Whether in this control a bridge attached to the space proposes a typed operation for this
+    /// principal to confirm (PRD §17.6): a decision that waits, like an approval someone asked for.
     async fn asks_for_decision(
         &self,
         space: SpaceId,
@@ -323,13 +323,22 @@ impl<T: PlatformTransport> Sender<T> {
         me: PrincipalId,
     ) -> Result<bool> {
         let before = rtk_types::Seq(message.seq.0.saturating_sub(1));
-        Ok(crate::dialogue::read(&self.endpoint, space, before, 1)
-            .await?
-            .into_iter()
-            .any(|(record, dialogue)| {
-                record.message == message
-                    && dialogue.is_some_and(|dialogue| dialogue.operation_for(me).is_some())
-            }))
+        let said = crate::dialogue::read(&self.endpoint, space, before, 1).await?;
+        let Some((record, Some(dialogue))) = said.into_iter().next() else {
+            return Ok(false);
+        };
+        if record.message != message || dialogue.operation_for(me).is_none() {
+            return Ok(false);
+        }
+        Ok(
+            crate::principal::attachments(&self.endpoint, &self.client, space)
+                .await?
+                .into_iter()
+                .any(|attachment| {
+                    attachment.bridge == record.sender
+                        && attachment.registration == dialogue.registration()
+                }),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

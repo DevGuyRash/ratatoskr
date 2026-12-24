@@ -7,7 +7,7 @@ use rtk_links::{
     gateway::GatewayStore,
     machine::{DropReceiver, GatewayCredential, NamedGateway},
     pages,
-    queue::{Admission, Posting, Standing},
+    queue::{Admission, PostResult, Posting, Standing},
     serving::GatewayRead,
 };
 use rtk_proto::{Admitter, DeviceCertificate, EvidenceEvent};
@@ -465,20 +465,26 @@ pub(super) async fn run(
             let opened =
                 dropbox::open_box(get.body(), &fragment, None, &certificate(signer, now), link)?;
             let deposit = opened.seal_external(b"drop from R2")?;
-            let (id, _) = store
+            let posted = store
                 .post_deposit(
                     Posting {
                         deposit: deposit.clone(),
                         authorization: None,
                         introduction: None,
                     },
-                    Admission::Bearer(&opened.credential),
+                    Admission::Bearer {
+                        credential: &opened.credential,
+                        depositor_stands: true,
+                    },
                     IpClass::Public,
-                    &facts,
+                    facts,
                     broker,
                 )
                 .await?;
-            let redemption = take(store, broker, id, &receiver, &facts, signer).await?;
+            let PostResult::Stands(id, _) = posted else {
+                return Err(Error::Malformed);
+            };
+            let redemption = take(store, broker, id, &receiver, facts, signer).await?;
             checks.push(check(
                 "R2 verifies drop-box provenance and deposits a sealed message",
                 redemption == 1
@@ -676,31 +682,39 @@ pub(super) async fn run(
             .into_iter()
             .enumerate()
             {
-                let deposit = dropbox::Deposit::seal_external(&decl, content)?;
                 let request_id = RequestId::from_bytes([40 + i as u8; 16]);
                 let submit = async || {
                     gateway
                         .deposit(
                             serve(Method::Post, Some(header.as_str())),
                             request_id,
-                            &deposit,
+                            Zeroizing::new(content.to_vec()),
                             ready(Ok(facts.clone())),
                             store.clock,
                             &broker.compute,
-                            |claim| async {
-                                let (id, standing) = store
+                            |claim, deposit| async {
+                                let posted = store
                                     .post_through_gateway(
                                         Signed::sign(claim.clone(), signer)?,
                                         gateway_cert.clone(),
-                                        deposit.clone(),
-                                        &facts,
+                                        deposit,
+                                        facts,
                                         broker,
                                     )
                                     .await?;
-                                let redemption = match standing {
-                                    Standing::Redeemed { redemption, .. } => redemption,
-                                    Standing::Waiting => {
-                                        take(store, broker, id, &receiver, &facts, signer)
+                                let redemption = match posted {
+                                    PostResult::Stands(
+                                        _,
+                                        Standing::Redeemed { redemption, .. },
+                                    ) => redemption,
+                                    PostResult::Refused | PostResult::InDoubt => {
+                                        return Err(rtk_links::Error::new(
+                                            Outcome::NotFound,
+                                            "deposit refused",
+                                        ));
+                                    }
+                                    PostResult::Stands(id, Standing::Waiting) => {
+                                        take(store, broker, id, &receiver, facts, signer)
                                             .await
                                             .map_err(|_| {
                                                 rtk_links::Error::new(

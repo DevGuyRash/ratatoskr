@@ -76,6 +76,51 @@ const LAST_COMPLETE: &str = "evidence-last-complete";
 const PENDING: &str = "evidence-pending";
 pub(crate) const OUTCOME: &str = "recovered-outcome";
 pub(crate) const ATTEMPT: &str = "recovered-attempt";
+
+impl crate::BrokerClient {
+    /// Whether the evidence of `request` is known to be complete: `space`'s journal was replayed
+    /// to its present head just now, and the broker holds no gap mark for the request. A broker
+    /// that cannot be asked, or does not know the question, establishes nothing.
+    pub(crate) async fn evidence_is_whole(&self, space: SpaceId, request: RequestId) -> bool {
+        if self.synchronize_evidence(space).await.is_err() {
+            return false;
+        }
+        let Ok(capability) = rtk_proto::caps::SIGNATURE_BINDING.parse() else {
+            return false;
+        };
+        self.domain_request(
+            capability,
+            rtk_broker::endpoint_evidence::EVIDENCE_GAP.into(),
+            rtk_broker::endpoint_evidence::GapRequest { space, request },
+        )
+        .await
+        .ok()
+        .and_then(|frame| rtk_codec::from_slice::<bool>(&frame.body).ok())
+            == Some(false)
+    }
+}
+
+/// The replay that last showed an attempt, by its challenge. Rows of [`ATTEMPT`] stay when a later
+/// journal leaves the attempt out, so a row alone does not say that the present one holds it.
+const SHOWN: &str = "attempt-shown";
+/// Whether the last completed replay holds the attempt.
+pub(crate) fn holds(ctx: &Ctx<'_>, space: SpaceId, attempt: rtk_types::AttemptId) -> Result<bool> {
+    let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+    let shown: Option<[u8; 32]> = ctx.tx.get(SHOWN, &outcome_key(space, attempt))?;
+    Ok(proof.is_some_and(|head| shown == Some(head.nonce)))
+}
+/// Whether the last completed replay reaches past the place the journal once gave the attempt, and
+/// does not hold it: the journal was replaced by another one.
+pub(crate) fn omits(ctx: &Ctx<'_>, space: SpaceId, attempt: rtk_types::AttemptId) -> Result<bool> {
+    let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+    let place: Option<rtk_types::Seq> = ctx
+        .tx
+        .get("attempt-position", &outcome_key(space, attempt))?;
+    Ok(match (proof, place) {
+        (Some(head), Some(place)) => place.0 <= head.head.position && !holds(ctx, space, attempt)?,
+        _ => false,
+    })
+}
 pub(crate) fn outcome_key(space: SpaceId, attempt: rtk_types::AttemptId) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(attempt.as_bytes());
@@ -343,11 +388,10 @@ fn apply_event(
             }
             crate::label_state::record_event(ctx, space, &EvidenceEvent::Attempt(event.clone()))?;
             crate::effect::record_attempt(ctx, ATTEMPT, record)?;
-            ctx.tx.put(
-                "attempt-position",
-                &outcome_key(space, record.statement.attempt_id),
-                &position,
-            )?;
+            let key = outcome_key(space, record.statement.attempt_id);
+            ctx.tx.put("attempt-position", &key, &position)?;
+            let nonce: [u8; 32] = ctx.tx.get(NONCE, space.as_bytes())?.ok_or_else(gap)?;
+            ctx.tx.put(SHOWN, &key, &nonce)?;
             crate::approval::restore_consumption(
                 ctx.tx,
                 event.approvals(),
@@ -388,6 +432,9 @@ fn apply_event(
             {
                 match error.outcome() {
                     Outcome::NotAdmitted | Outcome::PolicyDenied => {
+                        // Whoever decided may not decide any more, but it was decided: a token
+                        // must not decide otherwise (§20.1).
+                        crate::effect::record_former_decision(ctx, space, &record)?;
                         tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a historical reconciliation");
                     }
                     _ => return Err(error),

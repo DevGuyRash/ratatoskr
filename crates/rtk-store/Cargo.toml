@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-object-journal = ["dep:http", "dep:time", "dep:data-encoding"]
+object-journal = ["dep:http", "dep:time", "dep:data-encoding", "dep:zeroize"]
 
 [dependencies]
 rtk-types = { workspace = true }
@@ -26,6 +26,7 @@ tokio = { workspace = true }
 http = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [lints]
 workspace = true

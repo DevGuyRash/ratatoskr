@@ -6,30 +6,42 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use xtask::ci::{ALL_FEATURES_PACKAGES, Features, Part, Share};
 use xtask::{
-    deps, evidence, forbid_unsafe, inventory, license, minimal, provenance, results, sans_io,
-    secrets, supply, tiers, workspace,
+    ci, claims, deps, evidence, forbid_unsafe, inventory, license, minimal, notices, package,
+    provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
   vet        frozen cargo-vet using only the committed xtask/supply-chain store
+  package <programs-dir> <output-dir> [<channels-dir>]
+           the platform packages of every component, with the complete notice set
+  reproduce <programs-dir>
+           rebuild HEAD elsewhere and compare every shipped program with <programs-dir>
+  notices <output-dir>
+           the license and notice set of the locked dependency tree
   release-archive <staging-dir> <output.tar>
-           package artifacts with verified first-party texts and checked dependency notices
+           the source archive: vendored dependency sources and the complete notice set
   evidence <binary> <configuration> <results-dir> <output.json>
            derive and sign the complete capability manifest from actual .rce results
   src        all 31 security component decisions and adopted provider boundaries
   inventory  generate INV-1..INV-8 with a PostgreSQL 17+ configuration probe
-  auditable  offline cargo-auditable release builds and cargo audit bin (tools required)
+  auditable  build and audit every shipped program, offline (tools required)
   vendor     offline cargo vendor and complete file/package checksum verification
   sans-io  tier-1 dependencies/source and service machines have no ambient effects
-  license  exact Apache-2.0 OR MIT license and both release license files
+  license  exact Apache-2.0 OR MIT license, both license files, and a license text for
+           every locked dependency
   dco <baseline>  check author Signed-off-by trailers after an explicit baseline
   ci       workspace gates, DCO, fmt --check, clippy -D warnings, tests, and
            cargo deny check (licenses, bans incl. duplicate versions, advisories
            incl. yanked crates, sources); reports what the tests left unproven
            in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
+  ci parts        the parts of ci for machines that run side by side, as JSON
+  ci <part>       run one of them; its results go to xtask-results in the target directory
+  ci verdict <results-dir>
+           judge the results of all of them, one directory for each
   tiers    crate tier order (docs/ARCHITECTURE.md §2)
   unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
   deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md
@@ -41,26 +53,16 @@ commands:
 
 type Step = Result<(), String>;
 
-/// Packages whose optional features carry their own tests (adapters, engines, protocol
-/// surfaces), which the default workspace run never compiles; ci also lints and tests them with
-/// every feature on.
-const ALL_FEATURES_PACKAGES: &[&str] = &[
-    "rtk-adapters",
-    "rtk-bridges",
-    "rtk-broker",
-    "rtk-calls",
-    "rtk-crypto",
-    "rtk-custodian",
-    "rtk-net",
-    "rtk-store",
-    "rtk-wasm",
-    "rtkd-core",
-];
-
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let result = match (args.next().as_deref(), args.next()) {
-        (Some("ci"), None) => ci(),
+        (Some("ci"), None) => run_ci(),
+        (Some("ci"), Some(what)) => match (what.as_str(), args.next(), args.next()) {
+            ("parts", None, None) => list_parts(),
+            ("verdict", Some(from), None) => verdict(from.as_ref()),
+            (name, None, None) => run_part(name),
+            _ => Err(USAGE.to_owned()),
+        },
         (Some("tiers"), None) => check_tiers(),
         (Some("unsafe"), None) => check_unsafe(),
         (Some("deps"), None) => check_deps(),
@@ -69,11 +71,25 @@ fn main() -> ExitCode {
         (Some("license"), None) => check_license(),
         (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
         (Some("sans-io"), None) => check_sans_io(),
-        (Some("auditable"), None) => check_auditable().map(|_| ()),
+        (Some("auditable"), None) => auditable(&package::programs()).map(|_| ()),
+        (Some("run-program"), Some(names)) => run_program(names.as_ref(), args),
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
         (Some("vet"), None) => supply::vet(&supply::cargo_path(), &workspace::root()),
         (Some("inventory"), None) => check_inventory(),
         (Some("src"), None) => check_src(),
+        (Some("notices"), Some(output)) if args.next().is_none() => {
+            let root = workspace::root();
+            inventory::metadata(&root)
+                .and_then(|metadata| notices::write(&root, &metadata, output.as_ref()))
+        }
+        (Some("reproduce"), Some(programs)) if args.next().is_none() => {
+            reproduce::check(&workspace::root(), programs.as_ref())
+                .and_then(|differences| report("reproduce", differences))
+        }
+        (Some("package"), Some(programs)) => match (args.next(), args.next(), args.next()) {
+            (Some(output), channels, None) => release_packages(&programs, &output, channels),
+            _ => Err(USAGE.to_owned()),
+        },
         (Some("release-archive"), Some(staging)) => match (args.next(), args.next()) {
             (Some(output), None) => release_archive(&staging, &output),
             _ => Err(USAGE.to_owned()),
@@ -100,44 +116,147 @@ fn main() -> ExitCode {
     }
 }
 
-fn ci() -> Step {
-    cargo(&["fmt", "--all", "--", "--check"])?;
-    check_tiers()?;
-    check_unsafe()?;
-    check_deps()?;
-    check_secrets()?;
-    check_license()?;
-    check_dco_ci()?;
-    check_sans_io()?;
-    check_src()?;
+fn run_ci() -> Step {
+    let results = fresh_results_dir()?;
+    let parts = ci::whole();
+    let mut failures = Vec::new();
+    for part in &parts {
+        if let Err(failure) = ci::record(*part, &results, || run(*part, &results)) {
+            // Builds and tests take hours; what is wrong with the sources comes first. After a
+            // blocked release the tests still run: they diagnose regressions all the same.
+            match part {
+                Part::Gates | Part::Lint(_) => return Err(failure),
+                Part::Programs(_) => {
+                    eprintln!("xtask ci: release blocked ({failure}), continuing with tests");
+                }
+                Part::Tests(_) | Part::AllFeatures(_) => {}
+            }
+            failures.push(failure);
+        }
+    }
+    conclude(&parts, &results, failures)
+}
+
+fn list_parts() -> Step {
+    let names: Vec<String> = ci::shared().iter().map(Part::to_string).collect();
+    println!(
+        "{}",
+        serde_json::to_string(&names).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn run_part(name: &str) -> Step {
+    let part = ci::shared()
+        .into_iter()
+        .find(|part| part.to_string() == name)
+        .ok_or_else(|| format!("ci has no part {name}; `cargo xtask ci parts` lists them"))?;
+    let results = fresh_results_dir()?;
+    ci::record(part, &results, || run(part, &results))
+}
+
+fn verdict(from: &std::path::Path) -> Step {
+    let results = fresh_results_dir()?;
+    ci::collect(from, &results)?;
+    conclude(&ci::shared(), &results, Vec::new())
+}
+
+fn run(part: Part, results: &std::path::Path) -> Step {
+    match part {
+        Part::Gates => {
+            let outcome = gates();
+            // The inventory travels with the results, whatever became of the gates.
+            let inventory = "inventory.json";
+            let written = supply_dir().join(inventory);
+            if written.is_file() {
+                std::fs::copy(&written, results.join(inventory))
+                    .map_err(|e| format!("cannot keep {}: {e}", written.display()))?;
+            }
+            outcome
+        }
+        Part::Lint(share) => lint(share),
+        Part::Programs(share) => build_programs(share, results),
+        Part::Tests(share) => run_tests(Features::Workspace, share, results),
+        Part::AllFeatures(share) => run_tests(Features::All, share, results),
+    }
+}
+
+/// Every gate runs, so that one report has all that is wrong.
+fn gates() -> Step {
+    let gates: [fn() -> Step; 15] = [
+        || cargo(&["fmt", "--all", "--", "--check"]),
+        check_tiers,
+        check_unsafe,
+        check_deps,
+        check_secrets,
+        check_license,
+        check_dco_ci,
+        check_sans_io,
+        check_src,
+        check_minimal_identity,
+        || supply::tools(&supply::cargo_path(), &workspace::root()),
+        || supply::vet(&supply::cargo_path(), &workspace::root()),
+        || supply::vendor(&workspace::root()),
+        check_inventory,
+        check_minimal,
+    ];
+    all(gates.iter().map(|gate| gate()))
+}
+
+fn all(steps: impl Iterator<Item = Step>) -> Step {
+    let failures: Vec<String> = steps
+        .filter_map(Result::err)
+        .inspect(|failure| eprintln!("{failure}"))
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+fn check_minimal_identity() -> Step {
     // Select the no-OpenPGP behavioral target explicitly; the other identity integration
     // targets require the optional parser and are outside this minimal-build check.
-    cargo(&[
-        "test",
+    let selection = [
         "--locked",
         "-p",
         "rtk-identity",
         "--no-default-features",
         "--test",
         "minimal",
-    ])?;
+    ];
+    cargo(&[&["test"], &selection[..]].concat())?;
+    cargo(&[&["clippy"], &selection[..], &["--", "-D", "warnings"]].concat())
+}
+
+/// Goes on after the first finding, so that one run lists every warning; any of them fails it.
+fn lint(share: Share) -> Step {
+    let mut selections = vec![vec!["--workspace"]];
+    selections.extend(
+        ALL_FEATURES_PACKAGES
+            .iter()
+            .map(|package| vec!["-p", package, "--all-features"]),
+    );
+    all(share.of(selections).into_iter().map(|selection| {
+        let warnings = ["--config", "build.warnings=\"deny\""];
+        let all_targets = ["--all-targets", "--keep-going"];
+        cargo(
+            &[
+                &["clippy", "--locked"],
+                &selection[..],
+                &all_targets,
+                &warnings,
+            ]
+            .concat(),
+        )
+    }))
+}
+
+/// Never builds release artifacts after a deny failure. The audited programs go into the results,
+/// because the verdict binds the evidence to them.
+fn build_programs(share: Share, results: &std::path::Path) -> Step {
     cargo(&[
-        "clippy",
-        "--locked",
-        "-p",
-        "rtk-identity",
-        "--no-default-features",
-        "--test",
-        "minimal",
-        "--",
-        "-D",
-        "warnings",
-    ])?;
-    supply::tools(&supply::cargo_path(), &workspace::root())?;
-    supply::vet(&supply::cargo_path(), &workspace::root())?;
-    supply::vendor(&workspace::root())?;
-    check_inventory()?;
-    let deny = cargo(&[
         "deny",
         "--locked",
         "check",
@@ -145,65 +264,57 @@ fn ci() -> Step {
         "bans",
         "advisories",
         "sources",
-    ]);
-    cargo(&[
-        "clippy",
-        "--locked",
-        "--workspace",
-        "--all-targets",
-        "--",
-        "-D",
-        "warnings",
     ])?;
-    for package in ALL_FEATURES_PACKAGES {
-        cargo(&[
-            "clippy",
-            "--locked",
-            "-p",
-            package,
-            "--all-targets",
-            "--all-features",
-            "--",
-            "-D",
-            "warnings",
-        ])?;
+    let kept = results.join("binaries");
+    std::fs::create_dir_all(&kept).map_err(|e| e.to_string())?;
+    for binary in auditable(&share.of(package::programs()))? {
+        let name = binary.file_name().ok_or("an audited program has no name")?;
+        std::fs::copy(&binary, kept.join(name))
+            .map_err(|e| format!("cannot keep {}: {e}", binary.display()))?;
     }
-    check_minimal()?;
-    // Tests still diagnose regressions on a blocked dependency graph. Never build
-    // release artifacts after a deny failure or sign evidence for an unaudited build.
-    let binaries = deny.and_then(|()| check_auditable());
-    if let Err(reason) = &binaries {
-        eprintln!("xtask ci: release blocked ({reason}), continuing with tests");
+    Ok(())
+}
+
+fn run_tests(features: Features, share: Share, results: &std::path::Path) -> Step {
+    // A copy, because the tests build this program again and replace it.
+    let runner = workspace::target_dir(&workspace::root())
+        .join(format!("xtask-runner{}", std::env::consts::EXE_SUFFIX));
+    let own = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::copy(own, &runner).map_err(|e| format!("cannot copy the test runner: {e}"))?;
+    ci::run_tests(features, share, results, &runner)
+}
+
+/// Judge what every part left, and publish the evidence of the audited programs.
+fn conclude(parts: &[Part], results: &std::path::Path, failures: Vec<String>) -> Step {
+    let judged = ci::judge(parts, &ci::programs()?, &ci::commit()?, results).map_err(|problems| {
+        failures
+            .into_iter()
+            .chain([problems])
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let mut binaries = Vec::new();
+    for program in package::programs() {
+        let binary = results.join("binaries").join(program.file_name());
+        if !binary.is_file() {
+            let missing = format!("{} was not built and audited", program.name);
+            return Err(judged.err().unwrap_or(missing));
+        }
+        binaries.push(binary);
     }
-    let results = fresh_results_dir()?;
     let configuration = format!(
-        "release;all-features;{}-{}",
+        "release;{}-{}",
         std::env::consts::ARCH,
         std::env::consts::OS
     );
-    let mut test_result = evidence::run_tests(
-        &["test", "--locked", "--workspace"],
-        &results,
-        "default-features",
-    );
-    for package in ALL_FEATURES_PACKAGES {
-        if test_result.is_err() {
-            break;
-        }
-        test_result = evidence::run_tests(
-            &["test", "--locked", "-p", package, "--all-features"],
-            &results,
-            "all-features",
-        );
-    }
     // Only the capability-bound cases actually run can contribute implementation evidence.
     // Publish backend gaps even after failed tests, preserving the primary test error.
-    let binaries = binaries.map_err(|reason| match &test_result {
-        Ok(()) => reason,
-        Err(tests) => format!("{reason}\n{tests}"),
-    })?;
-    evidence::publish_builds(&binaries, &configuration, &results, test_result)?;
-    let unproven = results::unproven(&results)?;
+    evidence::publish_builds(&binaries, &configuration, results, judged)?;
+    report(
+        "claims",
+        claims::check_published(&workspace::root(), results, &binaries)?,
+    )?;
+    let unproven = results::unproven(results)?;
     if unproven.is_empty() {
         println!("xtask ci: every check passed");
     } else {
@@ -236,18 +347,43 @@ fn check_license() -> Step {
     report(
         "license",
         license::check(&workspace::root(), &workspace::packages()?)?,
+    )?;
+    notices::render(
+        &inventory::metadata(&workspace::root())?,
+        &workspace::root().join("xtask/notices"),
     )
+    .map(|_| ())
+}
+
+fn release_packages(programs: &str, output: &str, channels: Option<String>) -> Step {
+    let root = workspace::root();
+    if channels.is_none() {
+        println!("xtask package: no channels given, so these packages pin no release channel");
+    }
+    let made = package::all(
+        &root,
+        &inventory::metadata(&root)?,
+        package::COMPONENTS,
+        programs.as_ref(),
+        channels.as_deref().map(std::path::Path::new),
+        output.as_ref(),
+    )?;
+    println!("commit {}", made.provenance.commit);
+    for package in made.packages {
+        println!("{}  {}  {}", package.sha256, package.version, package.file);
+    }
+    Ok(())
 }
 
 fn release_archive(staging: &str, output: &str) -> Step {
-    supply::vendor_into(
-        &workspace::root(),
-        &std::path::Path::new(staging).join("vendor"),
-    )?;
+    let root = workspace::root();
+    let staging = std::path::Path::new(staging);
+    supply::vendor_into(&root, &staging.join("vendor"))?;
+    notices::write(&root, &inventory::metadata(&root)?, staging)?;
     license::archive(
-        &workspace::root(),
+        &root,
         &workspace::packages()?,
-        std::path::Path::new(staging),
+        staging,
         std::path::Path::new(output),
     )
 }
@@ -274,14 +410,19 @@ fn check_sans_io() -> Step {
     report("sans-io", sans_io::check(&workspace::packages()?)?)
 }
 
-fn check_auditable() -> Result<Vec<PathBuf>, String> {
+fn auditable(programs: &[&package::Program]) -> Result<Vec<PathBuf>, String> {
     let binaries = supply::auditable(
         &supply::cargo_path(),
         &workspace::root(),
         &workspace::target_dir(&workspace::root()).join("xtask-auditable"),
+        programs,
     )?;
     println!("xtask auditable: audited {} binaries", binaries.len());
     Ok(binaries)
+}
+
+fn supply_dir() -> PathBuf {
+    workspace::target_dir(&workspace::root()).join("xtask-supply")
 }
 
 fn check_inventory() -> Step {
@@ -289,7 +430,7 @@ fn check_inventory() -> Step {
     if let Some(reason) = inventory.absent.get("INV-8") {
         println!("xtask inventory: {reason}");
     }
-    let dir = workspace::target_dir(&workspace::root()).join("xtask-supply");
+    let dir = supply_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(
         dir.join("inventory.json"),
@@ -321,6 +462,19 @@ fn check_deps() -> Step {
 
 fn check_secrets() -> Step {
     report("secrets", secrets::check(&workspace::root())?)
+}
+
+/// Cargo's runner for the test programs of [`run_tests`].
+fn run_program(names: &std::path::Path, mut arguments: impl Iterator<Item = String>) -> Step {
+    let directory = arguments.next().ok_or(USAGE)?;
+    let program = arguments.next().ok_or(USAGE)?;
+    let arguments: Vec<String> = arguments.collect();
+    std::process::exit(ci::run_program(
+        names,
+        directory.as_ref(),
+        &program,
+        &arguments,
+    )?)
 }
 
 fn check_minimal() -> Step {

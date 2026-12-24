@@ -283,6 +283,37 @@ async fn recovery_authority_needs_an_active_devices_signed_binding() {
     );
 }
 
+/// While the broker's and this machine's clocks were ahead, the feeds were dated in the future.
+/// Those dates hold nothing up once the clocks are right. The position still never goes back.
+#[tokio::test]
+async fn feeds_go_on_after_a_clock_that_ran_ahead_is_set_right() {
+    let start = SystemClock.now();
+    let clock = Arc::new(ManualClock::new(start));
+    let pki = Pki::new(clock.clone());
+    let alice = Member::enroll(&pki, 3508, PrincipalKind::Human).await;
+    clock.advance(DurationMs::from_days(40));
+    alice.endpoint.apply_feeds(pki.feeds(5)).await.unwrap();
+    clock.set(start.saturating_add(DurationMs::from_mins(1)));
+    alice.endpoint.apply_feeds(pki.feeds(6)).await.unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .apply_feeds(pki.feeds(5))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    // From here on the times are right, and count again.
+    let old = pki.feeds(6);
+    clock.advance(DurationMs::from_mins(1));
+    alice.endpoint.apply_feeds(pki.feeds(6)).await.unwrap();
+    assert_eq!(
+        alice.endpoint.apply_feeds(old).await.unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
+}
+
 #[tokio::test]
 async fn forged_feeds_and_kt_lookups_are_refused() {
     let pki = common::system_pki();

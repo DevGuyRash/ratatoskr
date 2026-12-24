@@ -344,43 +344,46 @@ async fn set_quiet_hours(
         .credential
         .statement
         .kind;
-    let client = runtime.sequencer().await;
-    if !owner && kind != rtk_proto::PrincipalKind::Human {
+    let agent = !owner && kind != rtk_proto::PrincipalKind::Human;
+    let published = match runtime.sequencer().await {
+        Ok(client) if agent => endpoint.tighten_quiet_hours(&client, hours).await,
+        Ok(client) => endpoint.set_and_publish_quiet_hours(&client, hours).await,
         // Another device of the agent may have chosen the hours the broker applies.
-        let view = match &client {
-            Ok(client) => endpoint.quiet_hours_at(client).await.map_err(domain)?,
-            Err(_) => return Err(Error::refused(Outcome::TargetUnavailable, "quiet hours")),
-        };
-        let rtk_sdk::BrokerQuietHours::Applied(applied) = view.broker else {
+        Err(_) if agent => {
             return Err(Error::refused(Outcome::TargetUnavailable, "quiet hours"));
-        };
-        if [view.hours, applied]
-            .iter()
-            .any(|held| !rtk_wake::quiet_hours_tighten(held.as_ref(), hours.as_ref()))
-        {
-            return crate::api::reported(
-                operation,
-                Outcome::PolicyDenied,
-                None,
-                Some(
-                    "PRD §12.9: an agent may lengthen its quiet hours; ask your controller to shorten or clear them",
-                ),
-            );
         }
-    }
-    let published = match &client {
-        Ok(client) => endpoint.set_and_publish_quiet_hours(client, hours).await,
-        Err(_) => endpoint.set_quiet_hours(hours).await,
+        Err(error) => {
+            endpoint.set_quiet_hours(hours).await.map_err(domain)?;
+            tracing::warn!(%error, "quiet hours not at the broker yet");
+            return quiet_hours_view(operation, &runtime).await;
+        }
     };
-    if let Err(error) = published {
-        // They hold here, and the daemon's upkeep tells a broker that was away.
-        if error.outcome() == Outcome::Malformed {
-            return Err(domain(error));
+    match published {
+        Ok(rtk_sdk::QuietHoursReach::Broker) => {}
+        Ok(rtk_sdk::QuietHoursReach::ClockAhead) => {
+            return crate::api::reported(operation, Outcome::Malformed, None, Some(CLOCK_AHEAD));
         }
-        tracing::warn!(outcome = %error.outcome(), "quiet hours not at the broker yet");
+        Err(error) if agent && error.outcome() == Outcome::PolicyDenied => {
+            return crate::api::reported(operation, Outcome::PolicyDenied, None, Some(ONLY_LONGER));
+        }
+        // They may hold here all the same, and the daemon's upkeep tells a broker that was away.
+        Err(error) => {
+            if endpoint.quiet_hours().await.map_err(domain)?.hours != hours {
+                return Err(domain(error));
+            }
+            tracing::warn!(outcome = %error.outcome(), "quiet hours not at the broker yet");
+        }
     }
     quiet_hours_view(operation, &runtime).await
 }
+
+/// What an agent is told that asks for less quiet.
+const ONLY_LONGER: &str = "PRD §12.9: an agent may lengthen its quiet hours; ask your controller to shorten or clear them";
+
+/// What the person is told whose device dated the hours too far ahead for the broker.
+const CLOCK_AHEAD: &str = "PRD §11.2: this device's clock runs ahead of the broker's. The quiet \
+    hours hold on this device alone; the broker takes them once the clock is right, unless another \
+    of your devices chose meanwhile";
 
 async fn quiet_hours_view(operation: OperationId, runtime: &EndpointRuntime) -> Result<Value> {
     let clock = |minute: u16| format!("{:02}:{:02}", minute / 60, minute % 60);

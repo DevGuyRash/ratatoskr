@@ -132,8 +132,13 @@ async fn run(options: Options) -> io::Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    rtk_env::on_main_stack(serve)
+}
+
+fn serve() -> std::process::ExitCode {
     let options = Options::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_env::STACK)
         .enable_all()
         .build()
         .expect("MCP runtime");
@@ -146,5 +151,16 @@ fn main() -> std::process::ExitCode {
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    /// clap checks a command's arguments only when it is used, and some exist on one platform only.
+    #[test]
+    fn every_command_names_arguments_that_exist_here() {
+        super::Options::command().debug_assert();
     }
 }

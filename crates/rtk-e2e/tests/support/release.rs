@@ -5,6 +5,9 @@ use rtk_kt::*;
 use rtk_types::DurationMs;
 use rtkd_core::release::ReleasePackage;
 
+/// The one line this authority releases.
+pub const ORIGIN: &str = "release.example/log";
+
 pub fn key(seed: u8, class: KeyClass) -> SigningKey {
     SigningKey::generate(&mut SeededRng::from_seed([seed; 32]), class)
 }
@@ -68,8 +71,8 @@ pub fn package(
     ReleasePackage {
         update: ReleaseUpdate {
             signatures: vec![
-                sign_release(&key(7, KeyClass::ReleaseSigner), &artifact).unwrap(),
-                sign_release(&key(8, KeyClass::ReleaseSigner), &artifact).unwrap(),
+                sign_release(&key(7, KeyClass::ReleaseSigner), ORIGIN, 0, &artifact).unwrap(),
+                sign_release(&key(8, KeyClass::ReleaseSigner), ORIGIN, 0, &artifact).unwrap(),
             ],
             artifact,
             log_leaf: leaf,
@@ -81,6 +84,7 @@ pub fn package(
             downgrade: None,
         },
         rotations: vec![],
+        consistency: Default::default(),
         artifact: bytes.to_vec(),
     }
 }
@@ -98,7 +102,7 @@ pub fn trust() -> ReleaseTrust {
         .unwrap(),
         witnesses: WitnessPolicy::new(2, vec![witness(1), witness(2)], witness(3).independence)
             .unwrap(),
-        origin: "release.example/log".into(),
+        origin: ORIGIN.into(),
         log_key: TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[9; 32])
             .unwrap()
             .public_key(),

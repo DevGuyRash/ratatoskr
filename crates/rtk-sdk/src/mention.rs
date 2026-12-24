@@ -245,6 +245,7 @@ pub(crate) fn record_unresolved(
 
 /// What this endpoint knows of one mention in a message it holds: its own result where one was
 /// recorded, else valid for a member, and for a role whose holders at that version are known.
+#[cfg(feature = "surface")]
 pub(crate) fn held_result(
     tx: &Tx<'_>,
     message: MessageRef,
@@ -443,19 +444,11 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
-            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            crate::ceremony::separated_device(
+            crate::ceremony::complete_own(
                 ctx,
-                proposal.principal,
-                confirmation.statement.device,
-            )?;
-            crate::ceremony::complete(
                 &proposal,
                 &confirmation,
-                &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
                 crate::ceremony::Separation::Required,
-                ctx.now,
             )?;
             ctx.tx.put(PULL, &key, &true)?;
             ctx.tx.put(PULL_APPROVAL, &key, &(expires, confirmation))?;

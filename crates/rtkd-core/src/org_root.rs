@@ -84,6 +84,9 @@ pub struct Reissue {
     /// Where the authority key was replaced too, the members' credentials signed with the new one.
     /// Empty where the org kept its authority key.
     pub credentials: Vec<Signed<rtk_proto::PrincipalCredential>>,
+    /// The expulsions the org signed before, signed with the new key as well (§4.7): the members
+    /// have no other word on which they keep whoever was expelled out.
+    pub expulsions: Vec<Signed<rtk_identity::Expulsion>>,
 }
 
 impl Reissue {
@@ -105,6 +108,9 @@ impl Reissue {
             .map_err(refused)?;
         for credential in &self.credentials {
             credential.verify(&authority.key).map_err(domain)?;
+        }
+        for expulsion in &self.expulsions {
+            expulsion.verify(&authority.key).map_err(domain)?;
         }
         Ok(())
     }
@@ -449,6 +455,7 @@ pub async fn rotate(
         new_root: new.verifying_key(),
         generation: next.anchor.generation,
         issued_at: now(),
+        agreed_by: present,
         signers,
         authorities: next.anchor.authorities.clone(),
     };
@@ -459,12 +466,12 @@ pub async fn rotate(
         },
         next,
     };
-    progress(&rotation, &present)
+    progress(&rotation)
 }
 
 fn rendered(rotation: &OrgRootRotation) -> String {
     format!(
-        "Replace the root of org {}.\nOld root: {}\nNew root: {}\nThe next change will need the new root and {} of these {} signers:\n{}\nEvery member and broker of the org will trust the new root alone.",
+        "Replace the root of org {}.\nOld root: {}\nNew root: {}\nThe next change will need the new root and {} of these {} signers:\n{}\nThese online authority keys sign for the org under the new root:\n{}\nEvery member and broker of the org will trust the new root alone.",
         rotation.org,
         fingerprint(&rotation.old_root),
         fingerprint(&rotation.new_root),
@@ -477,18 +484,31 @@ fn rendered(rotation: &OrgRootRotation) -> String {
             .map(fingerprint)
             .collect::<Vec<_>>()
             .join("\n"),
+        rotation
+            .authorities
+            .iter()
+            .map(|authority| {
+                format!(
+                    "{} until {}",
+                    fingerprint(&authority.key),
+                    authority.expiry.rfc3339()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
 }
 
 /// Print a rotation with how many signatures it still needs and, once it needs none, the
 /// statement to apply and the org's trust under the new root.
-fn progress(rotation: &Rotation, present: &OrgSigners) -> Result<()> {
+fn progress(rotation: &Rotation) -> Result<()> {
     let OrgRootStatement::Rotation {
         rotation: signed, ..
     } = &rotation.statement
     else {
         return Err(Error::malformed("root rotation"));
     };
+    let present = &signed.rotation.agreed_by;
     let agreed = signed
         .signer_signatures
         .iter()
@@ -496,7 +516,7 @@ fn progress(rotation: &Rotation, present: &OrgSigners) -> Result<()> {
         .count();
     let missing = usize::from(present.threshold).saturating_sub(agreed);
     print(&serde_json::json!({
-        "rotation": text(&(rotation, present))?,
+        "rotation": text(rotation)?,
         "signatures_missing": missing,
     }))?;
     if missing == 0 {
@@ -516,8 +536,7 @@ fn progress(rotation: &Rotation, present: &OrgSigners) -> Result<()> {
 /// signs from its state's `authority` directory, if the org named it a signer.
 pub async fn cosign(directory: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let (mut rotation, present): (Rotation, OrgSigners) =
-        carried(&mut input, "rotation", "root rotation").await?;
+    let mut rotation: Rotation = carried(&mut input, "rotation", "root rotation").await?;
     let keys = key_store(directory)?;
     let mut signer = None;
     for name in [SIGNER, crate::roles::AUTHORITY_IDENTITY_KEY] {
@@ -526,21 +545,26 @@ pub async fn cosign(directory: &Path) -> Result<()> {
         }
     }
     let signer = signer.ok_or_else(|| Error::refused(Outcome::NotFound, SIGNER))?;
-    if !present.keys.contains(&signer.verifying_key()) {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "the key in this directory is not one of the org's present signers",
-        ));
-    }
     let OrgRootStatement::Rotation {
         rotation: signed, ..
     } = &mut rotation.statement
     else {
         return Err(Error::malformed("root rotation"));
     };
+    if !signed
+        .rotation
+        .agreed_by
+        .keys
+        .contains(&signer.verifying_key())
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the key in this directory is not one of the org's present signers",
+        ));
+    }
     confirmed(&mut input, rendered(&signed.rotation)).await?;
     signed.add_signer(&signer).map_err(domain)?;
-    progress(&rotation, &present)
+    progress(&rotation)
 }
 
 /// Declare the root in `directory` compromised since `since`.
@@ -621,6 +645,7 @@ fn pinned_by(trust: &OrgTrust) -> Reissue {
     Reissue {
         anchor: trust.anchor.clone(),
         credentials: Vec::new(),
+        expulsions: Vec::new(),
     }
 }
 

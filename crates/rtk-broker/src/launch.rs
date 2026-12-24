@@ -26,6 +26,7 @@ use crate::error::{BrokerError, BrokerResult};
 use crate::journal::{RestoreReport, ServingMode};
 use crate::keys::BrokerKeys;
 use crate::lease::Leases;
+use crate::place;
 use crate::push::{FCM_ENDPOINT, Fcm, ProviderPush};
 use crate::wire::{TrustAnchor, decode};
 
@@ -44,7 +45,11 @@ pub struct Launched {
     pub broker_id: BrokerId,
     /// What its startup repair and restore check found.
     pub report: RestoreReport,
+    /// What shows that its state was a copy when it started, if anything did (§19).
+    pub copied: Option<place::Copied>,
     stop: Stop,
+    /// Released once everything stopped.
+    held: Option<place::Held>,
 }
 
 impl Launched {
@@ -56,6 +61,7 @@ impl Launched {
     /// Stop it and wait for every task to end.
     pub async fn shutdown(self) {
         (self.stop)().await;
+        drop(self.held);
     }
 }
 
@@ -205,7 +211,8 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 }
 
 /// Start a broker from `config`. `restored` marks a start after loading the primary from a
-/// backup (§19).
+/// backup (§19). A state that is a copy for any other reason ([`crate::place`]) starts the same
+/// way, at every start until one finds the journals complete.
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
     launch_with_enrollment(config, restored, None).await
 }
@@ -235,6 +242,105 @@ async fn launch_with(
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
 ) -> BrokerResult<Launched> {
+    let directory = &config.state.dir;
+    #[cfg(windows)]
+    let created = rtk_crypto::private_fs::directory(directory);
+    #[cfg(not(windows))]
+    let created = std::fs::create_dir_all(directory);
+    created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
+    let held = hold(directory).await?;
+    let copied = standing(config, restored)?;
+    let mut launched = launch_stores(config, copied.is_some(), enrollment, metadata).await?;
+    if copied.is_some() && launched.mode() == ServingMode::Serving {
+        // Nothing is missing from it, so it is the server.
+        if config.state.embedded {
+            place::withdraw(directory).map_err(unusable)?;
+        } else {
+            claim(directory)?;
+        }
+    }
+    launched.copied = copied;
+    launched.held = Some(held);
+    Ok(launched)
+}
+
+fn unusable(error: std::io::Error) -> BrokerError {
+    BrokerError::Config(format!("the state's claim to its place: {error}"))
+}
+
+/// Run alone on a state directory. A broker that was just told to stop gets the time for it.
+async fn hold(directory: &std::path::Path) -> BrokerResult<place::Held> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(held) = place::hold(directory).map_err(unusable)? {
+            return Ok(held);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(BrokerError::Config(format!(
+                "a broker already runs on {}",
+                directory.display()
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn claim(directory: &std::path::Path) -> BrokerResult<()> {
+    directory
+        .canonicalize()
+        .and_then(|path| place::claim(directory, &path))
+        .map_err(unusable)
+}
+
+/// What shows that the state of this broker is a copy, if anything does. A directory that never
+/// held a broker is claimed for the one that starts.
+fn standing(config: &BrokerConfig, restored: bool) -> BrokerResult<Option<place::Copied>> {
+    use place::{Copied, Standing};
+    let directory = config.state.dir.as_path();
+    match place::standing(directory).map_err(unusable)? {
+        Standing::Moved(moved) => Err(BrokerError::Config(format!(
+            "this server was moved into {} by a final backup; run it where that was restored",
+            moved.to.display()
+        ))),
+        _ if restored => {
+            place::declare_copy(directory).map_err(unusable)?;
+            Ok(Some(Copied::Declared))
+        }
+        Standing::Here => Ok(None),
+        Standing::Copy(why) => Ok(Some(why)),
+        // A person's own installation has no final backup to move it with, so it makes no claim,
+        // and only what somebody said of it counts (§5.1).
+        Standing::Unclaimed if config.state.embedded => Ok(None),
+        Standing::Unclaimed if holds_database(directory)? => Ok(Some(Copied::Unknown)),
+        Standing::Unclaimed => {
+            claim(directory)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Any database shows that a broker ran here. The log's alone would not do: it is rebuilt from the
+/// authority journal when it is missing.
+fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
+    for entry in std::fs::read_dir(directory).map_err(unusable)? {
+        if entry
+            .map_err(unusable)?
+            .path()
+            .extension()
+            .is_some_and(|end| end == "db")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn launch_stores(
+    config: &BrokerConfig,
+    restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+) -> BrokerResult<Launched> {
     if enrollment.is_some() && config.server.proxy_ca.is_some() {
         return Err(BrokerError::Config(
             "device codes require direct TLS".into(),
@@ -249,18 +355,18 @@ async fn launch_with(
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
 
-    #[cfg(windows)]
-    let created = rtk_crypto::private_fs::directory(&config.state.dir);
-    #[cfg(not(windows))]
-    let created = std::fs::create_dir_all(&config.state.dir);
-    created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     match (&config.store, config.journal.targets()?) {
         (StoreConfig::Sqlite { path, spaces }, targets) => {
             let primary = sqlite_primary(config, path, spaces).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] =
-                        crate::object_store::journals(config, store, Arc::new(SystemClock)).await?;
+                    let [authority, evidence] = crate::object_store::journals(
+                        config,
+                        store,
+                        restored,
+                        Arc::new(SystemClock),
+                    )
+                    .await?;
                     start(
                         config, primary, authority, evidence, false, restored, enrollment, metadata,
                     )
@@ -290,8 +396,13 @@ async fn launch_with(
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] =
-                        crate::object_store::journals(config, store, Arc::new(SystemClock)).await?;
+                    let [authority, evidence] = crate::object_store::journals(
+                        config,
+                        store,
+                        restored,
+                        Arc::new(SystemClock),
+                    )
+                    .await?;
                     start(
                         config, primary, authority, evidence, true, restored, enrollment, metadata,
                     )
@@ -697,10 +808,15 @@ where
         None => broker,
     };
     let broker = broker.start().await?;
-    let bootstrap = (|| -> BrokerResult<()> {
+    let bootstrap = async {
+        if !entries.is_empty() && !broker.restore_report().kt_complete {
+            // A fail-closed broker still serves cursor reads (§19 step 3).
+            tracing::warn!("the KT log is not complete: its bootstrap entries wait for a start");
+            return Ok(());
+        }
         for entry in entries {
             let principal = entry.principal;
-            match broker.kt_entry(principal) {
+            match broker.kt_entry(principal)? {
                 Some(existing) if existing != entry => {
                     return Err(BrokerError::Config(
                         "bootstrap KT entry conflicts with the hosted principal".into(),
@@ -708,16 +824,24 @@ where
                 }
                 Some(_) => {}
                 None => {
-                    broker.kt_append(
-                        rtk_kt::LookupIdentifier::Principal(principal),
-                        entry,
-                        clock.now(),
-                    )?;
+                    if entry.devices.iter().any(|device| {
+                        matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
+                    }) {
+                        tracing::warn!(%principal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery");
+                    }
+                    broker
+                        .kt_append(
+                            rtk_kt::LookupIdentifier::Principal(principal),
+                            entry,
+                            clock.now(),
+                        )
+                        .await?;
                 }
             }
         }
         Ok(())
-    })();
+    }
+    .await;
     if let Err(error) = bootstrap {
         broker.shutdown().await;
         return Err(error);
@@ -729,6 +853,8 @@ where
         local_addr,
         broker_id,
         report,
+        copied: None,
+        held: None,
         stop: Box::new(move || Box::pin(async move { broker.shutdown().await })),
     })
 }

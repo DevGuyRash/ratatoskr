@@ -10,6 +10,7 @@ use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, PrincipalId};
 
 on_both! {
     devices_of_one_principal_share_the_views => shared;
+    a_claim_another_view_overtook_is_asked_again => overtaken;
     a_claim_is_refused_to_everyone_but_a_recipient => refusals;
 }
 
@@ -80,8 +81,7 @@ async fn shared(env: Env) {
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
     let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
-    let space = create_space(&mut owner).await;
-    add_members(&mut owner, space, 0, &[&laptop_id, &phone_id]).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut laptop, &mut phone]).await;
 
     // Of two devices that ask at once, exactly one may show it.
     let once = sent(
@@ -149,6 +149,58 @@ async fn shared(env: Env) {
     broker.stop().await;
 }
 
+/// PRD §8.4 counts per attempt: a receipt another device's view overtook says so, and its device
+/// takes the view that is left with a new one.
+async fn overtaken(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let laptop_id = env.org.identity();
+    let phone_id = env.org.device_of(laptop_id.principal);
+    let me = laptop_id.principal;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut laptop = Client::connect(broker.addr, &env.ca, &laptop_id).await;
+    let mut phone = Client::connect(broker.addr, &env.ca, &phone_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut laptop, &mut phone]).await;
+    let message = sent(
+        &mut owner,
+        space,
+        vec![BurnTrigger::AfterNReads { n: 4 }],
+        &mut [&mut laptop, &mut phone],
+    )
+    .await;
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(5));
+    let unsent = receipt(&laptop_id, message);
+    pause().await;
+    claim(&mut phone, me, receipt(&phone_id, message))
+        .await
+        .unwrap();
+    // One that never arrived, and one that was recorded and whose answer was lost.
+    assert_eq!(
+        claim(&mut laptop, me, unsent).await.unwrap_err(),
+        Outcome::CasConflict
+    );
+    pause().await;
+    let lost = receipt(&laptop_id, message);
+    claim(&mut laptop, me, lost.clone()).await.unwrap();
+    pause().await;
+    claim(&mut phone, me, receipt(&phone_id, message))
+        .await
+        .unwrap();
+    assert_eq!(
+        claim(&mut laptop, me, lost).await.unwrap_err(),
+        Outcome::CasConflict
+    );
+    pause().await;
+    let last = claim(&mut laptop, me, receipt(&laptop_id, message))
+        .await
+        .unwrap();
+    assert_eq!(last.verify(&broker.key).unwrap().prior.attempts(), 3);
+    for client in [owner, laptop, phone] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
 async fn refusals(env: Env) {
     let broker = env.start(Start::default()).await;
     let owner_id = env.org.identity();
@@ -157,8 +209,7 @@ async fn refusals(env: Env) {
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut reader = Client::connect(broker.addr, &env.ca, &reader_id).await;
     let mut outsider = Client::connect(broker.addr, &env.ca, &outsider_id).await;
-    let space = create_space(&mut owner).await;
-    add_members(&mut owner, space, 0, &[&reader_id]).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut reader]).await;
     let message = sent(
         &mut owner,
         space,

@@ -5,7 +5,6 @@ use crate::{Error, Result};
 use rtk_sdk::services::{
     crypto::{self, ComputePool, KeyClass, KeyStore, SigningKey, VerifyingKey},
     env::Clock,
-    identity::OrgRoot,
     mls, policy,
     proto::Signed,
     store::EndpointStore,
@@ -69,6 +68,14 @@ impl Trust {
         clock: Arc<dyn Clock>,
     ) -> Result<Endpoint> {
         let release = signing_key(keys.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
+        // With its generation and signers, so that this gateway can follow a rotation (§18.6), and
+        // with the authority keys the organization certified again after one.
+        let root = self.0.broker.anchor.org_root().map_err(|e| {
+            Error::new(
+                e.outcome(),
+                "the organization's root in the connection file",
+            )
+        })?;
         let path = state.join("endpoint.db");
         let store = pool.submit(move || EndpointStore::open(path))?.await??;
         Ok(Endpoint::open_or_create(
@@ -81,10 +88,7 @@ impl Trust {
                 profiles: approved_profiles(&release)?,
                 trust: TrustAnchors {
                     kt: self.0.kt.clone(),
-                    org_roots: vec![OrgRoot::new(
-                        self.0.broker.anchor.org,
-                        self.0.broker.anchor.root,
-                    )],
+                    org_roots: vec![root],
                     broker: self.0.broker.broker,
                     release_signers: vec![release.verifying_key()],
                 },
@@ -132,6 +136,7 @@ pub(crate) async fn attach(
     endpoint: &Endpoint,
     connector: WssConnector,
     observer: &rtk_sdk::KtSource,
+    placement: &rtk_sdk::services::labels::inventory::Placement,
 ) -> Result<Arc<BrokerClient>> {
     let client = Arc::new(BrokerClient::start_bootstrap(endpoint.clone(), connector));
     client
@@ -162,13 +167,47 @@ pub(crate) async fn attach(
         }
         report("key transparency was not refreshed", &error.outcome);
     }
+    // A root that rotated or was declared compromised meanwhile decides whom to believe.
+    root(endpoint, &client).await?;
     client
         .refresh_authority()
         .await
         .map_err(|e| Error::new(e.outcome(), "revocation and burn feeds unavailable"))?;
     client.register_endpoint_state().await?;
+    // What its members and approvers were told has to hold here (§3.5). A gateway that was moved
+    // to the host's side goes before it fetches what the space said while it was stopped.
+    endpoint.end_outdated_joins(placement.clone()).await?;
+    crate::inventory::leave_unfit_spaces(endpoint, placement).await?;
     client.flush();
     Ok(client)
+}
+
+/// Follow the organization's root, as far as the broker tells of it (§18.6).
+pub(crate) async fn root(endpoint: &Endpoint, client: &BrokerClient) -> Result<()> {
+    let what = "the organization's root was not read";
+    let unserved = endpoint
+        .sync_org_roots(client)
+        .await
+        .map_err(|e| Error::new(e.outcome(), what))?;
+    if !unserved.is_empty() {
+        // It is this broker's own organization. The gateway keeps the root it has, and says so.
+        report(what, &Outcome::NotAdmitted);
+    }
+    let differences = endpoint
+        .org_root_differences()
+        .await
+        .map_err(|e| Error::new(e.outcome(), what))?;
+    for other in differences {
+        report(
+            if other.broker_behind {
+                "the server stands on an earlier root of the organization: whoever runs it has to install the present one"
+            } else {
+                "this gateway stands on an earlier root of the organization than its server: it has to be enrolled again"
+            },
+            &Outcome::PolicyInputStale,
+        );
+    }
+    Ok(())
 }
 
 /// Tell the operator what upkeep could not do. It is tried again; the SDK's gates close every

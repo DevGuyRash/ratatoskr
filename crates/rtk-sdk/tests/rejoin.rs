@@ -291,6 +291,140 @@ async fn a_reopened_database_needs_fresh_signed_evidence_before_mls_can_run() {
         .unwrap();
 }
 
+/// What a device did while it was offline puts it ahead of the broker's record, and it attaches again
+/// all the same. A broker that lost what it once confirmed is still found out (§4.6).
+#[tokio::test]
+async fn work_done_offline_is_no_loss_of_the_brokers() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 14_471, PrincipalKind::Human).await;
+    let open = async |seed| {
+        let store = rtk_store::EndpointStore::open(&member.db).unwrap();
+        let config = pki.config(member.keystore.clone(), seed);
+        rtk_sdk::Endpoint::open(store, config).await.unwrap()
+    };
+    let compare = async |endpoint: &rtk_sdk::Endpoint, generation| {
+        let state = endpoint.device_state().await.unwrap().statement;
+        let epochs = state.epochs.into_iter();
+        let evidence = rtk_sdk::StartupEvidence {
+            device: state.device,
+            nonce: endpoint.startup_challenge().await.unwrap().nonce,
+            generation,
+            at: pki.now(),
+            epochs: epochs
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space,
+                    epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        };
+        let evidence = rtk_proto::Signed::sign(evidence, &pki.broker).unwrap();
+        let compared = endpoint.synchronize_startup(evidence, Vec::new()).await;
+        compared.unwrap()
+    };
+    let generation = async |endpoint: &rtk_sdk::Endpoint| {
+        let state = endpoint.device_state().await.unwrap();
+        state.statement.generation
+    };
+    let endpoint = open(14_472).await;
+    let known = generation(&endpoint).await;
+    assert_eq!(compare(&endpoint, known).await, StartupState::Normal);
+    // Something the broker hears nothing of moves the state on, as a commit or a backup does.
+    let held = endpoint.posture(endpoint.device()).await.unwrap().unwrap();
+    let mut posture = held.statement;
+    posture.generation = rtk_types::Generation(posture.generation.0 + 1);
+    let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+    endpoint.record_posture(posture).await.unwrap();
+    assert!(generation(&endpoint).await > known);
+    drop(endpoint);
+    let endpoint = open(14_473).await;
+    assert_eq!(compare(&endpoint, known).await, StartupState::Normal);
+    drop(endpoint);
+    let endpoint = open(14_474).await;
+    let lost = compare(&endpoint, known - 1).await;
+    assert_eq!(lost, StartupState::Synchronizing);
+}
+
+/// Every row of the startup comparison (§4.6 step 1) that the broker's answer decides: what the
+/// device did since the broker last confirmed its generation, against the broker's record of it,
+/// the epochs its group is ahead in one of two spaces, and the commits that wait there. The space
+/// is the later one compared, so that the first one's answer does not settle it.
+#[tokio::test]
+async fn an_older_copy_work_done_offline_and_a_lost_record_are_told_apart() {
+    use StartupState::{Normal, Restored, Synchronizing};
+    let pki = common::system_pki();
+    let cases = [
+        // (worked offline, record - confirmed, epochs behind, commits waiting)
+        ((false, 0, 0, 0), Normal),
+        ((false, 0, 2, 2), Normal),
+        ((false, 0, 2, 1), Restored),
+        ((false, 1, 0, 0), Restored),
+        ((false, -1, 0, 0), Synchronizing),
+        ((true, 0, 0, 0), Normal),
+        ((true, 0, 2, 2), Normal),
+        ((true, 0, 2, 1), Restored),
+        ((true, -1, 0, 0), Synchronizing),
+        ((true, -1, 2, 2), Synchronizing),
+    ];
+    for (index, (case, expected)) in (0_u64..).zip(cases) {
+        let (offline, record, behind, waiting) = case;
+        let seed = 14_500 + index * 10;
+        let member = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+        for _ in 0..2 {
+            let solo = pki.template(rtk_policy::SpaceTemplate::Solo);
+            let created = member.endpoint.create_space(solo, SpaceKind::Solo).await;
+            created.unwrap();
+        }
+        let open = async |seed| {
+            let store = rtk_store::EndpointStore::open(&member.db).unwrap();
+            let config = pki.config(member.keystore.clone(), seed);
+            rtk_sdk::Endpoint::open(store, config).await.unwrap()
+        };
+        let compare = async |endpoint: &rtk_sdk::Endpoint, generation, behind, waiting| {
+            let state = endpoint.device_state().await.unwrap().statement;
+            let mut epochs: Vec<_> = state
+                .epochs
+                .iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space: *space,
+                    epoch: *epoch,
+                    queued_handshakes: 0,
+                })
+                .collect();
+            assert_eq!(epochs.len(), 2);
+            epochs[1].epoch += behind;
+            epochs[1].queued_handshakes = waiting;
+            let evidence = rtk_sdk::StartupEvidence {
+                device: state.device,
+                nonce: endpoint.startup_challenge().await.unwrap().nonce,
+                generation,
+                at: pki.now(),
+                epochs,
+            };
+            let evidence = rtk_proto::Signed::sign(evidence, &pki.broker).unwrap();
+            let compared = endpoint.synchronize_startup(evidence, Vec::new()).await;
+            compared.unwrap()
+        };
+        let endpoint = open(seed + 1).await;
+        let confirmed = endpoint.device_state().await.unwrap().statement.generation;
+        assert_eq!(compare(&endpoint, confirmed, 0, 0).await, Normal);
+        if offline {
+            let held = endpoint.posture(endpoint.device()).await.unwrap().unwrap();
+            let mut posture = held.statement;
+            posture.generation = rtk_types::Generation(posture.generation.0 + 1);
+            let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+            endpoint.record_posture(posture).await.unwrap();
+            let own = endpoint.device_state().await.unwrap().statement.generation;
+            assert!(own > confirmed);
+        }
+        drop(endpoint);
+        let endpoint = open(seed + 2).await;
+        let record = confirmed.checked_add_signed(record).unwrap();
+        let state = compare(&endpoint, record, behind, waiting).await;
+        assert_eq!(state, expected, "{case:?}");
+    }
+}
+
 async fn restored_rejoin_case<P, J>(
     pki: &common::Pki,
     broker: &common::TestBroker<P, J>,
@@ -622,6 +756,147 @@ async fn a_whole_machine_restore_is_caught_by_the_endpoints_own_messages() {
     assert!(bob.endpoint.resync_pending().await.unwrap());
     a.close().await;
     b.close().await;
+}
+
+/// `bob`, whose disk came back from `snapshot`, takes a fresh leaf from `alice` and completes his
+/// resynchronization.
+async fn put_back(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    (alice, a): (&Member, &BrokerClient),
+    (bob, snapshot): (&mut Member, &[u8]),
+    space: rtk_types::SpaceId,
+) -> BrokerClient {
+    bob.restore(pki, snapshot).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let request = bob
+        .endpoint
+        .rejoin_request(space, alice.principal)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.readmit(request).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    broker.replay_evidence(&bob.endpoint, space).await;
+    bob.endpoint.complete_resync().await.unwrap();
+    b.flush();
+    b
+}
+
+/// Wait until `reader` holds `text` in `space`.
+async fn reads(reader: &Member, space: rtk_types::SpaceId, text: &str) {
+    eventually(&reader.endpoint, || async {
+        let found = reader.endpoint.search(space, text.into(), 1).await;
+        !found.unwrap().is_empty()
+    })
+    .await;
+}
+
+/// §4.6 and §8.6: a backup may hold a message that was signed and that the broker never got. Put
+/// back, the device signs it anew from where the space last saw its chain, and the others miss
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_with_an_unsent_message_ends_no_space() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 141, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 142, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let say = async |bob: &Member, text: &str| {
+        let sent = bob.endpoint.send_text(space, thread, text.into()).await;
+        sent.unwrap()
+    };
+    let id = say(&bob, "sequenced").await;
+    b.wait_accepted(id, WAIT).await.unwrap();
+    b.close().await;
+
+    say(&bob, "unsent").await;
+    let signed = bob.endpoint.outbox_batch(16).await.unwrap();
+    assert_eq!(signed.len(), 1, "signed, and never given to the broker");
+    let snapshot = bob.snapshot();
+    say(&bob, "lost with the disk").await;
+    // Only what he seals after the backup tells his key store that the backup is older.
+    assert_eq!(common::exported_messages(&bob, space).await.len(), 2);
+
+    let b = put_back(&pki, &broker, (&alice, &a), (&mut bob, &snapshot), space).await;
+    reads(&alice, space, "unsent").await;
+    let id = say(&bob, "afterwards").await;
+    b.wait_accepted(id, WAIT).await.unwrap();
+    reads(&alice, space, "afterwards").await;
+    for member in [&alice, &bob] {
+        let info = member.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, SpaceState::Active);
+    }
+    a.close().await;
+    b.close().await;
+}
+
+/// §4.3 and §4.6: what a person wrote before somebody joined waits for their word on the larger
+/// audience, also when their device lost its state in between and was admitted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_readmission_agrees_to_no_larger_audience() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 151, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 152, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 153, PrincipalKind::Human).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = space.await.unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    b.close().await;
+
+    let draft = "for the two of us";
+    let draft_id = bob.endpoint.send_text(space, thread, draft.into()).await;
+    let draft_id = draft_id.unwrap();
+    let snapshot = bob.snapshot();
+    // He still seals it before his disk is lost, which tells his key store that the backup is older.
+    let sealed = bob.endpoint.outbox_batch(16).await.unwrap();
+    assert!(sealed.iter().any(|(id, _)| *id == draft_id));
+    common::join(&pki, &alice, &a, &carol, space).await;
+
+    let b = put_back(&pki, &broker, (&alice, &a), (&mut bob, &snapshot), space).await;
+    let changes = bob.endpoint.membership_changes(space).await.unwrap();
+    let added: Vec<_> = changes.added.iter().map(|added| added.device).collect();
+    assert_eq!(added, [carol.device]);
+    assert!(changes.proposal.is_some());
+    // Bob's session is at work, and the draft stays.
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "welcome back".into());
+    a.wait_accepted(id.await.unwrap(), WAIT).await.unwrap();
+    reads(&bob, space, "welcome back").await;
+    let status = bob.endpoint.outbox_status(draft_id).await.unwrap();
+    assert!(!matches!(status, rtk_sdk::OutboxStatus::Accepted { .. }));
+
+    common::confirm_growth(&bob, space).await;
+    b.flush();
+    for reader in [&alice, &carol] {
+        reads(reader, space, draft).await;
+    }
+    for client in [a, b, c] {
+        client.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

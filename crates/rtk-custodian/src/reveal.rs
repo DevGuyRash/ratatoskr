@@ -3,7 +3,8 @@
 //! permit it (`controller` with the creator controller's signed reveal grant, or
 //! `human-recipient` for a human); rtk-secrets decides. The value is HPKE-sealed to the
 //! ephemeral key the confirming device generated for this reveal, so the endpoint that relays it
-//! holds only ciphertext. The reveal makes the secret S3 (rotate at source) and is recorded in
+//! holds only ciphertext. A custodian that stands apart from that endpoint reveals nothing: whose
+//! key the confirming device's is, only the endpoint says. The reveal makes the secret S3 (rotate at source) and is recorded in
 //! the use ledger.
 use crate::custodian::Custodian;
 use crate::envelope::{self, PolicyBundle};
@@ -60,6 +61,9 @@ impl Custodian {
         &self,
         call: RevealCall,
     ) -> Result<(SecretEnvelope, Signed<UseLedgerEntry>)> {
+        // The confirming device's key, the grants' keys and what is said of them are the
+        // endpoint's word.
+        self.releases_to_named_keys()?;
         let now = self.now();
         let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
         if policy.handle != call.handle || call.payload.handle.id() != call.handle {

@@ -45,6 +45,9 @@ pub struct RejoinState {
 }
 
 const REJOIN: &[u8] = b"rejoin";
+/// Present once the attempt logs were brought up to the journal after the last restore: each
+/// restore clears it.
+const LOGS_RESTORED: &[u8] = b"attempt-logs-restored";
 pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
     Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
 }
@@ -225,6 +228,7 @@ pub(crate) fn restored_by_evidence(ctx: &mut crate::endpoint::Ctx<'_>) -> Result
 /// ratchet is ever sent.
 fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     crate::evidence::resume(tx)?;
+    tx.delete(kind::SINGLETON, LOGS_RESTORED)?;
     tx.discard_mls_state()?;
     // A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
     // viewed after the snapshot: none of them is ever dispatched again (§8.4).
@@ -250,6 +254,8 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     // A request from before the snapshot names a KeyPackage whose key was just erased.
     tx.delete_prefix(FLOW, &[])?;
     tx.delete_prefix(READMITTERS, &[])?;
+    // What this device permitted may have ended since.
+    crate::permission::forget(tx)?;
     for mut record in space::all(tx)? {
         if record.state == SpaceState::Active {
             record.state = SpaceState::Rejoining;
@@ -383,12 +389,17 @@ impl Endpoint {
                     }));
                 }
             }
-            // The execution-evidence journal cannot be read back from the broker by this
-            // library, so it cannot be shown complete: every effect this endpoint touched without
-            // a recorded outcome is an evidence gap (§4.6 rules 97–98, spec 02 §4.5 step 10). E3
-            // effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
-            // resolved by lookup only. Effects it never logged are gaps too when claimed again
-            // (a claim above the first generation without evidence is never re-executed).
+            // Every start synchronizes. Only a restore rolls the attempt logs back, so they take
+            // over what the journal shows once for each restore and not after a mere crash.
+            if state.detected_at.is_some() && !ctx.tx.exists(kind::SINGLETON, LOGS_RESTORED)? {
+                crate::effect::adopt_journaled_attempts(ctx)?;
+                ctx.tx.put(kind::SINGLETON, LOGS_RESTORED, &())?;
+            }
+            // Every effect this endpoint touched without a recorded outcome is an evidence gap,
+            // unless the journal just replayed covers it (§4.6 rules 97–98, spec 02 §4.5 step 10).
+            // E3 effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
+            // resolved by lookup only. Effects it never logged are gaps too when claimed again (a
+            // claim above the first generation without evidence is never re-executed).
             crate::effect::mark_evidence_gaps(ctx)?;
             state.resync_pending = false;
             ctx.tx.put(kind::SINGLETON, REJOIN, &state)
@@ -416,7 +427,7 @@ impl Endpoint {
             let signer = keys.mls();
             let cert = identity.certificate.statement.clone();
             let (key_package, reference) = with_mls(ctx, |p, v| {
-                let kp = KeyPackage::generate(p, signer, &cert, DurationMs::from_days(1), v)?;
+                let kp = KeyPackage::generate(p, signer, &cert, rtk_mls::KEY_PACKAGE_LIFETIME, v)?;
                 Ok((kp.encode()?, kp.reference()))
             })?;
             let consent = rtk_identity::sign_join_consent(
@@ -675,16 +686,23 @@ impl Endpoint {
     /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to
     /// sign a leave with, so it gives up the readmission, and the space no longer holds E2/E3
     /// work in the others. It is the way out of a space that nobody is left to readmit it to.
-    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<()> {
+    ///
+    /// Returns whether it was alone there. Otherwise its old leaf stays until a member removes it,
+    /// and so does what it gave there after the backup it was restored from, which it knows nothing
+    /// of.
+    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<bool> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
             if record.state != SpaceState::Rejoining {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
+            let alone = stranded(ctx, &record)?;
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
+            crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
-            ctx.tx.delete(FLOW, space.as_bytes())
+            ctx.tx.delete(FLOW, space.as_bytes())?;
+            Ok(alone)
         })
         .await
     }
@@ -779,7 +797,7 @@ impl Endpoint {
             return Ok(false);
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
-        self.meet_members(&welcome, client).await?;
+        self.meet_members(&welcome, client, None).await?;
         self.accept_welcome(welcome).await?;
         Ok(true)
     }

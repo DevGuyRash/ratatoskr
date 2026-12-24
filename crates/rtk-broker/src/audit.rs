@@ -358,6 +358,8 @@ where
                     .position()
                     .checked_add(1)
                     .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::Overloaded))?;
+                // Neither other record is an accountability event of §9.3: the KT log is its own
+                // public history, and a status is its issuer's signed statement.
                 let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };
@@ -415,7 +417,10 @@ where
                             | rtk_proto::RevocationTarget::ExternalBinding { principal, .. } => {
                                 S::Principal(principal)
                             }
-                            rtk_proto::RevocationTarget::Secret { space, .. } => S::Space(space),
+                            rtk_proto::RevocationTarget::Secret { space, .. }
+                            | rtk_proto::RevocationTarget::SecretThrough { space, .. } => {
+                                S::Space(space)
+                            }
                         };
                         (K::Revocation, subject)
                     }

@@ -429,7 +429,7 @@ pub struct LinkApproval {
 /// It carries the announcement that opens the objection window, signed by the new device. The
 /// authority journals it before anyone can meet the device, so a thief who typed a stolen code
 /// cannot leave it out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecoveryAdmission {
     /// The new device's certificate, admitted by the recovery signer.
     pub certificate: Signed<DeviceCertificate>,
@@ -439,25 +439,73 @@ pub struct RecoveryAdmission {
     pub device_signature: Signature,
     /// The new device's announcement of the recovery.
     pub announcement: Signed<crate::journal::RecoveryAnnouncement>,
+    /// The controllers it brings, where the device is the person's own and serves no agent
+    /// (§12.9). The announcement names them, so they cannot be left out on the way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controllers: Option<crate::controller_recovery::RecoveredControllers>,
+}
+
+impl<'de> Deserialize<'de> for RecoveryAdmission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            certificate: Signed<DeviceCertificate>,
+            rotation: Signed<crate::core::RecoveryKeyRotation>,
+            device_signature: Signature,
+            announcement: Signed<crate::journal::RecoveryAnnouncement>,
+            #[serde(default)]
+            controllers:
+                rtk_proto::compat::Newer<Option<crate::controller_recovery::RecoveredControllers>>,
+        }
+        let fields: Fields = rtk_proto::compat::fields(deserializer)?;
+        Ok(Self {
+            certificate: fields.certificate,
+            rotation: fields.rotation,
+            device_signature: fields.device_signature,
+            announcement: fields.announcement,
+            controllers: fields.controllers.0,
+        })
+    }
 }
 
 impl RecoveryAdmission {
-    /// The journal record that opens the objection window for this admission (§4.6), refused
-    /// unless the announcement is the admitted device's own and dated like its certificate, which
-    /// must not be later than `now`: one from the future would never open a window.
-    pub fn announced(
-        &self,
-        now: Timestamp,
-    ) -> Result<crate::journal::IdentityRecord, IdentityError> {
+    /// Refuse this admission unless the announcement is the admitted device's own and dated like its
+    /// certificate, which must not be later than `now`: one from the future would never open a
+    /// window.
+    pub fn check(&self, now: Timestamp) -> Result<(), IdentityError> {
         let certificate = &self.certificate.statement;
-        crate::journal::RecoveryAnnouncement::of_recovered(&self.announcement, certificate)?;
+        crate::journal::RecoveryAnnouncement::of_recovered(
+            &self.announcement,
+            certificate,
+            self.controllers.as_ref(),
+        )?;
         if certificate.issued_at > now {
             return Err(IdentityError::PolicyDenied);
         }
+        Ok(())
+    }
+
+    /// The journal record that opens the objection window for this admission (§4.6), where `signer`
+    /// is the recovery signer that made it. It admits the device and changes the code in one.
+    pub fn announced(
+        &self,
+        signer: VerifyingKey,
+        now: Timestamp,
+    ) -> Result<crate::journal::IdentityRecord, IdentityError> {
+        self.check(now)?;
+        let code = crate::journal::SpentCode {
+            signer,
+            rotation: self.rotation.clone(),
+            device_signature: self.device_signature,
+        };
+        code.check(&self.certificate)?;
         Ok(crate::journal::IdentityRecord::Recovery {
             announcement: self.announcement.clone(),
             authority: None,
             certificate: Some(self.certificate.clone()),
+            controllers: self.controllers.clone(),
+            code: Some(code),
         })
     }
 }
@@ -1010,19 +1058,25 @@ pub fn validate_device_link(
     if !approving_device.is_active() || approving_device.current_key() != request.approving_key {
         return Err(IdentityError::NotAdmitted);
     }
+    // Once the principal has a device its agents cannot drive, the person confirms there and not on
+    // the machine that links the new one (§20.1). The caller checks where that device stands.
+    let confirming = device_set
+        .device(request.confirmation.statement.device)
+        .filter(|device| device.is_active())
+        .ok_or(IdentityError::NotAdmitted)?;
     let confirmation = request
         .confirmation
-        .verify(&request.approving_key)
+        .verify(&confirming.current_key())
         .map_err(|_| IdentityError::SignatureInvalid)?;
     if confirmation.proposal != request.proposal.id
         || request.proposal.principal != device_set.principal()
         || request.proposal.class != CeremonyClass::DeviceLinking
         || confirmation.class != request.proposal.class
         || confirmation.decision != CeremonyDecision::Confirm
-        || confirmation.device != request.approving_device
         || confirmation.confirmed_at < request.proposal.created_at
         || confirmation.confirmed_at >= request.proposal.expiry
-        || (confirmation.channel == CeremonyChannel::SharedShell && !request.first_separate_device)
+        || (confirmation.channel == CeremonyChannel::SharedShell
+            && (!request.first_separate_device || confirmation.device != request.approving_device))
         || rendered_digest(&request.proposal, &request.rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmation.rendered

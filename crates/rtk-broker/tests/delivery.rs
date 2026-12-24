@@ -27,6 +27,7 @@ on_both! {
     a_cursor_outside_the_sequence_domain_is_refused => cursor_domain;
     a_batch_of_reads_cannot_amplify_its_response => response_budget;
     nothing_queued_is_delivered_after_its_burn => burn_after_queueing;
+    authors_burn_their_own_and_only_moderators_burn_a_report => who_burns;
     an_explicit_burn_cannot_bypass_the_signed_retention_floor => burn_retention_floor;
     https_long_poll_and_events_deliver_the_same_frames => https_fallback;
     a_flood_gets_overloaded_and_nothing_is_lost => backpressure;
@@ -107,6 +108,32 @@ async fn removed_while_away(env: Env) {
     assert!(between < again);
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// The broker's clock is set back by an hour. What it sequences then is dated no earlier than what
+/// came before it, because members judge an item by its time (§6.13).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_set_back_dates_nothing_before_what_it_follows() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(start).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let mut last = rtk_types::Timestamp::from_millis(0);
+    for (body, hours) in [(b"one", 1), (b"two", 0), (b"six", 2)] {
+        clock.set(now().saturating_add(DurationMs::from_hours(hours)));
+        let sent = send_text(&mut alice, space, 0, body).await;
+        let at = sent.annotation.statement.delivered_at;
+        assert!(at >= last);
+        last = at;
+    }
+    assert!(last >= clock.now());
+    alice.close().await;
     broker.stop().await;
 }
 
@@ -297,7 +324,8 @@ async fn cursor_domain(env: Env) {
     );
     fresh.close().await;
 
-    for after in [last - 1, sent.annotation.statement.seq.0 + 1_000] {
+    let mut last_sent = sent.annotation.statement.seq.0;
+    for after in [last - 1, last_sent + 1_000] {
         let mut ahead = Client::connect(broker.addr, &env.ca, &bob_id).await;
         resume(&mut ahead, space, after).await;
         let read = ahead
@@ -308,8 +336,13 @@ async fn cursor_domain(env: Env) {
             })
             .await;
         let end: rtk_proto::CursorEnd = open_or_refusal(&read).unwrap();
-        assert_eq!(end.through, Seq(after), "nothing is past the cursor yet");
-        send_text(&mut alice, space, 1, b"behind the cursor").await;
+        assert_eq!(
+            end.through,
+            Seq(last_sent),
+            "the end names where the space stands, not where the reader does"
+        );
+        let behind = send_text(&mut alice, space, 1, b"behind the cursor").await;
+        last_sent = behind.annotation.statement.seq.0;
         assert!(
             items(&mut ahead, 1, QUIET).await.is_empty(),
             "a cursor at {after} is past everything sequenced"
@@ -425,6 +458,51 @@ fn burn_of(by: &Identity, space: rtk_types::SpaceId, accepted: &SendAccepted) ->
         )
         .unwrap(),
     }
+}
+
+/// PRD §8.4, §9.4: an ordinary member burns what it wrote, and nothing else. A report is burned by
+/// its reporter or its moderator, not by whoever else holds `burn`.
+async fn who_burns(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let (bob_id, carol_id) = (env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob, &mut carol]).await;
+
+    // Alice owns the space and holds `burn`; Bob and Carol are ordinary members.
+    let bobs = send_text(&mut bob, space, 1, b"mine").await;
+    assert_eq!(
+        refused(&carol.call(&burn_of(&carol_id, space, &bobs)).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AuthorityAck>(&bob.call(&burn_of(&bob_id, space, &bobs)).await).unwrap();
+    let another = send_text(&mut bob, space, 1, b"mine as well").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&alice_id, space, &another)).await)
+        .unwrap();
+
+    for by_reporter in [true, false] {
+        let header = altered_header(&bob_id, space, &Spec::text(), b"a report", |h| {
+            h.kind = rtk_types::Kind::Report;
+            h.audience = rtk_proto::Audience::Principals([carol_id.principal].into());
+        });
+        let report: SendAccepted =
+            open_or_refusal(&bob.call(&message_with(header, space, 1, b"a report")).await).unwrap();
+        assert_eq!(
+            refused(&alice.call(&burn_of(&alice_id, space, &report)).await),
+            Outcome::PolicyDenied
+        );
+        let (client, id) = match by_reporter {
+            true => (&mut bob, &bob_id),
+            false => (&mut carol, &carol_id),
+        };
+        open_or_refusal::<AuthorityAck>(&client.call(&burn_of(id, space, &report)).await).unwrap();
+    }
+    for client in [alice, bob, carol] {
+        client.close().await;
+    }
+    broker.stop().await;
 }
 
 /// A modified client cannot turn an early explicit burn into authenticated suppression
@@ -1365,8 +1443,68 @@ async fn attachments(env: Env) {
         "deleted"
     );
 
+    // An owner that may be gone by then says beforehand when a blob ends.
+    let mut blobs = Vec::new();
+    for body in [b"one".as_slice(), b"two"] {
+        let (chunks, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, body).unwrap();
+        let blob = sealed.ciphertext_hash;
+        let put = BlobPut {
+            space,
+            blob,
+            index: 0,
+            chunk: chunks[0].clone(),
+        };
+        open_or_refusal::<Accepted>(&alice.call(&put).await).unwrap();
+        let seal = BlobSeal {
+            space,
+            blob,
+            chunks: 1,
+        };
+        open_or_refusal::<Accepted>(&alice.call(&seal).await).unwrap();
+        blobs.push(blob);
+    }
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let ends = |blob, until| rtk_broker::blob::BlobExpire { space, blob, until };
+    let soon = ends(blobs[0], now.saturating_add(DurationMs::from_secs(1)));
+    let foreign = https
+        .frames(vec![rtk_proto::Frame::wrap(2, &soon).unwrap()])
+        .await;
+    assert_eq!(refused(&foreign[0]), Outcome::NotFound, "the owner's word");
+    open_or_refusal::<Accepted>(&alice.call(&soon).await).unwrap();
+    let read = |blob| BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[0])).await).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    assert_eq!(
+        refused(&alice.call(&read(blobs[0])).await),
+        Outcome::NotFound,
+        "ended"
+    );
+    open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[1])).await).unwrap();
+
     outsider.close().await;
     alice.close().await;
+    broker.stop().await;
+
+    // Nobody asks for it again: the broker deletes it by itself.
+    let stored = |blob: [u8; 32]| {
+        let space = data_encoding::HEXLOWER.encode(space.as_bytes());
+        let blob = data_encoding::HEXLOWER.encode(&blob);
+        env.path("state").join("blobs").join(space).join(blob)
+    };
+    assert!(stored(blobs[0]).exists());
+    let broker = env.start(Start::default()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while stored(blobs[0]).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("an ended blob is deleted");
+    assert!(stored(blobs[1]).exists());
     broker.stop().await;
 }
 
@@ -2760,7 +2898,7 @@ async fn recovery_with_an_overdue_retention_deadline_does_not_advance_authority(
             ..Start::default()
         })
         .await;
-    assert_eq!(broker.mode, rtk_broker::ServingMode::EvidenceGap);
+    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
     // No member connects to the recovered broker (PRD §19). HTTPS only supplies I/O barriers.
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {

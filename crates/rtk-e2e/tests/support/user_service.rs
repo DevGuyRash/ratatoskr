@@ -1,9 +1,7 @@
 //! A user install as a service, through the shipped commands (PRD §17.5, §7.8): registered,
 //! started at login, kept running, upgraded and removed. The user it is installed for has a home
 //! and a systemd user manager of their own here, so nothing reaches the account that runs this.
-use super::{Channel, key, package};
-use rtk_crypto::KeyClass;
-use rtk_env::Clock;
+use super::{Channel, package};
 use rtk_kt::{MemoryStore, RecordLog};
 use serde_json::Value;
 use std::{
@@ -59,7 +57,6 @@ impl User {
             .env("PATH", "/usr/bin")
             .env("HOME", self.home.path())
             .env("XDG_RUNTIME_DIR", self.home.path().join("run"))
-            .env("RTKD_BIN", &self.rtkd)
             .stdin(Stdio::null());
         command
     }
@@ -191,76 +188,165 @@ impl Drop for User {
     }
 }
 
-/// What a signed distribution delivers beside the executable: its artifact and trusted signer.
-fn distribute(state: &Path, rtkd: &Path) {
-    rtk_ipc::ensure_secure_socket_dir(state).unwrap();
-    let signer = key(11, KeyClass::ReleaseSigner);
-    let now = rtk_env::SystemClock.now();
-    let artifact = rtk_proto::Signed::sign(
-        rtk_sdk::installation::DistributionArtifact {
-            executable: "rtkd".into(),
-            sha256: rtk_crypto::sha256(&std::fs::read(rtkd).unwrap()),
-            not_before: now,
-            expires: now.saturating_add(rtk_types::DurationMs::from_days(1)),
-        },
-        &signer,
+/// What a release ships for this machine, as `cargo xtask package` makes it, unpacked into the
+/// user's home: the real `rtk` and `rtkd`, with `channels` beside them. Returns the directory of
+/// the programs.
+fn unpack(user: &User, channels: &[(&str, Vec<u8>)]) -> PathBuf {
+    let room = user.home.path().join("release");
+    let (programs, trust) = (room.join("programs"), room.join("channels"));
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::create_dir_all(&trust).unwrap();
+    std::fs::copy(&user.rtk, programs.join("rtk")).unwrap();
+    std::fs::copy(&user.rtkd, programs.join("rtkd")).unwrap();
+    std::fs::write(programs.join("rtk-mcp"), "not started here").unwrap();
+    std::fs::write(programs.join("rtk-cell-init"), CELL_INIT).unwrap();
+    for name in ["ratatoskr", "release-trust"] {
+        std::fs::write(trust.join(format!("{name}.rce")), "not read here").unwrap();
+    }
+    for (name, bytes) in channels {
+        std::fs::write(trust.join(format!("{name}.rce")), bytes).unwrap();
+    }
+    let root = xtask::workspace::root();
+    let made = xtask::package::all(
+        &root,
+        &xtask::inventory::metadata(&root).unwrap(),
+        &xtask::package::COMPONENTS[..1],
+        &programs,
+        Some(&trust),
+        &room.join("packages"),
     )
     .unwrap();
-    std::fs::write(
-        state.join("distribution.rce"),
-        rtk_codec::to_vec(&artifact).unwrap(),
-    )
-    .unwrap();
-    let signers = toml::Value::try_from(vec![signer.verifying_key()]).unwrap();
-    std::fs::write(
-        state.join("daemon.toml"),
-        format!("[trust]\nrelease_signers = {signers}\n"),
-    )
-    .unwrap();
+    let package = made
+        .packages
+        .iter()
+        .find(|package| package.name == "ratatoskr")
+        .unwrap();
+    let unpacked = Command::new("/usr/bin/sh")
+        .args(["-euc", "ar p \"$1\" data.tar.gz | tar -xz -C \"$2\"", "sh"])
+        .arg(room.join("packages").join(&package.file))
+        .arg(&room)
+        .status()
+        .unwrap();
+    assert!(unpacked.success());
+    room.join("usr/bin")
+}
+const CELL_INIT: &[u8] = b"the released cell init";
+const GATEWAY: &[u8] = b"the released gateway";
+
+/// The channel file of a package: it accepts version 1 and nothing older.
+fn channel_file(channel: &mut Channel) -> Vec<u8> {
+    channel.configuration.installer_artifact = Some(rtk_kt::ReleaseArtifact {
+        version: 0,
+        digest: [0; 32],
+    });
+    rtk_codec::to_vec(&channel.configuration).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_user_install_runs_as_a_service_from_login_to_removal() {
-    let (mut user, log, channel, upgrade) = tokio::task::spawn_blocking(User::new)
-        .await
-        .map(|user| {
-            // The next release is another executable that runs this build's daemon.
-            let ran = user.home.path().join("upgraded");
-            let upgrade = format!(
-                "#!/usr/bin/bash\necho \"$1\" >> '{}'\nexec '{}' \"$@\"\n",
-                ran.display(),
-                user.rtkd.display()
-            );
-            let mut log =
-                RecordLog::open("release.example/log".into(), MemoryStore::new()).unwrap();
-            let release = package(&mut log, 2, upgrade.as_bytes(), None);
-            (user, log, release, ran)
-        })
-        .unwrap();
-    drop(log);
-    let mut release = Channel::start(&channel).await;
-    let configuration = user.home.path().join("channel.rce");
-    release.configuration.installer_artifact = Some(rtk_kt::ReleaseArtifact {
-        version: 1,
-        digest: rtk_crypto::sha256(&std::fs::read(&user.rtkd).unwrap()),
-    });
-    std::fs::write(
-        &configuration,
-        rtk_codec::to_vec(&release.configuration).unwrap(),
-    )
+    let (mut user, first, cell_init, gateway, mut log) = tokio::task::spawn_blocking(|| {
+        let user = User::new();
+        let open = || RecordLog::open(super::support::ORIGIN.into(), MemoryStore::new()).unwrap();
+        let mut log = open();
+        let first = package(&mut log, 1, &std::fs::read(&user.rtkd).unwrap(), None);
+        let cell_init = package(&mut open(), 1, CELL_INIT, None);
+        let gateway = package(&mut open(), 1, GATEWAY, None);
+        (user, first, cell_init, gateway, log)
+    })
+    .await
     .unwrap();
+    let mut release = Channel::start(&first).await;
+    let mut cells = Channel::start(&cell_init).await;
+    let mut gateways = Channel::start(&gateway).await;
 
-    tokio::task::spawn_blocking(move || {
+    let (release, cells, gateways) = tokio::task::spawn_blocking(move || {
         let state = user.state();
-        distribute(&state, &user.rtkd);
+        // A build that came with no release: nobody signed it, and the answer says so.
+        let refused = user.rtk(&["install"]);
+        assert_eq!(
+            refused["reply"]["outcome"], "signature-invalid",
+            "{refused}"
+        );
+        assert!(
+            refused["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("nobody signed this build"),
+            "{refused}"
+        );
+        assert!(!state.join("bin/rtkd").exists() && user.units().is_empty());
+
+        // From here on everything runs from the unpacked package.
+        let programs = unpack(
+            &user,
+            &[
+                ("rtkd", channel_file(&mut release)),
+                ("rtk-cell-init", channel_file(&mut cells)),
+                ("rtk-gateway", channel_file(&mut gateways)),
+            ],
+        );
+        (user.rtk, user.rtkd) = (programs.join("rtk"), programs.join("rtkd"));
+        let configuration = programs.join("../share/ratatoskr/channels/rtkd.rce");
+        // The next release is another executable that runs this build's daemon. Its first start is
+        // part of the update that brought it, and there it tries another update.
+        let upgrade = user.home.path().join("upgraded");
+        let during = user.home.path().join("during");
+        let next = format!(
+            "#!/usr/bin/bash\necho \"$1\" >> '{upgrade}'\n[ -e '{during}' ] || '{rtkd}' release-update --state-dir '{state}' --channel '{channel}' --install '{state}/bin/rtkd' > '{during}' 2>&1\nexec '{rtkd}' \"$@\"\n",
+            upgrade = upgrade.display(),
+            during = during.display(),
+            rtkd = user.rtkd.display(),
+            state = state.display(),
+            channel = configuration.display(),
+        );
+        let next = package(
+            &mut log,
+            2,
+            next.as_bytes(),
+            Some(first.update.checkpoint.head()),
+        );
         // An identity made before the installation, by a daemon each command starts.
         let identity = user.completed(&["up"]);
         let refused = user.rtk(&["daemon", "status"]);
         assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
         assert!(user.units().is_empty());
 
-        // Installing registers and starts the service, and hands the state over to it.
-        user.completed(&["--start-daemon", "install"]);
+        // A daemon that runs from the package finds the gateway's channel in it.
+        let gateway = state.join("gateway/rtk-gateway");
+        let channel = state.join("gateway/channel.rce");
+        user.completed(&["--start-daemon", "gateway", "install"]);
+        assert_eq!(std::fs::read(&gateway).unwrap(), GATEWAY);
+        assert!(!channel.exists());
+        std::fs::remove_dir_all(state.join("gateway")).unwrap();
+
+        // A server that offers other bytes than the signers released installs nothing.
+        let mut forged = first.clone();
+        forged.artifact.push(0);
+        release.serve(&forged);
+        assert_eq!(user.rtk(&["install"])["reply"]["status"], "reported");
+        assert!(!state.join("bin/rtkd").exists() && user.units().is_empty());
+        release.serve(&first);
+
+        // Installing checks the release, says what it checked, registers the service and starts it.
+        let installed = user
+            .command(&user.rtk)
+            .args(["--json", "--state-dir"])
+            .arg(&state)
+            .arg("install")
+            .output()
+            .unwrap();
+        let said = String::from_utf8(installed.stderr).unwrap();
+        let answer: Value = serde_json::from_slice(&installed.stdout).unwrap();
+        assert_eq!(answer["reply"]["status"], "completed", "{answer}\n{said}");
+        assert!(
+            said.contains("rtkd: Release 1: signed by 2 release signers")
+                && said.contains("release-w1 and release-w2"),
+            "{said}"
+        );
+        assert_eq!(
+            std::fs::read(state.join("bin/rtk-cell-init")).unwrap(),
+            CELL_INIT
+        );
         let [unit] = &user.units()[..] else {
             panic!("one unit: {:?}", user.units())
         };
@@ -304,6 +390,11 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
             "{}",
             String::from_utf8_lossy(&agent.stderr)
         );
+        // The service runs outside the package, and still installs the gateway from its channel.
+        assert!(!gateway.exists());
+        user.completed(&["gateway", "install"]);
+        assert_eq!(std::fs::read(&gateway).unwrap(), GATEWAY);
+
         // Installing again changes nothing that works.
         user.completed(&["install"]);
         assert_eq!(pid(&user), first);
@@ -330,6 +421,7 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
         // An upgrade through the release channel runs the new release.
         let before = pid(&user);
         assert!(!upgrade.exists());
+        release.serve(&next);
         let updated = user
             .command(&user.rtkd)
             .args(["release-update", "--state-dir"])
@@ -348,27 +440,68 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
         );
         assert_ne!(pid(&user), before);
         assert_eq!(std::fs::read_to_string(&upgrade).unwrap(), "run\n");
+        let refused = std::fs::read_to_string(&during).unwrap();
+        assert!(
+            refused.contains("another update of this installation"),
+            "an update ends when the new release runs: {refused}"
+        );
         assert_eq!(
             user.completed(&["up"])["principal"],
             identity["principal"],
             "the upgraded service has the same state"
         );
 
-        // Removal ends the service and leaves the state, which works without it.
+        // A shell outside the login session, which cannot stop the service, removes nothing of it.
         let running = pid(&user);
+        let output = user
+            .command(&user.rtk)
+            .env("XDG_RUNTIME_DIR", user.home.path())
+            .args(["--json", "--state-dir"])
+            .arg(&state)
+            .args(["install", "--remove"])
+            .output()
+            .unwrap();
+        let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            refused["reply"]["outcome"], "capability-absent",
+            "{refused}"
+        );
+        assert_eq!(pid(&user), running);
+        assert!(state.join("bin/rtkd").exists() && state.join("service/token").exists());
+        user.completed(&["daemon", "status"]);
+
+        // Removal ends the service and leaves the state, which works without it.
         user.completed(&["install", "--remove"]);
         assert!(!Path::new(&format!("/proc/{running}")).exists());
         assert!(user.units().is_empty());
         assert_eq!(user.property(unit, "LoadState"), "not-found");
-        assert!(!state.join("bin/rtkd").exists() && !state.join("service/token").exists());
+        for brought in [
+            "bin/rtkd",
+            "bin/rtk-cell-init",
+            "service/token",
+            "release.db",
+            "release.db-wal",
+            "release.db-shm",
+            "cell-init/release.db",
+        ] {
+            assert!(!state.join(brought).exists(), "{brought}");
+        }
+        // The gateway is not the service's: it stays, with the channel it came from.
+        assert!(gateway.exists() && channel.exists());
+        // A channel that no gateway came from goes, so another package can bring its own.
+        std::fs::remove_file(state.join("gateway/release.db")).unwrap();
         user.completed(&["install", "--remove"]);
+        assert!(!channel.exists());
         assert_eq!(
             user.completed(&["up"])["principal"],
             identity["principal"],
             "the state survives the removal"
         );
+        (release, cells, gateways)
     })
     .await
     .unwrap();
     release.stop().await;
+    cells.stop().await;
+    gateways.stop().await;
 }
