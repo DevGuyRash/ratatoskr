@@ -26,6 +26,7 @@ struct Standing {
     muted: BTreeSet<DeviceId>,
     silenced: BTreeSet<PrincipalId>,
     recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     phones: BTreeMap<DeviceId, CallPhone>,
     checked: Option<Timestamp>,
 }

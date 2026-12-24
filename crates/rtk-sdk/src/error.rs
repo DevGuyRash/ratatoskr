@@ -166,6 +166,8 @@ impl HasOutcome for SdkError {
     fn explanation(&self) -> Option<String> {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::Store(error) => error.explanation(),
+            SdkError::Codec(error) => error.explanation(),
             _ => None,
         }
     }

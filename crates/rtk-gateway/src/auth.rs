@@ -72,7 +72,7 @@ struct Record {
     revoked_at: Option<Timestamp>,
 }
 fn decode_record(bytes: &[u8]) -> std::result::Result<Record, StoreError> {
-    codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))
+    codec::from_slice(bytes).map_err(|e| StoreError::unreadable("delegate record", &e))
 }
 fn get_record(
     tx: &rusqlite::Transaction<'_>,
@@ -125,7 +125,7 @@ fn get<T: serde::de::DeserializeOwned + Serialize>(
         .optional()
         .map_err(store_error)?;
     bytes
-        .map(|b| codec::from_slice(&b).map_err(|_| StoreError::Refused(Outcome::Malformed)))
+        .map(|b| codec::from_slice(&b).map_err(|e| StoreError::unreadable("delegate policy", &e)))
         .transpose()
 }
 fn put<T: Serialize>(

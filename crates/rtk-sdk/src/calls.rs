@@ -205,6 +205,7 @@ pub struct CallSession {
     /// Devices recording, each with its disclosure-ledger entry.
     pub recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
     /// Participants that carry a telephone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub phones: BTreeMap<DeviceId, CallPhone>,
     /// When a member asked the starter whether it still serves the call, until it answers.
     pub checked: Option<Timestamp>,

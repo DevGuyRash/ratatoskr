@@ -271,7 +271,8 @@ pub(crate) fn exact<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N]>
 
 /// Decode the stored record of `kind`.
 pub(crate) fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
-    decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
+    rtk_codec::from_slice_with_limits(bytes, STORED)
+        .map_err(|error| StoreError::unreadable(&format!("{kind} record"), &error).into())
 }
 
 /// The body of a message this endpoint keeps, in its history or its outbox. It decoded when the

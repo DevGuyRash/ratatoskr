@@ -169,9 +169,7 @@ pub(crate) mod enabled {
     }
     pub(crate) async fn records(state: &std::path::Path) -> Result<Vec<Record>> {
         match tokio::fs::read(state.join("notify/index.rce")).await {
-            Ok(bytes) => {
-                rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("notify index"))
-            }
+            Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(Error::unreadable("notify index")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }

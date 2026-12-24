@@ -820,7 +820,7 @@ pub(crate) fn encode<T: serde::Serialize>(value: &T) -> StoreResult<Vec<u8>> {
 pub(crate) fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(
     bytes: &[u8],
 ) -> StoreResult<T> {
-    rtk_codec::from_slice(bytes).map_err(|_| StoreError::Refused(Outcome::Malformed))
+    rtk_codec::from_slice(bytes).map_err(|e| StoreError::unreadable("link record", &e))
 }
 
 /// The most links one space's index keeps. Entries expired for longer than the ledger detail

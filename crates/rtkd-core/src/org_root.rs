@@ -761,7 +761,7 @@ pub(crate) fn pinned(state: &Path, root: VerifyingKey) -> Result<Option<Reissue>
     match std::fs::read(state.join(PINNED)) {
         Ok(bytes) => Ok(Some(
             rtk_codec::from_slice::<Reissue>(&bytes)
-                .map_err(|_| Error::malformed("pinned org root"))?,
+                .map_err(Error::unreadable("pinned org root"))?,
         )
         .filter(|held| held.anchor.root == root)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

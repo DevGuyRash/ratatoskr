@@ -53,7 +53,7 @@ pub struct ExchangeTarget {
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
     /// Where the issuer closes an exchange whose end nobody knows, if it offers that.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
 }
 
@@ -293,7 +293,7 @@ async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Cus
         Err(error) => return Err(error.into()),
     };
     let restored: rtk_custodian::backup::RestoredCustody =
-        rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("restored custody backup"))?;
+        rtk_codec::from_slice(&bytes).map_err(Error::unreadable("restored custody backup"))?;
     replaced.set_aside().await?;
     match Custodian::open_restored(config, &restored).await {
         Ok(custodian) => {
@@ -532,7 +532,7 @@ pub(crate) fn decode_network_provision(bytes: &[u8]) -> Result<NetworkProvision>
             max_seq_len: 65536,
         },
     )
-    .map_err(|_| Error::malformed("custodian network provision"))
+    .map_err(Error::unreadable("custodian network provision"))
 }
 
 #[derive(Serialize, Deserialize)]
