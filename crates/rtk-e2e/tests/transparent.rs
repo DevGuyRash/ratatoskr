@@ -11,7 +11,7 @@ mod provisioned;
 mod support;
 
 use common::{Backend, Env, Https};
-use provisioned::{moderated_team, provisioned};
+use provisioned::{confirmed, device_key, moderated_team, provisioned};
 use rtk_api::{dto::*, ops};
 use rtk_types::{
     BurnTrigger, Confidentiality, ConfidentialityLabel, Discoverability, DurationMs, MessageRef,
@@ -445,9 +445,14 @@ fn https(env: &Env, remote: &str) -> Https {
 async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut daemons, broker, remote) = moderated_team(&env, &["", ""], 1).await;
-    let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
+    let (mut bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
+    let key = device_key(&mut bob).await;
     attach(&alice, &remote).await;
-    let me = attach(&bob, &remote).await.principal;
+    let UpResult {
+        principal: me,
+        device,
+        ..
+    } = attach(&bob, &remote).await;
     let create = creation(
         "Open Forum",
         "template.forum",
@@ -523,13 +528,19 @@ async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
         panic!("no invitation: Bob sees {seen}, {airlock}; Alice sees {left}");
     }
     assert_eq!(held["confidentiality"], "transparent");
-    let proposal = held["proposal"].as_str().unwrap();
-    let (_, shown) = bob.cli(&["confirm", proposal], None).await;
-    let decision = shown["reply"]["reason"].as_str().unwrap();
+    // He reads and accepts it on another device: a forum takes no decision from a shell of the
+    // machine agents may run on (§20.1).
+    let proposal = serde_json::from_value(held["proposal"].clone()).unwrap();
+    let (_, decision, confirmation) = confirmed(&bob, &key, device, proposal).await;
     assert!(decision.contains(NOTICE), "{decision}");
     assert!(decision.contains("public feed"), "{decision}");
-    let code = decision.rsplit_once("Code: ").unwrap().1;
-    let (_, accepted) = bob.cli(&["confirm", proposal, "--code", code], None).await;
+    let confirm = ConfirmRequest {
+        secret_grants: Vec::new(),
+        confirmation: Some(confirmation),
+        proposal,
+    };
+    let confirm = serde_json::to_string(&confirm).unwrap();
+    let (_, accepted) = bob.cli(&["confirm", "--args", &confirm], None).await;
     assert_eq!(accepted["reply"]["outcome"], "durably-queued", "{accepted}");
     let progress = json!({"space": space, "request": asked});
     until(async || rtk(&bob, &["request", "get"], &progress).await["accepted"] == true).await;
