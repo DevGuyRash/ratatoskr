@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 pub(crate) const CONSENT_CONTROL: &str = "rtk-sdk.derivative-consent";
 /// A projection that is wider than the one before it, with its author's signed decision.
 pub(crate) const WIDENING_CONTROL: &str = "rtk-sdk.derivative-widening";
-const CONSENT: &str = "derivative-consent";
+pub(crate) const CONSENT: &str = "derivative-consent";
 /// The generation of the widening this endpoint last queued for its own principal in a space.
 const WIDENING_QUEUED: &str = "derivative-widening-queued";
 /// The bridge attachments this endpoint last added to its own principal's projection in a space.

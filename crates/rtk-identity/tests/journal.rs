@@ -3,10 +3,12 @@
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_identity::*;
 use rtk_proto::{
-    Admitter, ControllerSetChange, ControllerStatement, ControllerStatementBody, DeviceCertificate,
-    KeyMaterial, Signed, SignedControllerStatement,
+    Admitter, ControllerSetChange, ControllerStatement, ControllerStatementBody,
+    CustodianKeyCertificate, DeviceCertificate, KeyMaterial, Signed, SignedControllerStatement,
 };
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, Timestamp};
+use rtk_types::{
+    ClientClass, CustodianClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, Timestamp,
+};
 
 const HOUR: u64 = 3_600_000;
 const WINDOW: DurationMs = DurationMs::from_hours(72);
@@ -2800,6 +2802,110 @@ fn a_recovered_device_decides_once_its_controllers_are_in_force() {
     let records = custody(&[announced, veto], 200 * HOUR);
     assert!(!records.had_separate_device());
     assert!(!records.decides(new.device, &new.set(), &active));
+}
+
+/// Secrets are sealed to the custodians the journal names. A device that a stolen code brought names
+/// none once somebody objected, whether it stated its custodian before the recovery, during its window
+/// or after the objection, and neither does a device it linked. An objection that does not count takes
+/// nothing from it, and none takes anything from the person's other devices (§4.6, §7.11).
+#[test]
+fn a_device_whose_recovery_met_an_objection_names_no_custodian() {
+    let p = Principal::new();
+    let new = Recovered::new(&p);
+    let first = DeviceId::from_bytes([43; 16]);
+    let linked = DeviceId::from_bytes([61; 16]);
+    let linked_key = SigningKey::generate(&mut SeededRng::from_u64(4614), KeyClass::Device);
+    let link = Signed::sign(
+        DeviceCertificate {
+            device: linked,
+            device_key: linked_key.verifying_key(),
+            admitted_by: Admitter::Device(new.device),
+            ..new.certificate.statement.clone()
+        },
+        &new.key,
+    )
+    .unwrap();
+    let mut devices = new.devices.clone();
+    devices
+        .admit_certificate(link, &new.key.verifying_key(), at(11 * HOUR))
+        .unwrap();
+    let custodian = |device: DeviceId, key: &SigningKey| {
+        let certificate = CustodianKeyCertificate {
+            device,
+            custodian_key: rtk_crypto::X25519Public::from_bytes([8; 32]),
+            custodian_class: CustodianClass::Sc2,
+            issued_at: at(2),
+        };
+        let statement = DeviceCustodian {
+            principal: p.id,
+            certificate: Signed::sign(certificate, key).unwrap(),
+            statement_key: key.verifying_key(),
+            earlier: Vec::new(),
+            conformance: [9; 32],
+        };
+        IdentityEvent::Record(IdentityRecord::Custodian(
+            Signed::sign(statement, key).unwrap(),
+        ))
+    };
+    let named = |entries: &[(u64, IdentityEvent)], now: u64| -> Vec<DeviceId> {
+        let entries: Vec<_> = (1..)
+            .zip(entries)
+            .map(|(position, (hour, event))| JournaledIdentity {
+                position,
+                sequenced_at: at(hour * HOUR),
+                event: event.clone(),
+            })
+            .collect();
+        let root = Some(&p.root);
+        let records =
+            replay_custody(&entries, p.id, &devices, root, WINDOW, at(now * HOUR)).unwrap();
+        records.custodians.into_keys().collect()
+    };
+    let announced = new.announced(Some(new.named(&p, &p.recovery)));
+    let entries = [(10 * HOUR, announced.clone())];
+    let seen = p.replay_with(&devices, &p.set(2), &entries, &[], 11 * HOUR);
+    let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+    let own = (5, custodian(first, &p.device));
+    let recovery = (10, announced);
+    let stated = |hour| {
+        [
+            (hour, custodian(new.device, &new.key)),
+            (hour, custodian(linked, &linked_key)),
+        ]
+    };
+    let objection = |hour, signer: &SigningKey| (hour, object(&p, digest, signer));
+
+    let [thief, theirs] = stated(12);
+    let undisputed = [own.clone(), recovery.clone(), thief, theirs];
+    assert_eq!(named(&undisputed, 13), [first, new.device, linked]);
+    // It counts from the objection on, and not before that is in the journal.
+    let mut objected = undisputed.to_vec();
+    objected.push(objection(20, &p.device));
+    assert_eq!(named(&objected, 19), [first, new.device, linked]);
+    for now in [20, 200] {
+        assert_eq!(named(&objected, now), [first]);
+    }
+    let [thief, theirs] = stated(9);
+    let before = [
+        own.clone(),
+        thief,
+        theirs,
+        recovery.clone(),
+        objection(20, &p.device),
+    ];
+    let [thief, theirs] = stated(21);
+    let after = [own, recovery, objection(20, &p.device), thief, theirs];
+    for entries in [&before, &after] {
+        for now in [22, 200] {
+            assert_eq!(named(entries, now), [first]);
+        }
+    }
+    // Too late, or by whom the recovery itself brought.
+    for vain in [objection(82, &p.device), objection(20, &new.key)] {
+        let mut entries = undisputed.to_vec();
+        entries.push(vain);
+        assert_eq!(named(&entries, 200), [first, new.device, linked]);
+    }
 }
 
 /// A change of the code from `old` to `new`, which the device with `key` agrees to.

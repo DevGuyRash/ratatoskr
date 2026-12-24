@@ -191,24 +191,7 @@ impl DelegatedEndpoint {
         request: RequestId,
     ) -> Result<DelegateRequestInfo> {
         self.endpoint
-            .run(move |ctx| {
-                let held = crate::request::require(ctx.tx, space, request)?;
-                require(
-                    ctx,
-                    &OperationRequest {
-                        space: Some(space),
-                        thread: Some(held.header.statement.thread),
-                        ..OperationRequest::new("progress.send", Vec::new())
-                    },
-                )?;
-                Ok(DelegateRequestInfo {
-                    thread: held.header.statement.thread,
-                    deadline: held.deadline,
-                    claim: held.claim.map(|c| (c.generation, c.at)),
-                    claim_expires_at: held.claim.map(|c| c.expires()),
-                    result: held.result,
-                })
-            })
+            .run(move |ctx| request_info(ctx, &crate::request::require(ctx.tx, space, request)?))
             .await
     }
     pub async fn send_text(
@@ -393,6 +376,28 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
+}
+
+/// What a delegate that may work in the thread of `held` is told of it.
+pub(crate) fn request_info(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<DelegateRequestInfo> {
+    require(
+        ctx,
+        &OperationRequest {
+            space: Some(held.space),
+            thread: Some(held.header.statement.thread),
+            ..OperationRequest::new("progress.send", Vec::new())
+        },
+    )?;
+    Ok(DelegateRequestInfo {
+        thread: held.header.statement.thread,
+        deadline: held.deadline,
+        claim: held.claim.map(|c| (c.generation, c.at)),
+        claim_expires_at: held.claim.map(|c| c.expires()),
+        result: held.result,
+    })
 }
 
 fn operation(compose: &Compose) -> Result<OperationRequest> {
