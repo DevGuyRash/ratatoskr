@@ -138,15 +138,28 @@ async fn a_holder_that_was_away_learns_every_end_and_only_those() {
         standing(&agent, kept).await,
         ended(SecretEnd::Revoked { burned: false })
     );
-    let (_, again) = give(from, space, 1, 3, &[&agent]).await;
-    read((&agent, &agents), &creator, space).await;
-    assert!(
-        matches!(
-            standing(&agent, again).await,
-            SecretStanding::Ended(SecretEnd::Revoked { .. })
-        ),
-        "no generation comes after a revocation"
+    // No generation comes after it: the creator's own device sends none, and one from elsewhere
+    // would be over for its holders.
+    let (payload, again) = sealed(&creator, space, 1, 3, &[&agent]).await;
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Secret(payload));
+    let refused = async {
+        let sent = creator.endpoint.send(compose).await?;
+        creators.wait_accepted(sent, WAIT).await
+    };
+    assert_eq!(
+        refused.await.map_err(|error| error.outcome()),
+        Err(Outcome::SecretUseDenied { reason: None })
     );
+    assert!(matches!(
+        standing(&agent, again).await,
+        SecretStanding::Ended(SecretEnd::Revoked { .. })
+    ));
     for client in [creators, agents, others] {
         close_broker_client(client).await;
     }
