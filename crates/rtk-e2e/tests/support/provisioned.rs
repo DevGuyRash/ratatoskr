@@ -198,16 +198,17 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
     (daemons.remove(0), broker, remote)
 }
 
-/// [`provisioned`], where the daemon is a person's and not an agent's.
-pub async fn provisioned_person(env: &Env) -> (Daemon, Process, String) {
-    let person = EnrollAs::Person;
+/// [`provisioned`], where the daemon is a person's and not an agent's. Their org declares that they
+/// are `separated`: they may create a group, and decide on another device than this one.
+pub async fn provisioned_person(env: &Env, separated: bool) -> (Daemon, Process, String) {
+    let person = (EnrollAs::Person, separated);
     let (mut daemons, broker, remote) = deployment(env, &[""], true, None, &person).await;
     (daemons.remove(0), broker, remote)
 }
 
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, true, None, &EnrollAs::Agent).await
+    deployment(env, configs, true, None, &(EnrollAs::Agent, true)).await
 }
 
 /// As [`team`], where the broker's operator names one of them, by index, as its moderator (§13.1).
@@ -216,12 +217,19 @@ pub async fn moderated_team(
     configs: &[&str],
     moderator: usize,
 ) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, true, Some(moderator), &EnrollAs::Agent).await
+    deployment(
+        env,
+        configs,
+        true,
+        Some(moderator),
+        &(EnrollAs::Agent, true),
+    )
+    .await
 }
 
 /// As [`team`], but no daemon was told who the others are.
 pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    deployment(env, configs, false, None, &EnrollAs::Agent).await
+    deployment(env, configs, false, None, &(EnrollAs::Agent, true)).await
 }
 
 /// The key of the device `daemon` runs on, with which its human answers a ceremony elsewhere. The
@@ -242,7 +250,7 @@ async fn deployment(
     configs: &[&str],
     introduced: bool,
     moderator: Option<usize>,
-    who: &EnrollAs,
+    (who, separated): &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -343,10 +351,10 @@ async fn deployment(
         let runtime = EndpointRuntime::open(state.path()).await.unwrap();
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();
         let endpoint = runtime.endpoint();
-        if known.is_empty() {
+        if known.is_empty() && *separated {
             let posture = declared(&identities[index], &root, now);
             endpoint.record_posture(posture).await.unwrap();
-        } else {
+        } else if !known.is_empty() {
             for (facts, identity) in known.iter().zip(&identities) {
                 endpoint.record_principal(facts.clone()).await.unwrap();
                 let posture = declared(identity, &root, now);
