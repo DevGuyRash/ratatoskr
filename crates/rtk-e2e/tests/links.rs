@@ -461,11 +461,22 @@ impl SecretBox {
         post_to_box(&self.network, &self.creator, &self.url, self.link, seal).await
     }
 
-    /// Post, and hang up before the daemon can have taken it.
+    /// Post, and hang up once the daemon has begun to take it.
     async fn post_and_leave(&self, fixture: &secret::Fixture, value: &[u8]) {
-        let post = self.post(fixture, value);
-        if let Ok(status) = tokio::time::timeout(std::time::Duration::from_secs(1), post).await {
-            assert_eq!(status, Ok(200), "{}", diagnostics_of(&fixture.daemon));
+        let before = records(fixture);
+        let begun = async {
+            while records(fixture) == before {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            status = self.post(fixture, value) => {
+                assert_eq!(status, Ok(200), "{}", diagnostics_of(&fixture.daemon));
+            }
+            () = begun => {}
+            () = tokio::time::sleep(support::WAIT) => {
+                panic!("the daemon begins no deposit: {}", diagnostics_of(&fixture.daemon));
+            }
         }
     }
 }

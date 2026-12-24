@@ -576,6 +576,10 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     }
     // Everything is checked before anything is journaled.
     answer.check(&endpoint.device_key())?;
+    // Only a device that is alone makes the first recovery code. The new one puts its own in that
+    // place below, so without this the principal would never have any.
+    endpoint.prepare_recovery_handoff().await.map_err(domain)?;
+    crate::identity::register_recovery(runtime).await;
     let proposal = endpoint
         .propose_link(
             answer.invitation.statement.link.clone(),

@@ -60,28 +60,16 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
     let mut daemon = Daemon::start().await;
     let (status, _) = daemon.cli(&["up"], None).await;
     assert!(status.success());
-    let created = completed(
-        rtk::<ops::SpaceCreate>(
-            &daemon,
-            &["space", "create"],
-            &SpaceCreateRequest {
-                name: "a project".into(),
-                template: "template.team".parse().unwrap(),
-                confidentiality: rtk_types::Confidentiality::Sealed,
-                discoverability: rtk_types::Discoverability::Private,
-                required_capabilities: Vec::new(),
-                retention: None,
-                policy: None,
-                profile: CryptoProfile::Standard,
-                history_policy: HistoryPolicy::ReShare,
-                archive_custodians: Vec::new(),
-                witnesses: None,
-                kt_max_staleness: None,
-                verified_within: None,
-            },
-        )
-        .await,
-    );
+    let create = [
+        "space",
+        "create",
+        "--name",
+        "a project",
+        "--without-separation",
+    ];
+    let (_, created) = daemon.cli(&create, None).await;
+    let created: Response<SpaceView> = serde_json::from_value(created).unwrap();
+    let created = completed(created);
     let space = created.space;
     assert_eq!(created.size_buckets, rtk_proto::DEFAULT_SIZE_BUCKETS);
     completed(
@@ -97,8 +85,25 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         .await,
     );
     let send = async |daemon: &Daemon, key: u8, words: &str, burn: Option<BurnChoice>| {
-        completed(rtk::<ops::MessageSend>(daemon, &["send"], &text(space, key, words, burn)).await)
-            .message
+        // A busy machine answers that the message is saved and goes out by itself. Asking again
+        // with the same key sends nothing twice and tells which message it became.
+        let request = text(space, key, words, burn);
+        let asked = std::time::Instant::now();
+        loop {
+            match rtk::<ops::MessageSend>(daemon, &["send"], &request)
+                .await
+                .reply
+            {
+                Reply::Completed { result } => return result.message,
+                Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                } if asked.elapsed() < WAIT => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                refused => panic!("the message is sent: {refused:?}"),
+            }
+        }
     };
     let kept = send(&daemon, 1, "the minutes", None).await;
     let own = send(&daemon, 2, "a draft", None).await;

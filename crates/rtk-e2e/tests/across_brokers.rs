@@ -30,6 +30,8 @@ struct Site {
     config: std::path::PathBuf,
     key: rtk_crypto::VerifyingKey,
     anchor: rtk_broker::TrustAnchor,
+    /// The broker's log, as its operator hands it out with the broker's address (`rtk connect`).
+    log: rtk_sdk::KtTrust,
     address: std::net::SocketAddr,
     peer_port: u16,
 }
@@ -40,12 +42,17 @@ impl Site {
         let state = env.path("provisioned-broker");
         let anchor = std::fs::read(state.join("org.rce")).unwrap();
         let keys = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt").unwrap();
+        let key = keys.verifying_key();
+        // The key store has one user at a time.
+        drop(keys);
+        let log = rtk_sdk::local_broker::kt_trust(&state).unwrap();
         let address = remote.trim_start_matches("wss://");
         Site {
             name,
             config: state.join("broker.toml"),
-            key: keys.verifying_key(),
+            key,
             anchor: rtk_codec::from_slice(&anchor).unwrap(),
+            log,
             address: address.trim_end_matches("/v1/ws").parse().unwrap(),
             peer_port: rtk_testkit::free_port(),
             state,
@@ -74,7 +81,10 @@ impl Site {
                 "anchors = [\"org.rce\"]",
                 "anchors = [\"org.rce\", \"peer-org.rce\"]",
                 1,
-            );
+            )
+            // As the shipped server has it: nobody but the operator watches this log.
+            .replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
+        assert!(replaced.contains("member_operated_log"));
         assert_ne!(config, replaced);
         let peering = format!(
             "\n[federation]\nlisten = \"127.0.0.1:{}\"\n\
@@ -107,10 +117,14 @@ async fn orgs() -> (Org, Org) {
     sites[0].peer_with(&sites[1], &ca);
     sites[1].peer_with(&sites[0], &ca);
     let mut orgs = Vec::new();
-    for ((env, daemon, remote), site) in started.into_iter().zip(&sites) {
+    for ((env, mut daemon, remote), site) in started.into_iter().zip(&sites) {
         let captures = env.path("peered-captures");
         let (broker, address, mode) = Process::broker(&site.config, &captures, None, false).await;
         assert_eq!((address, mode.as_str()), (site.address, "Serving"));
+        // Without its own org's log a daemon cannot show a stranger who is asking, and asks nobody.
+        let log = rtk_codec::to_vec(&site.log).unwrap();
+        std::fs::write(daemon.state.path().join("kt-trust.rce"), log).unwrap();
+        daemon.restart().await;
         let request = UpRequest {
             broker: Some(remote),
             display_name: None,

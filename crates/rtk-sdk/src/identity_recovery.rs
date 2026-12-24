@@ -154,13 +154,26 @@ fn checked(
 /// the code that does not check is left out, and the other with it.
 pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
     let Ok(Some(rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
+        announcement,
         certificate: Some(certificate),
+        controllers,
         code: Some(code),
         ..
     }))) = rtk_identity::IdentityEvent::from_authority(event)
     else {
         return Ok(());
     };
+    // One that announces something else opens no window, so it lets nobody in either.
+    if code.check(&certificate).is_err()
+        || RecoveryAnnouncement::of_recovered(
+            &announcement,
+            &certificate.statement,
+            controllers.as_ref(),
+        )
+        .is_err()
+    {
+        return Ok(());
+    }
     let principal = certificate.statement.principal;
     let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(());
@@ -331,8 +344,8 @@ impl Endpoint {
 
     /// At `principal`'s identity authority, under its `access`: journal the announcement of each
     /// recovery it admitted, which opens the objection window (§4.6). Nobody learns of the device
-    /// before this succeeded. Whether there was one. One that is refused stays unannounced, holds up
-    /// no other, and is the error this ends with.
+    /// before this succeeded. Whether there was one. One that is refused is the error this ends with,
+    /// and those after it wait: each brings the code of the next.
     pub async fn announce_admitted(
         &self,
         client: &BrokerClient,
@@ -360,7 +373,8 @@ impl Endpoint {
                 Ok(()) => announced.push(record),
                 Err(error) => {
                     tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a recovery was not announced, and its device stays unpublished");
-                    refused.get_or_insert(error);
+                    refused = Some(error);
+                    break;
                 }
             }
         }
@@ -436,38 +450,6 @@ impl Endpoint {
                 .collect())
         })
         .await
-    }
-
-    /// On a device of the principal that `admission` recovers: journal the announcement, which opens
-    /// the objection window, admits the device and puts the next code in force. The new device reads
-    /// and writes no broker, so another device of its principal does this for it. The same admission
-    /// again changes nothing.
-    pub async fn announce_for(
-        &self,
-        client: &BrokerClient,
-        admission: RecoveryAdmission,
-    ) -> Result<()> {
-        let record = self
-            .run(move |ctx| {
-                let principal = ctx.principal()?;
-                let certificate = &admission.certificate;
-                if certificate.statement.principal != principal {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let known = facts
-                    .chain
-                    .iter()
-                    .find(|entry| entry.certificate == *certificate)
-                    .map(|entry| entry.signer);
-                match known {
-                    Some(signer) => Ok(admission.announced(signer, ctx.now)?),
-                    None => checked(ctx, &facts, &admission).map(|checked| checked.announced),
-                }
-            })
-            .await?;
-        self.submit_identity_record(client, record).await.map(drop)
     }
 
     /// On a device that no recovery brought: what the person's recovery client is asked, so that the

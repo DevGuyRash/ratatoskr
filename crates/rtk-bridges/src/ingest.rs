@@ -1353,7 +1353,7 @@ impl Ingest {
             let account = Account {
                 platform: Platform::Email,
                 workspace: event.namespace.clone(),
-                user: mail.from.clone(),
+                user: mail.claimed_from.clone(),
             };
             (signer, account, operation)
         });

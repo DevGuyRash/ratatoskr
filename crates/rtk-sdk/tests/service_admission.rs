@@ -271,3 +271,60 @@ async fn a_delegate_capability_is_scoped_to_its_threads() {
     );
     client.close().await;
 }
+
+/// What an author decided about derivatives of their messages in a space (§12.9) is the default of
+/// what they send there (§8.8), and stands although others count one publication for an hour
+/// (§3.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
+    use rtk_proto::{DerivativePolicy, DerivativeValue};
+    let start = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() - 3 * 60 * 60 * 1000;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
+        rtk_types::Timestamp::from_millis(start),
+    ));
+    let pki = common::Pki::new(clock.clone());
+    let alice = Member::enroll(&pki, 12_521, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
+        .await
+        .unwrap();
+    let endpoint = &alice.endpoint;
+    let broker = pki.sqlite_broker();
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let standing = async || endpoint.default_derivative_policy(space).await.unwrap();
+    let renew = async || endpoint.renew_derivative_consent(&client).await.unwrap();
+    assert_eq!(standing().await, DerivativePolicy::default());
+    assert!(!renew().await, "nothing was decided");
+
+    let published = endpoint
+        .publish_derivative_consent(space, DerivativeValue::Allow)
+        .await
+        .unwrap();
+    client.wait_accepted(published, WAIT).await.unwrap();
+    let decided = standing().await;
+    assert_eq!(decided.snapshot, DerivativeValue::Allow);
+    assert!(
+        decided.bridge_platforms.is_empty(),
+        "a bridge is asked for by name"
+    );
+    assert!(!renew().await, "it was just published");
+    for _ in 0..2 {
+        clock.advance(DurationMs::from_mins(31));
+        common::eventually(endpoint, || async { renew().await }).await;
+        assert!(!renew().await);
+        assert_eq!(standing().await, decided);
+    }
+
+    // Taken back, it is no default any more and nothing renews it.
+    let published = endpoint
+        .publish_derivative_consent(space, DerivativeValue::WithinSpace)
+        .await
+        .unwrap();
+    client.wait_accepted(published, WAIT).await.unwrap();
+    clock.advance(DurationMs::from_mins(31));
+    assert_eq!(standing().await, DerivativePolicy::default());
+    assert!(!renew().await);
+    client.close().await;
+}

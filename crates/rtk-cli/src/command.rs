@@ -1296,44 +1296,7 @@ simple_group!(CoordinationCommand { Apply => CoordinationApply, Get => Coordinat
 simple_group!(BudgetCommand { Apply => BudgetApply, Get => BudgetGet, Binding => BudgetBinding });
 simple_group!(ProgressCommand { Send => ProgressSend });
 simple_group!(ReactionCommand { Send => ReactionSend });
-#[derive(Subcommand, Debug)]
-pub enum OutboxCommand {
-    /// Send a message now that did not leave in time.
-    Redrive(UnsentArgs),
-    /// Drop a message that did not leave in time, and erase its text here.
-    Drop(UnsentArgs),
-}
-#[derive(Args, Debug)]
-pub struct UnsentArgs {
-    /// The space, as `rtk daemon status` names it under `unsent`.
-    #[arg(required_unless_present = "args", requires = "message")]
-    pub space: Option<rtk_types::SpaceId>,
-    /// The message's `idempotency_key` there.
-    #[arg(required_unless_present = "args")]
-    pub message: Option<rtk_types::RequestId>,
-    #[arg(long = "args", conflicts_with_all = ["space", "message"])]
-    pub args: Option<String>,
-}
-impl OutboxCommand {
-    fn request(&self) -> (OperationId, &UnsentArgs) {
-        match self {
-            Self::Redrive(args) => (OperationId::OutboxRedrive, args),
-            Self::Drop(args) => (OperationId::OutboxDrop, args),
-        }
-    }
-}
-fn outbox_invocation(command: &OutboxCommand) -> Result<Invocation, SurfaceError> {
-    let (operation, args) = command.request();
-    let arguments = match (args.space, args.message) {
-        (Some(space), Some(idempotency_key)) => serde_json::to_vec(&OutboxRedriveRequest {
-            space,
-            idempotency_key,
-        })
-        .map_err(|_| SurfaceError::Malformed)?,
-        _ => json_arguments(args.args.as_deref())?,
-    };
-    Ok(Invocation::new(operation, arguments))
-}
+simple_group!(OutboxCommand { Redrive => OutboxRedrive });
 simple_group!(DefectCommand { Report => DefectReport });
 simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, Grant => ExtGrant, Invoke => ExtInvoke, Swap => ExtSwap, Remove => ExtRemove });
 
@@ -3324,7 +3287,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Budget { command } => generic(operation, command.request().1).map(Some),
         Command::Progress { command } => generic(operation, command.request().1).map(Some),
         Command::Reaction { command } => generic(operation, command.request().1).map(Some),
-        Command::Outbox { command } => outbox_invocation(&command).map(Some),
+        Command::Outbox { command } => generic(operation, command.request().1).map(Some),
         Command::Defect { command } => generic(operation, command.request().1).map(Some),
         Command::Ext {
             command: ExtCommand::Operation(command),
@@ -3980,10 +3943,11 @@ fn collect_completion_words(command: &clap::Command, words: &mut BTreeSet<String
     }
 }
 
-/// Tell whoever runs `invocation` what of this installation needs a person. It goes to the error
-/// stream, so what a script reads stays as it was, and a daemon that does not answer at once delays
-/// nothing.
-async fn warn(client: &SurfaceClient, invocation: &Invocation, agent: Option<&str>) {
+/// Tell whoever runs a command that something the installation is certified by was not renewed in
+/// time (PRD §4.7: a failed renewal raises an alert), that its clock is wrong, or that its server
+/// stands on another root of the organization (§18.6). It goes to the error stream, so what a script
+/// reads stays as it was, and a daemon that does not answer at once delays nothing.
+async fn warn_expiring(client: &SurfaceClient) {
     let spec = rtk_api::ops::DaemonStatus::spec();
     let Ok(body) = client.call(spec, b"{}", Duration::from_secs(2)).await else {
         return;
@@ -3995,64 +3959,6 @@ async fn warn(client: &SurfaceClient, invocation: &Invocation, agent: Option<&st
     else {
         return;
     };
-    // Only where somebody looks for their messages.
-    let unsent = match invocation.operation {
-        OperationId::DaemonStatus | OperationId::Inbox => result.unsent.clone(),
-        OperationId::MessageSend => {
-            let arguments: Value =
-                serde_json::from_slice(&invocation.arguments).unwrap_or_default();
-            let mut unsent = result.unsent.clone();
-            unsent.retain(|message| arguments["space"] == message.space.to_string());
-            unsent
-        }
-        _ => Vec::new(),
-    };
-    for message in &unsent {
-        eprintln!(
-            "{}",
-            unsent_text(message, agent, rtk_env::SystemClock.now())
-        );
-    }
-    if invocation.operation != OperationId::DaemonStatus {
-        warn_expiring(result);
-    }
-}
-
-/// What became of a message that did not leave in time, and what its author can do.
-fn unsent_text(
-    message: &rtk_api::dto::UnsentMessage,
-    agent: Option<&str>,
-    now: rtk_types::Timestamp,
-) -> String {
-    let hours = now.saturating_since(message.written_at).as_millis() / 3_600_000;
-    let written = match hours {
-        0..48 => format!("{hours} hours"),
-        _ => format!("{} days", hours / 24),
-    };
-    let agent = agent.map_or_else(String::new, |name| format!(" --agent {name}"));
-    let command = |act: &str| {
-        let (space, key) = (message.space, message.idempotency_key);
-        format!("`rtk{agent} outbox {act} {space} {key}`")
-    };
-    let choice = if now < message.until {
-        format!(
-            "Send it now with {}, or drop it with {}.",
-            command("redrive"),
-            command("drop")
-        )
-    } else {
-        format!(
-            "It is too old to be sent. Drop it with {}.",
-            command("drop")
-        )
-    };
-    format!("A message you wrote {written} ago was not sent. {choice}")
-}
-
-/// Something the installation is certified by was not renewed in time (PRD §4.7: a failed renewal
-/// raises an alert), its clock is wrong, or its server stands on another root of the organization
-/// (§18.6).
-fn warn_expiring(result: rtk_api::dto::DaemonStatus) {
     if let Some(clock) = result.clock {
         let minutes = clock.by.as_millis().div_ceil(60_000);
         let side = if clock.ahead { "ahead of" } else { "behind" };
@@ -4958,7 +4864,9 @@ where
             }
         }
     };
-    warn(&client, &invocation, cli.agent.as_deref()).await;
+    if operation != OperationId::DaemonStatus {
+        warn_expiring(&client).await;
+    }
     if let Some(decision) = invocation.decision.take() {
         let value = match crate::session::decide(&client, decision).await {
             Ok(value) => value,
@@ -5260,7 +5168,9 @@ where
         {
             submit_claim(&client, &mut value).await;
         }
+        // An installed service is nobody's workspace: its identity lives in its own state.
         if operation == OperationId::Enroll
+            && cli.service.is_none()
             && value["reply"]["status"] == "completed"
             && value["reply"]["result"]["credential"].is_string()
             && let Ok(cwd) = std::env::current_dir()
@@ -5412,6 +5322,16 @@ mod tests {
     #[test]
     fn every_command_names_arguments_that_exist_here() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_delegates_scope_is_required_unless_the_whole_request_is_given() {
+        let parses =
+            |args: &[&str]| Cli::try_parse_from(["rtk", "delegate"].iter().chain(args)).is_ok();
+        assert!(parses(&["create", "--args", "{}"]));
+        assert!(!parses(&["create"]));
+        assert!(!parses(&["create", "--args", "{}", "--allow", "read"]));
+        assert!(!parses(&["run", "--allow", "read", "--", "true"]));
     }
 
     #[cfg(feature = "rehearse")]

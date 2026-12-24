@@ -1,4 +1,4 @@
-//! Durable, bounded full-jitter send retries (PRD §10.1). Reconnects retain the attempt count and due time; exhaustion retains the immutable send for late acceptance and reports uncertainty rather than unlinking a possibly accepted sender-chain entry.
+//! Durable, bounded full-jitter send retries (PRD §10.1). Reconnects retain the attempt count and due time; exhaustion retains the immutable send for late acceptance and reports uncertainty rather than unlinking a possibly accepted sender-chain entry. A later session that reads the space to its end without the send ends the uncertainty, and the same bytes go again: the horizon bounds how long a send is tried unanswered, not how long its machine may be off.
 use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{OutboxId, Result};
@@ -104,6 +104,22 @@ pub(crate) fn attempted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 
 pub(crate) fn exhausted(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_some_and(|r| r.exhausted))
+}
+
+/// The broker does not have `id`: give the same bytes a new budget. They were handed to a transport
+/// before, so they stay what they are ([`attempted`]).
+pub(crate) fn again(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
+    clear(ctx.tx, id)?;
+    ctx.tx.put(
+        RETRY,
+        &id.0,
+        &Retry {
+            started: ctx.now,
+            attempts: 1,
+            due: ctx.now,
+            exhausted: false,
+        },
+    )
 }
 
 pub(crate) fn clear(tx: &Tx<'_>, id: OutboxId) -> Result<()> {

@@ -517,6 +517,48 @@ impl DeviceSet {
         None
     }
 
+    /// Whether `certificate` is in the chain, `code` admitted it, and what put this code in force is
+    /// not journaled at `at` or after it. A change of the code that the journal does not hold is older
+    /// than the journal.
+    pub(crate) fn came_with(
+        &self,
+        certificate: &Signed<DeviceCertificate>,
+        code: &VerifyingKey,
+        at: JournalPoint,
+    ) -> bool {
+        self.recovery_signer_of(certificate.statement.device) == Some(*code)
+            && self.entries.iter().any(|entry| {
+                matches!(&entry.kind, DeviceSetEntryKind::Certificate(held) if held == certificate)
+            })
+            && self.change_to(code).is_none_or(|entry| {
+                self.sequenced
+                    .as_ref()
+                    .and_then(|sequenced| sequenced.get(&entry.position))
+                    .is_none_or(|journaled| *journaled < at.position)
+            })
+    }
+
+    /// The recovered device behind the code that admitted `device`: the one whose recovery brought
+    /// that code, or through which the device came that changed the code to it. `None` where no
+    /// recovery is behind it.
+    pub(crate) fn code_brought_by(&self, device: DeviceId) -> Option<DeviceId> {
+        match self
+            .change_to(&self.recovery_signer_of(device)?)?
+            .admitted_by
+        {
+            Admitter::Device(by) => self.recovered_through(by),
+            _ => None,
+        }
+    }
+
+    /// The change that put `code` in force; `None` for the first one.
+    fn change_to(&self, code: &VerifyingKey) -> Option<&DeviceSetEntry> {
+        self.entries.iter().find(|entry| {
+            matches!(&entry.kind, DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. }
+                if recovery.statement.new_key == *code)
+        })
+    }
+
     /// The recovery signer's key in force at `at`: the enrolled key, replaced by each rotation
     /// once it is in force.
     pub fn recovery_key_at(&self, at: JournalPoint) -> Option<VerifyingKey> {
@@ -885,6 +927,29 @@ impl DeviceSet {
             }
         }
         Some(key)
+    }
+
+    /// Every key `device` held from `from` to `to`, the first one first.
+    pub(crate) fn device_keys_between(
+        &self,
+        device: DeviceId,
+        from: JournalPoint,
+        to: JournalPoint,
+    ) -> Vec<VerifyingKey> {
+        let first = self
+            .device_key_at(device, from)
+            .or_else(|| self.device_key_at(device, to));
+        let later = self.entries.iter().filter_map(|entry| match &entry.kind {
+            DeviceSetEntryKind::DeviceKeyRotation(rotation)
+                if rotation.device == device
+                    && self.in_force(entry, rotation.rotated_at, to)
+                    && !self.in_force(entry, rotation.rotated_at, from) =>
+            {
+                Some(rotation.new_key)
+            }
+            _ => None,
+        });
+        first.into_iter().chain(later).collect()
     }
 
     /// Advances a device generation.  Regressions are refused, which is the endpoint-side part

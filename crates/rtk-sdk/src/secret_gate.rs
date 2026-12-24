@@ -56,7 +56,7 @@ pub(crate) fn gate_state(
     // A closed space starts nothing, a use of its secrets included (§8.4).
     let authority_allowed = record.state != crate::SpaceState::Closed
         && record.policy.holds_at(principal, right, ctx.now);
-    let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
+    let andon_clear = !crate::andon::on_own_work(ctx, space)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
     let (_, revocation_as_of) = marks
@@ -95,22 +95,23 @@ impl Endpoint {
     }
 
     /// Activation accepts only an active, separately enrolled device of this principal, which its
-    /// org declares out of its agents' reach (§12.9, §20.1): one on the agent's own machine is
-    /// `separation-required`. Its current key comes from the authenticated device-set chain already held by the SDK.
+    /// org declares out of its agents' reach (§12.9, §20.1): one that is not enrolled is
+    /// `not-admitted`, and one on the agent's own machine `separation-required`. Its current key comes from the authenticated device-set chain already held by the SDK.
     pub async fn secret_confirming_device(&self, device: DeviceId) -> Result<VerifyingKey> {
         self.run(move |ctx| {
             if device == ctx.inner.device {
                 return Err(Outcome::SeparationRequired.into());
             }
-            crate::ceremony::separated_device(ctx, ctx.principal()?, device)?;
             let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            let device = devices
+            let key = devices
                 .device(device)
                 .filter(|device| device.is_active())
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            Ok(device.current_key())
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+                .current_key();
+            crate::ceremony::separated_device(ctx, ctx.principal()?, device)?;
+            Ok(key)
         })
         .await
     }
@@ -314,9 +315,9 @@ impl std::fmt::Debug for SpendPrefixItem {
 const FEED_CURSORS: &str = "native-authority-feed-cursors";
 /// Feed rounds one refresh may take: partial snapshots and refreshes racing this one each
 /// cost a round, and running out claims no freshness.
-const FEED_ROUNDS: usize = 64;
+pub(crate) const FEED_ROUNDS: usize = 64;
 
-enum FeedRound {
+pub(crate) enum FeedRound {
     Complete,
     Partial,
     Raced,
@@ -331,6 +332,77 @@ fn queried(cursor: &FeedCursor, spaces: &[SpaceId]) -> bool {
     }
 }
 
+/// Whether the feeds are read before the messages that waited for this device. A request is judged
+/// against them as it comes in, and under feeds that are too old it is refused for good. A device
+/// that never reads the feeds does not begin with it here.
+pub(crate) fn read_before_messages(ctx: &mut Ctx<'_>) -> Result<bool> {
+    Ok(ctx.tx.exists(FEED_CURSORS, b"")? && crate::facts::authority_due(ctx.tx, ctx.now)?)
+}
+
+/// What the next round of the feeds asks for: everything after what was applied of them.
+fn feed_query(ctx: &mut Ctx<'_>) -> Result<rtk_broker::endpoint_feeds::FeedQuery> {
+    let mut spaces: Vec<SpaceId> = Vec::new();
+    for record in crate::space::all(ctx.tx)? {
+        if crate::rejoin::reads_feeds(ctx, &record)? {
+            spaces.push(record.space);
+        }
+    }
+    let cursors = ctx
+        .tx
+        .get::<Vec<FeedCursor>>(FEED_CURSORS, b"")?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|cursor| queried(cursor, &spaces))
+        .collect();
+    Ok(rtk_broker::endpoint_feeds::FeedQuery {
+        nonce: ctx.random(),
+        device: ctx.inner.device,
+        spaces,
+        cursors,
+    })
+}
+
+/// Ask for the next round of the feeds, and the query its answer is checked against.
+pub(crate) async fn ask_feeds(
+    endpoint: &Endpoint,
+) -> Result<(rtk_broker::endpoint_feeds::FeedQuery, rtk_proto::Frame)> {
+    endpoint
+        .run(|ctx| {
+            let query = feed_query(ctx)?;
+            let cap = rtk_proto::caps::SIGNATURE_BINDING
+                .parse()
+                .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            let frame =
+                crate::client::domain_frame(ctx, cap, "endpoint.feeds".into(), query.clone())?;
+            Ok((query, frame))
+        })
+        .await
+}
+
+/// Apply the broker's answer to `query`. Says as well whether a burn it named still waits for the
+/// burn feed's own replay.
+pub(crate) async fn take_feeds(
+    endpoint: &Endpoint,
+    query: rtk_broker::endpoint_feeds::FeedQuery,
+    answer: &rtk_proto::Frame,
+) -> Result<(FeedRound, bool)> {
+    let snapshot: rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
+        rtk_codec::from_slice(&answer.body)?;
+    endpoint
+        .run(move |ctx| {
+            let round = apply_feed_snapshot(ctx, &query, &snapshot)?;
+            let mut waiting = false;
+            for space in &query.spaces {
+                waiting |= ctx.tx.exists("burn-sync-error", space.as_bytes())?
+                    || ctx
+                        .tx
+                        .any_with_prefix("native-burn-pending", space.as_bytes())?;
+            }
+            Ok((round, waiting))
+        })
+        .await
+}
+
 /// Apply the broker's current authority heads. `burns_replayed` says whether the caller replayed
 /// the burn feed just before, which a resynchronization needs. Returns whether a burn the heads
 /// named still waits for that replay.
@@ -341,53 +413,9 @@ pub(crate) async fn refresh_authority(
 ) -> Result<bool> {
     let mut complete = None;
     for _ in 0..FEED_ROUNDS {
-        let query = endpoint
-            .run(|ctx| {
-                let mut spaces: Vec<SpaceId> = Vec::new();
-                for record in crate::space::all(ctx.tx)? {
-                    if crate::rejoin::reads_feeds(ctx, &record)? {
-                        spaces.push(record.space);
-                    }
-                }
-                let cursors = ctx
-                    .tx
-                    .get::<Vec<FeedCursor>>(FEED_CURSORS, b"")?
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|cursor| queried(cursor, &spaces))
-                    .collect();
-                Ok(rtk_broker::endpoint_feeds::FeedQuery {
-                    nonce: ctx.random(),
-                    device: ctx.inner.device,
-                    spaces,
-                    cursors,
-                })
-            })
-            .await?;
-        let frame = client
-            .domain_request(
-                rtk_proto::caps::SIGNATURE_BINDING
-                    .parse()
-                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                "endpoint.feeds".into(),
-                query.clone(),
-            )
-            .await?;
-        let snapshot: rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
-            rtk_codec::from_slice(&frame.body)?;
-        let round = endpoint
-            .run(move |ctx| {
-                let round = apply_feed_snapshot(ctx, &query, &snapshot)?;
-                let mut waiting = false;
-                for space in &query.spaces {
-                    waiting |= ctx.tx.exists("burn-sync-error", space.as_bytes())?
-                        || ctx
-                            .tx
-                            .any_with_prefix("native-burn-pending", space.as_bytes())?;
-                }
-                Ok((round, waiting))
-            })
-            .await?;
+        let (query, frame) = ask_feeds(endpoint).await?;
+        let answer = client.domain(frame).await?;
+        let round = take_feeds(endpoint, query, &answer).await?;
         match round {
             (FeedRound::Complete, waiting) => {
                 complete = Some(waiting);
@@ -464,6 +492,11 @@ fn apply_feed_snapshot(
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
+        // Two commands read at the same time, and the later answer was applied first. This one is no
+        // step back of the broker's, and what it says is older than what is held: ask again.
+        if crate::facts::overtaken(ctx, &feeds.statement)? {
+            return Ok(FeedRound::Raced);
+        }
         let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
         crate::facts::apply_scoped_feeds(ctx, feeds)?;
         if snapshot

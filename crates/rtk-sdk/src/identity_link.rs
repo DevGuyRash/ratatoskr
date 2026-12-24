@@ -144,7 +144,8 @@ pub(crate) fn complete_link(
 }
 
 /// A device-set notice delivered in a space by a device of `sender`: the principal's chain
-/// grows by the announced certificate, which must chain to a device already in it.
+/// grows by the announced certificate, which must chain to a device already in it. Whom the recovery
+/// code admitted is not taken from here, but from its announcement in the journal (§4.6).
 pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Result<()> {
     let notice: DeviceSetNotice = rtk_codec::from_slice_with_limits(bytes, NOTICE_LIMITS)?;
     let principal = notice.entry.certificate.statement.principal;
@@ -152,14 +153,13 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
     if principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
-    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
-        return Ok(());
-    };
-    if facts.chain.contains(&notice.entry) {
-        return Ok(());
-    }
-    facts.chain.push(notice.entry);
-    crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+    crate::identity_journal::apply_device_set(
+        ctx,
+        &rtk_identity::DeviceSetChange::Admitted {
+            certificate: notice.entry.certificate,
+            signer: notice.entry.signer,
+        },
+    )
 }
 
 impl Endpoint {

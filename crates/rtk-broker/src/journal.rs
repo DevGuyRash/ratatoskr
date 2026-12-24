@@ -52,7 +52,8 @@ use crate::wire::{decode, encode, state_key};
 pub(crate) struct AuthorityData {
     pub(crate) sequenced_at: Option<Timestamp>,
     /// With the announcement of a recovery: the principal's devices immediately before it, as the
-    /// transparency log named them. Each may object to it, also once it is removed (§4.6).
+    /// transparency log and the journal named them, each with its key then. Each may object to it,
+    /// also once it is removed (§4.6).
     pub(crate) present: Option<Vec<rtk_proto::DeviceCertificate>>,
     pub(crate) legacy_encoding: bool,
     pub(crate) retention: Option<rtk_types::RetentionClass>,

@@ -881,8 +881,10 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
 /// `secret.relay` needs `secret:share` (§7.11) under fresh authority before any policy or
 /// recipient check, and the note-to-self space never grants it (§6.11): a relayable secret
 /// there is refused for that right, and an unknown handle is not found.
+/// No secret is handed onward in this version, whatever its creator allowed (`secret_sharing`), and
+/// a relay says so before it looks at the secret.
 #[tokio::test]
-async fn secret_relay_requires_secret_share_before_anything_moves() {
+async fn a_secret_is_not_relayed_though_its_policy_allows_it() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
@@ -891,44 +893,28 @@ async fn secret_relay_requires_secret_share_before_anything_moves() {
     metadata.policy.relay_to = vec![target.clone()];
     metadata.policy.max_relay_depth = 1;
     let handle = upload(&daemon, metadata).await;
-    let relay = |handle| SecretRelayRequest {
-        relay: RelayInput {
-            handle,
-            to: target.clone(),
-            uses: None,
-            narrowing: None,
-            request_id: RequestId::from_bytes([65; 16]),
-        },
-    };
-    let refused = daemon
-        .client
-        .call::<ops::SecretRelay>(&relay(handle), DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &refused.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "secret:share"
-        ),
-        "relay: {:?}",
-        refused.reply
-    );
-    let unknown = daemon
-        .client
-        .call::<ops::SecretRelay>(&relay(SecretHandleId::from_bytes([67; 16])), DEADLINE)
-        .await
-        .unwrap();
-    assert!(matches!(
-        unknown.reply,
-        Reply::Reported {
-            outcome: Outcome::NotFound,
-            ..
-        }
-    ));
+    for handle in [handle, SecretHandleId::from_bytes([67; 16])] {
+        let request = SecretRelayRequest {
+            relay: RelayInput {
+                handle,
+                to: target.clone(),
+                uses: None,
+                narrowing: None,
+                request_id: RequestId::from_bytes([65; 16]),
+            },
+        };
+        let refused = daemon
+            .client
+            .call::<ops::SecretRelay>(&request, DEADLINE)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.reply.outcome(),
+            Some(&Outcome::CapabilityAbsent),
+            "relay: {:?}",
+            refused.reply
+        );
+    }
     daemon.stop().await;
 }
 
@@ -1207,7 +1193,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
 }
 
 #[tokio::test]
-async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
+async fn import_preparation_rejects_an_excessive_ceiling_and_no_recipient() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let Reply::Completed { result: up } = daemon
@@ -1264,7 +1250,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
         )
         .await
         .unwrap();
-    assert_eq!(response.reply.outcome(), Some(&Outcome::NotAdmitted));
+    assert_eq!(response.reply.outcome(), Some(&Outcome::PolicyDenied));
     daemon.stop().await;
 }
 

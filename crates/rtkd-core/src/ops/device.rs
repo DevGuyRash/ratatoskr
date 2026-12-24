@@ -61,6 +61,10 @@ pub(super) async fn dispatch(
             }
             runtime.set_display_name(input.display_name)?;
             let proposal = endpoint.prepare_recovery_handoff().await.map_err(domain)?;
+            let note = match proposal {
+                None => Some(crate::recovery::no_handoff(endpoint).await?),
+                Some(_) => None,
+            };
             crate::api::completed(
                 operation,
                 rtk_api::dto::EnrollmentResult {
@@ -80,9 +84,7 @@ pub(super) async fn dispatch(
                     recovery_code: None,
                     admission: None,
                     handover: None,
-                    note: proposal
-                        .is_none()
-                        .then(|| crate::recovery::CODE_EXISTS.to_owned()),
+                    note,
                 },
             )
         }

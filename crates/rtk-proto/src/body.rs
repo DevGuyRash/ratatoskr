@@ -570,7 +570,7 @@ pub struct SecretEnvelope {
 
 /// `secret` (§7.11): the handle with its display fields, the envelopes, and the creator-signed
 /// use policy. Members and models see only the handle.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SecretPayload {
     /// The handle and its display fields.
     pub handle: SecretHandle,
@@ -580,8 +580,32 @@ pub struct SecretPayload {
     #[serde(with = "serde_bytes")]
     pub policy: Vec<u8>,
     /// The creator's device stating whose secret and which generation this is, which every member
-    /// reads. A custodian seals without it; no endpoint takes in a secret that lacks it.
+    /// reads. A custodian seals without it; no endpoint takes in a secret that lacks it. Omitted
+    /// where there is none, which keeps the encoding secrets had before they could carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<Signed<SecretAuthority>>,
+}
+
+impl<'de> Deserialize<'de> for SecretPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            handle: SecretHandle,
+            envelopes: Vec<SecretEnvelope>,
+            #[serde(with = "serde_bytes")]
+            policy: Vec<u8>,
+            #[serde(default)]
+            authority: crate::compat::Newer<Option<Signed<SecretAuthority>>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            handle: fields.handle,
+            envelopes: fields.envelopes,
+            policy: fields.policy,
+            authority: fields.authority.0,
+        })
+    }
 }
 
 /// `state`: a register write `{register, value, if_seq?}` (§6.13). The register's name is

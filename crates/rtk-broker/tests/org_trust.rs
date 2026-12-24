@@ -388,9 +388,19 @@ async fn broken_succession(mut env: Env) {
     broker.stop().await;
 }
 
-/// A device `code` admits to `principal`, and its announcement.
+/// A device a code of `principal` admits, and its announcement.
 fn recovered(env: &Env, principal: PrincipalId) -> (Identity, IdentityRecord) {
-    let code = RecoveryCode::generate(&mut OsRng);
+    let [code, next] = [(); 2].map(|()| RecoveryCode::generate(&mut OsRng));
+    recovered_with(env, principal, &code, &next)
+}
+
+/// The device that `code` admits to `principal`, and its announcement, which brings `next`.
+fn recovered_with(
+    env: &Env,
+    principal: PrincipalId,
+    code: &RecoveryCode,
+    next: &RecoveryCode,
+) -> (Identity, IdentityRecord) {
     let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
     let certificate = DeviceCertificate {
         device: DeviceId::from_bytes(random16()),
@@ -405,7 +415,7 @@ fn recovered(env: &Env, principal: PrincipalId) -> (Identity, IdentityRecord) {
         signature: code.sign(&certificate).unwrap(),
         statement: certificate,
     };
-    let record = announcement(&certificate, &key, &code);
+    let record = announcement(&certificate, &key, code, next);
     let identity = Identity {
         principal,
         device: certificate.statement.device,
@@ -420,10 +430,11 @@ fn announcement(
     certificate: &Signed<DeviceCertificate>,
     key: &SigningKey,
     code: &RecoveryCode,
+    next: &RecoveryCode,
 ) -> IdentityRecord {
     let rotation = RecoveryKeyRotation {
         principal: certificate.statement.principal,
-        new_key: RecoveryCode::generate(&mut OsRng).verifying_key(),
+        new_key: next.verifying_key(),
         rotated_at: certificate.statement.issued_at,
     };
     IdentityRecord::Recovery {
@@ -548,8 +559,9 @@ async fn announced_first(env: Env) {
     // Each time for somebody else, since what is journaled stays.
     let two = || {
         let principal = principal();
-        let (silent, first) = recovered(&env, principal);
-        let (open, second) = recovered(&env, principal);
+        let codes = [(); 3].map(|()| RecoveryCode::generate(&mut OsRng));
+        let (silent, first) = recovered_with(&env, principal, &codes[0], &codes[1]);
+        let (open, second) = recovered_with(&env, principal, &codes[1], &codes[2]);
         let entry = kt_entry_of(
             principal,
             &open.credential,
@@ -621,7 +633,7 @@ async fn published_after(env: Env) {
     ahead.statement.issued_at = now().saturating_add(DurationMs::from_mins(5));
     let code = RecoveryCode::generate(&mut OsRng);
     ahead.signature = code.sign(&ahead.statement).unwrap();
-    let ahead = announcement(&ahead, &device.key, &code);
+    let ahead = announcement(&ahead, &device.key, &code, &code);
     assert_eq!(
         refused(&client.call(&submit(&ahead)).await),
         Outcome::PolicyDenied

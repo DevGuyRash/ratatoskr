@@ -47,7 +47,7 @@ cargo run --locked -p rtk-e2e --example release-records -- trust DESK OUTPUT
 cargo run --locked -p rtk-e2e --example release-records -- sign DESK VERSION target/debug/rtkd target/system-install-proof.json OUTPUT CELL-INIT
 ```
 
-The proof covers only those exact bytes. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.
+The proof covers only those exact bytes. With `RTK_GUEST_SHORT_RTKD=1` the guest gets `rtkd` without its symbols, which is much faster to read for a debug build; such a proof is of that other file, and `release-records` and `rtkd release sign-conformance` refuse it for yours. A release build needs its own run, with `--release` and `target/release/rtkd`. The guest is one kernel and one systemd version with no security module, desktop session or package manager; a run on a real host must still confirm the installation there.
 
 ## Capacity workloads
 

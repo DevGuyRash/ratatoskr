@@ -46,7 +46,17 @@ const ADMISSION: &str = "recovery-admission.rce";
 const PERSON: Duration = Duration::from_secs(15 * 60);
 
 /// What a person reads where the code of their identity is not kept on this device.
-pub(crate) const CODE_EXISTS: &str = "This identity already has a recovery code: the one that was written down last. It is not kept on this device, so it cannot be shown here.";
+const CODE_EXISTS: &str = "This identity already has a recovery code: the one that was written down last. It is not kept on this device, so it cannot be shown here.";
+const NO_CODE: &str = "This identity has no recovery code, and none can be made any more. Keep at least one of its devices: if all are lost, only whoever runs its organization can issue it anew.";
+/// Why this device has no recovery code to hand over.
+pub(crate) async fn no_handoff(endpoint: &rtk_sdk::Endpoint) -> Result<String> {
+    Ok(if endpoint.is_recoverable().await.map_err(domain)? {
+        CODE_EXISTS
+    } else {
+        NO_CODE
+    }
+    .to_owned())
+}
 /// Whether the recovery code brings back a lost device that decides for a person (§12.9). Without
 /// it, a recovery brings a device and never a controller.
 const REPLACES_DECIDING_DEVICE: bool = true;

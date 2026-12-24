@@ -177,8 +177,6 @@ pub(crate) mod kind {
     pub const INBOX_PENDING: &str = "inbox-pending";
     /// The outbox entries not yet accepted or failed, by `space ‖ order`.
     pub const OUTBOX_OPEN: &str = "outbox-open";
-    /// The outbox entries that wait for their author's decision, by `space ‖ order`.
-    pub const OUTBOX_UNSENT: &str = "outbox-unsent";
     /// Pending structured quotes, by target followed by outbox ID.
     pub const OUTBOX_QUOTE: &str = "outbox-quote";
     pub const OUTBOX_REDACTED: &str = "outbox-redacted";

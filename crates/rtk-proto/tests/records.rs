@@ -113,6 +113,49 @@ fn a_receipt_names_its_tier_without_changing_the_receipts_that_name_none() {
     }
 }
 
+/// PRD §19, §7.11: secrets were sealed before their creator's statement travelled with them. The
+/// golden bodies hold such bytes; here the statement is carried, and a payload has one encoding.
+#[test]
+fn a_secret_carries_its_creators_statement_and_one_without_it_keeps_its_encoding() {
+    let mut payload = secret_payload();
+    payload.authority = None;
+    let without = rtk_codec::to_vec(&payload).unwrap();
+    assert_eq!(
+        rtk_codec::from_slice::<SecretPayload>(&without).unwrap(),
+        payload
+    );
+    let mut json = serde_json::to_value(&payload).unwrap();
+    assert!(json.get("authority").is_none());
+    json["authority"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<SecretPayload>(json).is_err());
+
+    let keys = keys();
+    payload.authority = Some(
+        Signed::sign(
+            SecretAuthority {
+                creator: principal(),
+                device: device(),
+                nonce: [31; 32],
+                generation: Generation(1),
+                after: rtk_types::Seq(4),
+                space: space(),
+                origin: IngestOrigin::Import,
+                root: [32; 32],
+            },
+            &keys.device,
+        )
+        .unwrap(),
+    );
+    let with = rtk_codec::to_vec(&payload).unwrap();
+    assert_ne!(with, without);
+    let back: SecretPayload = rtk_codec::from_slice(&with).unwrap();
+    assert_eq!(back, payload);
+    back.authority
+        .unwrap()
+        .verify(&keys.device.verifying_key())
+        .unwrap();
+}
+
 #[test]
 fn an_attempt_and_its_disclosure_intent_are_one_append_that_names_each_other() {
     let keys = keys();

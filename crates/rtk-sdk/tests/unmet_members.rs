@@ -325,7 +325,8 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     introduce(&alice, &frank).await;
     introduce(&bob, &carol).await;
     let mut clients = Vec::new();
-    for member in [&alice, &bob, &dave, &carol] {
+    // Whoever joins has to hear the space, or its join never ends.
+    for member in [&alice, &bob, &dave, &carol, &erin, &frank] {
         let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
         client.connected(WAIT).await.unwrap();
         clients.push(client);

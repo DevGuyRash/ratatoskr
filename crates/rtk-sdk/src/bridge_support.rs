@@ -653,7 +653,8 @@ impl Endpoint {
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
                 .unwrap_or_default();
-            let aged = old.as_ref().is_some_and(|old| {
+            let renewable = crate::derivation::renewable_projection(ctx, space, me)?;
+            let aged = renewable.is_some_and(|old| {
                 ctx.now
                     .as_millis()
                     .saturating_sub(old.published_at.as_millis())
@@ -680,9 +681,9 @@ impl Endpoint {
     }
 
     /// What a message of this principal in `space` says about derivatives when they say nothing
-    /// (PRD §8.8: the consent manifest sets the default): the general default, and the platforms of
-    /// the attached bridges their manifest opts in to now. Their projection is brought up to date
-    /// first, so that the bridge reads of a new opt-in before it reads the message.
+    /// (PRD §8.8: the consent manifest sets the default): what they decided for the space, and the
+    /// platforms of the attached bridges their manifest opts in to now. Their projection is brought
+    /// up to date first, so that the bridge reads of a new opt-in before it reads the message.
     pub async fn default_derivative_policy(
         &self,
         space: SpaceId,
@@ -703,7 +704,9 @@ impl Endpoint {
                 Ok(attached.chain(pair).collect::<Vec<_>>())
             })
             .await?;
-        let mut policy = rtk_proto::DerivativePolicy::default();
+        let mut policy = self
+            .run(move |ctx| crate::derivation::standing_policy(ctx, space))
+            .await?;
         if candidates.is_empty() {
             return Ok(policy);
         }

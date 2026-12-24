@@ -1055,9 +1055,13 @@ impl Session {
     {
         let recovery = shared.journals.mode() == crate::journal::ServingMode::FailClosed;
         if let Err(error) = self.current(shared, recovery).await {
-            if error.outcome() == Outcome::JournalUnavailable {
+            if matches!(
+                error.outcome(),
+                Outcome::JournalUnavailable | Outcome::Overloaded
+            ) {
                 // Keep the authenticated connection available for recovery reads/retries,
-                // but release no queued content while standing cannot be established.
+                // but release no queued content while standing cannot be established. An
+                // authority with too many questions says nothing about this device.
                 return Ok(Vec::new());
             }
             return Err(error);
@@ -1067,12 +1071,8 @@ impl Session {
         outbox.fill(shared, &mut live, max).await
     }
 
-    /// Whether any subscription still has catch-up work.
-    pub(crate) async fn catching_up(&self) -> bool {
-        self.outbox.lock().await.catching_up()
-    }
-
-    /// A page can stop at the response byte limit with live frames still buffered.
+    /// Whether something is still to be sent: catch-up work, or live frames that a page's byte
+    /// limit or unavailable standing left buffered.
     pub(crate) async fn delivery_pending(&self) -> bool {
         let outbox = self.outbox.lock().await;
         !outbox.ready.is_empty() || outbox.catching_up()
@@ -1621,7 +1621,7 @@ where
     {
         // The uniform not-found also takes uniform time (§13.9): an identifier that does not
         // exist, one that is private, and one the caller may not see are answered alike.
-        tokio::time::sleep_until(started + deadline).await;
+        hold_refusal(started + deadline).await;
     }
     let mut frames = match result {
         Ok(frames) => frames,
@@ -1643,6 +1643,25 @@ pub fn refusal_floor(
     elapsed: std::time::Duration,
 ) -> Option<std::time::Duration> {
     matches!(error, BrokerError::Refused(Outcome::NotFound)).then_some(elapsed.max(NOT_FOUND_FLOOR))
+}
+
+/// How long after its floor a refusal leaves: longer than a Tokio timer runs late (under 2 ms).
+const REFUSAL_ALIGNMENT: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Hold a not-found answer until a fixed instant after `floor` (§13.9).
+///
+/// A Tokio timer alone does not hide the work before it. The runtime parks for whole
+/// milliseconds counted from when it went idle, so the timer fires at the sub-millisecond phase
+/// at which the lookup ended: loading an unknown space and asking the actor of a private one
+/// stay apart. The last stretch therefore sleeps on a blocking thread, to the exact instant.
+pub async fn hold_refusal(floor: tokio::time::Instant) {
+    tokio::time::sleep_until(floor).await;
+    let release = floor + REFUSAL_ALIGNMENT;
+    // This fails only when the runtime is shutting down, and then no answer leaves.
+    let _ = tokio::task::spawn_blocking(move || {
+        std::thread::sleep(release.saturating_duration_since(tokio::time::Instant::now()));
+    })
+    .await;
 }
 
 /// The frame refusing a request with `error`'s outcome (`overloaded` carries its retry delay).
@@ -2145,7 +2164,11 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::LEAVE) => {
             let request: wire::SpaceLeave = frame.open()?;
             let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
-                Command::Leave { caller, reply }
+                Command::Leave {
+                    caller,
+                    read: request.read,
+                    reply,
+                }
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
@@ -2666,13 +2689,16 @@ where
                 .await?;
                 return Ok(vec![Frame::wrap(0, &ack)?]);
             }
-            let ack = crate::authority::revoke(shared, sessions, &caller, revoke, None).await?;
+            let removal = wire::DecidedRemoval {
+                revocation: revoke,
+                ground: None,
+                removal: None,
+            };
+            let ack = crate::authority::revoke(shared, sessions, &caller, removal).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::REMOVE_DECIDED) => {
-            let wire::DecidedRemoval { revocation, ground } = frame.open()?;
-            let ack = crate::authority::revoke(shared, sessions, &caller, revocation, Some(ground))
-                .await?;
+            let ack = crate::authority::revoke(shared, sessions, &caller, frame.open()?).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {

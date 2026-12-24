@@ -272,10 +272,11 @@ async fn operational_bundle_settings_change_real_daemon_exports_after_restart() 
         request.idempotency_key = RequestId::from_bytes([index; 16]);
         assert!(matches!(
             daemon.call::<ops::MessageSend>(&request).await.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ));
     }
     tokio::time::timeout(support::WAIT, async {

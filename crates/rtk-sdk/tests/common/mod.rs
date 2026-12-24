@@ -732,12 +732,19 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let recorded = self.endpoint.device_state().await.unwrap().statement;
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
         let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
         self.endpoint = Endpoint::open(store, config).await.unwrap();
+        // The broker answers for every space the reopened copy asks about. One that is missing in
+        // the later record is one this device was removed from, by a commit it had read.
+        for (space, epoch) in self.endpoint.device_state().await.unwrap().statement.epochs {
+            if recorded.epochs.iter().all(|(known, _)| *known != space) {
+                recorded.epochs.push((space, epoch + 1));
+            }
+        }
         let challenge = self.endpoint.startup_challenge().await.unwrap();
         let evidence = Signed::sign(
             rtk_sdk::StartupEvidence {
@@ -850,7 +857,15 @@ impl Member {
     /// Restore a disk snapshot under the same key store (whose monotonic counter moved on) and
     /// start the endpoint from it.
     pub async fn restore(&mut self, pki: &Pki, snapshot: &[u8]) {
-        let restored = self.dir.path().join(format!("restored-{}.db", self.seed));
+        // Each restore has a file of its own: the endpoint still runs on the last one.
+        let restored = (0..)
+            .map(|n| {
+                self.dir
+                    .path()
+                    .join(format!("restored-{}-{n}.db", self.seed))
+            })
+            .find(|path| !path.exists())
+            .unwrap();
         std::fs::write(&restored, snapshot).unwrap();
         self.db = restored;
         self.reopen(pki).await;

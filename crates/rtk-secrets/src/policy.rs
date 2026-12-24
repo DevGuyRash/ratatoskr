@@ -16,6 +16,19 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Whether `path`, a request's normalized path with its query, stays under `prefix`. Whole segments
+/// count: `/v1` covers `/v1/orders` and not `/v1-admin`. An encoded slash or backslash beyond the
+/// prefix is refused, because a server that decodes it first reads another path.
+pub fn path_within(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| {
+        let segments = rest.split('?').next().unwrap_or_default();
+        let encoded = segments.to_ascii_lowercase();
+        (rest.is_empty() || prefix.ends_with('/') || rest.starts_with(['/', '?']))
+            && !encoded.contains("%2f")
+            && !encoded.contains("%5c")
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Parameter {
     Integer(i64),
@@ -888,4 +901,29 @@ impl Statement for RelayCertificate {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.secret.relay-certificate", KeyClass::Device)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_path_limit_covers_whole_segments_only() {
+    for path in [
+        "/v1",
+        "/v1/",
+        "/v1/orders",
+        "/v1?page=a%2Fb",
+        "/v1/orders?x=/",
+    ] {
+        assert!(path_within("/v1", path), "{path}");
+    }
+    for path in [
+        "/v1-admin",
+        "/v10",
+        "/admin",
+        "/v1/..%2fadmin",
+        "/v1/..%5Cadmin",
+    ] {
+        assert!(!path_within("/v1", path), "{path}");
+    }
+    assert!(path_within("/v1/", "/v1/orders"));
+    assert!(path_within("/projects/a%2Fb", "/projects/a%2Fb/issues"));
 }

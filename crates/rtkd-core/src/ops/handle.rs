@@ -175,15 +175,26 @@ pub(super) async fn resolve(
                 Outcome::TargetUnavailable | Outcome::PolicyInputStale
             ) =>
         {
-            let (Ok(client), Some(kt)) = (runtime.sequencer().await, runtime.kt_source().await)
-            else {
-                return Err(domain(error));
-            };
+            let offline = "this machine is not connected to its server at the moment, so it cannot look the name up: try again shortly";
+            let unavailable = |reason| Error::refused(Outcome::TargetUnavailable, reason);
+            let client = runtime
+                .sequencer()
+                .await
+                .map_err(|_| unavailable(offline))?;
+            let kt = runtime
+                .kt_reader()
+                .await
+                .map_err(|_| unavailable(offline))?;
             runtime
                 .endpoint()
                 .resolve_handle(&client, &kt, canonical.to_owned())
                 .await
-                .map_err(domain)
+                .map_err(|error| match error.outcome() {
+                    Outcome::TargetUnavailable => unavailable(
+                        "nobody has this name, or whoever has it was not online with it yet: ask them to start their daemon, and try again",
+                    ),
+                    _ => domain(error),
+                })
         }
         Err(error) => Err(domain(error)),
     }

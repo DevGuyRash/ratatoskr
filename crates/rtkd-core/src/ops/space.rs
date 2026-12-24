@@ -655,6 +655,17 @@ async fn introduced(
             ),
         );
     }
+    // Nobody thinks about what never left this machine (§12.9).
+    if !sent.submitted {
+        return crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some(
+                "nobody was asked yet: the introduction has not left this machine. It goes out by itself once your server can be reached and your organization's key-transparency log shows this device. Repeat this command to see what came of it",
+            ),
+        );
+    }
     crate::api::reported(
         operation,
         Outcome::CeremonyRequired,
@@ -768,6 +779,15 @@ pub(super) async fn apply_policy(
             .map_err(domain)?
     {
         return Err(Error::refused(Outcome::PolicyDenied, GOES_PUBLIC));
+    }
+    // `list` alone may change whether a space is listed, and its card (§13.9), which the SDK
+    // decides. Whoever may not make another change is told so, whether or not a broker answers.
+    if change.policy.is_none() && change.discoverability.is_none() && change.card.is_none() {
+        endpoint
+            .endpoint()
+            .check_space_administration(space)
+            .await
+            .map_err(domain)?;
     }
     let client = endpoint.sequencer().await?;
     let (outbox, generation) = endpoint
@@ -945,7 +965,7 @@ async fn remove(
                     Outcome::LeavePending,
                     None,
                     Some(&format!(
-                        "This device gave the space up. It was restored from a backup, so its old place there stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                        "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
                     )),
                 );
             }

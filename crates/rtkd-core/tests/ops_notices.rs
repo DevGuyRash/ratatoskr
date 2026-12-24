@@ -285,10 +285,11 @@ async fn global_burn_erases_both_daemons_and_later_delivery_survives_restart() {
     assert!(
         matches!(
             queued.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ),
         "{queued:?}"
     );
@@ -335,10 +336,11 @@ async fn global_burn_erases_both_daemons_and_later_delivery_survives_restart() {
     assert!(
         matches!(
             queued.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ),
         "{queued:?}"
     );

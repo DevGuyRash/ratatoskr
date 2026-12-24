@@ -131,18 +131,23 @@ struct Inner<P, J> {
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
     receipts: AtomicU64,
+    /// Whether receipts reach the sender of the message they are about, as a real broker has it.
+    forward_receipts: AtomicBool,
     overload_sends: AtomicU64,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
     quorum_answers:
         StdMutex<std::collections::VecDeque<Result<rtk_broker::quorum::QuorumDecision, Outcome>>>,
     fence_next: AtomicU64,
+    refuse_after_acceptance: AtomicBool,
     told: StdMutex<BTreeMap<SpaceId, Told>>,
     /// How many more cursor reads of a space are refused.
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
+    /// How many more resumes of a space are refused, with everything else they name.
+    busy: StdMutex<BTreeMap<SpaceId, u64>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
-    /// Whether a commit that says whom it removes is refused, and how many were.
-    refuse_removals: AtomicBool,
+    /// The devices no commit may say it removes, and how many such commits were refused.
+    kept: StdMutex<BTreeSet<DeviceId>>,
     refused_removals: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
@@ -224,14 +229,17 @@ where
                 unfenced_results: AtomicBool::new(false),
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
+                forward_receipts: AtomicBool::new(false),
                 overload_sends: AtomicU64::new(0),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
+                refuse_after_acceptance: AtomicBool::new(false),
                 told: StdMutex::default(),
                 unreadable: StdMutex::default(),
+                busy: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
-                refuse_removals: AtomicBool::new(false),
+                kept: StdMutex::default(),
                 refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
@@ -388,6 +396,13 @@ where
             .store(true, Ordering::SeqCst);
     }
 
+    /// The next acceptance is sequenced and shown to its sender, and answered with a refusal.
+    pub fn refuse_after_next_acceptance(&self) {
+        self.inner
+            .refuse_after_acceptance
+            .store(true, Ordering::SeqCst);
+    }
+
     /// Take evidence appends and never acknowledge them (a stalled or hostile journal).
     pub fn withhold_evidence_acks(&self) {
         self.inner.withhold_evidence.store(true, Ordering::SeqCst);
@@ -402,6 +417,11 @@ where
     /// Messages sequenced so far.
     pub fn accepted(&self) -> u64 {
         self.inner.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Pass each receipt on to the device that sent its message from now on (§9.2).
+    pub fn forward_receipts(&self) {
+        self.inner.forward_receipts.store(true, Ordering::SeqCst);
     }
 
     /// Receipts endpoints reported.
@@ -428,10 +448,10 @@ where
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
     }
 
-    /// Refuse every commit that says whom it removes, as the broker does where its sender has no
-    /// right to remove them, until told otherwise.
-    pub fn refuse_removals(&self, refuse: bool) {
-        self.inner.refuse_removals.store(refuse, Ordering::SeqCst);
+    /// Refuse every commit that says it removes one of `devices`, as the broker does where its
+    /// sender has no right to and they did not ask for it, until told otherwise.
+    pub fn keep(&self, devices: &[DeviceId]) {
+        *self.inner.kept.lock().unwrap() = devices.iter().copied().collect();
     }
 
     pub fn refused_removals(&self) -> u64 {
@@ -470,6 +490,11 @@ where
     /// Refuse the next `count` cursor reads of `space`, as while its sequencer is away.
     pub fn refuse_reads(&self, space: SpaceId, count: u64) {
         self.inner.unreadable.lock().unwrap().insert(space, count);
+    }
+
+    /// Refuse the next `count` resumes that name `space`, as a busy one does. Its reads are answered.
+    pub fn refuse_resumes(&self, space: SpaceId, count: u64) {
+        self.inner.busy.lock().unwrap().insert(space, count);
     }
 
     /// Close every live session (the clients reconnect and resume).
@@ -807,8 +832,12 @@ where
             .advance_generation(Scope::Space(space), Generation(1), self.inner.id)
             .await?;
         let holder = DeviceId::from_bytes(self.inner.id.as_bytes()[..16].try_into().unwrap());
-        let mut sequencer =
-            Sequencer::new(space, Generation(1), holder, SequencerConfig::default());
+        // Nothing takes what is scheduled off this broker's queue again, so it has no limit.
+        let config = SequencerConfig {
+            queue_limit: usize::MAX,
+            ..Default::default()
+        };
+        let mut sequencer = Sequencer::new(space, Generation(1), holder, config);
         sequencer.set_quorum(QuorumStatus::Established);
         state.spaces.insert(
             space,
@@ -1043,6 +1072,15 @@ where
         }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;
+            let refused = resume.cursors.iter().any(|cursor| {
+                let mut busy = self.inner.busy.lock().unwrap();
+                let left = busy.entry(cursor.space).or_default();
+                std::mem::replace(left, left.saturating_sub(1)) > 0
+            });
+            if refused {
+                let outcome = Outcome::TargetUnavailable;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).ok()?]);
+            }
             let mut out = Vec::new();
             for cursor in resume.cursors {
                 let unreadable = {
@@ -1079,7 +1117,8 @@ where
         // the members decide, and the real broker's checks have their own tests.
         let frame = if frame.is::<rtk_broker::wire::MembershipCommit>() {
             let commit: rtk_broker::wire::MembershipCommit = frame.open().ok()?;
-            if !commit.removes.is_empty() && self.inner.refuse_removals.load(Ordering::SeqCst) {
+            let kept = self.inner.kept.lock().unwrap().clone();
+            if commit.removes.iter().any(|device| kept.contains(device)) {
                 self.inner.refused_removals.fetch_add(1, Ordering::SeqCst);
                 let outcome = Outcome::PolicyDenied;
                 return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
@@ -1139,7 +1178,26 @@ where
                     handle.spaces.insert(send.header.statement.space);
                 }
             }
+            let (header, mls) = (send.header.clone(), send.mls.clone());
             let reply = self.sequence(Some(session), device, frame.corr, send).await;
+            if reply.is::<SendAccepted>()
+                && self
+                    .inner
+                    .refuse_after_acceptance
+                    .swap(false, Ordering::SeqCst)
+            {
+                let accepted: SendAccepted = reply.open().unwrap();
+                let shown = Deliver {
+                    annotation: accepted.annotation,
+                    header,
+                    mls,
+                };
+                let outcome = Outcome::PolicyDenied;
+                return Some(vec![
+                    Frame::wrap(0, &shown).unwrap(),
+                    Frame::wrap(frame.corr, &Refused { outcome }).unwrap(),
+                ]);
+            }
             if reply.is::<SendAccepted>()
                 && self
                     .inner
@@ -1276,6 +1334,27 @@ where
                 self.inner
                     .receipts
                     .fetch_add(receipts.receipts.len() as u64, Ordering::SeqCst);
+                if self.inner.forward_receipts.load(Ordering::SeqCst) {
+                    let state = self.inner.state.lock().await;
+                    for receipt in receipts.receipts {
+                        let ReceiptSubject::Message(message) = *receipt.statement.subject() else {
+                            continue;
+                        };
+                        let sender = state
+                            .spaces
+                            .get(&message.space)
+                            .and_then(|log| log.senders.get(&message.seq))
+                            .copied();
+                        let forwarded = Receipts {
+                            receipts: vec![receipt],
+                        };
+                        for handle in state.sessions.values() {
+                            if Some(handle.device) == sender {
+                                let _ = handle.outbound.try_send(Frame::wrap(0, &forwarded).ok()?);
+                            }
+                        }
+                    }
+                }
             }
             return None;
         }

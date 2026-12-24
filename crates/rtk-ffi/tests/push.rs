@@ -97,6 +97,16 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
     let (alice, phone, alice_client, space) = runtime.block_on(async {
         let alice = sdk::Member::enroll(&pki, 8801, PrincipalKind::Human).await;
         let phone = sdk::Member::enroll(&pki, 8802, PrincipalKind::Human).await;
+        for member in [&alice, &phone] {
+            let identity = member.endpoint.identity().await.unwrap();
+            let entry = common::kt_entry_of(
+                member.principal,
+                &identity.credential,
+                &[&identity.certificate],
+            );
+            let listed = rtk_kt::LookupIdentifier::Principal(member.principal);
+            broker.running.kt_append(listed, entry).await;
+        }
         sdk::introduce(&alice, &phone).await;
         let connect = |member: &sdk::Member| {
             BrokerClient::start_bootstrap(

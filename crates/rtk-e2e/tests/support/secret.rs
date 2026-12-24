@@ -342,7 +342,7 @@ impl Fixture {
     }
     /// Stop the daemon and open its endpoint in this process, attached to the broker as the
     /// daemon would be, for a change the local API does not offer.
-    async fn offline(
+    pub async fn offline(
         &mut self,
     ) -> (
         rtkd_core::endpoint::EndpointRuntime,
@@ -359,7 +359,7 @@ impl Fixture {
     /// Register the endpoint's state with the broker after an offline change, as the daemon
     /// does after each attachment, so the restarted daemon resumes without a safe rejoin; then
     /// start the daemon again.
-    async fn online(
+    pub async fn online(
         &mut self,
         runtime: rtkd_core::endpoint::EndpointRuntime,
         client: std::sync::Arc<rtk_sdk::BrokerClient>,
@@ -836,10 +836,11 @@ impl Fixture {
             .await;
         assert!(matches!(
             queued.reply,
-            Reply::Reported {
-                outcome: Outcome::DurablyQueued,
-                ..
-            }
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
         ));
         let sent = tokio::time::timeout(WAIT, async {
             loop {

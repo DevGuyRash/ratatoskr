@@ -643,6 +643,7 @@ impl Gateway {
                             Outcome::TargetBurned
                                 | Outcome::NotVisible
                                 | Outcome::DeclinedByRecipientPolicy
+                                | Outcome::PolicyStaleSyncRequired
                         ) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -811,6 +812,8 @@ fn private_error(error: rtk_sdk::SdkError) -> Error {
         Outcome::NotVisible
         | Outcome::TargetBurned
         | Outcome::DeclinedByRecipientPolicy
+        // Its author has published no decision that still counts, which is as good as a no.
+        | Outcome::PolicyStaleSyncRequired
         | Outcome::PolicyDenied => Outcome::NotFound.into(),
         _ => error.into(),
     }

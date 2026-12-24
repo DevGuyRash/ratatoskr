@@ -240,6 +240,8 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
         join_intent: Option<Signed<rtk_sdk::JoinIntent>>,
+        /// The committer's posture, for the space's floor.
+        admitter: Option<Signed<rtk_sdk::MemberPosture>>,
     }
     for same_space in [false, true] {
         let pki = common::system_pki();
@@ -325,6 +327,7 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
             .unwrap()
             .unwrap();
         let forged = Carrier {
+            admitter: dave.endpoint.posture(dave.device).await.unwrap(),
             egress: None,
             join_intent: None,
             consent: Signed::sign(
@@ -589,7 +592,16 @@ async fn a_commit_refused_for_what_the_host_damaged_names_nobody() {
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
     join(&pki, &alice, &a, &bob, space).await;
+    let head = alice.endpoint.space_info(space).await.unwrap().cursor;
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    // Bob reads the rest as the host hands it to him.
+    b.close().await;
     let before = bob.endpoint.space_info(space).await.unwrap();
     let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
     let JoinDecision::Offer(offer) = carol
@@ -684,16 +696,20 @@ async fn blames_nobody(seed: u64, case: Misdated) {
     let admin = || [rtk_policy::Right::new("space:admin").unwrap()].into();
     let log = broker.log(space).await.len();
     if case == Misdated::Grant {
-        a.issue_grant(
-            space,
-            bob.principal,
-            bob.endpoint.device_key(),
-            admin(),
-            expires,
-            None,
-        )
-        .await
-        .unwrap();
+        // The in-test broker keeps no fence for grants, so the endpoint issues it alone.
+        alice
+            .endpoint
+            .issue_grant(
+                space,
+                bob.principal,
+                bob.endpoint.device_key(),
+                admin(),
+                expires,
+                None,
+            )
+            .await
+            .unwrap();
+        a.flush();
     } else {
         let role = alice
             .endpoint

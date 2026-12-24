@@ -33,7 +33,7 @@ fn main() {
 
 async fn sibling_revocation() {
     use rtk_types::HasOutcome;
-    let (alice, sibling, _) = fixture::member_pair_with_sibling(true).await;
+    let (alice, sibling, receipts) = fixture::member_pair_with_sibling(true).await;
     let a = alice.runtime.endpoint();
     let b = sibling.runtime.endpoint();
     assert_eq!(alice.runtime.principal(), sibling.runtime.principal());
@@ -41,7 +41,7 @@ async fn sibling_revocation() {
     let mut create = fixture::support_create();
     create.history_policy = HistoryPolicy::None;
     let space = completed(alice.call::<ops::SpaceCreate>(&create).await).space;
-    alice.runtime.start_embedded_broker().await.unwrap();
+    receipts.start_broker(&alice.runtime).await;
     let client = alice.runtime.sequencer().await.unwrap();
     // The fixture certified the sibling locally. Publish that device-set change through
     // the principal's journal and identity authority before its space admission: the home
@@ -158,7 +158,7 @@ fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
     }
 }
 async fn members() {
-    let (alice, bob, _) = fixture::member_pair().await;
+    let (alice, bob, receipts) = fixture::member_pair().await;
     let a = alice.runtime.endpoint();
     let b = bob.runtime.endpoint();
     let mut create = fixture::support_create();
@@ -178,7 +178,7 @@ async fn members() {
     };
     let pending = a.admit(*offer).await.unwrap();
     a.bind_native_admission(pending).await.unwrap();
-    alice.runtime.start_embedded_broker().await.unwrap();
+    receipts.start_broker(&alice.runtime).await;
     let client = alice.runtime.sequencer().await.unwrap();
     a.commit_native_change(&client, pending.commit)
         .await

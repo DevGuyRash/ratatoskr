@@ -745,7 +745,7 @@ catalogue! {
     MessageLineage: "message.lineage", 2, MessageRequest => Rce<rtk_proto::MessageLineage>, Read, false, "Read authenticated source references and trust floor after ordinary content and burn gates.";
     MessageDerived: "message.derived", 2, DerivedTextRequest => Committed, Send, false, "Send a derived message with authenticated source taint and inherited retention.";
     Summarize: "summarize", 2, SummaryRequest => Committed, Send, false, "Seal a member-produced summary with authenticated source lineage and inherited retention.";
-    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => Committed, Send, false, "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.";
+    DerivativeConsentPublish: "consent.publish-derivatives", 1, DerivativeConsentRequest => DerivativeConsentView, Send, false, "Publish a monotone in-group derivative-consent projection; relaxation requires consent.derivative-relax.";
     Floor: "floor", 1, FloorRequest => Rce<rtk_delivery::FloorStatus>, Request, false, "Request, grant or yield the broker-enforced rotating send right.";
     CoordinationApply: "coordination.apply", 1, CoordinationRequest => Committed, Request, false, "Sequence a commit-reveal round, workflow or register-history transition.";
     CoordinationGet: "coordination.get", 1, CoordinationGetRequest => Rce<rtk_delivery::CoordinationView>, Read, false, "Read a durable round or workflow with deadline outcomes.";
@@ -758,8 +758,7 @@ catalogue! {
     RequestCancel: "request.cancel", 2, CancelRequest => RequestView, Request, false, "Cancel a request tree with cooperative cleanup.";
     RequestDispute: "request.dispute", 2, DisputeRequest => RequestView, Request, false, "Dispute a result with accountable evidence.";
     RequestResolve: "request.resolve", 2, DisputeRequest => RequestView, Request, false, "Resolve a dispute under the named authority.";
-    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Send a message again that did not leave in time, after reauthorization and under its original idempotency key.";
-    OutboxDrop: "outbox.drop", 1, OutboxRedriveRequest => bool, Request, false, "Drop a message that did not leave in time, and erase its text here.";
+    OutboxRedrive: "outbox.redrive", 1, OutboxRedriveRequest => Committed, Request, false, "Redrive an exhausted immutable send with its original idempotency key after reauthorization.";
     RequestRedrive: "request.redrive", 2, RequestRef => RequestView, Request, false, "Deliberately redrive dead-lettered work after reauthorization.";
     Claim: "claim", 2, ClaimRequest => ClaimResult, Request, false, "Claim work with a fenced generation and lease.";
     ClaimRenew: "claim.renew", 2, ClaimRequest => ClaimResult, Request, false, "Renew the current claim without reviving a stale holder.";

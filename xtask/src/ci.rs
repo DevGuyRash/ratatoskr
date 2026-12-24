@@ -86,9 +86,9 @@ pub fn shared() -> Vec<Part> {
     let mut parts = vec![Part::Gates];
     for (kind, of) in [
         (Part::Lint as fn(Share) -> Part, 2),
-        (Part::Programs, 5),
-        (Part::Tests, 9),
-        (Part::AllFeatures, 5),
+        (Part::Programs, 3),
+        (Part::Tests, 12),
+        (Part::AllFeatures, 4),
     ] {
         parts.extend((1..=of).map(|number| kind(Share { number, of })));
     }
@@ -449,7 +449,10 @@ pub fn run_batch(mut batch: Batch, results: &Path, runner: &Path) -> Result<(), 
                 .any(|b| b.kind != "lib" && b.selection() == p.selection())
         });
         if batch.programs.len() == before || batch.programs.is_empty() {
-            return result;
+            return result.map_err(|failure| {
+                eprintln!("{failure}");
+                format!("cargo test over {before} programs ({label}) failed")
+            });
         }
         eprintln!("xtask ci: running the rest without what did not compile");
     }

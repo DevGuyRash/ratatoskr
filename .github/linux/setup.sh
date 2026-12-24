@@ -8,8 +8,20 @@ sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup 
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
 echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
 sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod
+# One test compares a derivation with OpenSSL's, which knows Argon2 from 3.2 on; Ubuntu has 3.0. Only the
+# program is taken from Homebrew, which the image brings along; nothing is built against it.
+brew=/home/linuxbrew/.linuxbrew/bin/brew
+HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew" install --quiet openssl@3
+mkdir -p "$RUNNER_TEMP/openssl"
+ln -sf "$("$brew" --prefix openssl@3)/bin/openssl" "$RUNNER_TEMP/openssl/openssl"
+"$RUNNER_TEMP/openssl/openssl" version
+printf '%s\n' "$RUNNER_TEMP/openssl" >> "$GITHUB_PATH"
 # Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.
-sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+# The guest boots the same kernel with this machine's /usr, so it reads the setting there and not in /etc.
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /usr/lib/sysctl.d/99-rtk-user-namespaces.conf
+sudo sysctl -p /usr/lib/sysctl.d/99-rtk-user-namespaces.conf
+# The guest makes its accounts from this machine's lists, and Ubuntu's message bus is not in them.
+grep -rqs messagebus /usr/lib/sysusers.d || echo 'u messagebus - "System Message Bus"' | sudo tee /usr/lib/sysusers.d/rtk-messagebus.conf
 # The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.
 # GitHub has machines of two clouds; a kernel without its 9p modules in the image has them in a package.
 kernel="$(uname -r)"

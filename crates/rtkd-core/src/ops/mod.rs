@@ -573,7 +573,6 @@ pub async fn dispatch_with_caller(
         | RequestResolve
         | RequestRedrive
         | OutboxRedrive
-        | OutboxDrop
         | Claim
         | ClaimRenew
         | ClaimRelease

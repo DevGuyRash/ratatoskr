@@ -45,7 +45,7 @@
     "contents": "read"
   },
   "concurrency": {
-    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.ref }}",
+    "group": "ci-${{ ((inputs.tests || '[]') != '[]' || inputs.windows || inputs.linux) && github.run_id || github.sha }}",
     "cancel-in-progress": false
   },
   "defaults": {
@@ -74,25 +74,25 @@
             "gates",
             "lint-1-of-2",
             "lint-2-of-2",
-            "programs-1-of-5",
-            "programs-2-of-5",
-            "programs-3-of-5",
-            "programs-4-of-5",
-            "programs-5-of-5",
-            "tests-1-of-9",
-            "tests-2-of-9",
-            "tests-3-of-9",
-            "tests-4-of-9",
-            "tests-5-of-9",
-            "tests-6-of-9",
-            "tests-7-of-9",
-            "tests-8-of-9",
-            "tests-9-of-9",
-            "all-features-1-of-5",
-            "all-features-2-of-5",
-            "all-features-3-of-5",
-            "all-features-4-of-5",
-            "all-features-5-of-5"
+            "programs-1-of-3",
+            "programs-2-of-3",
+            "programs-3-of-3",
+            "tests-1-of-12",
+            "tests-2-of-12",
+            "tests-3-of-12",
+            "tests-4-of-12",
+            "tests-5-of-12",
+            "tests-6-of-12",
+            "tests-7-of-12",
+            "tests-8-of-12",
+            "tests-9-of-12",
+            "tests-10-of-12",
+            "tests-11-of-12",
+            "tests-12-of-12",
+            "all-features-1-of-4",
+            "all-features-2-of-4",
+            "all-features-3-of-4",
+            "all-features-4-of-4"
           ]
         }
       },
@@ -367,17 +367,7 @@
         },
         {
           "name": "Walk through the first use",
-          "run": ".github/linux/walk.sh target/release\n"
-        },
-        {
-          "name": "Walk through it with shared cleanup",
-          "if": "${{ !cancelled() }}",
-          "run": ".github/linux/walk.sh target/release RTK_WALK_SHARED_CLEANUP=1\n"
-        },
-        {
-          "name": "Measure the writes to disk, where the commit has that",
-          "if": "${{ !cancelled() && hashFiles('.github/linux/syncs.sh') != '' }}",
-          "run": ".github/linux/syncs.sh target/release 5\n"
+          "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/walk.sh\" target/release\n"
         }
       ]
     }

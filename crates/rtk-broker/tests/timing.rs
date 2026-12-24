@@ -46,6 +46,7 @@ fn inseparable(what: &str, a: &[Duration], b: &[Duration]) {
     let n = SAMPLES as f64;
     let critical = (-(0.001f64 / 2.0).ln() / 2.0).sqrt() * (2.0 / n).sqrt();
     let statistic = ks_statistic(a, b);
+    println!("{what}: D = {statistic:.3}, limit {critical:.3}");
     assert!(
         statistic < critical,
         "{what}: the timings separate (D = {statistic:.3} >= {critical:.3})"
@@ -163,8 +164,38 @@ async fn measure(env: Env) {
     broker.stop().await;
 }
 
+/// Time refusals whose lookups keep the runtime busy for two lengths 0.3 ms apart, each held by
+/// `hold` until 25 ms after its request.
+async fn held<F: Future<Output = ()>>(
+    hold: impl Fn(tokio::time::Instant) -> F,
+) -> [Vec<Duration>; 2] {
+    let mut samples = [Vec::new(), Vec::new()];
+    for sample in 0..SAMPLES {
+        for class in [sample % 2, 1 - sample % 2] {
+            let work = Duration::from_micros(100 + 300 * class as u64);
+            let started = tokio::time::Instant::now();
+            while started.elapsed() < work {
+                std::hint::spin_loop();
+            }
+            hold(started + Duration::from_millis(25)).await;
+            samples[class].push(started.elapsed());
+        }
+    }
+    samples
+}
+
+/// The wait itself hides how long the lookup before it took, whatever the store.
+async fn the_wait_hides_the_length_of_a_lookup() {
+    let [short, long] = held(tokio::time::sleep_until).await;
+    // For the record only: a timer alone lets the length through by its phase.
+    println!("timer alone: D = {:.3}", ks_statistic(&short, &long));
+    let [short, long] = held(rtk_broker::hold_refusal).await;
+    inseparable("held refusal", &short, &long);
+}
+
 #[tokio::test]
 async fn private_and_unknown_identifiers_take_the_same_time() {
+    the_wait_hides_the_length_of_a_lookup().await;
     for backend in [Backend::Sqlite, Backend::Postgres] {
         if let Some(env) = Env::new(backend).await {
             measure(env).await;

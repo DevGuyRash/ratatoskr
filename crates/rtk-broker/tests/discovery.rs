@@ -333,6 +333,8 @@ async fn directory(env: Env) {
     let mut back = listed.clone();
     back.generation = Generation(4);
     back.visibility = Discoverability::Unlisted;
+    // Whoever changes the visibility signs the card that goes with it.
+    back.card = Some(space_card(&owner_id, space, "Rust Guild", "systems talk"));
     let expected = back.card.clone().unwrap();
     let reply = owner
         .call(&PolicyChange {
@@ -443,36 +445,35 @@ async fn principal_probation(env: Env) {
     };
     assert_eq!(refused(&linked.call(&publish).await), Outcome::PolicyDenied);
     // Nor does it attach a bridge, even in a space of its own whose roles let it.
-    let space = SpaceId::from_bytes(random16());
     let mut policy = SpacePolicy::new_private(linked_id.principal);
     policy
         .roles
         .get_mut("owner")
         .unwrap()
         .insert(right("bridge:attach"));
-    let created = linked
-        .call(&SpaceCreate {
-            space,
-            epoch: 0,
-            policy,
-        })
-        .await;
+    let own_space = || SpaceCreate {
+        space: SpaceId::from_bytes(random16()),
+        epoch: 0,
+        policy: policy.clone(),
+    };
+    let create = own_space();
+    let created = linked.call(&create).await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
     let bridge = rtk_broker::wire::BridgeDeclare {
-        space,
+        space: create.space,
         registration: rtk_types::RegistrationId::from_bytes([7; 16]),
     };
     assert_eq!(refused(&linked.call(&bridge).await), Outcome::PolicyDenied);
     // Nor is it the bridge that a trusted member attaches.
     let hosting = SpaceId::from_bytes(random16());
-    let mut policy = SpacePolicy::new_private(issuer_id.principal);
-    let owner = policy.roles.get_mut("owner").unwrap();
+    let mut trusted_policy = SpacePolicy::new_private(issuer_id.principal);
+    let owner = trusted_policy.roles.get_mut("owner").unwrap();
     owner.extend(["bridge:attach", "invite"].map(right));
     let created = issuer
         .call(&SpaceCreate {
             space: hosting,
             epoch: 0,
-            policy,
+            policy: trusted_policy,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
@@ -547,6 +548,14 @@ async fn principal_probation(env: Env) {
     );
     let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
     open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
+    // The first space went with the primary that was lost.
+    let create = own_space();
+    let created = linked.call(&create).await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
+    let bridge = rtk_broker::wire::BridgeDeclare {
+        space: create.space,
+        ..bridge
+    };
     open_or_refusal::<AuthorityAck>(&linked.call(&bridge).await)
         .expect("released from probation, its role decides");
     let replay: AuthorityAck = open_or_refusal(&issuer.call(&release).await).unwrap();

@@ -1,17 +1,16 @@
 //! Local API coordination operations (PRD §6.5–6.6, §6.13, §10.1 and §14).
 use super::*;
 use crate::schema::Via;
-use rtk_types::{Generation, MessageRef, Outcome, RequestId, SpaceId, Timestamp};
+use rtk_types::{Generation, MessageRef, Outcome, RequestId, Seq, SpaceId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// A send that did not leave, for its author to send again or to drop (§10.1).
+/// Redrive the original send identified by its caller-chosen idempotency key (§10.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OutboxRedriveRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
-    /// The key the caller sent it with, or the one `daemon.status` lists it under.
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
 }
@@ -83,6 +82,17 @@ pub struct DerivativeConsentRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::DerivativeValue>")]
     pub value: rtk_proto::DerivativeValue,
+}
+
+/// The published decision, and what it means for what its author writes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DerivativeConsentView {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    #[serde(default)]
+    pub explanation: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -17,14 +17,36 @@ use zeroize::Zeroizing;
 /// the destination, so a retry under the same key cannot duplicate anything.
 pub(crate) const NOT_SENT: &str = "request not sent";
 
+/// The diagnostic of a reply that is not released because it is [`coded`].
+pub(crate) const CODED: &str = "the destination answered compressed, which cannot be scrubbed";
+
 /// How a failed call ended, in the effect machine's terms (`rtk_delivery::ExternalResult`):
-/// before any byte was sent, possibly at the destination, or definitely there.
+/// before any byte was sent, possibly with an effect at the destination, or without one.
 pub(crate) fn external_result(error: &Error) -> rtk_delivery::ExternalResult {
     match error.outcome {
         Outcome::OutcomeUnknown { .. } => rtk_delivery::ExternalResult::Ambiguous,
         _ if error.reason == NOT_SENT => rtk_delivery::ExternalResult::PreCallFailure,
         _ => rtk_delivery::ExternalResult::FailedDefinite,
     }
+}
+
+/// Whether a reply's body came compressed, or coded in any other way: its bytes then do not show
+/// what it holds, so no scrubber can release it. The custodian asks for no such reply.
+pub(crate) fn coded(headers: &::http::HeaderMap, body: &[u8]) -> bool {
+    let only = |name, plain: &str| {
+        headers.get_all(name).iter().all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.split(',').map(str::trim).all(|coding| {
+                    coding.is_empty()
+                        || coding.eq_ignore_ascii_case("identity")
+                        || coding.eq_ignore_ascii_case(plain)
+                })
+            })
+        })
+    };
+    !body.is_empty()
+        && !(only(::http::header::CONTENT_ENCODING, "identity")
+            && only(::http::header::TRANSFER_ENCODING, "chunked"))
 }
 
 /// The operator's network policy, resolver and trust roots for the custodian's destinations.
@@ -60,7 +82,9 @@ impl Custodian {
 
     /// Send one adapter-built request to the policy's pinned origin, placing the credential.
     /// A failure before the first byte is a definite failure; after it, `outcome-unknown`.
-    /// The reply, headers and all, is kept in `received` as it arrives (§7.11 Tier L).
+    /// `received` notes whether the request may have taken effect: it did not if it never left or
+    /// was answered with a refusal ([`rtk_delivery::definite_refusal`]). The reply, headers and
+    /// all, is kept there as it arrives (§7.11 Tier L).
     pub(crate) async fn send_http(
         &self,
         manifest: &AdapterManifest,
@@ -105,17 +129,29 @@ impl Custodian {
             ..Limits::default()
         };
         let progress = SendProgress::default();
-        match network.send(request, limits, progress.clone()).await {
+        let earlier = received.sending();
+        let sent = network.send(request, limits, progress.clone()).await;
+        let status = match &sent {
+            Ok(response) => Some(response.status.as_u16()),
+            Err(e) => e.response_status,
+        };
+        if status.is_some_and(rtk_delivery::definite_refusal) {
+            received.untaken(earlier);
+        }
+        match sent {
             Ok(response) => {
                 received.keep_reply(&response.headers, &response.body);
+                if plan.credential && coded(&response.headers, &response.body) {
+                    return Err(Error::failed(CODED));
+                }
                 Ok((response.status.as_u16(), response.body))
             }
             Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
+                received.untaken(earlier);
                 Err(Error::new(e.outcome(), NOT_SENT))
             }
             // The destination answered with a status other than success (a redirect, which is
-            // never followed, included): that answer is definite, and it is the adapter's one
-            // fixed typed error.
+            // never followed, included): the adapter's one fixed typed error.
             Err(e) if e.response_status.is_some_and(|s| !(200..300).contains(&s)) => {
                 Err(crate::adapter::schema::fixed_error())
             }

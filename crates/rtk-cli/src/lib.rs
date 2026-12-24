@@ -115,8 +115,6 @@ pub enum SurfaceError {
     BoundViolated(Param),
     #[error("local API target unavailable")]
     TargetUnavailable,
-    #[error("joining by link is not ready yet in this build")]
-    JoinLinksNotReady,
     #[error("local API authentication rejected")]
     Authentication,
     #[error("local API exchange has an unknown result")]
@@ -166,7 +164,7 @@ impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Malformed | Self::TwoAgents | Self::NoRecoveryKey => Outcome::Malformed,
-            Self::CapabilityAbsent | Self::JoinLinksNotReady => Outcome::CapabilityAbsent,
+            Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },

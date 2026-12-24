@@ -259,6 +259,7 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
         .await
         .unwrap();
+    a.connected(WAIT).await.unwrap();
     alice.endpoint.publish_space(&a, other).await.unwrap();
     let elsewhere = alice.endpoint.space_info(other).await.unwrap().main_thread;
     let note = alice
@@ -334,11 +335,38 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
     );
     a.close().await;
     let a = BrokerClient::start(alice.endpoint.clone(), restored.connector());
+    // What the other space lost holds work as well, so this one is asked for by itself.
     eventually(&alice.endpoint, || async {
-        alice.endpoint.broker_regressed()
+        let trouble = alice.endpoint.trouble(space).await.unwrap();
+        trouble.regressions.iter().any(|(_, known)| known.is_none())
     })
     .await;
+    assert!(alice.endpoint.broker_regressed());
     a.close().await;
+
+    // Somebody whose only device is the one its agents run on can go on too: in its own shell, and it
+    // says so.
+    let held = alice.endpoint.posture(alice.device).await.unwrap().unwrap();
+    let mut posture = held.statement;
+    posture.generation = rtk_types::Generation(posture.generation.0 + 1);
+    posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for controller in &mut posture.controllers {
+        controller.separation = rtk_types::ControllerSeparation::Cc3;
+        controller.on_agent_host = true;
+    }
+    let posture = rtk_proto::Signed::sign(posture, &pki.root).unwrap();
+    alice.endpoint.record_posture(posture).await.unwrap();
+    let proposal = alice.endpoint.propose_acknowledgment(of).await.unwrap();
+    let mut shell = common::confirmed(&alice, proposal).await.statement;
+    shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let shell = rtk_proto::Signed::sign(shell, &key).unwrap();
+    let label = alice.endpoint.confirm_recovery(proposal, shell).await;
+    assert_eq!(
+        label.unwrap(),
+        rtk_sdk::CeremonyLabel::WithoutSeparatedConfirmation
+    );
+    let trouble = alice.endpoint.trouble(space).await.unwrap();
+    assert!(trouble.regressions.iter().all(|(_, known)| known.is_some()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -430,6 +458,68 @@ async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
     for client in clients {
         client.close().await;
     }
+}
+
+/// A busy space refuses to be streamed and answers the read all the same. The device looks caught up
+/// then, so it has to ask for the stream again by itself: what is said later reaches it in the
+/// same session, in that space and in the one it named beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_that_refused_to_be_streamed_is_heard_live_later() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7611, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7612, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let template = pki.template(SpaceTemplate::Team);
+        let created = alice.endpoint.create_space(template, SpaceKind::Group);
+        let space = created.await.unwrap();
+        common::join(&pki, &alice, &a, &bob, space).await;
+        spaces.push(space);
+    }
+    b.close().await;
+    let say = async |space, text: &str| {
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = alice.endpoint.send_text(space, thread, text.into()).await;
+        let id = id.unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+    let hears = async |message| {
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.body(message).await.is_ok()
+        })
+        .await;
+    };
+    let mut missed = Vec::new();
+    for space in &spaces {
+        missed.push(say(*space, "while Bob was away").await);
+    }
+
+    broker.refuse_resumes(spaces[0], 3);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let ClientStatus::Connected { session } = b.status().borrow().clone() else {
+        panic!("connected");
+    };
+    // The reads bring what was missed, although nothing is streamed yet.
+    for message in missed {
+        hears(message).await;
+    }
+    for space in &spaces {
+        hears(say(*space, "live again").await).await;
+    }
+    assert!(
+        matches!(b.status().borrow().clone(), ClientStatus::Connected { session: now } if now == session),
+        "one session for all of it"
+    );
+    a.close().await;
+    b.close().await;
 }
 
 /// While one space can't be read, as when its sequencer is another broker that is away, the session
@@ -566,7 +656,36 @@ async fn a_copy_waits_until_its_source_space_was_read() {
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
-    let source = direct_space(&pki, &alice, &a, &bob).await;
+    // Alice may copy out of the space, and Bob allows copies of messages from Bob.
+    let source = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, source).await;
+    let mut rights = alice
+        .endpoint
+        .authority_view(source, alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.extend(["project", "declassify"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    };
+    let granted = alice
+        .endpoint
+        .publish_authority(source, alice.principal, rules)
+        .await
+        .unwrap();
+    a.wait_accepted(granted, WAIT).await.unwrap();
+    let allowed = bob
+        .endpoint
+        .publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    b.wait_accepted(allowed, WAIT).await.unwrap();
     let solo = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
@@ -855,6 +974,9 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
         let space = w.spaces[0];
         let target = w.says(space, "lost, and gone when it comes back").await;
         let later = w.says(space, "lost, and still there").await;
+        // Whoever burns it does so before Alice's device knows of the loss: from then on it burns
+        // nothing here itself.
+        let request = w.alice.endpoint.request_burn(target).await.unwrap();
         let (waiting, log) = w.loses_from(target.seq).await;
         w.broker.tell_instead(space, target.seq, None);
         let sequenced = w.broker.log(space).await;
@@ -879,11 +1001,10 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
             }
         };
         if let Some((header, annotation)) = burned {
-            let request = w.alice.endpoint.request_burn(target).await.unwrap();
             let tombstone = w.broker.signs(rtk_proto::Tombstone {
                 seq: target.seq,
                 signed_header: header,
-                burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+                burn_authorization: rtk_proto::BurnAuthorization::Explicit(request.clone()),
                 time: w.alice.endpoint.now(),
             });
             let notice = Notice::Burn(tombstone.statement.notice().unwrap());
@@ -907,6 +1028,9 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
                 assert!(w.alice.endpoint.broker_regressed());
                 let trouble = w.alice.endpoint.trouble(space).await.unwrap();
                 assert_eq!(trouble.regressions.len(), 1);
+                // Nor does what the outbox never sees: its notice would take a position, too.
+                let burn = w.client().burn(request.clone()).await;
+                assert_eq!(burn.unwrap_err().outcome(), Outcome::BrokerRecordRegressed);
                 assert_eq!(w.info(space).await.state, SpaceState::Active);
                 assert_eq!(w.broker.log(space).await.len(), log, "nothing went out");
             }

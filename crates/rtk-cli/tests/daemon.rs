@@ -138,10 +138,10 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_opens_a_members_locator_against_the_real_daemon() {
     use rtk_api::dto::*;
-    use support::{Daemon, completed, outcome};
+    use support::{Daemon, completed};
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
-    outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space: up.solo.space,
@@ -161,9 +161,14 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 burn: None,
                 derivative_policy: None,
             })
-            .await,
-        rtk_types::Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let delivered = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let found = completed(
@@ -225,7 +230,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{value}");
             assert_eq!(value["operation"], "locator.resolve");
-            assert_eq!(value["schema"], "cli.json.locator.resolve/4");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/5");
             let result = &value["reply"]["result"];
             match kind {
                 LocatorKind::Message => {
@@ -274,7 +279,7 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema"], "cli.json.dm/7");
+    assert_eq!(value["schema"], "cli.json.dm/8");
     assert_eq!(value["reply"]["outcome"], "not-admitted");
     daemon.stop();
 }
@@ -283,10 +288,10 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_backs_up_restores_and_reads_history() {
     use rtk_api::dto::MessageSendRequest;
-    use support::{Daemon, outcome};
+    use support::Daemon;
     let mut daemon = Daemon::start().await;
     let up = daemon.up().await;
-    outcome(
+    assert!(matches!(
         daemon
             .call::<ops::MessageSend>(&MessageSendRequest {
                 space: up.solo.space,
@@ -306,9 +311,14 @@ async fn binary_backs_up_restores_and_reads_history() {
                 automatic: None,
                 role_mentions: Vec::new(),
             })
-            .await,
-        rtk_types::Outcome::DurablyQueued,
-    );
+            .await
+            .reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let files = rtk_testkit::private_tempdir().unwrap();
     let path = |name: &str| files.path().join(name).to_str().unwrap().to_owned();
     let rtk = async |args: &[&str]| {

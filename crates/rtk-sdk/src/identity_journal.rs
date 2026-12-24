@@ -50,6 +50,8 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 /// The domain control name of a broadcast identity notice.
 pub(crate) const IDENTITY_CONTROL: &str = "rtk-sdk.identity";
 const CURSOR: &[u8] = b"identity-cursor";
+/// Where a read without a session goes on that stopped before the end.
+const APPEAL_CURSOR: &[u8] = b"appeal-cursor";
 const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
     max_size: 256 * 1024,
     max_depth: 24,
@@ -133,8 +135,17 @@ fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
     notice
         .receipt
         .verify(&journal_key(ctx, notice.receipt.statement.principal)?)?;
-    let event = IdentityEvent::from_authority(&notice.event)?
-        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
+        // The broker takes no such entry. Where one is there all the same, this device reads the
+        // journal no further than that, and says so.
+        tracing::error!(
+            target: "rtk_sdk",
+            principal = %notice.receipt.statement.principal,
+            position = notice.receipt.statement.position,
+            "the server's identity journal holds an entry that nobody can read; ask whoever runs the server"
+        );
+        return Err(Outcome::Malformed.into());
+    };
     if notice.receipt.statement.event != notice.event.dedup_key()?.0
         || event.principal() != notice.receipt.statement.principal
     {
@@ -245,13 +256,14 @@ pub(crate) fn recovery_state(
         facts.credential.statement.org,
     ))?
     .ok();
+    let entries = entries(tx, principal, own)?;
     Ok(rtk_identity::replay_recoveries(
-        &entries(tx, principal, own)?,
+        &entries,
         principal,
         &device_set,
         root.as_ref(),
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        now,
+        present(&entries, now),
     )?
     .into_iter()
     .filter(|record| record.announcement == *announcement)
@@ -280,6 +292,25 @@ fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<Journal
     }
     entries.sort_by_key(|entry| entry.position);
     Ok(entries)
+}
+
+/// How far the clock of the broker that dates a journal may be ahead of this device's.
+const JOURNAL_LEAD: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
+
+/// The time to judge `entries` at: `now`, or a little later where the journal already came further.
+/// The broker dates each entry after the one before it and by its own clock. What this device just
+/// journaled there would otherwise not have happened yet.
+fn present(entries: &[JournaledIdentity], now: Timestamp) -> Timestamp {
+    entries
+        .iter()
+        .map(|entry| entry.sequenced_at)
+        .filter(|at| *at <= now.saturating_add(JOURNAL_LEAD))
+        .fold(now, Timestamp::max)
+}
+
+/// The time that this principal's own journal has come to ([`present`]).
+pub(crate) fn own_present(ctx: &Ctx<'_>) -> Result<Timestamp> {
+    Ok(present(&entries(ctx.tx, ctx.principal()?, true)?, ctx.now))
 }
 
 /// The entries of `principal`'s identity journal held here, each authenticated by its receipt
@@ -344,27 +375,36 @@ pub(crate) fn withheld_from(
     {
         return Ok(true);
     }
-    let Some(vetoed) = vetoed(&recoveries) else {
+    let vetoed = vetoed(&recoveries);
+    if vetoed.is_empty() && recoveries.iter().all(|record| record.event.is_some()) {
         return Ok(false);
-    };
+    }
     // Whom that device admitted has no more than it has.
     let through = crate::facts::load(tx, principal)?
         .map(|facts| facts.device_set_with_trust(tx, now, trust))
         .transpose()?
         .and_then(|set| set.recovered_through(device));
-    Ok(vetoed.contains(&device) || through.is_some_and(|through| vetoed.contains(&through)))
+    // Nor has a recovered device that is announced, but not so that anybody could object to it.
+    let hidden = |device| {
+        let mut named = recoveries
+            .iter()
+            .filter(|record| record.announcement.statement.device == Some(device))
+            .peekable();
+        named.peek().is_some() && named.all(|record| record.event.is_none())
+    };
+    Ok(vetoed.contains(&device)
+        || through.is_some_and(|through| vetoed.contains(&through) || hidden(through)))
 }
 
-/// The devices whose recovery met an objection; `None` where there is none.
+/// The devices whose recovery met an objection.
 fn vetoed(
     recoveries: &[rtk_identity::RecoveryRecord],
-) -> Option<std::collections::BTreeSet<rtk_types::DeviceId>> {
-    let vetoed: std::collections::BTreeSet<_> = recoveries
+) -> std::collections::BTreeSet<rtk_types::DeviceId> {
+    recoveries
         .iter()
         .filter(|record| record.state == RecoveryState::Vetoed)
         .filter_map(|record| record.announcement.statement.device)
-        .collect();
-    (!vetoed.is_empty()).then_some(vetoed)
+        .collect()
 }
 
 /// The recovery and re-issuance events of `principal` in the journal entries held here (this
@@ -399,7 +439,7 @@ pub(crate) fn held_recoveries(
         &device_set,
         root.as_ref(),
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        now,
+        present(&held, now),
     )?)
 }
 
@@ -639,13 +679,14 @@ pub(crate) fn custody(
     let device_set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let root =
         crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
+    let entries = entries(ctx.tx, principal, own)?;
     let records = rtk_identity::replay_custody(
-        &entries(ctx.tx, principal, own)?,
+        &entries,
         principal,
         &device_set,
         root.as_ref(),
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        ctx.now,
+        present(&entries, ctx.now),
     )?;
     Ok((records, device_set.active_devices().collect()))
 }
@@ -926,6 +967,14 @@ pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Resul
             certificate,
             signer,
         } => {
+            // Whom the recovery code admitted comes in with its announcement alone, which opens the
+            // window to object (§4.6).
+            if matches!(
+                certificate.statement.admitted_by,
+                rtk_proto::Admitter::RecoverySigner(_)
+            ) {
+                return Ok(());
+            }
             if facts
                 .chain
                 .iter()
@@ -1130,6 +1179,7 @@ fn replay(
             event: event.clone(),
         });
     }
+    let now = present(&entries, ctx.now);
     // A principal whose credential carries no controller set (§4.1 attaches one for agents and
     // services) has no controller statement in effect: its recovery events, their vetoes and
     // its device-set changes are what its journal decides, by the recovery evaluator alone.
@@ -1144,7 +1194,7 @@ fn replay(
                 &device_set,
                 root.as_ref(),
                 rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-                ctx.now,
+                now,
             )?,
             revocations: Vec::new(),
             contests: Vec::new(),
@@ -1170,7 +1220,7 @@ fn replay(
         recorded: &recorded,
         verifier: ctx.inner.webauthn(),
     };
-    Ok(rtk_identity::replay_identity(&entries, &cx, ctx.now)?)
+    Ok(rtk_identity::replay_identity(&entries, &cx, now)?)
 }
 
 /// Dry-run a candidate event at `ctx.now` against this principal's journal, so a statement the
@@ -1316,12 +1366,14 @@ enum Submission {
 impl Endpoint {
     /// Journal one of this principal's identity events at its sequencer, record the receipt
     /// and broadcast the event into every space it belongs to. The event must already be what
-    /// the caller means: the dry run refuses what the evaluators would refuse.
+    /// the caller means: the dry run refuses what the evaluators would refuse. `access` is this
+    /// device's as the principal's identity authority, for what no other device may journal.
     async fn submit_identity(
         &self,
         client: &BrokerClient,
         event: IdentityEvent,
         submission: Submission,
+        access: Option<AuthorityAccess>,
     ) -> Result<IdentityState> {
         let authority = event.to_authority()?;
         let check = event.clone();
@@ -1372,7 +1424,7 @@ impl Endpoint {
             .request(
                 &IdentitySubmit {
                     event: authority.clone(),
-                    authority: None,
+                    authority: access,
                 },
                 SUBMIT_TIMEOUT,
             )
@@ -1408,6 +1460,7 @@ impl Endpoint {
                     client,
                     IdentityEvent::ControllerVeto(statement),
                     Submission::Veto(target),
+                    None,
                 )
                 .await?;
                 Ok(ControllerWrite::Applied)
@@ -1432,6 +1485,7 @@ impl Endpoint {
                         client,
                         IdentityEvent::Statement(statement),
                         Submission::Statement(digest),
+                        None,
                     )
                     .await?;
                 write_of(&state, digest)
@@ -1448,6 +1502,7 @@ impl Endpoint {
             client,
             IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)),
             Submission::Veto(target),
+            None,
         )
         .await?;
         Ok(())
@@ -1469,17 +1524,28 @@ impl Endpoint {
     }
 
     /// Journal an identity record signed elsewhere: a recovery-signer veto signed by the native
-    /// recovery client, an identity-authority veto, or a recovery announcement (§4.6, §12.9).
+    /// recovery client, an identity-authority veto, or a device's replacement (§4.6, §12.9). A
+    /// recovery by code goes through [`Self::authority_submit`]; from the recovered device the broker
+    /// takes again only what the authority journaled.
     pub async fn submit_identity_record(
         &self,
         client: &BrokerClient,
         record: IdentityRecord,
     ) -> Result<IdentityState> {
+        self.submit_record(client, record, None).await
+    }
+
+    async fn submit_record(
+        &self,
+        client: &BrokerClient,
+        record: IdentityRecord,
+        access: Option<AuthorityAccess>,
+    ) -> Result<IdentityState> {
         let submission = match record.target() {
             Some(target) => Submission::Veto(target),
             None => Submission::Record,
         };
-        self.submit_identity(client, IdentityEvent::Record(record), submission)
+        self.submit_identity(client, IdentityEvent::Record(record), submission, access)
             .await
     }
 
@@ -1597,6 +1663,24 @@ impl Endpoint {
             settle(ctx).map(drop)
         })
         .await
+    }
+
+    /// The journal position after which this device goes on reading without a session; 0 where the
+    /// last such read came to the end (§4.6).
+    pub async fn appeal_read_through(&self) -> Result<u64> {
+        self.run(|ctx| {
+            Ok(ctx
+                .tx
+                .get::<u64>(kind::SINGLETON, APPEAL_CURSOR)?
+                .unwrap_or(0))
+        })
+        .await
+    }
+
+    /// Note it.
+    pub async fn set_appeal_read_through(&self, position: u64) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(kind::SINGLETON, APPEAL_CURSOR, &position))
+            .await
     }
 
     /// Where each controller key of `principal`'s set is, as seen from `device`, from the journal
@@ -1934,8 +2018,9 @@ impl Endpoint {
     }
 
     /// As the org identity authority of `access`'s principal, journal its own `record` there:
-    /// a re-issuance or the re-establishment of a contested controller set it announces, or its
-    /// veto of a one-key set's change (§4.6, §12.9). Returns the journaled notice.
+    /// a re-issuance or the re-establishment of a contested controller set it announces, a recovery
+    /// by code it admitted, or its veto of a one-key set's change (§4.6, §12.9). Returns the
+    /// journaled notice.
     pub async fn authority_submit(
         &self,
         client: &BrokerClient,
@@ -1946,10 +2031,11 @@ impl Endpoint {
         if own.principal() != principal {
             return Err(Outcome::Malformed.into());
         }
-        // The authority's own principal journals it like any of its events.
+        // The authority's own principal journals it like any of its events, and the broker asks for
+        // the access where the authority alone may.
         if principal == self.run(|ctx| ctx.principal()).await? {
             let event = IdentityEvent::Record(own.clone()).to_authority()?;
-            self.submit_identity_record(client, own).await?;
+            self.submit_record(client, own, Some(access)).await?;
             return self
                 .run(move |ctx| {
                     entries_of(ctx.tx, principal, true)?

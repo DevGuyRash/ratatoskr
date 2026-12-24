@@ -22,7 +22,8 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const REVIEWED: [&str; 8] = [
+const REVIEWED: [&str; 9] = [
+    "acme-http",
     "jwt",
     "git-commit",
     "sshsig",
@@ -1884,9 +1885,24 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
     assert_eq!(before.0, Some(3));
 
     // An import that waits for its activation, and one its creator prepares for the old key.
-    let waiting = policy(&creator, first, SecretKind::Token, vec![], None, env.now());
+    let order = bound(
+        "acme-http",
+        "create_order",
+        "acme",
+        rtk_secrets::policy::Destination::Origin {
+            origin: "https://api.acme.test".into(),
+            identity_pin: [3; 32],
+        },
+        MraClass::Mra3,
+        EffectClass::E3,
+    );
+    let token = || {
+        let uses = vec![order.clone()];
+        policy(&creator, first, SecretKind::Token, uses, None, env.now())
+    };
+    let waiting = token();
     let value = format!("tok_{}", data_encoding::HEXLOWER.encode(&random32()));
-    let late = policy(&creator, first, SecretKind::Token, vec![], None, env.now());
+    let late = token();
     let request = creator.request(
         &waiting,
         IngestOrigin::Import,
@@ -1961,14 +1977,33 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
         env.now(),
     );
     stale.recipients[0].custodian_key = first;
+    let waits = sender
+        .put(&creator.context(), stale, value.clone().into_bytes().into())
+        .await;
+    assert!(
+        matches!(waits, IngestAnswer::PendingActivation { .. }),
+        "{waits:?}"
+    );
+    let confirmation = creator.confirm(&approver, late.handle, late.generation, env.now());
     let stale = sealed(
         sender
-            .put(&creator.context(), stale, value.clone().into_bytes().into())
+            .activate(
+                &creator.context(),
+                late.handle,
+                &confirmation,
+                &approver.verifying_key(),
+                &[],
+            )
             .await,
     );
+    let mut confirmed = creator.facts(IngestOrigin::ImportFromDevice);
+    confirmed.activation = Some(rtk_custodian::protocol::DeviceActivation {
+        confirmation,
+        device_key: approver.verifying_key(),
+    });
     assert_eq!(
         custodian
-            .accept(stale, creator.facts(IngestOrigin::ImportFromDevice))
+            .accept(stale, confirmed)
             .await
             .unwrap_err()
             .outcome,

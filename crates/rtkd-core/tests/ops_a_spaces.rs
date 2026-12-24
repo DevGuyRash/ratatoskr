@@ -112,10 +112,14 @@ async fn a_space_created_after_up_is_published_to_the_running_broker() {
     input["text"] = "created after broker attachment".into();
     input["idempotency_key"] = serde_json::json!(rtk_types::RequestId::from_bytes([139; 16]));
     let request: MessageSendRequest = serde_json::from_value(input).unwrap();
-    outcome(
-        daemon.call::<MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let search = SearchRequest {
         space: Some(space),
         query: request.text.clone(),

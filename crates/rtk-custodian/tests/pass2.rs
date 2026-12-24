@@ -1095,6 +1095,7 @@ async fn proxy_get(
         .header("host", origin.strip_prefix("https://").unwrap())
         .header("authorization", format!("Bearer {placeholder}"))
         .header("x-placeholder", placeholder)
+        .header("accept-encoding", "gzip")
         .body(http_body_util::Full::new(bytes::Bytes::new()))
         .unwrap();
     sender.ready().await.unwrap();
@@ -1137,6 +1138,7 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
                 seen.authorization.as_deref(),
                 Some(format!("Bearer {value}").as_str())
             );
+            assert!(!seen.headers.iter().any(|(k, _)| k == "accept-encoding"));
             if seen.path == "/api/start" {
                 Reply::Raw(302, vec![("location", "/api/final".into())], vec![])
             } else {
@@ -1673,6 +1675,109 @@ fn pass_through_policy(
     );
     p.acknowledgments.reveal_equivalent = true;
     (p, clause)
+}
+
+/// §7.11 scrubbing: a destination that compresses the value it returns, though nobody asked for
+/// it, hands the tool nothing that unpacks to it. Uncompressed, the same reply is scrubbed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compressed_echo_never_reaches_the_tool() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let api =
+        rtk_testkit::destinations::EchoingDestination::start(&ca, http::header::AUTHORIZATION)
+            .await;
+    // The name the tool's client asks its session for.
+    let origin = api
+        .url("")
+        .trim_end_matches('/')
+        .replace("127.0.0.1", "localhost");
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let destination = rtk_secrets::policy::Destination::Origin {
+        origin: origin.clone(),
+        identity_pin: [0; 32],
+    };
+    let (p, clause) = pass_through_policy(&custodian, &creator, destination, 10, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &clause,
+        Some(grant(&creator, &p, &clause, env.now())),
+        params(&[]),
+    )
+    .await;
+    let (status, body) = session.request_full(&origin, "/raw").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, format!("Bearer {}", p.handle).into_bytes());
+    let (status, headers, body) = session.respond(&origin, "/gzip").await;
+    assert_ne!(status, 200);
+    assert!(!headers.iter().any(|(name, _)| name == "content-encoding"));
+    assert!(
+        !body.windows(2).any(|bytes| bytes == [0x1f, 0x8b]),
+        "no gzip stream reached the tool"
+    );
+    session.tasks.shutdown().await;
+}
+
+/// §7.11: a creator's limit on the path holds for a tool that would leave it: by a longer name, an
+/// encoded slash, or a header that some servers read in place of the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_limit_cannot_be_left() {
+    use rtk_secrets::policy::UseForm;
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (mut p, mut clause) =
+        pass_through_policy(&custodian, &creator, fake.destination(), 10, env.now());
+    if let UseForm::Contained { path_prefix, .. } = &mut clause.form {
+        *path_prefix = Some("/v1".into());
+    }
+    p.uses = vec![clause.clone()];
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+    let mut session = LiveSession::start(
+        &env,
+        &custodian,
+        1,
+        &p,
+        &clause,
+        Some(grant(&creator, &p, &clause, env.now())),
+        params(&[]),
+    )
+    .await;
+    assert_eq!(session.request(&fake.origin, "/v1/orders").await, 200);
+    for path in ["/v1-admin", "/v1/..%2fadmin"] {
+        assert_ne!(session.request(&fake.origin, path).await, 200, "{path}");
+    }
+    let mut client = proxy_client(&session.info, &fake.origin, &mut session.tasks).await;
+    let rerouted = http::Request::builder()
+        .uri("/v1/orders")
+        .header("host", fake.origin.strip_prefix("https://").unwrap())
+        .header(
+            "authorization",
+            format!("Bearer {}", session.info.placeholder),
+        )
+        .header("x-original-url", "/admin")
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    client.ready().await.unwrap();
+    assert_ne!(client.send_request(rerouted).await.unwrap().status(), 200);
+    assert_eq!(
+        fake.seen().len(),
+        1,
+        "only the request within the limit left"
+    );
+    session.tasks.shutdown().await;
 }
 
 /// §17.5, §25 F2: a confined cell lifts nothing while the custodian's own construction is not

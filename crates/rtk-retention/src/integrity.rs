@@ -62,6 +62,9 @@ pub struct BurnVerification<'a> {
     pub devices: &'a DeviceRoster,
     pub annotation: &'a SignedAnnotation,
     pub envelope: &'a Envelope,
+    /// How far the caller has applied the policy that headers name. The sequencer counts it apart
+    /// from the envelope's generation, so the two are not comparable (§4.10).
+    pub applied_generation: rtk_types::Generation,
     pub effective_burn: &'a rtk_proto::HeaderBurnClass,
     pub recipient_endpoints: &'a BTreeSet<DeviceId>,
     pub receipts: &'a [Signed<Receipt>],
@@ -214,7 +217,7 @@ fn verify_authorization(
         "annotation binding",
     )?;
     require(t.time >= a.delivered_at, "burn predates sequencing")?;
-    if c.envelope.generation < h.policy_generation {
+    if c.applied_generation < h.policy_generation {
         return Err(Error::Unverifiable("policy predates signed message"));
     }
     require(

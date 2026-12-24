@@ -27,6 +27,13 @@ on_both! {
     an_authority_expels_a_member_and_nobody_else_can => expelled;
     the_device_a_person_decides_on_is_removed_only_on_a_decision => decided_removal;
     a_device_a_recovery_removed_still_objects_to_it => appealed;
+    a_recovered_device_objects_to_the_recovery_published_with_its_own => recovered_twice;
+    an_objection_reaches_the_next_recovery_with_a_stolen_code => recovered_again;
+    only_the_authority_announces_a_recovery => recovery_by_a_device;
+    each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
+    a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
+    a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
+    an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
@@ -500,8 +507,12 @@ async fn evidence_gap(env: Env) {
     broker.stop().await;
 }
 
-/// The change to the next recovery code that the recovery of `device` with `code` announces.
-fn spent(code: &rtk_crypto::SigningKey, device: &Identity) -> rtk_identity::SpentCode {
+/// The change to the next recovery code that the recovery of `device` with `code` announces, and that
+/// next code.
+fn spent(
+    code: &rtk_crypto::SigningKey,
+    device: &Identity,
+) -> (rtk_identity::SpentCode, rtk_crypto::SigningKey) {
     let next = rtk_crypto::SigningKey::generate(
         &mut rtk_crypto::OsRng,
         rtk_crypto::KeyClass::RecoverySigner,
@@ -511,14 +522,15 @@ fn spent(code: &rtk_crypto::SigningKey, device: &Identity) -> rtk_identity::Spen
         new_key: next.verifying_key(),
         rotated_at: now(),
     };
-    rtk_identity::SpentCode {
+    let spent = rtk_identity::SpentCode {
         signer: code.verifying_key(),
         device_signature: device
             .key
             .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
             .unwrap(),
         rotation: rtk_proto::Signed::sign(rotation, code).unwrap(),
-    }
+    };
+    (spent, next)
 }
 
 /// The key of a further device takes away no device that holds the principal's controllers, with
@@ -642,11 +654,14 @@ async fn decided_removal(env: Env) {
             named: Signed::sign(named, &code).unwrap(),
             standing: stated(&returned, "new phone", false, Some(&controllers[2])),
         }),
-        code: Some(spent(&code, &returned)),
+        code: Some(spent(&code, &returned).0),
     };
     // The daemon the principal began on states itself before anything else is journaled.
     let standing = IdentityRecord::DeviceStanding;
     let mut journal = 0;
+    let digest = listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
     for record in [
         standing(stated(&founder, "server", true, None)),
         recovery,
@@ -654,20 +669,18 @@ async fn decided_removal(env: Env) {
         standing(stated(&tablet, "tablet", false, Some(&controllers[1]))),
         standing(stated(&further, "server", true, None)),
     ] {
+        let authority = record
+            .is_recovery_by_code()
+            .then(|| env.org.authority_access(principal, now()));
         let event = IdentityEvent::Record(record).to_authority().unwrap();
-        let reply = session
-            .call(&IdentitySubmit {
-                event,
-                authority: None,
-            })
-            .await;
+        let reply = session.call(&IdentitySubmit { event, authority }).await;
         let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap().receipt;
         journal = receipt.statement.position;
     }
     let publication = env.org.sign_as_authority(KtPublication {
         org: env.org.id,
         entry,
-        previous: None,
+        previous: Some(digest),
         journal,
         issued_at: now(),
     });
@@ -738,7 +751,8 @@ async fn decided_removal(env: Env) {
         let reply = stolen
             .call(&DecidedRemoval {
                 revocation: revocation(&phone),
-                ground,
+                ground: Some(ground),
+                removal: None,
             })
             .await;
         assert_eq!(refused(&reply), Outcome::SeparationRequired);
@@ -751,7 +765,8 @@ async fn decided_removal(env: Env) {
     let reply = stolen
         .call(&DecidedRemoval {
             revocation: revocation(&returned),
-            ground: RemovalGround::Administrator,
+            ground: Some(RemovalGround::Administrator),
+            removal: None,
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
@@ -760,7 +775,8 @@ async fn decided_removal(env: Env) {
     let reply = stolen
         .call(&DecidedRemoval {
             revocation: revocation(&phone),
-            ground: confirmed(&phone, &phone, yes, apart),
+            ground: Some(confirmed(&phone, &phone, yes, apart)),
+            removal: None,
         })
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
@@ -769,7 +785,8 @@ async fn decided_removal(env: Env) {
         let reply = session
             .call(&DecidedRemoval {
                 revocation: revocation(device),
-                ground: RemovalGround::Administrator,
+                ground: Some(RemovalGround::Administrator),
+                removal: None,
             })
             .await;
         open_or_refusal::<AuthorityAck>(&reply).unwrap();
@@ -883,11 +900,16 @@ async fn appealed(env: Env) {
         authority: None,
         certificate: Some(thief.certificate.clone()),
         controllers: None,
-        code: Some(spent(&code, &thief)),
+        code: Some(spent(&code, &thief).0),
     };
-    let reply = session.call(&submit(announced)).await;
+    let announced = IdentitySubmit {
+        authority: Some(env.org.authority_access(principal, now())),
+        ..submit(announced)
+    };
+    let reply = session.call(&announced).await;
     let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap().receipt;
-    // Two devices rotate their keys after that. In the log each then is its own admitter (§4.5).
+    // Two devices rotate their keys after that, one of them twice. In the log each then is its own
+    // admitter (§4.5).
     let mut position = receipt.statement.position;
     let mut rotated = async |device: &Identity| {
         let mut later = env.org.device_of(principal);
@@ -914,7 +936,8 @@ async fn appealed(env: Env) {
         position = receipt.statement.position;
         later
     };
-    let further = rotated(&further).await;
+    let between = rotated(&further).await;
+    let further = rotated(&between).await;
     let thief = rotated(&thief).await;
     let (publish, _) = publication(
         &[&founder, &phone, &further, &thief],
@@ -924,7 +947,22 @@ async fn appealed(env: Env) {
     let reply = session.call(&publish).await;
     open_or_refusal::<KtPublished>(&reply).unwrap();
     let mut stolen = Client::connect(broker.addr, &env.ca, &thief).await;
-    let reply = stolen.call(&revocation(&founder)).await;
+    // The broker journals what the remover signed with the revocation, and takes it from nobody else.
+    let decided = |signer: &rtk_crypto::SigningKey| {
+        let removal = DeviceSetRemoval {
+            principal,
+            device: founder.device,
+            removed_at: now(),
+        };
+        DecidedRemoval {
+            revocation: revocation(&founder),
+            ground: None,
+            removal: Some(Signed::sign(removal, signer).unwrap()),
+        }
+    };
+    let reply = stolen.call(&decided(&phone.key)).await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    let reply = stolen.call(&decided(&thief.key)).await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
 
     let https = Https::new(broker.addr, &env.ca);
@@ -934,9 +972,10 @@ async fn appealed(env: Env) {
         (reply.status == 200)
             .then(|| rtk_codec::from_slice::<Vec<IdentityLogEntry>>(&reply.body).unwrap())
     };
-    let read = |device: &Identity| {
+    let read = |device: &Identity, after| {
         let read = RecoveryRead {
             principal,
+            after,
             at: now(),
         };
         RecoveryAppeal::Read(Signed::sign(read, &device.key).unwrap())
@@ -944,15 +983,27 @@ async fn appealed(env: Env) {
     let stranger = env.org.identity();
     for nobody in [&stranger, &earlier, &thief] {
         assert!(
-            appeal(read(nobody))
+            appeal(read(nobody, 0))
                 .await
                 .is_none_or(|entries| entries.is_empty())
         );
     }
     // With the recovery comes every other change of the device set.
-    let entries = appeal(read(&founder)).await.unwrap();
-    assert_eq!(entries.len(), 3);
+    let entries = appeal(read(&founder, 0)).await.unwrap();
+    let rest = read(&founder, receipt.statement.position);
+    assert_eq!(appeal(rest).await.unwrap(), entries[1..]);
+    let end = read(&founder, entries[4].receipt.statement.position);
+    assert!(appeal(end).await.unwrap().is_empty());
+    assert_eq!(entries.len(), 5);
     assert_eq!(entries[0].receipt, receipt);
+    let rtk_proto::AuthorityEvent::IdentityRecord { record, .. } = &entries[4].event else {
+        panic!("no identity record");
+    };
+    assert!(matches!(
+        IdentityRecord::decode(record),
+        Ok(IdentityRecord::DeviceSet(DeviceSetChange::Removed { removal, .. }))
+            if removal.statement.device == founder.device
+    ));
 
     let event = recovery_event(
         principal,
@@ -980,6 +1031,14 @@ async fn appealed(env: Env) {
         }
     };
     let digest = event.digest().unwrap();
+    // What the recovered device itself journals against its recovery is no objection.
+    let own = DeviceControllerVeto {
+        principal,
+        change: digest,
+    };
+    let own = IdentityRecord::DeviceVeto(Signed::sign(own, &thief.key).unwrap());
+    let reply = stolen.call(&submit(own)).await;
+    open_or_refusal::<IdentityReceipt>(&reply).unwrap();
     for refused in [
         object(&earlier, digest),
         object(&thief, digest),
@@ -990,7 +1049,7 @@ async fn appealed(env: Env) {
     ] {
         assert!(appeal(refused).await.is_none());
     }
-    for device in [&founder, &further] {
+    for device in [&founder, &between, &further] {
         assert_eq!(appeal(object(device, digest)).await.unwrap().len(), 1);
     }
 
@@ -1006,12 +1065,601 @@ async fn appealed(env: Env) {
     assert_eq!(again.err(), Some(Outcome::PolicyDenied));
 
     // Whoever objects too late is told so, and nobody else learns that there was anything.
+    // The clock stands still, so each entry is a millisecond later than the one before it: a second
+    // more takes the time past the window's end.
     clock.advance(rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW);
-    for (late, status) in [(&further, 410), (&stranger, 404)] {
+    clock.advance(rtk_types::DurationMs::from_secs(1));
+    for (late, status) in [(&phone, 410), (&stranger, 404)] {
         let body = rtk_codec::to_vec(&object(late, digest)).unwrap();
         let reply = https.request("POST", "/v1/recovery", body, &[]).await;
         assert_eq!(reply.status, status);
     }
+}
+
+/// The recovery of `device` with `code`: what announces it, and the next code.
+fn recovery(
+    device: &mut Identity,
+    founder: &Identity,
+    code: &rtk_crypto::SigningKey,
+) -> (rtk_identity::IdentityRecord, rtk_crypto::SigningKey) {
+    let admitted_by = rtk_proto::Admitter::RecoverySigner(founder.principal);
+    device.certificate = certificate(
+        founder.principal,
+        device.device,
+        &device.key,
+        admitted_by,
+        code,
+    );
+    device.credential = founder.credential.clone();
+    let (spent, next) = spent(code, device);
+    let announcement = rtk_identity::RecoveryAnnouncement::recovered(&device.certificate.statement);
+    let record = rtk_identity::IdentityRecord::Recovery {
+        announcement: rtk_proto::Signed::sign(announcement, &device.key).unwrap(),
+        authority: None,
+        certificate: Some(device.certificate.clone()),
+        controllers: None,
+        code: Some(spent),
+    };
+    (record, next)
+}
+
+/// What the broker answers on `record` from a device in `session`, as it is or as its authority.
+async fn offered(
+    env: &Env,
+    session: &mut Client,
+    record: rtk_identity::IdentityRecord,
+    as_authority: bool,
+) -> Result<rtk_proto::Signed<rtk_broker::wire::IdentitySequenced>, Outcome> {
+    let authority = as_authority.then(|| env.org.authority_access(record.principal(), now()));
+    let event = rtk_identity::IdentityEvent::Record(record)
+        .to_authority()
+        .unwrap();
+    let reply = session.call(&IdentitySubmit { event, authority }).await;
+    open_or_refusal::<IdentityReceipt>(&reply).map(|reply| reply.receipt)
+}
+
+/// Journal `record` in `session` as its authority, and return where and when.
+async fn journaled(
+    env: &Env,
+    session: &mut Client,
+    record: rtk_identity::IdentityRecord,
+) -> (u64, rtk_types::Timestamp) {
+    let receipt = offered(env, session, record, true).await.unwrap();
+    (receipt.statement.position, receipt.statement.sequenced_at)
+}
+
+/// Where the journal of the principal of `session` ends.
+async fn journal_end(session: &mut Client) -> u64 {
+    let read = rtk_broker::wire::IdentityLogRead {
+        principal: session.id.principal,
+        after: 0,
+        authority: None,
+        space: None,
+        org: None,
+    };
+    let reply = session.call(&read).await;
+    open_or_refusal::<rtk_broker::wire::IdentityLog>(&reply)
+        .unwrap()
+        .through
+}
+
+/// The log names `devices` now, as of `journal`: the digest of that entry, or why it was refused.
+async fn listed(
+    env: &Env,
+    session: &mut Client,
+    devices: &[&Identity],
+    previous: Option<[u8; 32]>,
+    journal: u64,
+) -> Result<[u8; 32], Outcome> {
+    let certificates: Vec<_> = devices.iter().map(|device| &device.certificate).collect();
+    let entry = kt_entry_of(devices[0].principal, &devices[0].credential, &certificates);
+    let digest = rtk_broker::wire::kt_entry_digest(&entry).unwrap();
+    let publication = env.org.sign_as_authority(KtPublication {
+        org: env.org.id,
+        entry,
+        previous,
+        journal,
+        issued_at: now(),
+    });
+    let reply = session.call(&KtPublish { publication }).await;
+    open_or_refusal::<KtPublished>(&reply).map(|_| digest)
+}
+
+/// What the broker answers `by`, without a session, on its objection to the recovery of `device` that
+/// was journaled `at`.
+async fn objects(
+    env: &Env,
+    address: std::net::SocketAddr,
+    by: &Identity,
+    device: &Identity,
+    at: rtk_types::Timestamp,
+) -> u16 {
+    let event = rtk_identity::recovery_event(
+        by.principal,
+        rtk_identity::RecoveryEventKind::RecoveredWithRecoveryKey,
+        Some(device.device),
+        None,
+        device.certificate.statement.issued_at,
+        at,
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+    )
+    .unwrap();
+    let veto = rtk_identity::DeviceControllerVeto {
+        principal: by.principal,
+        change: event.digest().unwrap(),
+    };
+    let veto = rtk_proto::Signed::sign(veto, &by.key).unwrap();
+    let body = rtk_codec::to_vec(&rtk_broker::wire::RecoveryAppeal::Object(veto)).unwrap();
+    let https = Https::new(address, &env.ca);
+    https
+        .request("POST", "/v1/recovery", body, &[])
+        .await
+        .status
+}
+
+fn removal_of(device: &Identity) -> RevokeSubmit {
+    RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: device.principal,
+            device: device.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    }
+}
+
+fn recovery_code() -> rtk_crypto::SigningKey {
+    rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::RecoverySigner)
+}
+
+/// §4.6: the thief's first recovery removes a device, which objects. The code that recovery brought
+/// gets the thief no further: the next device it brings removes nobody either.
+async fn recovered_again(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut laptop = env.org.device_of(founder.principal);
+    laptop.certificate = certificate(
+        founder.principal,
+        laptop.device,
+        &laptop.key,
+        rtk_proto::Admitter::Device(founder.device),
+        &founder.key,
+    );
+    laptop.credential = founder.credential.clone();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let all = [&founder, &laptop];
+    let digest = listed(&env, &mut session, &all, None, 0).await.unwrap();
+
+    let mut first = env.org.device_of(founder.principal);
+    let (record, next) = recovery(&mut first, &founder, &recovery_code());
+    let (position, at) = journaled(&env, &mut session, record).await;
+    let all = [&founder, &laptop, &first];
+    let digest = listed(&env, &mut session, &all, Some(digest), position)
+        .await
+        .unwrap();
+    let mut thief = Client::connect(broker.addr, &env.ca, &first).await;
+    let reply = thief.call(&removal_of(&laptop)).await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert_eq!(objects(&env, broker.addr, &laptop, &first, at).await, 200);
+
+    let mut second = env.org.device_of(founder.principal);
+    let (record, _) = recovery(&mut second, &founder, &next);
+    let (position, _) = journaled(&env, &mut session, record).await;
+    let all = [&founder, &first, &second];
+    listed(&env, &mut session, &all, Some(digest), position)
+        .await
+        .unwrap();
+    let mut thief = Client::connect(broker.addr, &env.ca, &second).await;
+    let reply = thief.call(&removal_of(&founder)).await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+}
+
+/// §4.6: a device of the person announces no recovery by code, in whatever dress, and the journal does
+/// not move. Its authority does, and the recovered device then gets the first receipt for the same
+/// bytes. A surviving device goes on announcing a replacement.
+async fn recovery_by_a_device(env: Env) {
+    use rtk_identity::{
+        AnnouncementSigner, DeviceSetChange, IdentityRecord, RecoveryAnnouncement,
+        RecoveryEventKind,
+    };
+    use rtk_proto::Signed;
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let digest = listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let code = recovery_code();
+    let mut device = env.org.device_of(founder.principal);
+    let (genuine, _) = recovery(&mut device, &founder, &code);
+    let IdentityRecord::Recovery {
+        announcement,
+        certificate,
+        controllers,
+        code: spent,
+        ..
+    } = genuine.clone()
+    else {
+        panic!("no recovery");
+    };
+    let replacement = RecoveryAnnouncement {
+        kind: RecoveryEventKind::NewDevice,
+        signer: AnnouncementSigner::Device(founder.device),
+        approving_device: Some(founder.device),
+        ..announcement.statement.clone()
+    };
+    let replacement = Signed::sign(replacement, &founder.key).unwrap();
+    let bare = |announcement: &Signed<RecoveryAnnouncement>| IdentityRecord::Recovery {
+        announcement: announcement.clone(),
+        authority: None,
+        certificate: None,
+        controllers: None,
+        code: None,
+    };
+    let admitted = IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+        certificate: certificate.clone().unwrap(),
+        signer: code.verifying_key(),
+    });
+    for disguised in [
+        genuine.clone(),
+        IdentityRecord::Recovery {
+            announcement: announcement.clone(),
+            authority: Some(env.org.anchor.authorities[0].clone()),
+            certificate: certificate.clone(),
+            controllers: controllers.clone(),
+            code: spent.clone(),
+        },
+        IdentityRecord::Recovery {
+            announcement: replacement.clone(),
+            authority: None,
+            certificate,
+            controllers,
+            code: spent,
+        },
+        bare(&announcement),
+        admitted.clone(),
+    ] {
+        let answer = offered(&env, &mut session, disguised, false).await;
+        assert_eq!(answer.err(), Some(Outcome::PolicyDenied));
+        assert_eq!(journal_end(&mut session).await, 0);
+    }
+    // Not even its authority lets a device in beside its announcement.
+    let answer = offered(&env, &mut session, admitted, true).await;
+    assert_eq!(answer.err(), Some(Outcome::PolicyDenied));
+    offered(&env, &mut session, bare(&replacement), false)
+        .await
+        .unwrap();
+
+    let first = offered(&env, &mut session, genuine.clone(), true)
+        .await
+        .unwrap();
+    let position = first.statement.position;
+    listed(
+        &env,
+        &mut session,
+        &[&founder, &device],
+        Some(digest),
+        position,
+    )
+    .await
+    .unwrap();
+    let mut recovered = Client::connect(broker.addr, &env.ca, &device).await;
+    let again = offered(&env, &mut recovered, genuine, false).await.unwrap();
+    assert_eq!(again.statement, first.statement);
+    assert_eq!(journal_end(&mut recovered).await, position);
+}
+
+/// §4.6: a code admits one device. The broker learns the first code from the first recovery, or that it
+/// was used up from a change that a device of the person agreed to, and takes no other after that.
+async fn recovery_codes(env: Env) {
+    use rtk_identity::{DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceSetChange, IdentityRecord};
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let fresh = || env.org.device_of(founder.principal);
+    let code = recovery_code();
+    let mut first = fresh();
+    let (record, next) = recovery(&mut first, &founder, &code);
+    journaled(&env, &mut session, record).await;
+    let end = journal_end(&mut session).await;
+    let mut under_its_id = fresh();
+    under_its_id.device = first.device;
+    for (device, code, refusal) in [
+        (&mut fresh(), &code, Outcome::PolicyInputStale),
+        (&mut fresh(), &recovery_code(), Outcome::PolicyInputStale),
+        (&mut under_its_id, &next, Outcome::DeviceDuplicate),
+    ] {
+        let (record, _) = recovery(device, &founder, code);
+        let answer = offered(&env, &mut session, record, true).await;
+        assert_eq!(answer.err(), Some(refusal));
+        assert_eq!(journal_end(&mut session).await, end);
+    }
+    let (record, _) = recovery(&mut fresh(), &founder, &next);
+    journaled(&env, &mut session, record).await;
+
+    // Somebody else's code was changed before any recovery.
+    let other = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &other).await;
+    listed(&env, &mut session, &[&other], None, 0)
+        .await
+        .unwrap();
+    let fresh = || env.org.device_of(other.principal);
+    let (code, next) = (recovery_code(), recovery_code());
+    let rotation = rtk_identity::RecoveryKeyRotation {
+        principal: other.principal,
+        new_key: next.verifying_key(),
+        rotated_at: now(),
+    };
+    let changed = |by: &rtk_crypto::SigningKey, code: &rtk_crypto::SigningKey| {
+        IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
+            device_signature: by
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            rotation: rtk_proto::Signed::sign(rotation.clone(), code).unwrap(),
+            signer: other.key.verifying_key(),
+        })
+    };
+    offered(&env, &mut session, changed(&other.key, &code), false)
+        .await
+        .unwrap();
+    // One that no device agreed to counts for no reader, so it uses up nothing here either.
+    let nobody = env.org.identity();
+    offered(&env, &mut session, changed(&nobody.key, &next), false)
+        .await
+        .unwrap();
+    let (record, _) = recovery(&mut fresh(), &other, &code);
+    let answer = offered(&env, &mut session, record, true).await;
+    assert_eq!(answer.err(), Some(Outcome::PolicyInputStale));
+    let (record, _) = recovery(&mut fresh(), &other, &next);
+    journaled(&env, &mut session, record).await;
+}
+
+/// §4.6: a device and the code settle a contested recovery, and the code that comes of it stays in force
+/// once the log no longer names that device.
+async fn recovery_settled(env: Env) {
+    use rtk_identity::{
+        DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceSetRecoveryRemoval, DeviceSetRemoval,
+        IdentityRecord, RecoveryKeyRotation, RecoverySettlement,
+    };
+    use rtk_proto::Signed;
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut laptop = env.org.device_of(founder.principal);
+    laptop.certificate = certificate(
+        founder.principal,
+        laptop.device,
+        &laptop.key,
+        rtk_proto::Admitter::Device(founder.device),
+        &founder.key,
+    );
+    laptop.credential = founder.credential.clone();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let all = [&founder, &laptop];
+    let digest = listed(&env, &mut session, &all, None, 0).await.unwrap();
+    let mut first = env.org.device_of(founder.principal);
+    let (record, brought) = recovery(&mut first, &founder, &recovery_code());
+    let (_, at) = journaled(&env, &mut session, record).await;
+    assert_eq!(objects(&env, broker.addr, &laptop, &first, at).await, 200);
+
+    let settled = recovery_code();
+    let (principal, device) = (founder.principal, first.device);
+    let consent = DeviceSetRecoveryRemoval {
+        principal,
+        device,
+        removed_at: now(),
+    };
+    let removal = DeviceSetRemoval {
+        principal,
+        device,
+        removed_at: now(),
+    };
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: settled.verifying_key(),
+        rotated_at: now(),
+    };
+    let settlement = RecoverySettlement {
+        removal: Signed::sign(removal, &laptop.key).unwrap(),
+        signer: laptop.key.verifying_key(),
+        consent: Signed::sign(consent, &brought).unwrap(),
+        device_signature: laptop
+            .key
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        rotation: Signed::sign(rotation, &brought).unwrap(),
+    };
+    let settlement = IdentityRecord::Settlement(Box::new(settlement));
+    let mut own = Client::connect(broker.addr, &env.ca, &laptop).await;
+    offered(&env, &mut own, settlement, false).await.unwrap();
+    let reply = session.call(&removal_of(&laptop)).await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    let end = journal_end(&mut session).await;
+    listed(&env, &mut session, &[&founder], Some(digest), end)
+        .await
+        .unwrap();
+
+    let fresh = || env.org.device_of(principal);
+    let (record, _) = recovery(&mut fresh(), &founder, &brought);
+    let answer = offered(&env, &mut session, record, true).await;
+    assert_eq!(answer.err(), Some(Outcome::PolicyInputStale));
+    let (record, _) = recovery(&mut fresh(), &founder, &settled);
+    journaled(&env, &mut session, record).await;
+}
+
+/// §4.6: the objection to the first of two recoveries counts against the second also once the log no
+/// longer names the first one's device: the second removes no device and does not end the principal.
+async fn recovery_dropped(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let digest = listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let mut first = env.org.device_of(founder.principal);
+    let (record, next) = recovery(&mut first, &founder, &recovery_code());
+    let (_, at) = journaled(&env, &mut session, record).await;
+    let mut second = env.org.device_of(founder.principal);
+    let (record, _) = recovery(&mut second, &founder, &next);
+    journaled(&env, &mut session, record).await;
+    let all = [&founder, &first, &second];
+    let end = journal_end(&mut session).await;
+    let digest = listed(&env, &mut session, &all, Some(digest), end)
+        .await
+        .unwrap();
+    assert_eq!(objects(&env, broker.addr, &founder, &first, at).await, 200);
+    let reply = session.call(&removal_of(&first)).await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    let end = journal_end(&mut session).await;
+    listed(&env, &mut session, &[&founder, &second], Some(digest), end)
+        .await
+        .unwrap();
+
+    let mut thief = Client::connect(broker.addr, &env.ca, &second).await;
+    let everything = RevokeSubmit {
+        target: RevocationTarget::Principal(founder.principal),
+        ..removal_of(&founder)
+    };
+    for refused_one in [removal_of(&founder), everything] {
+        let reply = thief.call(&refused_one).await;
+        assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    }
+}
+
+/// Every reader of a journal stops at an entry it cannot read, so the broker takes none: neither what
+/// is no record nor a record about somebody else (§4.6).
+async fn unreadable(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let stranger = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let veto = rtk_identity::DeviceControllerVeto {
+        principal: stranger.principal,
+        change: [7; 32],
+    };
+    let veto = rtk_proto::Signed::sign(veto, &founder.key).unwrap();
+    let elsewhere = rtk_identity::IdentityRecord::DeviceVeto(veto);
+    for record in [vec![0xff; 32], Vec::new(), elsewhere.encode().unwrap()] {
+        let submit = IdentitySubmit {
+            event: rtk_proto::AuthorityEvent::IdentityRecord {
+                principal: founder.principal,
+                record,
+            },
+            authority: None,
+        };
+        let reply = session.call(&submit).await;
+        assert_eq!(refused(&reply), Outcome::Malformed);
+    }
+    let own = rtk_identity::DeviceControllerVeto {
+        principal: founder.principal,
+        change: [7; 32],
+    };
+    let own = rtk_proto::Signed::sign(own, &founder.key).unwrap();
+    let own = rtk_identity::IdentityRecord::DeviceVeto(own);
+    offered(&env, &mut session, own, false).await.unwrap();
+}
+
+/// Two recoveries are announced before the log names the device of either. The second one removes the
+/// first, which may still object: it was there before (§4.6).
+async fn recovered_twice(env: Env) {
+    use rtk_broker::wire::RecoveryAppeal;
+    use rtk_identity::{
+        DeviceControllerVeto, IdentityEvent, IdentityRecord, RecoveryAnnouncement,
+        RecoveryEventKind, recovery_event,
+    };
+    use rtk_proto::{Admitter, Signed};
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let principal = founder.principal;
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let digest = listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let mut position = 0;
+    let mut recover = async |code: &rtk_crypto::SigningKey| {
+        let mut device = env.org.device_of(principal);
+        device.certificate = certificate(
+            principal,
+            device.device,
+            &device.key,
+            Admitter::RecoverySigner(principal),
+            code,
+        );
+        device.credential = founder.credential.clone();
+        let (spent, next) = spent(code, &device);
+        let statement = &device.certificate.statement;
+        let record = IdentityRecord::Recovery {
+            announcement: Signed::sign(RecoveryAnnouncement::recovered(statement), &device.key)
+                .unwrap(),
+            authority: None,
+            certificate: Some(device.certificate.clone()),
+            controllers: None,
+            code: Some(spent),
+        };
+        let submit = IdentitySubmit {
+            event: IdentityEvent::Record(record).to_authority().unwrap(),
+            authority: Some(env.org.authority_access(principal, now())),
+        };
+        let reply = session.call(&submit).await;
+        let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap().receipt;
+        position = receipt.statement.position;
+        (device, next, receipt.statement.sequenced_at)
+    };
+    let code = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
+    let (first, next, _) = recover(&code).await;
+    let (second, _, at) = recover(&next).await;
+    let entry = kt_entry_of(
+        principal,
+        &founder.credential,
+        &[&founder, &first, &second].map(|device| &device.certificate),
+    );
+    let publication = env.org.sign_as_authority(KtPublication {
+        org: env.org.id,
+        entry,
+        previous: Some(digest),
+        journal: position,
+        issued_at: now(),
+    });
+    let reply = session.call(&KtPublish { publication }).await;
+    open_or_refusal::<KtPublished>(&reply).unwrap();
+    let mut stolen = Client::connect(broker.addr, &env.ca, &second).await;
+    let revoke = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal,
+            device: first.device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let reply = stolen.call(&revoke).await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+
+    let event = recovery_event(
+        principal,
+        RecoveryEventKind::RecoveredWithRecoveryKey,
+        Some(second.device),
+        None,
+        second.certificate.statement.issued_at,
+        at,
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+    )
+    .unwrap();
+    let veto = DeviceControllerVeto {
+        principal,
+        change: event.digest().unwrap(),
+    };
+    let objection = RecoveryAppeal::Object(Signed::sign(veto, &first.key).unwrap());
+    let https = Https::new(broker.addr, &env.ca);
+    let body = rtk_codec::to_vec(&objection).unwrap();
+    let reply = https.request("POST", "/v1/recovery", body, &[]).await;
+    assert_eq!(reply.status, 200);
 }
 
 /// The identity authority that certified a principal expels it (§4.1, §4.7), and nobody else does:

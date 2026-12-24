@@ -17,8 +17,6 @@ const FINAL: &str = "final";
 const USED: &str = "used-";
 /// In a directory that a backup or a restore is still making: which one makes it.
 const UNFINISHED: &str = "unfinished";
-/// Beside it, held while that runs.
-const WORKING: &str = "unfinished.lock";
 const RUNNING: &str = "this server is running: stop it first";
 
 #[derive(Serialize, Deserialize)]
@@ -33,7 +31,9 @@ struct Unfinished {
     to: PathBuf,
     /// The final backup it is made from, by that one's ID.
     of: Option<String>,
-    /// It holds everything, and may be the only whole server there is.
+    /// It becomes a final backup, which it is only once it is marked as one.
+    last: bool,
+    /// It holds everything, so a final backup or a restore of one may be the only whole server.
     ready: bool,
 }
 
@@ -174,98 +174,128 @@ fn new_id() -> String {
     data_encoding::HEXLOWER.encode(&random)
 }
 
+/// The right to make one new directory, held in a file beside it until that has its name.
+struct Working {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    path: PathBuf,
+    #[allow(dead_code)]
+    file: std::fs::File,
+}
+impl Working {
+    fn take(path: PathBuf) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        if file.metadata()?.len() != 0 {
+            return Err(in_the_way(&path));
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut held = file.try_lock().is_ok();
+        // Whoever held it before may have removed it since, and then it keeps nobody else out.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let locked = file.metadata()?;
+            held &= std::fs::metadata(&path)
+                .is_ok_and(|now| (now.dev(), now.ino()) == (locked.dev(), locked.ino()));
+        }
+        if held {
+            Ok(Self { path, file })
+        } else {
+            Err(Error::refused(
+                Outcome::PolicyDenied,
+                "another backup or restore is making this directory now",
+            ))
+        }
+    }
+}
+#[cfg(unix)]
+impl Drop for Working {
+    fn drop(&mut self) {
+        // Still locked. Elsewhere it stays, empty, because nothing there shows that it was replaced.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn in_the_way(path: &Path) -> Error {
+    tracing::error!(path = %path.display(), "this is in the way and may hold something that is nowhere else");
+    Error::refused(
+        Outcome::PolicyDenied,
+        "beside the new directory lies something of the same name with .partial after it, and this command did not make it: finish what began it, or move it away",
+    )
+}
+
+/// `path` with `end` after its name.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
 /// The directory beside a new one in which that is made, so that nobody finds half of it. It is
-/// taken over or removed only if the same command made it and nothing works on it.
+/// taken over or removed only if it says that the same command made it, and nothing works on it.
 struct Staging {
     path: PathBuf,
     made: Unfinished,
-    /// The first of these may be of a directory that this one replaced.
-    working: Vec<std::fs::File>,
+    working: Working,
 }
 
 impl Staging {
     fn new(from: &Path, to: &Path, of: Option<String>) -> Result<Self> {
         let refused = |context| Err(Error::refused(Outcome::PolicyDenied, context));
-        let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+        let (Some(parent), Some(_)) = (to.parent(), to.file_name()) else {
             return refused("the new directory needs a name");
         };
-        if to.try_exists()? {
-            return refused("this needs a new directory, and that one exists");
-        }
         std::fs::create_dir_all(parent)?;
         if parent.canonicalize()?.starts_with(from.canonicalize()?) {
             return refused("the new directory cannot be inside the one it is copied from");
         }
-        let mut name = name.to_owned();
-        name.push(".partial");
+        let path = beside(to, ".partial");
+        let working = Working::take(beside(&path, ".lock"))?;
+        if to.try_exists()? {
+            return refused("this needs a new directory, and that one exists");
+        }
         Ok(Self {
-            path: parent.join(name),
+            path,
             made: Unfinished {
                 id: new_id(),
                 from: from.to_owned(),
                 to: to.to_owned(),
                 of,
+                last: false,
                 ready: false,
             },
-            working: Vec::new(),
+            working,
         })
     }
 
-    /// Take over what an interrupted run of the same command left, if there is anything.
-    fn resume(&mut self) -> Result<Option<Unfinished>> {
+    /// What an interrupted run of the same command left, if there is anything.
+    fn left(&self) -> Result<Option<Unfinished>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let foreign = || {
-            tracing::error!(directory = %self.path.display(), "this is in the way and may hold something that is nowhere else");
-            Error::refused(
-                Outcome::PolicyDenied,
-                "beside the new directory lies one of the same name that ends in .partial, and this command did not make it: finish what began it, or move it away",
-            )
-        };
-        let working = std::fs::OpenOptions::new()
-            .write(true)
-            .open(self.path.join(WORKING));
-        let Ok(working) = working else {
-            // Interrupted before anything was in it. This removes nothing else.
-            return match std::fs::remove_dir(&self.path) {
-                Ok(()) => Ok(None),
-                Err(_) => Err(foreign()),
-            };
-        };
-        if working.try_lock().is_err() {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "another backup or restore is making this directory now",
-            ));
-        }
-        if !self.path.join(UNFINISHED).try_exists()? {
-            // Interrupted before it said what it is: then there is only what this program writes first.
-            for entry in std::fs::read_dir(&self.path)? {
-                let name = entry?.file_name();
-                if name != WORKING && !name.to_string_lossy().starts_with(".tmp") {
-                    return Err(foreign());
-                }
+        let left: Option<Unfinished> = read(self.path.join(UNFINISHED));
+        match left {
+            Some(left)
+                if left.from == self.made.from
+                    && left.to == self.made.to
+                    && left.of == self.made.of =>
+            {
+                Ok(Some(left))
             }
-            self.discard()?;
-            self.working.push(working);
-            return Ok(None);
+            // An empty directory is all that can be left of one that was being removed.
+            None if std::fs::remove_dir(&self.path).is_ok() => Ok(None),
+            _ => Err(in_the_way(&self.path)),
         }
-        let left: Unfinished = read(self.path.join(UNFINISHED))
-            .filter(|left: &Unfinished| {
-                left.from == self.made.from && left.to == self.made.to && left.of == self.made.of
-            })
-            .ok_or_else(foreign)?;
-        self.working.push(working);
-        Ok(Some(left))
     }
 
     /// Remove it. What says whose it is goes last, so that the same command can finish this too.
     fn discard(&self) -> Result<()> {
         for entry in std::fs::read_dir(&self.path)? {
             let entry = entry?;
-            let name = entry.file_name();
-            if name == UNFINISHED || name == WORKING {
+            if entry.file_name() == UNFINISHED {
                 continue;
             }
             if entry.file_type()?.is_dir() {
@@ -274,56 +304,92 @@ impl Staging {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        for name in [UNFINISHED, WORKING] {
-            match std::fs::remove_file(self.path.join(name)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error.into());
-                }
-                _ => {}
-            }
-        }
+        std::fs::remove_file(self.path.join(UNFINISHED))?;
         Ok(std::fs::remove_dir(&self.path)?)
     }
 
-    /// Make the directory anew. [`Self::resume`] went before, and `left` is what it found.
-    fn begin(&mut self, left: Option<Unfinished>) -> Result<()> {
+    /// Make the directory anew, in place of what [`Self::left`] found.
+    fn begin(&self, left: Option<Unfinished>) -> Result<()> {
         if left.is_some() {
             self.discard()?;
         }
-        std::fs::create_dir(&self.path)?;
+        // It has its name only once it says whose it is.
+        let new = beside(&self.path, &format!(".{}", self.made.id));
+        std::fs::create_dir(&new)?;
         #[cfg(windows)]
-        rtk_crypto::private_fs::restrict_empty_directory(&self.path)?;
-        rtk_ipc::ensure_secure_socket_dir(&self.path)?;
-        let working = rtk_crypto::private_fs::create(self.path.join(WORKING))?;
-        working
-            .try_lock()
-            .map_err(|_| Error::refused(Outcome::Failed, "lock on the new directory"))?;
-        self.working.push(working);
-        put(&self.path, UNFINISHED, &self.made)?;
+        rtk_crypto::private_fs::restrict_empty_directory(&new)?;
+        rtk_ipc::ensure_secure_socket_dir(&new)?;
+        put(&new, UNFINISHED, &self.made)?;
+        std::fs::rename(&new, &self.path)?;
         // First of all: nothing in it may start as the server before it is one.
         Layout::new(&self.path)?.declare_copy()
     }
 
-    /// From here on it may be the only whole server.
+    /// It holds everything from here on.
     fn ready(&mut self) -> Result<()> {
         self.made.ready = true;
         put(&self.path, UNFINISHED, &self.made)
     }
 
-    /// Give the finished directory its name.
-    fn publish(self) -> Result<()> {
-        // Windows renames no directory with an open file in it.
-        drop(self.working);
+    /// Give the finished directory its name. The caller still holds the right to make it.
+    fn publish(mut self) -> Result<Working> {
+        if !self.made.ready {
+            self.ready()?;
+        }
         std::fs::rename(&self.path, &self.made.to)?;
         if let Some(parent) = self.made.to.parent() {
             rtk_crypto::private_fs::sync_directory(parent)?;
         }
-        // They say nothing any more once the directory has its name.
-        for name in [UNFINISHED, WORKING] {
-            let _ = std::fs::remove_file(self.made.to.join(name));
-        }
-        Ok(())
+        Ok(self.working)
     }
+}
+
+/// Say that the backup in `directory` is final. Only once it has its name, because a restore may use
+/// it up from here on; and never a second time, because then it could be used up twice.
+fn mark_final(directory: &Path, id: &str) -> Result<()> {
+    if !is_marked(directory)? {
+        put(directory, FINAL, &Final { id: id.to_owned() })?;
+    }
+    finished(directory);
+    Ok(())
+}
+
+/// A finished directory says nothing about its making any more.
+fn finished(directory: &Path) {
+    let _ = std::fs::remove_file(directory.join(UNFINISHED));
+}
+
+/// Whether `directory` was ever marked as a final backup, used or not.
+fn is_marked(directory: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        if name == FINAL || name.to_string_lossy().starts_with(USED) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse a backup that is still being made, or was cut off: the command that began it would go on
+/// from it, beside what was restored.
+fn require_finished(backup: &Path) -> Result<()> {
+    let made = backup.join(UNFINISHED);
+    if !made.try_exists()? {
+        return Ok(());
+    }
+    // By what it says and not by its name, which somebody may have changed.
+    let finished = match read(made) {
+        Some(Unfinished { last: true, .. }) => is_marked(backup)?,
+        Some(Unfinished { ready, .. }) => ready,
+        None => false,
+    };
+    if !finished {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this backup is not finished: type the `rtkd server backup` command that began it again",
+        ));
+    }
+    Ok(())
 }
 
 /// The ID of the final backup in `directory`, used or not.
@@ -352,7 +418,14 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
     let target = std::path::absolute(target)?;
     let standing = layout.standing()?;
     let moved = match &standing {
-        Standing::Moved(moved) if last && moved.to == target && !target.try_exists()? => {
+        Standing::Moved(moved) if last && moved.to == target => {
+            // Cut off after the backup had its name.
+            if read(target.join(UNFINISHED)).is_some_and(|made: Unfinished| made.id == moved.id) {
+                return mark_final(&target, &moved.id);
+            }
+            if target.try_exists()? {
+                return Err(moved_away(moved));
+            }
             Some(moved)
         }
         Standing::Moved(moved) => return Err(moved_away(moved)),
@@ -366,12 +439,13 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
         Standing::Copy(_) | Standing::Whole => None,
     };
     let mut staging = Staging::new(&layout.root, &target, None)?;
-    let left = staging.resume()?;
+    staging.made.last = last;
+    let left = staging.left()?;
     match (moved, left) {
         (Some(moved), Some(left)) if left.ready && left.id == moved.id => staging.made = left,
         (Some(moved), _) => return Err(moved_away(moved)),
         // What was taken from a server that stands here no more is nowhere else.
-        (None, Some(left)) if left.ready && standing != Standing::Whole => {
+        (None, Some(left)) if left.last && left.ready && standing != Standing::Whole => {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "beside the new directory lies the server that stood here before, from a final backup that was interrupted: move that directory away first",
@@ -384,22 +458,28 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
                 false => &[WITNESSED],
             };
             copy_server(&layout.root, &staging.path, without)?;
+            rtk_env::failpoint!("server.backup.copied").map_err(domain)?;
         }
     }
     if last {
         staging.ready()?;
         rtk_env::failpoint!("server.backup.ready").map_err(domain)?;
         let moved = Move {
-            to: target,
+            to: target.clone(),
             id: staging.made.id.clone(),
         };
         for part in [layout.broker(), layout.operator()] {
             place::declare_moved(&part, &moved)?;
         }
         rtk_env::failpoint!("server.backup.moved").map_err(domain)?;
-        put(&staging.path, FINAL, &Final { id: moved.id })?;
+        let _working = staging.publish()?;
+        rtk_env::failpoint!("server.backup.published").map_err(domain)?;
+        mark_final(&moved.to, &moved.id)
+    } else {
+        let _working = staging.publish()?;
+        finished(&target);
+        Ok(())
     }
-    staging.publish()
 }
 
 fn moved_away(moved: &Move) -> Error {
@@ -446,9 +526,7 @@ fn require_whole(layout: &Layout) -> Result<()> {
 /// Copy a server or a backup, without what it says about its own making.
 fn copy_server(from: &Path, to: &Path, without: &[&str]) -> Result<()> {
     copy(from, to, &|name| {
-        matches!(name, FINAL | UNFINISHED | WORKING)
-            || name.starts_with(USED)
-            || without.contains(&name)
+        matches!(name, FINAL | UNFINISHED) || name.starts_with(USED) || without.contains(&name)
     })
 }
 
@@ -540,10 +618,11 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
     let source = Layout::new(backup)?;
     source.require()?;
     layout.require_short()?;
+    require_finished(&source.root)?;
     let id = final_id(&source.root)?;
     let mut staging = Staging::new(&source.root, &layout.root, id)?;
     let taken = |by: &Unfinished| source.root.join(format!("{USED}{}", by.id));
-    let left = staging.resume()?;
+    let left = staging.left()?;
     let begun = match &left {
         Some(left) => left.ready && taken(left).try_exists()?,
         None => false,
@@ -594,7 +673,8 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
             take_along(&staging.path.join(part), &root.join(part))?;
         }
     }
-    staging.publish()?;
+    let _working = staging.publish()?;
+    finished(&layout.root);
     Ok(restored)
 }
 

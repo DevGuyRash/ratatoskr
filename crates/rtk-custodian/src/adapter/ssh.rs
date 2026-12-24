@@ -254,6 +254,7 @@ impl Custodian {
                 .channel_open_session()
                 .await
                 .map_err(|_| Error::failed("SSH session channel"))?;
+            received.sending();
             channel
                 .exec(true, plan.command.as_bytes())
                 .await

@@ -54,14 +54,14 @@ fn a_workspace_binds_its_device_here_and_a_copy_elsewhere_refuses() {
     assert_eq!(bound.machine_binding, machine.binding());
 
     // From a directory below the workspace the binding is found and holds: the command runs
-    // and stops only at the local API's own authorization.
+    // and stops only because the daemon that enrolled it ended with that command.
     let nested = workspace.path().join("src/deep");
     std::fs::create_dir_all(&nested).unwrap();
     let listed = rtk(&nested, &["--state-dir", state_dir, "space", "list"]);
     assert_eq!(listed["reply"]["outcome"], "policy-denied");
     assert_eq!(
         listed["reply"]["reason"],
-        "local API token is not configured"
+        rtk_cli::SurfaceError::NoDaemon.to_string()
     );
 
     // A second device on the same machine has its own daemon. The workspace acts only through
@@ -117,6 +117,6 @@ fn a_workspace_binds_its_device_here_and_a_copy_elsewhere_refuses() {
     let enrolling = rtk(&nested, &["enroll", "--new-device"]);
     assert_eq!(
         enrolling["reply"]["reason"],
-        "local API token is not configured"
+        rtk_cli::SurfaceError::NoDaemon.to_string()
     );
 }

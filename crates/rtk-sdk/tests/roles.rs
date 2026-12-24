@@ -1273,19 +1273,25 @@ async fn payer_grants(t: &Team, holder: rtk_crypto::VerifyingKey) -> CapabilityR
 /// space's own key signed it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_capability_attenuated_from_a_grant_is_worth_what_its_issuer_is() {
+    use rtk_crypto::rand_core::RngCore;
     let t = team(9851).await;
-    let holder =
-        rtk_policy::PrivateKey::from_bytes(&[7; 32], rtk_policy::Algorithm::Ed25519).unwrap();
-    let public: [u8; 32] = holder.public().to_bytes().try_into().unwrap();
-    let public = rtk_crypto::VerifyingKey::from_bytes(&public).unwrap();
-    let capability = payer_grants(&t, public).await;
+    // A grant is held by a device of its grantee. A device of this fixture draws its ID and then
+    // its key from its seed.
+    let mut rng = rtk_crypto::SeededRng::from_u64(t.bob.seed);
+    let (mut id, mut key) = ([0; 16], [0; 32]);
+    rng.fill_bytes(&mut id);
+    rng.fill_bytes(&mut key);
+    let holder = rtk_policy::PrivateKey::from_bytes(&key, rtk_policy::Algorithm::Ed25519).unwrap();
+    let device = t.bob.endpoint.device_key();
+    assert_eq!(holder.public().to_bytes(), device.to_bytes());
+    let capability = payer_grants(&t, device).await;
     let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
     let narrowed = rtk_policy::CapabilityToken::from_bytes(capability.0)
         .unwrap()
         .attenuate_to(
             policy.capability_root,
             &holder,
-            t.bob.endpoint.device_key().to_bytes(),
+            device.to_bytes(),
             &rtk_policy::Attenuation {
                 expires: Some(
                     t.bob

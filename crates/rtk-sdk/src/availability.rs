@@ -309,7 +309,7 @@ impl Endpoint {
     /// What the present members of `space` declared there about their availability.
     pub async fn member_availability(&self, space: SpaceId) -> Result<Vec<MemberAvailability>> {
         self.run(move |ctx| {
-            let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
+            let members: std::collections::BTreeSet<_> = crate::space::shown_roster(ctx, space)?
                 .into_iter()
                 .map(|member| member.principal)
                 .collect();

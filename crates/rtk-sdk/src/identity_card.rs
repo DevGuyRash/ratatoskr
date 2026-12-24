@@ -299,21 +299,20 @@ fn digest(card: &IdentityCard) -> Result<[u8; 32]> {
 /// certificate of every device in the group. Fails with `policy-input-stale` while the log does
 /// not show the devices of one of them.
 fn members(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<Vec<IdentityCard>> {
-    devices_of_members(ctx, space)?
+    devices_of_members(crate::space::roster(ctx, space)?)
         .into_iter()
         .filter(|(member, _)| *member != newcomer)
         .map(|(member, devices)| IdentityCard::provable(ctx, member, &devices))
         .collect()
 }
 fn devices_of_members(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-) -> Result<BTreeMap<PrincipalId, Vec<DeviceCertificate>>> {
+    roster: Vec<DeviceCertificate>,
+) -> BTreeMap<PrincipalId, Vec<DeviceCertificate>> {
     let mut members: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for device in crate::space::roster(ctx, space)? {
+    for device in roster {
         members.entry(device.principal).or_default().push(device);
     }
-    Ok(members)
+    members
 }
 fn size(cards: &[IdentityCard]) -> Result<usize> {
     Ok(rtk_codec::to_vec(cards)?.len())
@@ -450,7 +449,8 @@ impl Endpoint {
     ) -> Result<Vec<(PrincipalId, HoldReason)>> {
         self.run(move |ctx| {
             let mut holds = Vec::new();
-            for (member, devices) in devices_of_members(ctx, space)? {
+            let roster = crate::space::shown_roster(ctx, space)?;
+            for (member, devices) in devices_of_members(roster) {
                 if let Err(why) = IdentityCard::judged(ctx, member, &devices)? {
                     holds.push((member, why));
                 }

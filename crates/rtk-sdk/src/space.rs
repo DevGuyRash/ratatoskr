@@ -866,6 +866,36 @@ pub(crate) fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Ge
     Ok(policy.map(|p| p.generation).into_iter().chain(joined).max())
 }
 
+/// Which sealed policy was in force at each generation of the sequencer's, whose number rises
+/// alone when only rights change. A ceiling burn names the sequencer's (PRD §8.3, §8.6).
+const SEALED_GENERATION: &str = "sealed-policy-generation";
+
+pub(crate) fn note_sealed_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+    sealed: Generation,
+) -> Result<()> {
+    let key = crate::store::seq_key(space, Seq(generation.0));
+    tx.put(SEALED_GENERATION, &key, &sealed)
+}
+
+/// The sealed policy in force at `generation` of a header; none when this endpoint did not see it.
+/// Without a policy of the sequencer the header carries the sealed number itself.
+pub(crate) fn sealed_generation(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+) -> Result<Option<Generation>> {
+    if broker_generation(tx, space)?.is_none() {
+        return Ok(Some(generation));
+    }
+    tx.get(
+        SEALED_GENERATION,
+        &crate::store::seq_key(space, Seq(generation.0)),
+    )
+}
+
 /// The native broker's public-header fence is independent of sealed authority snapshots.
 pub(crate) fn header_generation(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Generation> {
     Ok(broker_generation(tx, record.space)?.unwrap_or(record.policy.generation))
@@ -1707,17 +1737,35 @@ impl Endpoint {
 
     /// The pair's most recent active direct space with `peer`, if one exists (`rtk dm` reuses
     /// it, §6.11), whichever of the two opened it. A re-issued principal is a different
-    /// principal, so its old space is never found.
+    /// principal, so its old space is never found. Nor is one that no device of `peer` reads any
+    /// more: they lost every device in it and came back with another (§4.6).
     pub async fn direct_space(&self, peer: PrincipalId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
             let me = ctx.principal()?;
-            Ok(all(ctx.tx)?
+            let mut open: Vec<_> = all(ctx.tx)?
                 .into_iter()
                 .filter(|record| {
                     record.state == SpaceState::Active && direct_peer(record, me) == Some(peer)
                 })
-                .max_by_key(|record| (record.opened_at, record.space))
-                .map(|record| record.space))
+                .collect();
+            open.sort_by_key(|record| (record.opened_at, record.space));
+            let Some(facts) = facts::load(ctx.tx, peer)? else {
+                return Ok(open.pop().map(|record| record.space));
+            };
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            while let Some(record) = open.pop() {
+                let mut theirs = shown_roster(ctx, record.space)?
+                    .into_iter()
+                    .filter(|member| member.principal == peer)
+                    .peekable();
+                // While they have not joined yet, nobody is missing.
+                if theirs.peek().is_none()
+                    || theirs.any(|member| set.active_devices().any(|id| id == member.device))
+                {
+                    return Ok(Some(record.space));
+                }
+            }
+            Ok(None)
         })
         .await
     }
@@ -2190,7 +2238,15 @@ fn roster_devices(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DeviceId
 }
 
 pub(crate) fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
-    with_mls(ctx, |p, v| {
+    crate::recovery_evidence::require_ready(ctx)?;
+    shown_roster(ctx, space)
+}
+
+/// [`roster`] for what only shows the space. A device that was started again and has not reached its
+/// broker yet may read (§5.1), so this does not wait for the startup comparison. Nothing may be
+/// sent, signed or changed on it.
+pub(crate) fn shown_roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
+    crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space)
             .info(p, v)
             .map(|snapshot| snapshot.members)
@@ -3786,14 +3842,10 @@ fn accept_from_airlock(
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let proposal = crate::ceremony::pending(ctx.tx, entry.proposal)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let me = ctx.principal()?;
     // The inviter's policy says what the space asks of its members. It takes nothing from an
     // invitee that has a separated device to decide on (§20.1).
-    let separation = if crate::declaration::has_separate_device(ctx, me)? {
-        crate::ceremony::Separation::Required
-    } else {
-        separation_for(&entry.invitation.statement.policy)
-    };
+    let asked = separation_for(&entry.invitation.statement.policy);
+    let separation = crate::ceremony::own_separation(ctx, asked)?;
     crate::ceremony::complete_own(ctx, &proposal, &confirmation, separation)?;
     verify_invitation(ctx, &entry.invitation)?;
     burn(ctx, &key, &entry)?;
@@ -4676,6 +4728,12 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
             space.as_bytes(),
             &commit_header.policy_generation,
         )?;
+        note_sealed_generation(
+            ctx.tx,
+            space,
+            commit_header.policy_generation,
+            statement.policy.generation,
+        )?;
     }
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
@@ -4893,11 +4951,10 @@ pub(crate) fn commit_accepted(
                     crate::chain::start(ctx.tx, space, device)?;
                 }
             }
-            let stands = crate::chain::after(ctx.tx, header)?;
             let own = rtk_proto::ChainHead {
                 sender: me.device,
-                position: stands.position,
-                link: stands.link,
+                position: record.chain_position,
+                link: record.chain_link,
             };
             let checkpoint = crate::chain::checkpoint(ctx, space, seq, own)?;
             let introduced = crate::identity_card::take_held(ctx, entry.id)?;
@@ -5300,16 +5357,6 @@ pub(crate) fn check_admission_data(
     )?;
     facts::verify_with_one(&data.committer, &keys)?;
     let held = load(ctx.tx, space)?;
-    if let Some(intent) = &data.join_intent {
-        crate::join::verify_intent(
-            ctx.tx,
-            at,
-            &ctx.inner.trust,
-            intent,
-            space,
-            certificate.principal,
-        )?;
-    }
     if data.join_intent.is_some() {
         let right = held
             .policy
@@ -5361,6 +5408,17 @@ pub(crate) fn check_admission_data(
             return Err(Outcome::PolicyDenied.into());
         }
         card.clone().take_at(ctx, at)?;
+    }
+    // By now also a member that never met the newcomer knows the device that signed its request.
+    if let Some(intent) = &data.join_intent {
+        crate::join::verify_intent(
+            ctx.tx,
+            at,
+            &ctx.inner.trust,
+            intent,
+            space,
+            certificate.principal,
+        )?;
     }
     let candidate = facts::load(ctx.tx, certificate.principal)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;

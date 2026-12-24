@@ -152,7 +152,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     found(
         State::broken_unless(answer.is_ok()),
         match answer {
-            Ok(()) => format!(
+            Ok(_) => format!(
                 "The broker answers at {} with its own log, as members see it.",
                 connection.broker.endpoint
             ),
@@ -162,11 +162,33 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             ),
         },
     );
+    if let Ok(note) = answer
+        && !witnesses.is_member_operated()
+    {
+        let signed = rtk_kt::evaluate_freshness(
+            &note,
+            None,
+            &[],
+            witnesses,
+            now,
+            rtk_types::defaults::KT_MAX_STALENESS,
+            &connection.kt.origin,
+            &connection.kt.log_key,
+        )
+        .and_then(|freshness| freshness.require_fresh(now).map(drop));
+        found(
+            State::broken_unless(signed.is_ok()),
+            match signed {
+                Ok(()) => "Enough witnesses signed the log as it is now.".into(),
+                Err(_) => "Too few witnesses signed the log as it is now, and until they do, members accept nobody new. After a change that takes them up to a minute. If it stays so, ask their operators whether the witnesses run and can be reached from here.".into(),
+            },
+        );
+    }
     Ok((connection, findings))
 }
 
 /// Read the log's head the way a member's machine does: its address, its certificate, its key.
-async fn reach(connection: &Connection) -> Result<()> {
+async fn reach(connection: &Connection) -> Result<rtk_kt::CheckpointNote> {
     let destination =
         rtk_net::Destination::parse(&format!("{}/v1/kt/checkpoint", connection.broker.origin()))
             .map_err(domain)?;
@@ -195,9 +217,10 @@ async fn reach(connection: &Connection) -> Result<()> {
     if response.status != http::StatusCode::OK {
         return Err(Error::refused(Outcome::TargetUnavailable, "broker log"));
     }
-    rtk_kt::CheckpointNote::from_note(response.body.to_vec())
-        .and_then(|note| note.verify_log_signature(&connection.kt.log_key))
-        .map_err(domain)
+    let note = rtk_kt::CheckpointNote::from_note(response.body.to_vec()).map_err(domain)?;
+    note.verify_log_signature(&connection.kt.log_key)
+        .map_err(domain)?;
+    Ok(note)
 }
 
 /// Replace the certificate of a server with an authority of its own. Members keep trusting that

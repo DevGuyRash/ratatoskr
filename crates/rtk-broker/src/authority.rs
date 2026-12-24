@@ -146,13 +146,17 @@ pub(crate) async fn revoke<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
     caller: &Caller,
-    submit: RevokeSubmit,
-    ground: Option<crate::wire::RemovalGround>,
+    decided: crate::wire::DecidedRemoval,
 ) -> BrokerResult<AuthorityAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let crate::wire::DecidedRemoval {
+        revocation: submit,
+        ground,
+        removal,
+    } = decided;
     let principal = match &submit.target {
         RevocationTarget::Device { principal, .. }
         | RevocationTarget::ExternalBinding { principal, .. }
@@ -164,10 +168,55 @@ where
     if principal != caller.principal {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    let removed = removal
+        .map(|removal| {
+            let target = RevocationTarget::Device {
+                principal: removal.statement.principal,
+                device: removal.statement.device,
+            };
+            if target != submit.target || removal.verify(&caller.key).is_err() {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceSet(
+                rtk_identity::DeviceSetChange::Removed {
+                    removal,
+                    signer: caller.key,
+                },
+            ))
+            .to_authority()
+            .map_err(|_| BrokerError::refused(Outcome::Malformed))
+        })
+        .transpose()?;
     let lock = shared.scope_lock(Scope::Principal(principal));
     let _serial = lock.lock().await;
     may_revoke(shared, caller, &submit.target, ground).await?;
+    // The members put the device out on what the caller signed, and the entry revokes it too. So it
+    // comes first: wherever this stops, no device is barred here that stays in the spaces.
+    if let Some(removed) = removed {
+        in_time(shared, submit.requested_at)?;
+        let revokes = Some(caller.credential.clone());
+        crate::identity::journal_locked(shared, principal, &removed, revokes).await?;
+    }
     commit_revocation_locked(shared, sessions, &caller.credential, submit).await
+}
+
+/// Refuse a request made at a time outside the replay window.
+fn in_time<P, J>(shared: &Shared<P, J>, requested_at: rtk_types::Timestamp) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let now = shared.now();
+    let skew = if requested_at > now {
+        requested_at.saturating_since(now)
+    } else {
+        now.saturating_since(requested_at)
+    };
+    if skew.as_millis() > shared.limits.replay_window_ms {
+        // A request time outside the window would let a stale retry append a second event.
+        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+    }
+    Ok(())
 }
 
 /// Refuse the revocation of `target`, of the caller's own principal, where the caller may not decide
@@ -328,16 +377,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let now = shared.now();
-    let skew = if submit.requested_at > now {
-        submit.requested_at.saturating_since(now)
-    } else {
-        now.saturating_since(submit.requested_at)
-    };
-    if skew.as_millis() > shared.limits.replay_window_ms {
-        // A request time outside the window would let a stale retry append a second event.
-        return Err(BrokerError::refused(Outcome::PolicyInputStale));
-    }
+    in_time(shared, submit.requested_at)?;
     let event = AuthorityEvent::Revocation {
         id: submit.id,
         target: submit.target.clone(),

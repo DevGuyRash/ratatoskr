@@ -78,6 +78,15 @@ impl Member {
             rtk_codec::to_vec(provision).unwrap(),
         )
         .unwrap();
+        // As `rtk connect` leaves a machine that joins: each daemon it starts attaches there.
+        let config = rtkd_core::config::DaemonConfig::default()
+            .with_broker_endpoint(&provision.endpoint)
+            .unwrap();
+        std::fs::write(
+            member.state.path().join("daemon.toml"),
+            config.to_toml().unwrap(),
+        )
+        .unwrap();
         let bundle = member.workspace.path().join("public-kt.rce");
         std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
         member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
@@ -104,6 +113,28 @@ impl Member {
         let reply = self.run(args);
         assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
         reply["result"].clone()
+    }
+    /// Stop the daemon and wait until it let go of its keys, which it does after it answered.
+    fn stop(&self) {
+        self.done(&["daemon", "stop", "--role", "endpoint"]);
+        let directory = self.state.path().join("endpoint");
+        let machine = rtk_crypto::MachineId::detect().unwrap();
+        let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match rtk_crypto::FileKeyStore::open(
+                &directory.join("keys.rce"),
+                rtk_crypto::Unlock::MachineKey(&key),
+                &machine,
+            ) {
+                Ok(_) => return,
+                Err(rtk_crypto::KeyStoreError::InUse) => {
+                    assert!(std::time::Instant::now() < deadline, "it still runs");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => panic!("the daemon's keys: {error}"),
+            }
+        }
     }
     fn root(&self) -> Value {
         self.done(&["org-root", "get"])
@@ -483,7 +514,7 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     let told = replaced["fingerprint"].as_str().unwrap();
     // A member pins it before the org's server has it. Whoever runs a command there is told which
     // server stayed behind.
-    publisher.done(&["daemon", "stop"]);
+    publisher.stop();
     let state = publisher.state.path().to_str().unwrap();
     offline
         .step(
@@ -533,7 +564,7 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
                 &replaced,
             )
         };
-        member.done(&["daemon", "stop"]);
+        member.stop();
         repin(&wrong).unwrap_err();
         repin(told).unwrap();
         let up = member.up(&provision);

@@ -18,6 +18,8 @@ async fn unauthorized_carrier(erin_known: bool) {
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
         join_intent: Option<Signed<rtk_sdk::JoinIntent>>,
+        /// The committer's posture, for the space's floor.
+        admitter: Option<Signed<rtk_sdk::MemberPosture>>,
     }
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
@@ -65,6 +67,7 @@ async fn unauthorized_carrier(erin_known: bool) {
         .unwrap();
     let package = KeyPackageRef([77; 32]);
     let forged = Carrier {
+        admitter: dave.endpoint.posture(dave.device).await.unwrap(),
         egress: None,
         join_intent: None,
         consent: Signed::sign(
@@ -188,6 +191,8 @@ async fn admission_retry(send_earlier: bool, change_policy: bool) {
         certificate: Signed<rtk_proto::DeviceCertificate>,
         committer: Signed<CommitterAdmission>,
         join_intent: Option<Signed<rtk_sdk::JoinIntent>>,
+        /// The committer's posture, for the space's floor.
+        admitter: Option<Signed<rtk_sdk::MemberPosture>>,
     }
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
@@ -234,6 +239,7 @@ async fn admission_retry(send_earlier: bool, change_policy: bool) {
         .policy_generation;
     // The earlier attempt's carrier, byte-for-byte what `admit` produces.
     let earlier = Carrier {
+        admitter: alice.endpoint.posture(alice.device).await.unwrap(),
         egress: offer.egress.clone(),
         join_intent: None,
         consent: offer.consent.clone(),

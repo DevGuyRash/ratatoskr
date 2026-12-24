@@ -1883,7 +1883,11 @@ async fn post_and_leave(
         }
     };
     tokio::select! {
-        answer = post => Some(answer.expect_err("nothing took the deposit").outcome()),
+        answer = post => match answer.expect_err("nothing took the deposit").outcome() {
+            // It was told that its deposit waits, before the receiver had looked at all of them.
+            Outcome::OutcomeUnknown { .. } => None,
+            refused => Some(refused),
+        },
         () = queued => None,
     }
 }
@@ -2043,10 +2047,39 @@ async fn a_box_redeems_nothing_its_space_could_not_take() {
     let sealed = age::encrypt(&custodian, b"in between").unwrap();
     assert_eq!(post_and_leave(&world, secrets.link, &sealed).await, None);
     let importing = world.client.secret_deposits().await.unwrap().remove(0);
-    // Somebody joins. The creator is a human, who is asked before anything new reaches them.
-    let (_bob, bob_client) = second_member(&world, space, 317).await;
-    let changes = world.alice.endpoint.membership_changes(space).await;
-    assert!(changes.unwrap().proposal.is_some());
+    // Bob admits somebody. The creator is a human, who is asked before anything new reaches them.
+    let (bob, bob_client) = second_member(&world, space, 317).await;
+    let hosts = rtk_sdk::RoleWrite {
+        role: "hosts".into(),
+        expected: rtk_types::Generation(0),
+        rights: [rtk_policy::Right::new("invite").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [bob.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "he brings people in".into(),
+        stop: Default::default(),
+    };
+    let alice = &world.alice.endpoint;
+    let role = alice
+        .write_role(space, hosts, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let role = world.client.wait_accepted(role, WAIT).await.unwrap();
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= role
+    })
+    .await;
+    let carol = Member::enroll(&world.pki, 321, PrincipalKind::Agent).await;
+    let carol_client = session(&world, &carol).await;
+    common::introduce(&world.alice, &carol).await;
+    common::introduce(&bob, &carol).await;
+    common::join(&world.pki, &bob, &bob_client, &carol, space).await;
+    common::eventually(alice, || async {
+        let changes = alice.membership_changes(space).await.unwrap();
+        changes.proposal.is_some()
+    })
+    .await;
 
     let proposal = rtk_types::ProposalId::from_bytes([1; 16]);
     world
@@ -2088,6 +2121,7 @@ async fn a_box_redeems_nothing_its_space_could_not_take() {
     assert_eq!(answer.status, 200);
     assert_eq!(world.redemptions(&plain).await, 1);
     assert_eq!(world.externals(space).await, 2);
+    carol_client.stop().await.ok();
     bob_client.stop().await.ok();
     shutdown(world).await;
 }
@@ -2135,6 +2169,7 @@ async fn a_removed_creator_gives_its_deposits_up() {
     let world = world().await;
     let space = bare_space(&world).await;
     let (bob, bob_client) = second_member(&world, space, 318).await;
+    let_create_links(&world, space, &bob).await;
     let custodian = age::x25519::Identity::generate().to_public();
     let mut input = drop_input(space, LinkLevel::L1, 5, &world);
     input.drop = Some(DropSpec {
@@ -2303,6 +2338,10 @@ async fn refused_deposits_do_not_stay_in_the_brokers_store() {
     }
     // Forty of them are 8 MiB; the pages of one or two are used over and over.
     assert!(stored() - before < 2 * 1024 * 1024, "{}", stored() - before);
+    // Nor do they cost the creator its session.
+    let status = world.client.status().borrow().clone();
+    let connected = matches!(status, rtk_sdk::ClientStatus::Connected { .. });
+    assert!(connected, "{status:?}");
     assert_eq!(world.redemptions(&boxed).await, 0);
     shutdown(world).await;
 }
@@ -3004,8 +3043,8 @@ async fn a_removed_member_returns_by_nothing_older_than_its_removal() {
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::NotAdmitted,
-        "she is in already"
+        Outcome::NotFound,
+        "she is in already, and her request is no longer there"
     );
     let removal = alice.remove_device(space, carol.device).await.unwrap();
     world.client.wait_accepted(removal, WAIT).await.unwrap();
@@ -3522,12 +3561,12 @@ async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_ow
     let mut gateway = handle_input(space, &world);
     gateway.level = LinkLevel::L3;
     assert_eq!(refuse(gateway).await, Some(Outcome::PolicyDenied));
-    // Forms the PRD offers but this endpoint does not build are absent, not malformed.
+    // A ticket has to say whom it lets in, and where.
     for verb in [rtk_links::LinkVerb::JoinGuest, rtk_links::LinkVerb::Enroll] {
         let mut ticket = drop_input(space, LinkLevel::L1, 1, &world);
         ticket.verb = verb;
         ticket.drop = None;
-        assert_eq!(refuse(ticket).await, Some(Outcome::CapabilityAbsent));
+        assert_eq!(refuse(ticket).await, Some(Outcome::Malformed));
     }
     // A drop box without a quota, or a snapshot with one, is malformed.
     let mut unbounded = drop_input(space, LinkLevel::L1, 1, &world);

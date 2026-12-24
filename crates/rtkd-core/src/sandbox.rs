@@ -755,7 +755,10 @@ mod linux {
         if let Some(listener) = proxy_listener {
             crate::descriptor::send(std::io::stdin(), &listener)?;
             drop(listener);
-            let mut input = std::io::stdin().lock();
+            // Read without a buffer: what follows the bootstrap is the program's own input, and
+            // whatever a buffer took of it would be lost to the program.
+            let mut input =
+                fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?);
             let mut prefix = [0; 4];
             use std::io::Read;
             input.read_exact(&mut prefix)?;

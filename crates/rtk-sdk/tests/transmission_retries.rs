@@ -90,15 +90,20 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
             broker.send_attempts() >= expected
         })
         .await;
+        if expected == 4 {
+            break;
+        }
         client.close().await;
         client = BrokerClient::start(member.endpoint.clone(), broker.connector());
         client.connected(WAIT).await.unwrap();
     }
     clock.advance(DurationMs::from_secs(4));
     client.flush();
-    // The session that started after the last attempt read the space without finding it.
     eventually(&member.endpoint, || async {
-        member.endpoint.outbox_status(id).await.unwrap() == OutboxStatus::Failed(Outcome::TimedOut)
+        matches!(
+            member.endpoint.outbox_status(id).await.unwrap(),
+            OutboxStatus::Failed(Outcome::OutcomeUnknown { .. })
+        )
     })
     .await;
     assert_eq!(
@@ -109,11 +114,11 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
     assert_eq!(broker.accepted(), 0);
     assert_eq!(
         client.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
-        Outcome::TimedOut
+        Outcome::OutcomeUnknown { reason: None }
     );
     assert_eq!(
         member.endpoint.sent_ref(id).await.unwrap_err().outcome(),
-        Outcome::TimedOut
+        Outcome::OutcomeUnknown { reason: None }
     );
     broker.overload_sends(0, false);
     let other_thread = member.endpoint.space_info(other).await.unwrap().main_thread;
@@ -133,7 +138,6 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
         .send_text(source, thread, "queued behind exhaustion".into())
         .await
         .unwrap();
-    client.wait_accepted(later, WAIT).await.unwrap();
     member
         .endpoint
         .redrive_submission(source, submission)
@@ -141,15 +145,28 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
         .unwrap();
     client.flush();
     client.wait_accepted(id, WAIT).await.unwrap();
+    client.wait_accepted(later, WAIT).await.unwrap();
     assert_eq!(
         broker.send_attempts(),
         7,
-        "the later send does not wait for the decision, and a redrive sends the original"
+        "redrive releases the original and the later send"
     );
-    // It kept its send key, so a late copy of the first attempt is not sequenced beside it.
+    // A late, authenticated acceptance resolves uncertainty without a new header or send key.
     let frame = broker.sequence_raw(member.device, original.clone()).await;
     let accepted: SendAccepted = frame.open().unwrap();
-    assert!(accepted.deduplicated);
+    member
+        .endpoint
+        .process_delivery(rtk_proto::Deliver {
+            annotation: accepted.annotation,
+            header: original.header,
+            mls: original.mls,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        member.endpoint.outbox_status(id).await.unwrap(),
+        OutboxStatus::Accepted { .. }
+    ));
     let reference = member.endpoint.sent_ref(id).await.unwrap();
     assert!(
         matches!(member.endpoint.body(reference).await.unwrap().payload, Payload::Text(text) if text.text == "unaccepted message")
@@ -158,7 +175,7 @@ async fn attempt_cap_survives_restart_keeps_unknown_evidence_and_allows_other_sp
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn elapsed_retry_horizon_does_not_admit_another_transmission() {
+async fn elapsed_retry_horizon_ends_the_tries_until_the_broker_is_known_not_to_have_it() {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
@@ -182,29 +199,30 @@ async fn elapsed_retry_horizon_does_not_admit_another_transmission() {
         .await
         .unwrap();
     eventually(&member.endpoint, || async { broker.send_attempts() == 1 }).await;
-    client.close().await;
     clock.advance(DurationMs::from_secs(2));
-    broker.overload_sends(100, false);
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
-    client.connected(WAIT).await.unwrap();
+    client.flush();
+    let unknown = OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None });
     eventually(&member.endpoint, || async {
-        matches!(
-            member.endpoint.outbox_status(id).await.unwrap(),
-            OutboxStatus::Failed(Outcome::OutcomeUnknown { .. } | Outcome::TimedOut)
-        )
+        member.endpoint.outbox_status(id).await.unwrap() == unknown
     })
     .await;
     assert_eq!(
         broker.send_attempts(),
         1,
-        "a transport reconnect cannot extend the horizon"
+        "the broker may still answer, so nothing is sent beside it"
     );
     client.close().await;
     member.reopen(&pki).await;
-    assert!(matches!(
-        member.endpoint.outbox_status(id).await.unwrap(),
-        OutboxStatus::Failed(Outcome::OutcomeUnknown { .. } | Outcome::TimedOut)
-    ));
+    assert_eq!(member.endpoint.outbox_status(id).await.unwrap(), unknown);
+    // The next session reads the space and does not find it.
+    broker.overload_sends(0, false);
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    eventually(&member.endpoint, || async {
+        member.endpoint.sent_ref(id).await.is_ok()
+    })
+    .await;
+    assert_eq!(broker.send_attempts(), 2);
+    client.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -644,8 +662,8 @@ async fn a_pass_over_spaces_with_nothing_to_send_writes_nothing() {
     assert_eq!(written, Vec::<String>::new());
 }
 
-/// A sender whose first message was on its way when its machine stopped, for longer than the retry
-/// horizon, and a member who reads along.
+/// A sender whose message was on its way when its machine stopped, for longer than the retry horizon,
+/// and a member who reads along.
 struct Stopped {
     pki: Pki,
     clock: ManualClock,
@@ -657,7 +675,6 @@ struct Stopped {
     unanswered: rtk_sdk::OutboxId,
     /// What the broker was sent, and did not answer.
     sent: rtk_proto::SendMessage,
-    written_at: Timestamp,
 }
 
 impl Stopped {
@@ -669,7 +686,7 @@ impl Stopped {
         let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Agent).await;
         retry::set_retry_policy(&alice, policy(100, DurationMs::from_mins(1)));
         common::introduce(&alice, &bob).await;
-        let space = alice
+        let space = bob
             .endpoint
             .create_space(
                 pki.template(rtk_policy::SpaceTemplate::Swarm),
@@ -681,7 +698,7 @@ impl Stopped {
         let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
         a.connected(WAIT).await.unwrap();
         b.connected(WAIT).await.unwrap();
-        common::join(&pki, &alice, &a, &bob, space).await;
+        common::join(&pki, &bob, &b, &alice, space).await;
         let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
         let before = alice
             .endpoint
@@ -692,7 +709,6 @@ impl Stopped {
         a.close().await;
         b.close().await;
 
-        let written_at = rtk_env::Clock::now(&clock);
         let unanswered = alice
             .endpoint
             .send_text(space, thread, "unanswered".into())
@@ -710,7 +726,6 @@ impl Stopped {
             thread,
             unanswered,
             sent,
-            written_at,
         };
         let a = stopped.sending_into_silence().await;
         a.close().await;
@@ -743,19 +758,24 @@ impl Stopped {
             .unwrap()
     }
 
-    async fn unsent(&self) -> Vec<rtk_sdk::Unsent> {
-        let space = Some(self.space);
-        self.alice.endpoint.unsent(space).await.unwrap()
+    /// What the broker holds of Alice's texts in the space, in its order.
+    async fn sequenced(&self) -> Vec<rtk_types::HeaderDigest> {
+        let log = self.broker.log(self.space).await;
+        let texts = log.iter().filter(|item| {
+            let header = &item.header.statement;
+            header.kind == rtk_types::Kind::Text && header.sender_device == self.alice.device
+        });
+        texts.map(|item| item.header.digest().unwrap()).collect()
     }
 
-    /// The broker puts the unanswered message in order after all.
-    async fn sequenced_after_all(&self) {
-        let frame = self
-            .broker
-            .sequence_raw(self.alice.device, self.sent.clone())
-            .await;
-        let accepted: SendAccepted = frame.open().unwrap();
-        assert!(!accepted.deduplicated);
+    /// Where the unanswered message is once a session has found out that it has to go again.
+    async fn arrives(&self) -> rtk_types::Seq {
+        let endpoint = &self.alice.endpoint;
+        eventually(endpoint, || async {
+            endpoint.sent_ref(self.unanswered).await.is_ok()
+        })
+        .await;
+        endpoint.sent_ref(self.unanswered).await.unwrap().seq
     }
 
     /// Every member goes on in the space, blames nobody, and says the same of its chains.
@@ -786,211 +806,79 @@ impl Stopped {
     }
 }
 
-/// What was written behind an unanswered message goes out once the broker is known not to have it.
-/// The message itself waits for its author, who sends it as one written now, or drops it.
+/// The broker never got it. The very message that was signed goes again, in its place, and what was
+/// written behind it follows: for the members nothing happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn an_unanswered_message_gives_way_and_waits_for_its_author() {
+async fn an_unanswered_message_goes_again_in_its_place_however_long_the_machine_was_off() {
     let stopped = Stopped::new(8_971).await;
     let behind = stopped.say("behind it").await;
     stopped.broker.overload_sends(0, false);
     let a = stopped.connect(&stopped.alice);
-    let behind = a.wait_accepted(behind, WAIT).await.unwrap();
-    let id = stopped.unanswered;
-    let waiting = stopped.unsent().await;
-    assert_eq!(waiting.len(), 1);
-    assert_eq!(
-        (waiting[0].id, waiting[0].written_at),
-        (id, stopped.written_at)
-    );
-    assert_eq!(
-        stopped.alice.endpoint.outbox_status(id).await.unwrap(),
-        OutboxStatus::Failed(Outcome::TimedOut)
-    );
-
-    let key = rtk_types::RequestId::from_bytes(id.0);
-    let endpoint = &stopped.alice.endpoint;
-    endpoint
-        .redrive_submission(stopped.space, key)
-        .await
-        .unwrap();
-    assert!(a.wait_accepted(id, WAIT).await.unwrap() > behind);
-    assert!(stopped.unsent().await.is_empty());
     let b = stopped.connect(&stopped.bob);
+    let first = stopped.arrives().await;
+    assert!(first < a.wait_accepted(behind, WAIT).await.unwrap());
+    let sequenced = stopped.sequenced().await;
+    assert_eq!(sequenced.len(), 3);
+    assert_eq!(sequenced[1], stopped.sent.header.digest().unwrap());
     stopped.all_go_on(&a, &[&stopped.alice, &stopped.bob]).await;
     a.close().await;
     b.close().await;
-
-    let dropped = Stopped::new(8_981).await;
-    dropped.broker.overload_sends(0, false);
-    let a = dropped.connect(&dropped.alice);
-    let endpoint = &dropped.alice.endpoint;
-    eventually(endpoint, || async { dropped.unsent().await.len() == 1 }).await;
-    let key = rtk_types::RequestId::from_bytes(dropped.unanswered.0);
-    endpoint.drop_unsent(dropped.space, key).await.unwrap();
-    assert!(dropped.unsent().await.is_empty());
-    let again = endpoint.redrive_submission(dropped.space, key).await;
-    assert_eq!(again.unwrap_err().outcome(), Outcome::PolicyDenied);
-    let texts = dropped.broker.log(dropped.space).await;
-    let texts = texts
-        .iter()
-        .filter(|item| item.header.statement.kind == rtk_types::Kind::Text);
-    assert_eq!(texts.count(), 1, "only the one from before");
-    a.close().await;
 }
 
-/// The broker had the unanswered message all along, and puts it in order after what was written
-/// behind it. Alice signed two messages for one place then, and nobody holds that against her: not
-/// a member who read along, and not one who joined later.
+/// The broker had it, and only its answer was lost. It is there once. A refusal that comes after what
+/// it is about was delivered changes nothing either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_left_out_message_sequenced_after_the_ones_behind_it_stops_nobody() {
-    let stopped = Stopped::new(8_991).await;
+async fn an_unanswered_message_the_broker_had_is_there_once() {
+    let stopped = Stopped::new(8_981).await;
+    let frame = stopped
+        .broker
+        .sequence_raw(stopped.alice.device, stopped.sent.clone())
+        .await;
+    let had: SendAccepted = frame.open().unwrap();
     let behind = stopped.say("behind it").await;
     stopped.broker.overload_sends(0, false);
+    stopped.broker.refuse_after_next_acceptance();
     let a = stopped.connect(&stopped.alice);
     let b = stopped.connect(&stopped.bob);
-    a.wait_accepted(behind, WAIT).await.unwrap();
-    assert_eq!(stopped.unsent().await.len(), 1);
-
-    stopped.sequenced_after_all().await;
-    eventually(&stopped.alice.endpoint, || async {
-        stopped.unsent().await.is_empty()
-    })
-    .await;
+    let first = stopped.arrives().await;
+    assert_eq!(first, had.annotation.statement.seq);
+    assert!(first < a.wait_accepted(behind, WAIT).await.unwrap());
+    assert_eq!(stopped.sequenced().await.len(), 3);
+    stopped.all_go_on(&a, &[&stopped.alice, &stopped.bob]).await;
+    // It was delivered before the broker refused it, and stays that.
     assert!(matches!(
-        stopped
-            .alice
-            .endpoint
-            .outbox_status(stopped.unanswered)
-            .await
-            .unwrap(),
+        stopped.alice.endpoint.outbox_status(behind).await.unwrap(),
         OutboxStatus::Accepted { .. }
     ));
-    later_member_goes_on(&stopped, &a).await;
     a.close().await;
     b.close().await;
 }
 
-/// The same with the unanswered message in front: Alice had signed what follows it already.
+/// Somebody joined meanwhile, so the members are in another epoch. The message is sealed for that
+/// one, under the header Alice had signed, and the newcomer follows her chain like everybody else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_left_out_message_sequenced_before_the_ones_behind_it_stops_nobody() {
-    let stopped = Stopped::new(9_001).await;
-    let behind = stopped.say("behind it").await;
-    let a = stopped.sending_into_silence().await;
-    assert_eq!(stopped.unsent().await.len(), 1);
-    a.close().await;
-    stopped.sequenced_after_all().await;
-
-    stopped.broker.overload_sends(0, false);
-    stopped.clock.advance(DurationMs::from_secs(5));
-    let a = stopped.connect(&stopped.alice);
-    let b = stopped.connect(&stopped.bob);
-    let behind = a.wait_accepted(behind, WAIT).await.unwrap();
-    assert!(stopped.unsent().await.is_empty());
-    let first = stopped
-        .alice
-        .endpoint
-        .sent_ref(stopped.unanswered)
-        .await
-        .unwrap();
-    assert!(first.seq < behind);
-    later_member_goes_on(&stopped, &a).await;
-    a.close().await;
-    b.close().await;
-}
-
-async fn later_member_goes_on(stopped: &Stopped, a: &BrokerClient) {
-    let carol = Member::enroll(&stopped.pki, 9_011, PrincipalKind::Agent).await;
+async fn an_unanswered_message_goes_again_into_a_later_epoch() {
+    let stopped = Stopped::new(8_991).await;
+    let carol = Member::enroll(&stopped.pki, 8_995, PrincipalKind::Agent).await;
     for member in [&stopped.alice, &stopped.bob] {
         common::introduce(member, &carol).await;
     }
+    // The broker answers again, Bob's commit included. Alice is still away.
+    stopped.broker.overload_sends(0, false);
+    let b = stopped.connect(&stopped.bob);
     let c = stopped.connect(&carol);
+    b.connected(WAIT).await.unwrap();
     c.connected(WAIT).await.unwrap();
-    common::join(&stopped.pki, &stopped.alice, a, &carol, stopped.space).await;
+    common::join(&stopped.pki, &stopped.bob, &b, &carol, stopped.space).await;
+
+    let a = stopped.connect(&stopped.alice);
+    stopped.arrives().await;
+    let sequenced = stopped.sequenced().await;
+    assert_eq!(sequenced[1], stopped.sent.header.digest().unwrap());
     stopped
-        .all_go_on(a, &[&stopped.alice, &stopped.bob, &carol])
+        .all_go_on(&a, &[&stopped.alice, &stopped.bob, &carol])
         .await;
-    c.close().await;
-}
-
-/// The broker puts it in order only once the members are in another epoch, which it has to refuse.
-/// Nobody can read it then. A member who joined meanwhile never saw where it joins on, and the space
-/// goes on for that one too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_left_out_message_of_an_epoch_that_is_over_stops_nobody() {
-    let stopped = Stopped::new(9_021).await;
-    let behind = stopped.say("behind it").await;
-    stopped.broker.overload_sends(0, false);
-    let a = stopped.connect(&stopped.alice);
-    let b = stopped.connect(&stopped.bob);
-    a.wait_accepted(behind, WAIT).await.unwrap();
-    let carol = Member::enroll(&stopped.pki, 9_031, PrincipalKind::Agent).await;
-    for member in [&stopped.alice, &stopped.bob] {
-        common::introduce(member, &carol).await;
-    }
-    let c = stopped.connect(&carol);
-    c.connected(WAIT).await.unwrap();
-    common::join(&stopped.pki, &stopped.alice, &a, &carol, stopped.space).await;
-    let members = [&stopped.alice, &stopped.bob, &carol];
-    stopped.all_go_on(&a, &members).await;
     for client in [a, b, c] {
         client.close().await;
     }
-
-    let info = stopped.alice.endpoint.space_info(stopped.space).await;
-    let next = rtk_types::Seq(info.unwrap().cursor.0 + 1);
-    let digest = stopped.sent.header.digest().unwrap();
-    for member in members {
-        member
-            .endpoint
-            .process_delivery(rtk_proto::Deliver {
-                annotation: stopped.broker.annotated(stopped.space, next, digest),
-                header: stopped.sent.header.clone(),
-                mls: stopped.sent.mls.clone(),
-            })
-            .await
-            .unwrap();
-        let info = member.endpoint.space_info(stopped.space).await.unwrap();
-        assert_eq!(
-            (info.cursor, info.state),
-            (next, rtk_sdk::SpaceState::Active)
-        );
-    }
-    assert_eq!(stopped.unsent().await.len(), 1, "it still waits for Alice");
-}
-
-/// Nobody can answer a question about what maintains the space: it goes again by itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn an_unanswered_control_is_sent_again_without_asking() {
-    let stopped = Stopped::new(9_041).await;
-    let endpoint = &stopped.alice.endpoint;
-    stopped.broker.overload_sends(0, false);
-    let a = stopped.connect(&stopped.alice);
-    eventually(endpoint, || async { stopped.unsent().await.len() == 1 }).await;
-    a.close().await;
-    let role = endpoint
-        .write_role(
-            stopped.space,
-            rtk_sdk::RoleWrite {
-                role: "helper".into(),
-                expected: rtk_types::Generation(0),
-                rights: [rtk_policy::Right::new("wake:urgent").unwrap()].into(),
-                constraints: Default::default(),
-                holders: [stopped.bob.principal].into(),
-                parents: Vec::new(),
-                expires: None,
-                reason: "helps".into(),
-                stop: Default::default(),
-            },
-            rtk_sdk::RoleMutation::Create,
-        )
-        .await
-        .unwrap();
-    let a = stopped.sending_into_silence().await;
-    a.close().await;
-    stopped.clock.advance(DurationMs::from_secs(61));
-    stopped.broker.overload_sends(0, false);
-    let a = stopped.connect(&stopped.alice);
-    a.wait_accepted(role, WAIT).await.unwrap();
-    assert_eq!(stopped.unsent().await.len(), 1);
-    a.close().await;
 }

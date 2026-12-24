@@ -176,7 +176,9 @@ async fn prepare(State(shared): State<Arc<Shared>>, request: Request) -> Respons
     }
     // An import uploads its value; an exchange, its authorization code (§7.11 "exchange").
     let limit = match import.request.origin {
-        rtk_proto::IngestOrigin::Import => rtk_custodian::serve::MAX_VALUE_BYTES,
+        rtk_proto::IngestOrigin::Import | rtk_proto::IngestOrigin::ImportFromDevice => {
+            rtk_custodian::serve::MAX_VALUE_BYTES
+        }
         rtk_proto::IngestOrigin::Exchange => crate::custody::MAX_CODE_BYTES as u64,
         _ => return refused(Outcome::Malformed),
     };

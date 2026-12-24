@@ -82,8 +82,8 @@ enum Asked {
     Said,
 }
 /// Operations that may wait for the approvers at once, from everybody who cannot decide for
-/// themselves together and from one account, so that no stranger can flood the approvers. A
-/// mail can claim any address, so there the first is the one that counts.
+/// themselves together and from one account, so that no stranger can flood the approvers. All
+/// mails nobody signed count as one account's.
 const MAX_WAITING: usize = 16;
 const MAX_WAITING_ONE: usize = 3;
 /// An operation that waits for the approvers.
@@ -310,7 +310,7 @@ impl<T> Bridge<T> {
                     waiting.retain(|held| now < held.until);
                     let own = waiting
                         .iter()
-                        .filter(|held| held.typed_by == typed_by)
+                        .filter(|held| held.typed_by.shares_limit(&typed_by))
                         .count();
                     if waiting.len() >= MAX_WAITING || own >= MAX_WAITING_ONE {
                         let key = crate::store::key("operations-lapsed", &registration)?;

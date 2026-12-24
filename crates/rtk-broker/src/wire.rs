@@ -620,6 +620,9 @@ pub struct ReadmittersRead {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceLeave {
     pub space: SpaceId,
+    /// How far the device has read the space. A request from before its present stay began, which
+    /// arrives late, is refused: it ended with the stay it was made in.
+    pub read: Seq,
 }
 /// The principals to ask, best first; empty when the space has no other device that could.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,15 +793,17 @@ pub struct MemberRevoke {
     pub revocation: RevokeSubmit,
 }
 
-/// The removal of a device, with who decided it (§4.6). The broker asks for this where the device
-/// holds the principal's controllers; for any other a [`RevokeSubmit`] does. Answered with
+/// The removal of a device by another one of its principal (§4.6, §4.7). Answered with
 /// [`AuthorityAck`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecidedRemoval {
     /// The revocation of exactly that device.
     pub revocation: RevokeSubmit,
-    /// Who decided it.
-    pub ground: RemovalGround,
+    /// Who decided it, which the broker asks for where the device holds the principal's controllers.
+    pub ground: Option<RemovalGround>,
+    /// The removal as the caller signed it for the principal's journal. The broker journals it with
+    /// the revocation, so that no objection comes between the two.
+    pub removal: Option<Signed<rtk_identity::DeviceSetRemoval>>,
 }
 
 /// Who decided that a device is removed.
@@ -1591,7 +1596,8 @@ pub struct IdentitySubmit {
     pub event: rtk_proto::AuthorityEvent,
     /// The identity authority's access, when it journals one of its own records for a
     /// principal of its org: a re-issuance, the re-establishment of a contested controller set,
-    /// the veto of a one-key set's change. A submission without one keeps the shape written
+    /// the veto of a one-key set's change, a recovery by code. The last one takes it for the
+    /// submitter's own principal too. A submission without one keeps the shape written
     /// before authority access existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<AuthorityAccess>,
@@ -1754,6 +1760,8 @@ pub enum RecoveryAppeal {
 pub struct RecoveryRead {
     /// The principal.
     pub principal: PrincipalId,
+    /// The journal position after which to read. The answer is one page; an empty one is the end.
+    pub after: u64,
     /// When it was signed; it is good for the broker's replay window.
     pub at: Timestamp,
 }

@@ -31,9 +31,13 @@ impl Away {
         let away = Self {
             f: Fixture::with_members(3).await,
         };
-        let space = away.f.space;
-        let (host, third) = (away.endpoint(0), away.endpoint(2));
-        let principal = away.f.members[2].principal();
+        away.admit_third().await;
+        away
+    }
+    async fn admit_third(&self) {
+        let space = self.f.space;
+        let (host, third) = (self.endpoint(0), self.endpoint(2));
+        let principal = self.f.members[2].principal();
         let invitation = host.invite(space, principal).await.unwrap();
         let rtk_sdk::JoinDecision::Offer(offer) =
             third.consider_invitation(invitation).await.unwrap()
@@ -41,18 +45,78 @@ impl Away {
             panic!("test manifest allows admission")
         };
         let pending = host.admit(*offer).await.unwrap();
-        let client = away.f.members[0].sequencer().await.unwrap();
+        let client = self.f.members[0].sequencer().await.unwrap();
         client.wait_accepted(pending.commit, WAIT).await.unwrap();
         let welcome = host.welcome(pending).await.unwrap();
         third.accept_welcome(welcome).await.unwrap();
         for member in 0..3 {
             until(async || {
-                let info = away.endpoint(member).space_info(space).await.unwrap();
+                let info = self.endpoint(member).space_info(space).await.unwrap();
                 info.members.contains(&principal)
             })
             .await;
         }
-        away
+    }
+    /// Let every message of the space live for `seconds` at most, and wait until `members` know.
+    async fn ceiling(
+        &self,
+        owner: &api::Api,
+        seconds: u64,
+        members: std::ops::Range<usize>,
+    ) -> rtk_types::Generation {
+        let space = self.f.space;
+        let generation = async |member: usize| {
+            let info = self.endpoint(member).space_info(space).await.unwrap();
+            info.policy_generation
+        };
+        let ceiling = Some(DurationMs::from_secs(seconds));
+        let set = api::completed(
+            owner
+                .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                    space,
+                    if_generation: generation(0).await,
+                    retention: RetentionClass::new(DurationMs::ZERO, ceiling).unwrap(),
+                    allowed_triggers: Vec::new(),
+                    default_burn: None,
+                    compact_tombstones: false,
+                    force_mls_update: true,
+                    reporting: true,
+                    auditor: None,
+                })
+                .await,
+        );
+        for member in members {
+            until(async || generation(member).await == set.generation).await;
+        }
+        set.generation
+    }
+    /// The policy generation of the sequencer's that a message was sent under.
+    async fn sent_under(&self, message: MessageRef) -> rtk_types::Generation {
+        let trace = self.endpoint(0).message_trace(message).await.unwrap();
+        trace.policy_generation
+    }
+    /// The ceiling of a minute takes `message` at every member, by a proof each of them checked,
+    /// and holds nothing else against the space. Returns the generation that the burns name.
+    async fn expires_everywhere(&self, message: MessageRef) -> rtk_types::Generation {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut named = None;
+        for member in 0..3 {
+            let endpoint = self.endpoint(member);
+            until(async || self.status(member, message).await == Some(HistoryStatus::Burned)).await;
+            let info = endpoint.space_info(self.f.space).await.unwrap();
+            assert_eq!(info.state, rtk_sdk::SpaceState::Active, "member {member}");
+            let unproven = endpoint.unproven_burn().await.unwrap();
+            assert_eq!(unproven, None, "member {member}");
+            let proofs = endpoint.message_tombstones(message).await.unwrap();
+            let Some(rtk_proto::BurnAuthorization::Ceiling { policy_generation }) = proofs
+                .first()
+                .map(|proof| &proof.statement.burn_authorization)
+            else {
+                panic!("member {member} has no proof of a ceiling: {proofs:?}")
+            };
+            named = Some(*policy_generation);
+        }
+        named.unwrap()
     }
     /// After the burn of `gone`: the member returns, gets what followed, and its space goes on.
     async fn returns_past(&self, gone: MessageRef) {
@@ -344,37 +408,7 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     let away = Away::new().await;
     let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
     let space = away.f.space;
-    let generation = away
-        .endpoint(0)
-        .space_info(space)
-        .await
-        .unwrap()
-        .policy_generation;
-    let set = api::completed(
-        owner
-            .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
-                space,
-                if_generation: generation,
-                retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(20)))
-                    .unwrap(),
-                allowed_triggers: Vec::new(),
-                default_burn: None,
-                compact_tombstones: false,
-                force_mls_update: true,
-                reporting: true,
-                auditor: None,
-            })
-            .await,
-    );
-    until(async || {
-        away.endpoint(1)
-            .space_info(space)
-            .await
-            .unwrap()
-            .policy_generation
-            == set.generation
-    })
-    .await;
+    away.ceiling(&owner, 20, 0..2).await;
     away.leave().await;
     owner
         .call::<ops::RoleCreate>(&RoleWriteRequest {
@@ -559,6 +593,73 @@ async fn a_burn_after_the_senders_key_rotation_contradicts_nothing() {
     away.f.close().await;
 }
 
+/// PRD §8.5: a role that somebody was given changes nothing about burning what is said afterwards,
+/// for members that are there and for one that was away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_sent_after_a_role_change_still_burns() {
+    let away = Away::of_three().await;
+    let space = away.f.space;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let holder = away.f.members[2].principal();
+    moderate(&owner, &[], space, "moderator", holder, None).await;
+    until(async || away.endpoint(1).role_records(space).await.unwrap().len() == 1).await;
+    away.leave().await;
+    let gone = away.send(away.compose("said after it").await).await;
+    away.reads(2, gone).await;
+    let request = away.endpoint(0).request_burn(gone).await.unwrap();
+    let client = away.f.members[0].sequencer().await.unwrap();
+    client.burn(request).await.unwrap();
+    until(async || away.status(2, gone).await == Some(HistoryStatus::Burned)).await;
+    away.returns_past(gone).await;
+    owner.close().await;
+    away.f.close().await;
+}
+
+/// PRD §8.3, §8.6: a ceiling burn names the sequencer's policy generation, which a change of rights
+/// raises and the sealed policy's does not follow. Here the three numbers all differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ceiling_between_two_role_changes_still_burns() {
+    let away = Away::of_three().await;
+    let space = away.f.space;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let holder = |member: usize| away.f.members[member].principal();
+    moderate(&owner, &[], space, "moderator", holder(2), None).await;
+    let sealed = away.ceiling(&owner, 60, 0..3).await;
+    let earlier = away
+        .send(away.compose("before the second role").await)
+        .await;
+    let in_force = away.sent_under(earlier).await;
+    assert!(sealed < in_force, "{sealed:?} {in_force:?}");
+    moderate(&owner, &[], space, "helper", holder(1), None).await;
+    let gone = loop {
+        let sent = away.send(away.compose("after it").await).await;
+        if away.sent_under(sent).await > in_force {
+            break sent;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    for member in 1..3 {
+        away.reads(member, gone).await;
+    }
+    assert_eq!(away.expires_everywhere(gone).await, in_force);
+    owner.close().await;
+    away.f.close().await;
+}
+
+/// PRD §8.3: the ceiling a newcomer saw before it joined burns what it reads afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ceiling_from_before_a_member_joined_burns_there_too() {
+    let away = Away::new().await;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    away.ceiling(&owner, 60, 0..2).await;
+    away.admit_third().await;
+    let gone = away.send(away.compose("for the newcomer too").await).await;
+    away.reads(2, gone).await;
+    away.expires_everywhere(gone).await;
+    owner.close().await;
+    away.f.close().await;
+}
+
 /// PRD §8.5, §12.2: who may burn is judged at the time of the burn. A moderator whose role ran
 /// out before the member returned burned with every right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -570,14 +671,26 @@ async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
     let expires = now.saturating_add(DurationMs::from_secs(60));
     let moderator = api::Api::start(away.f.dirs[2].path(), away.f.members[2].clone()).await;
     let holder = away.f.members[2].principal();
-    moderate(&owner, &[&moderator], space, holder, Some(expires)).await;
+    let others = [&moderator];
+    moderate(&owner, &others, space, "moderator", holder, Some(expires)).await;
     until(async || away.endpoint(1).role_records(space).await.unwrap().len() == 1).await;
     away.leave().await;
     let gone = away.send(away.compose("against the rules").await).await;
     away.reads(2, gone).await;
     let request = away.endpoint(2).request_burn(gone).await.unwrap();
     let client = away.f.members[2].sequencer().await.unwrap();
-    client.burn(request).await.unwrap();
+    let asked = std::time::Instant::now();
+    if let Err(error) = client.burn(request).await {
+        let info = away.endpoint(2).space_info(space).await.unwrap();
+        panic!(
+            "{error:?} after {:?}: gone {gone:?} is {:?}, cursor {:?}, {:?}, connection {:?}",
+            asked.elapsed(),
+            away.status(2, gone).await,
+            info.cursor,
+            info.state,
+            *client.status().borrow(),
+        );
+    }
     while rtk_env::Clock::now(&rtk_env::SystemClock) <= expires {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
@@ -605,6 +718,7 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
         &owner,
         &[&moderator],
         space,
+        "moderator",
         away.f.members[2].principal(),
         None,
     )
@@ -650,13 +764,14 @@ async fn moderate(
     owner: &api::Api,
     others: &[&api::Api],
     space: rtk_types::SpaceId,
+    role: &str,
     holder: rtk_types::PrincipalId,
     expires: Option<rtk_types::Timestamp>,
 ) {
     owner
         .call::<ops::RoleCreate>(&RoleWriteRequest {
             space,
-            role: "moderator".into(),
+            role: role.into(),
             if_generation: rtk_types::Generation(0),
             rights: vec![rtk_policy::Right::new("burn").unwrap()],
             constraints: Vec::new(),
@@ -669,7 +784,7 @@ async fn moderate(
         .await;
     let role = RoleRequest {
         space,
-        role: "moderator".into(),
+        role: role.into(),
     };
     for api in std::iter::once(&owner).chain(others) {
         until(async || {

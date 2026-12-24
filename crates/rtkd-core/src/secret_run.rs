@@ -41,9 +41,8 @@ mod implementation {
         secret_proxy::{ProxyConnection, ProxyEvent, ProxyRequest},
     };
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
-    use rtk_custodian::{
-        protocol::{GateAnswer, GateCall, GateFacts, ReserveProgress, UseAnswer, UseCall},
-        sidecar::HttpOutput,
+    use rtk_custodian::protocol::{
+        GateAnswer, GateCall, GateFacts, ReserveProgress, UseAnswer, UseCall,
     };
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
     use rtk_sdk::{
@@ -395,8 +394,6 @@ mod implementation {
         proxy: ProxyConnection,
         /// The mounted clause the request is for.
         use_name: String,
-        /// A pass-through use, whose answer is the scrubbed HTTP response.
-        contained: bool,
         /// SHA-256 of the use's content, which stays in custody.
         content_digest: Option<[u8; 32]>,
         /// A typed use's parameters.
@@ -472,6 +469,16 @@ mod implementation {
         async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
             LookupAnswer::Unknown
         }
+    }
+    /// What the journal, and with it every member of the space, gets of the custodian's answer: how
+    /// the use ended. What it returned goes to the tool alone (§7.11 steps 7-8), and nothing
+    /// derived from it here.
+    fn receipt(answer: &UseAnswer) -> Vec<u8> {
+        let mut receipt = answer.clone();
+        if let UseResult::Done { output, .. } = &mut receipt.result {
+            output.clear();
+        }
+        rtk_codec::to_vec(&receipt).unwrap_or_default()
     }
     impl ProxyEffect<'_> {
         /// Ask the custodian to perform the use and publish its use ledger. Returns the effect's
@@ -554,7 +561,7 @@ mod implementation {
             }
             let response = ExternalResponse {
                 status: None,
-                body: rtk_codec::to_vec(&answer).unwrap_or_default(),
+                body: receipt(&answer),
             };
             let result = match answer.result {
                 UseResult::Done { .. } => CallResult::Done(response),
@@ -642,7 +649,7 @@ mod implementation {
             let _ = self.proxy.refuse(outcome).await;
             let response = ExternalResponse {
                 status: None,
-                body: rtk_codec::to_vec(&answer).unwrap_or_default(),
+                body: receipt(&answer),
             };
             if let Some(ledger) = answer.ledger
                 && self.binding.ledger(ledger, self.client).await.is_err()
@@ -689,7 +696,6 @@ mod implementation {
             binding,
             proxy: proxy.clone(),
             use_name: request.use_name.clone(),
-            contained: matches!(clause.form, UseForm::Contained { .. }),
             content_digest: request.content_digest,
             parameters: request.parameters,
             arguments: arguments.clone(),
@@ -873,20 +879,8 @@ mod implementation {
             }
         };
         match outcome {
-            rtk_sdk::EffectOutcome::Done { response, .. } => {
-                let answer: rtk_custodian::protocol::UseAnswer =
-                    rtk_codec::from_slice(&response.body)
-                        .map_err(|_| Error::malformed("secret effect output"))?;
-                // A pass-through use returns the scrubbed response; an adapter-backed one only
-                // the adapter's projection, which the custodian's session already decoded.
-                if let UseResult::Done { output, .. } = answer.result
-                    && system.contained
-                {
-                    let _: HttpOutput = rtk_codec::from_slice(&output)
-                        .map_err(|_| Error::malformed("scrubbed HTTP output"))?;
-                }
-                Ok(())
-            }
+            // The tool has its answer from the custodian's session.
+            rtk_sdk::EffectOutcome::Done { .. } => Ok(()),
             // The custodian's definite refusal (budget, rate, policy, revocation, expiry)
             // is the run's outcome, in the PRD's exact words.
             rtk_sdk::EffectOutcome::FailedDefinite { response, .. } => {

@@ -14,9 +14,13 @@ use rtk_proto::Signed;
 use rtk_types::{HasOutcome, Outcome, ProposalId, Timestamp};
 use std::path::Path;
 
+/// The most pages one read takes: what the broker answers one address in a minute leaves room for the
+/// objection after it.
+const MAX_PAGES: usize = 32;
+
 /// Post `appeal` to the broker of `runtime`, and take on what it answers: each entry with the
-/// broker's receipt.
-async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
+/// broker's receipt. Returns the journal position of the last one.
+async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<Option<u64>> {
     let provision = runtime.broker_provision().await?;
     let url = provision
         .endpoint
@@ -60,6 +64,7 @@ async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
     }
     let entries: Vec<IdentityLogEntry> =
         rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("broker answer"))?;
+    let last = entries.last().map(|entry| entry.receipt.statement.position);
     let notices = entries
         .into_iter()
         .map(|entry| rtk_sdk::IdentityNotice {
@@ -71,29 +76,71 @@ async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
         .endpoint()
         .take_identity_notices(notices)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    Ok(last)
 }
 
-/// Learn of the recoveries this device can object to.
-pub(crate) async fn read(runtime: &EndpointRuntime) -> Result<()> {
+/// Learn of the recoveries this device can object to. Returns whether that was everything: a read
+/// that stops before the end goes on there the next time.
+pub(crate) async fn read(runtime: &EndpointRuntime) -> Result<bool> {
     let principal = principal(runtime).await?;
-    let read = RecoveryRead {
-        principal,
-        at: runtime.endpoint().now(),
-    };
-    let read = Signed::sign(read, &second_device::device_key(runtime)?).map_err(domain)?;
-    post(runtime, RecoveryAppeal::Read(read)).await
+    let key = second_device::device_key(runtime)?;
+    let endpoint = runtime.endpoint();
+    let mut after = endpoint.appeal_read_through().await.map_err(domain)?;
+    for _ in 0..MAX_PAGES {
+        let read = RecoveryRead {
+            principal,
+            after,
+            at: endpoint.now(),
+        };
+        let read = Signed::sign(read, &key).map_err(domain)?;
+        let last = post(runtime, RecoveryAppeal::Read(read)).await?;
+        let more = last.filter(|last| *last > after);
+        after = more.unwrap_or(0);
+        endpoint
+            .set_appeal_read_through(after)
+            .await
+            .map_err(domain)?;
+        if more.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// Object to the recovery shown under `proposal`.
-pub(crate) async fn object(runtime: &EndpointRuntime, proposal: ProposalId) -> Result<()> {
-    read(runtime).await?;
+fn unfinished() -> Error {
+    Error::refused(
+        Outcome::Overloaded,
+        "the history of this identity is long and was not read to its end; run this again in a minute, and it goes on from there",
+    )
+}
+
+/// Object to the recovery shown under `proposal`, after `read` ended so and the journal refused the
+/// objection with `refusal`. What this device knows of already it can object to, however that went.
+/// Where `proposal` is no recovery, the refusal stands.
+pub(crate) async fn object(
+    runtime: &EndpointRuntime,
+    proposal: ProposalId,
+    read: Result<bool>,
+    refusal: Error,
+) -> Result<()> {
+    let known = open(runtime).await?;
+    if !known
+        .iter()
+        .any(|(record, _)| self::proposal(record) == Some(proposal))
+    {
+        return Err(match read {
+            Ok(false) => unfinished(),
+            _ => refusal,
+        });
+    }
     let objection = runtime
         .endpoint()
         .objection(proposal)
         .await
         .map_err(domain)?;
-    post(runtime, RecoveryAppeal::Object(objection)).await
+    post(runtime, RecoveryAppeal::Object(objection)).await?;
+    Ok(())
 }
 
 async fn principal(runtime: &EndpointRuntime) -> Result<rtk_types::PrincipalId> {
@@ -171,12 +218,13 @@ pub(crate) async fn notices(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expi
 /// controllers in force, and settles the contest.
 pub async fn object_here(state: &Path, remove: bool) -> Result<()> {
     let runtime = second_device::second_device(state).await?;
-    match read(&runtime).await {
-        Ok(()) => {}
+    let complete = match read(&runtime).await {
+        Ok(complete) => complete,
         // The broker knows of none.
-        Err(error) if error.outcome() == Outcome::NotFound => {}
+        Err(error) if error.outcome() == Outcome::NotFound => true,
+        Err(error) if error.outcome() == Outcome::Overloaded => false,
         Err(error) => return Err(error),
-    }
+    };
     let endpoint = runtime.endpoint();
     let mut input = DeviceInput::stdin();
     let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
@@ -232,5 +280,6 @@ pub async fn object_here(state: &Path, remove: bool) -> Result<()> {
         post(&runtime, appeal).await?;
         removed.push(device);
     }
-    second_device::print(&serde_json::json!({ "objected": objected, "removed": removed }))
+    second_device::print(&serde_json::json!({ "objected": objected, "removed": removed }))?;
+    if complete { Ok(()) } else { Err(unfinished()) }
 }

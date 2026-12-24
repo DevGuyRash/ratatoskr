@@ -1046,6 +1046,20 @@ pub(crate) async fn give_handle(
         )
     })?;
     let endpoint = runtime.endpoint();
+    // A name that was given is never given again, so nobody gets one whom this organization does
+    // not know: a mistyped ID would use it up.
+    if principal != runtime.principal()
+        && !endpoint
+            .certified_principals(authority.verifying_key())
+            .await
+            .map_err(domain)?
+            .contains(&principal)
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this organization has nobody with this ID, and it gives names only to its own",
+        ));
+    }
     let client = runtime.sequencer().await?;
     let handle = endpoint
         .give_handle(principal, to, from.as_ref().map(|(old, _)| old.clone()))
@@ -1834,20 +1848,21 @@ pub(crate) async fn enroll_link(
             if own_principal {
                 let client = runtime.sequencer().await?;
                 endpoint.sync_identity(&client).await.map_err(domain)?;
-                endpoint
-                    .announce_for(&client, admission.clone())
-                    .await
-                    .map_err(domain)?;
             }
             let approval = if own_principal && org_authority(runtime).await.is_err() {
                 match admit_elsewhere(runtime, &admission).await? {
-                    Some(approval) => approval,
+                    Some(approval) => {
+                        // It was announced just now, and what is said below goes by the journal.
+                        let client = runtime.sequencer().await?;
+                        endpoint.sync_identity(&client).await.map_err(domain)?;
+                        approval
+                    }
                     None => {
                         return completed(
                             operation,
                             EnrollmentResult {
                                 admission: Some(artifact(&admission, "recovery admission")?),
-                                note: Some("The recovery is announced, and the new recovery code counts from now on: destroy the old one. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission, and what that prints goes to the new device.".into()),
+                                note: Some("The recovery is not announced yet, so keep both recovery codes. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission. That announces it: the new code counts from then on, and the 72 hours for an objection begin. What it prints goes to the new device.".into()),
                                 ..result(runtime)
                             },
                         );
@@ -2177,9 +2192,9 @@ pub(crate) async fn veto(
             Ok(()) => {}
             // A recovered device may have removed this one: the broker still takes its objection.
             Err(error) if crate::appeal::may_be_removed(&error.outcome()) => {
-                let _ = crate::appeal::read(runtime).await;
+                let read = crate::appeal::read(runtime).await;
                 require_objector(runtime, proposal).await?;
-                crate::appeal::object(runtime, proposal).await?;
+                crate::appeal::object(runtime, proposal, read, error).await?;
             }
             Err(error) => return Err(error),
         }

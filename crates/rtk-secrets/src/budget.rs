@@ -578,9 +578,9 @@ pub struct RateWindow {
 impl RateWindow {
     pub fn admit(&mut self, rate: Rate, now: Timestamp) -> Result<()> {
         rate.validate()?;
-        if self.last.is_some_and(|t| now < t) {
-            return Err(Outcome::PolicyInputStale.into());
-        }
+        // Two uses at the same time may come here in the other order. An earlier one counts as the
+        // latest known: it leaves the window later for that, so nothing is allowed more often.
+        let now = self.last.map_or(now, |last| now.max(last));
         while self
             .uses
             .front()

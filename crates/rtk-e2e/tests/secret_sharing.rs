@@ -278,7 +278,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
                 .unwrap();
         }
     }
-    for party in [&b, &c, &d] {
+    for party in [&person, &b, &c, &d] {
         // The person's other device, whose declaration says agents cannot reach it.
         party
             .endpoint()
@@ -291,12 +291,18 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     confer(&person, &c, space, &["secret:use"]).await;
     let who = |party: &Party| party.member.principal;
 
-    let canary = Canary::generate(&mut OsRng);
-    let value = canary.value().to_vec();
+    // Each secret has a value of its own: a custodian takes one it knows for the secret it has.
+    let planted = std::sync::Mutex::new(Vec::new());
+    let fresh = || {
+        let canary = Canary::generate(&mut OsRng);
+        let value = canary.value().to_vec();
+        planted.lock().unwrap().push(canary);
+        value
+    };
     let given = async |person: &Party, recipients: &[(PrincipalId, u64)], rotates| {
-        let metadata = credential(space, value.len(), recipients, &[]);
+        let metadata = credential(space, VALUE_LEN, recipients, &[]);
         let plan = replace(person, metadata, rotates).await.unwrap();
-        give(person, &phone, plan, &value).await
+        give(person, &phone, plan, &fresh()).await
     };
 
     // ---- Two recipients, each with its own slice (§7.11 "Budgets") ----
@@ -393,12 +399,12 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await;
     let plan = replace(
         &person,
-        credential(space, value.len(), &[(who(&c), 4)], &[]),
+        credential(space, VALUE_LEN, &[(who(&c), 4)], &[]),
         Some(away),
     )
     .await
     .unwrap();
-    staged(&plan, &value).await;
+    staged(&plan, &fresh()).await;
     person.client.stop().await.unwrap();
     let reply = revoke(&person, away).await;
     assert!(
@@ -459,12 +465,9 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     // ---- The recipient's own rule decides, and nothing moves without it (§12.9) ----
     sdk::refuse_secrets(&world.pki, &c.member).await;
     assert_eq!(
-        put(
-            &person,
-            credential(space, value.len(), &[(who(&c), 1)], &[])
-        )
-        .await
-        .err(),
+        put(&person, credential(space, VALUE_LEN, &[(who(&c), 1)], &[]))
+            .await
+            .err(),
         Some(Outcome::DeclinedByRecipientPolicy)
     );
 
@@ -494,7 +497,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await;
 
     // ---- The value is in nothing an endpoint, the person's daemon or the broker stored ----
-    let scanner = CanaryScanner::new([canary]).unwrap();
+    let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
     let databases = [&person, &b, &c, &d].map(|party| party.member.dir.path().to_owned());
     let states = [&person, &b, &c, &d].map(|party| party.state.path().to_owned());
     for root in databases

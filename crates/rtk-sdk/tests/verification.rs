@@ -55,7 +55,9 @@ where
         .unwrap();
     a.wait_accepted(post, WAIT).await.unwrap();
     let mut first = view.checkpoint.statement.clone();
-    // Whatever position the lie is about, it is found out where it is sequenced.
+    // Whatever position the lie is about, it is found out where it is sequenced. Alice can't judge
+    // the first claim alone, as it is about a position she has not read: one she can disprove by
+    // herself stops the space at once and names nobody.
     first.position = names.unwrap_or(Seq(first.position.0 + 2));
     let id = bob
         .endpoint
@@ -231,7 +233,7 @@ where
 async fn member_checkpoint_equivocation_on_sqlite() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    comparison(&pki, &broker, Some(Seq(0))).await;
+    comparison(&pki, &broker, Some(Seq(1_000_000))).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_checkpoint_equivocation_on_postgresql() {
@@ -275,6 +277,8 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         })
         .await;
     }
+    // Carol came after Bob, whose human is shown that before he sends again.
+    common::confirm_growth(&bob, space).await;
     c.close().await;
     let read = carol.endpoint.space_info(space).await.unwrap().cursor;
     let signer = bob

@@ -8,11 +8,10 @@ use rtk_crypto::{KeyStore, OsRng};
 use rtk_custodian::remote::serve_remote;
 use rtk_custodian::{CellBackend, ConformanceInput, Custodian, CustodianConfig, StoreConfig};
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
-use rtk_policy::SpaceTemplate;
 use rtk_proto::{
     CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Payload, RelayTarget, Signed,
 };
-use rtk_sdk::{BrokerClient, JoinDecision, SpaceKind};
+use rtk_sdk::BrokerClient;
 use rtk_secrets::custody::Conformance;
 use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind};
 use rtk_testkit::TestCa;
@@ -174,6 +173,7 @@ impl Party {
         peer: Option<CustodianPeer>,
     ) -> Self {
         let client = world.client(&member).await;
+        client.flush();
         let daemon = Daemon::start_under(
             &world.pki,
             &member,
@@ -275,39 +275,11 @@ pub async fn publish(world: &deployment::Deployment, parties: &mut [&mut Party])
 
 /// A team space of `owner` with every one of `members` in it.
 pub async fn team(world: &deployment::Deployment, owner: &Party, members: &[&Party]) -> SpaceId {
-    let space = owner
-        .endpoint()
-        .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
-        .await
-        .unwrap();
-    for member in members {
-        let invitation = owner
-            .endpoint()
-            .invite(space, member.member.principal)
-            .await
-            .unwrap();
-        let JoinDecision::Offer(offer) = member
-            .endpoint()
-            .consider_invitation(invitation)
-            .await
-            .unwrap()
-        else {
-            panic!("a team invitation from the org is accepted");
-        };
-        let pending = owner.endpoint().admit(*offer).await.unwrap();
-        owner
-            .client
-            .wait_accepted(pending.commit, sdk::WAIT)
-            .await
-            .unwrap();
-        let welcome = owner.endpoint().welcome(pending).await.unwrap();
-        member.endpoint().accept_welcome(welcome).await.unwrap();
-        sdk::eventually(member.endpoint(), || async {
-            member.endpoint().space_info(space).await.is_ok()
-        })
-        .await;
-    }
-    space
+    let members: Vec<(&sdk::Member, &BrokerClient)> = members
+        .iter()
+        .map(|party| (&party.member, &*party.client))
+        .collect();
+    world.team((&owner.member, &owner.client), &members).await
 }
 
 /// `owner` gives `party` the secret rights it lacks in `space`.
@@ -413,6 +385,9 @@ pub fn credential(
     policy["require_charged"] = false.into();
     metadata
 }
+
+/// The length of the values the tests plant ([`rtk_testkit::canary::Canary::generate`]).
+pub const VALUE_LEN: usize = 64;
 
 /// The person puts a secret: its refusal, or the plan its value is streamed by.
 pub async fn put(person: &Party, metadata: Value) -> Result<SecretIngestPlan, Outcome> {

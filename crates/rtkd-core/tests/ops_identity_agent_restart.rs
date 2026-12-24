@@ -46,6 +46,16 @@ fn credential(bytes: &[u8]) -> (rtk_types::PrincipalId, rtk_ipc::BearerToken) {
     assert!(lines.next().is_none());
     (principal, authorization)
 }
+/// `space` as the restarted daemon shows it without a broker. Creating it told no holds; asked for it,
+/// the daemon names the agent itself, whom no log lists yet.
+fn shown_offline(mut shown: SpaceView, space: &SpaceView, agent: rtk_types::PrincipalId) {
+    let held: Vec<_> = std::mem::take(&mut shown.introductions_held)
+        .into_iter()
+        .map(|hold| (hold.principal, hold.reason))
+        .collect();
+    assert_eq!(held, [(agent, IntroductionHoldReason::LogNotRead)]);
+    assert_eq!(&shown, space);
+}
 fn client(daemon: &Daemon, token: &rtk_ipc::BearerToken) -> rtk_api::LocalClient {
     let mut client = rtk_api::LocalClient::new(
         daemon.state.path().join("api/rtkd.sock"),
@@ -129,17 +139,18 @@ async fn shipped_tokens_preserve_identity_spaces_and_revocation_across_restarts(
             .device,
         device
     );
-    assert_eq!(
+    shown_offline(
         completed(
             agent
                 .call::<ops::SpaceGet>(
                     &SpaceRequest { space: space.space },
-                    Duration::from_secs(20)
+                    Duration::from_secs(20),
                 )
                 .await
-                .unwrap()
+                .unwrap(),
         ),
-        space
+        &space,
+        principal,
     );
     let (reissued, fresh) = credential(&token_command(&daemon, Some(("--principal", principal))));
     assert_eq!(reissued, principal);
@@ -175,16 +186,17 @@ async fn shipped_tokens_preserve_identity_spaces_and_revocation_across_restarts(
     );
     let (same, fresh) = credential(&token_command(&daemon, Some(("--principal", principal))));
     assert_eq!(same, principal);
-    assert_eq!(
+    shown_offline(
         completed(
             client(&daemon, &fresh)
                 .call::<ops::SpaceGet>(
                     &SpaceRequest { space: space.space },
-                    Duration::from_secs(20)
+                    Duration::from_secs(20),
                 )
                 .await
-                .unwrap()
+                .unwrap(),
         ),
-        space
+        &space,
+        principal,
     );
 }

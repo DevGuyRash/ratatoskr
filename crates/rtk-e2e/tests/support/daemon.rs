@@ -368,10 +368,11 @@ async fn canonical(backend: super::common::Backend) {
         .await;
     assert!(matches!(
         sent.reply,
-        Reply::Reported {
-            outcome: Outcome::DurablyQueued,
-            ..
-        }
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
     ));
     let message = wait_message(&a, space, "canonical remote message").await;
     assert_eq!(message.text.as_deref(), Some("canonical remote message"));
@@ -413,10 +414,11 @@ async fn canonical(backend: super::common::Backend) {
     };
     assert!(matches!(
         a.call::<ops::MessageSend>(&reply).await.reply,
-        Reply::Reported {
-            outcome: Outcome::DurablyQueued,
-            ..
-        }
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
     ));
     let replied = wait_message(&a, space, "canonical remote reply").await;
     assert_eq!(replied.reply_to, Some(message.message));
@@ -479,13 +481,22 @@ async fn canonical(backend: super::common::Backend) {
             ..
         }
     ));
-    let reply = super::common::Https::new(address, &env.ca)
-        .request("GET", "/v1/directory?q=agent%20A", Vec::new(), &[])
-        .await;
-    assert_eq!(reply.status, 200);
-    let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
-        rtk_codec::from_slice(&reply.body).unwrap();
-    assert!(cards.iter().any(|card| card.statement.name == "agent A"));
+    // Enrolling lists nobody (§13.9): agent A is in the directory once its controller lists it.
+    let listed = async || {
+        let reply = super::common::Https::new(address, &env.ca)
+            .request("GET", "/v1/directory?q=agent%20A", Vec::new(), &[])
+            .await;
+        assert_eq!(reply.status, 200);
+        let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+            rtk_codec::from_slice(&reply.body).unwrap();
+        cards.iter().any(|card| card.statement.name == "agent A")
+    };
+    assert!(!listed().await);
+    completed(
+        a.call::<ops::DirectoryList>(&ListingEditRequest::default())
+            .await,
+    );
+    assert!(listed().await);
 }
 
 async fn request_lifecycle(

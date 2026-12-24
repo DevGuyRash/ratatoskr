@@ -84,6 +84,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let phone = human.link_device(&world.pki, 9202).await;
     let mut second = human.link_device(&world.pki, 9203).await;
     second.facts = human.facts.clone();
+    world.register(&human).await;
     let agent = world
         .member(9204, PrincipalKind::Agent, KeyCustody::PrincipalHeld)
         .await;
@@ -140,23 +141,29 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     }
     confer(&desk, &desk, space, &["secret:create", "secret:use"]).await;
 
-    let canary = Canary::generate(&mut rtk_crypto::OsRng);
-    let value = canary.value().to_vec();
+    // Each secret has a value of its own: a custodian takes one it knows for the secret it has.
+    let planted = std::sync::Mutex::new(Vec::new());
+    let fresh = || {
+        let canary = Canary::generate(&mut rtk_crypto::OsRng);
+        let value = canary.value().to_vec();
+        planted.lock().unwrap().push(canary);
+        value
+    };
     let to_laptop = || {
-        let mut metadata = credential(space, value.len(), &[(me, 5)], &[]);
+        let mut metadata = credential(space, VALUE_LEN, &[(me, 5)], &[]);
         metadata["origin"] = "import-from-device".into();
         metadata
     };
     let given = async |desk: &Party| {
         let plan = put(desk, to_laptop()).await.unwrap();
-        give(desk, &phone, plan, &value).await
+        give(desk, &phone, plan, &fresh()).await
     };
 
     // ---- Nobody else gets one (§7.11: closed in this version) ----
     assert_eq!(
         put(
             &desk,
-            credential(space, value.len(), &[(agent.member.principal, 1)], &[])
+            credential(space, VALUE_LEN, &[(agent.member.principal, 1)], &[])
         )
         .await
         .err(),
@@ -205,9 +212,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     // The next generation stays on the desk alone: once of a secret the laptop holds, once of one
     // it has not even seen.
     for handle in [rotated, late] {
-        let next = credential(space, value.len(), &[(me, 5)], &[]);
+        let next = credential(space, VALUE_LEN, &[(me, 5)], &[]);
         let plan = replace(&desk, next, Some(handle)).await.unwrap();
-        assert_eq!(give(&desk, &phone, plan, &value).await, handle);
+        assert_eq!(give(&desk, &phone, plan, &fresh()).await, handle);
     }
     let laptop = Party::resume(&world, member, state, Some(peer)).await;
     for (what, handle) in [
@@ -236,7 +243,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
     assert!(!has(&laptop, elsewhere).await);
     eventually("its end on the desk, which made it", || async {
-        let next = credential(space, value.len(), &[(me, 5)], &[]);
+        let next = credential(space, VALUE_LEN, &[(me, 5)], &[]);
         replace(&desk, next, Some(elsewhere)).await.is_err()
     })
     .await;
@@ -259,9 +266,9 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     let stuck = given(&desk).await;
     eventually("one to rotate", || has(&laptop, stuck)).await;
     let before = position().await;
-    let next = credential(space, value.len(), &[(me, 5)], &[]);
+    let next = credential(space, VALUE_LEN, &[(me, 5)], &[]);
     let plan = replace(&desk, next, Some(stuck)).await.unwrap();
-    staged(&plan, &value).await;
+    staged(&plan, &fresh()).await;
     let cut = |step| failpoints::set(step, failpoints::Action::Error);
     cut("secret.sent.before");
     let (_, reply) = confirm(&desk, &phone, plan.proposal.unwrap()).await;
@@ -288,7 +295,7 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
 
     // Sent, and stopped before that was noted: it goes out once, and its burn counts.
     let plan = put(&desk, to_laptop()).await.unwrap();
-    staged(&plan, &value).await;
+    staged(&plan, &fresh()).await;
     cut("secret.sent.after");
     let (late, reply) = confirm(&desk, &phone, plan.proposal.unwrap()).await;
     assert!(matches!(reply, Reply::Reported { .. }), "{reply:?}");
@@ -341,18 +348,15 @@ async fn a_persons_secret_reaches_their_other_device_and_ends_there() {
     .await;
 
     // ---- A device that is removed keeps nothing ----
-    let removal = desk
-        .endpoint()
-        .remove_device(space, laptop.member.device)
-        .await
-        .unwrap();
-    desk.client.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    world
+        .remove((&desk.member, &desk.client), space, laptop.member.device)
+        .await;
     eventually("the end of what the removed device held", || async {
         !has(&laptop, kept).await
     })
     .await;
 
-    let scanner = CanaryScanner::new([canary]).unwrap();
+    let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
     for root in [
         world.dir.path(),
         homes[0].path(),

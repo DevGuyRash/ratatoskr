@@ -202,7 +202,11 @@ async fn a_space_goes_on_and_grows_after_its_members_pinned_another_root() {
             member.endpoint.identity().await.unwrap().authority,
             pki.authority_cert
         );
-        pki.install_posture(&member.endpoint).await;
+        // The new root's declaration follows the one the member holds from the old root.
+        let posture = pki
+            .posture(&member.endpoint, 2, rtk_types::EnforcementClass::X0)
+            .await;
+        member.endpoint.record_posture(posture).await.unwrap();
         member.facts = member
             .endpoint
             .identity_facts(member.principal)

@@ -291,6 +291,49 @@ async fn heard(speaker: &Daemon, from: DeviceId, listener: &Daemon, call: &CallR
     .await;
 }
 
+/// A daemon that nobody used for longer than its authority lasts is as ready as one that was just
+/// started (§5.1), also while its transparency log cannot be checked, as here: these daemons pin the
+/// log of the test's own directory, which the broker does not serve. It waits for real, because the
+/// shipped programs have only the system's clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_left_alone_past_the_limit_still_changes_a_role() {
+    let pair = pair().await;
+    // Built now, so that what follows is the daemon's own quiet time.
+    support::binary("rtk-cli", "rtk").await;
+    let limit = rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis();
+    tokio::time::sleep(Duration::from_millis(limit) + Duration::from_secs(90)).await;
+    let alice = pair.people[0].0;
+    let role = serde_json::json!({
+        "space": pair.space,
+        "role": "quiet",
+        "if_generation": 0,
+        "rights": ["wake:urgent"],
+        "constraints": [],
+        "holders": [alice],
+        "parents": [],
+        "expires": null,
+        "reason": "after a quiet while",
+    });
+    // A failed check of the log is made up for within seconds, and may fall right before this.
+    let mut reply = serde_json::Value::Null;
+    for _ in 0..3 {
+        let arguments = role.to_string();
+        let (_, answer) = pair
+            .alice
+            .cli(&["role", "create", "--args", &arguments], None)
+            .await;
+        reply = answer["reply"].clone();
+        if reply["outcome"] != "policy-input-stale" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    assert_eq!(reply["outcome"], "durably-queued", "{reply}");
+    let said = reply["reason"].as_str().unwrap_or_default();
+    assert!(said.starts_with("In effect since position"), "{reply}");
+    assert!(pair.may(alice, "wake:urgent", &pair.alice).await);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_admitted_during_a_call_finds_it_and_is_heard_in_it() {
     let pair = pair().await;
@@ -483,6 +526,16 @@ async fn secret_box(pair: &Pair, daemon: &Daemon, creator: PrincipalId) -> Strin
         "mode": "partitioned", "uses": 2, "slices": [{"recipient": creator, "size": 2}],
     });
     metadata["policy"]["expiry"] = serde_json::json!(now.saturating_add(DurationMs::from_hours(1)));
+    metadata["policy"]["q_l"] = 16.into();
+    metadata["policy"]["require_charged"] = false.into();
+    metadata["policy"]["acknowledgments"] = serde_json::json!(["acknowledged: reveal-equivalent"]);
+    metadata["policy"]["contained_uses"] = serde_json::json!([{
+        "form": {"kind": "http-header", "name": "authorization"},
+        "destination": {
+            "kind": "origin", "origin": "https://api.example", "method": "GET", "path_prefix": "/",
+        },
+        "rate": {"uses": 10, "per": 60_000},
+    }]);
     let request = LinkCreateRequest {
         passphrase_transfer: None,
         uses: Some(2),

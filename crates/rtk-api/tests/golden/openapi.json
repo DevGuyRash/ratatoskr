@@ -5008,13 +5008,6 @@
               "$ref": "#/components/schemas/DaemonRole"
             },
             "type": "array"
-          },
-          "unsent": {
-            "description": "Messages of the caller that were tried for a day without an answer, and that the broker does\nnot have (PRD §10.1). What was written after them went out. Each waits until its author\nsends it (`outbox.redrive`) or drops it (`outbox.drop`).",
-            "items": {
-              "$ref": "#/components/schemas/UnsentMessage"
-            },
-            "type": "array"
           }
         },
         "required": [
@@ -5570,6 +5563,26 @@
         "required": [
           "space",
           "value"
+        ],
+        "type": "object"
+      },
+      "DerivativeConsentView": {
+        "description": "The published decision, and what it means for what its author writes.",
+        "properties": {
+          "explanation": {
+            "default": "",
+            "type": "string"
+          },
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "seq": {
+            "$ref": "#/components/schemas/Seq"
+          }
+        },
+        "required": [
+          "generation",
+          "seq"
         ],
         "type": "object"
       },
@@ -8454,6 +8467,30 @@
         ],
         "type": "object"
       },
+      "GatewayClosedAuthors": {
+        "description": "Members whose messages no delegate can read, because they have not allowed them to leave the\nspace. The delegate is told only `not-found`.",
+        "properties": {
+          "authors": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "explanation": {
+            "description": "What that means and who can change it.",
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "authors",
+          "explanation"
+        ],
+        "type": "object"
+      },
       "GatewayExaminationView": {
         "description": "What an assistant has been shown to do, never what it is assumed to do.",
         "properties": {
@@ -8566,6 +8603,13 @@
       "GatewayView": {
         "description": "Public gateway declaration and delegates, never their credentials.",
         "properties": {
+          "closed": {
+            "description": "Whose messages the delegates cannot read, for each space where that is so (§12.9).",
+            "items": {
+              "$ref": "#/components/schemas/GatewayClosedAuthors"
+            },
+            "type": "array"
+          },
           "delegates": {
             "items": {
               "$ref": "#/components/schemas/PrincipalId"
@@ -12689,11 +12733,10 @@
       },
       "OutboxRedriveRequest": {
         "additionalProperties": false,
-        "description": "A send that did not leave, for its author to send again or to drop (§10.1).",
+        "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
         "properties": {
           "idempotency_key": {
-            "$ref": "#/components/schemas/RequestId",
-            "description": "The key the caller sent it with, or the one `daemon.status` lists it under."
+            "$ref": "#/components/schemas/RequestId"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -18509,6 +18552,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Departure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_DerivativeConsentView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/DerivativeConsentView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DerivativeConsentView"
                   },
                   {
                     "type": "null"
@@ -26643,6 +26759,26 @@
         ],
         "type": "object"
       },
+      "Response_DerivativeConsentView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_DerivativeConsentView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_DeviceView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -32948,32 +33084,6 @@
           "operation",
           "evidence_gap",
           "may_reconcile"
-        ],
-        "type": "object"
-      },
-      "UnsentMessage": {
-        "description": "A message that was not sent, and waits for its author.",
-        "properties": {
-          "idempotency_key": {
-            "$ref": "#/components/schemas/RequestId",
-            "description": "Names it to `outbox.redrive` and `outbox.drop`."
-          },
-          "space": {
-            "$ref": "#/components/schemas/SpaceId"
-          },
-          "until": {
-            "$ref": "#/components/schemas/Timestamp",
-            "description": "Until when it can be sent. After that it can only be dropped."
-          },
-          "written_at": {
-            "$ref": "#/components/schemas/Timestamp"
-          }
-        },
-        "required": [
-          "space",
-          "idempotency_key",
-          "written_at",
-          "until"
         ],
         "type": "object"
       },
@@ -44049,7 +44159,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Committed"
+                      "$ref": "#/components/schemas/Response_DerivativeConsentView"
                     },
                     {
                       "properties": {
@@ -60333,192 +60443,6 @@
         "x-rtk-peer-credentials-required": true
       }
     },
-    "/v1/operations/outbox.drop": {
-      "post": {
-        "operationId": "outbox.drop",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/OutboxRedriveRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "allOf": [
-                    {
-                      "$ref": "#/components/schemas/Response_boolean"
-                    },
-                    {
-                      "properties": {
-                        "operation": {
-                          "const": "outbox.drop"
-                        },
-                        "reply": {
-                          "if": {
-                            "properties": {
-                              "status": {
-                                "const": "reported"
-                              }
-                            },
-                            "required": [
-                              "status"
-                            ]
-                          },
-                          "then": {
-                            "allOf": [
-                              {
-                                "if": {
-                                  "properties": {
-                                    "outcome": {
-                                      "const": "ceremony-required"
-                                    }
-                                  },
-                                  "required": [
-                                    "outcome"
-                                  ]
-                                },
-                                "then": {
-                                  "properties": {
-                                    "proposal_id": {
-                                      "not": {
-                                        "type": "null"
-                                      }
-                                    }
-                                  },
-                                  "required": [
-                                    "proposal_id"
-                                  ]
-                                }
-                              },
-                              {
-                                "if": {
-                                  "properties": {
-                                    "outcome": {
-                                      "const": "overloaded"
-                                    }
-                                  },
-                                  "required": [
-                                    "outcome"
-                                  ]
-                                },
-                                "then": {
-                                  "properties": {
-                                    "retry_after": {
-                                      "not": {
-                                        "type": "null"
-                                      }
-                                    }
-                                  },
-                                  "required": [
-                                    "retry_after"
-                                  ]
-                                }
-                              }
-                            ]
-                          }
-                        },
-                        "schema": {
-                          "const": "cli.json.outbox.drop/1"
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            },
-            "description": "Typed result or domain outcome. Streams require an explicit end event."
-          },
-          "400": {
-            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
-          },
-          "401": {
-            "description": "Missing or invalid per-client authentication."
-          },
-          "403": {
-            "description": "Peer or client not authorized."
-          },
-          "413": {
-            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
-          }
-        },
-        "summary": "Drop a message that did not leave in time, and erase its text here.",
-        "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.outbox.drop/1",
-        "x-rtk-outcome-families": [
-          "bound-violated",
-          "budget-denied",
-          "budget-unboundable",
-          "burn-conflicts-acceptance-contract",
-          "burn-conflicts-retention-floor",
-          "burned-before-delivery",
-          "capability-absent",
-          "capability-withdrawn",
-          "cas-conflict",
-          "cell-would-seal",
-          "ceremony-required",
-          "declined-by-executor",
-          "declined-by-recipient-policy",
-          "dependency-burned",
-          "dependency-missing",
-          "durably-queued",
-          "epoch-stale",
-          "expired-unacknowledged",
-          "expired-undelivered",
-          "expired-unmet",
-          "extension-budget-exceeded",
-          "failed",
-          "fenced",
-          "fired",
-          "header-mismatch",
-          "imported, pending-activation",
-          "issuance-aborted",
-          "journal-unavailable",
-          "malformed",
-          "mention-unresolved",
-          "no-willing-executor",
-          "not-admitted",
-          "not-found",
-          "not-notified",
-          "outcome-unknown",
-          "overloaded",
-          "policy-denied",
-          "policy-input-stale",
-          "policy-stale",
-          "prohibited-combination",
-          "quote-denied-by-author",
-          "quote-hidden",
-          "quote-not-in-target",
-          "quote-weakens-class",
-          "secret-budget-exhausted",
-          "secret-budget-unreachable",
-          "secret-budget-zero-veiled-refused",
-          "secret-use-denied",
-          "separation-required",
-          "signature-invalid",
-          "target-unavailable",
-          "timed-out (state unknown)",
-          "twin-not-distinct",
-          "twin-not-independent",
-          "unregistered-target",
-          "unsupported-for-reach-class",
-          "unsupported-for-recipient",
-          "unsupported-requirement",
-          "valid, not delivered",
-          "verification-stale",
-          "wake-denied",
-          "wake-downgraded",
-          "withheld"
-        ],
-        "x-rtk-peer-credentials-required": true
-      }
-    },
     "/v1/operations/outbox.redrive": {
       "post": {
         "operationId": "outbox.redrive",
@@ -60634,7 +60558,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Send a message again that did not leave in time, after reauthorization and under its original idempotency key.",
+        "summary": "Redrive an exhausted immutable send with its original idempotency key after reauthorization.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.outbox.redrive/1",
         "x-rtk-outcome-families": [

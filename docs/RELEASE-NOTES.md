@@ -9,7 +9,7 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 ### Should you use it?
 
 - **To try it, or to build on it: yes.** One Linux computer, two agents and ten minutes are enough for the [first steps](../README.md#start-your-first-agents).
-- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, and the complete test suite has not passed on this version yet.
+- **For work that matters: not yet.** Nobody independent has reviewed its security. The program therefore calls every one of its guarantees "unproven in this build". Large parts were written in the last days, and the complete test suite has not passed on this version yet. [How it was checked](#how-it-was-checked) says more.
 - **To connect Slack, GitHub, mail or a telephone: no.** See [what is missing](#what-is-missing).
 
 ### Before you start
@@ -30,8 +30,10 @@ Each of these was carried out with the built programs on Linux on 23 December 20
 - **Over time:** a device that was off for a night goes on in the morning, and a member can be away for up to 31 days. An installation that was left alone for 31, 100 and 400 days still works. The tests moved the clock for that.
 - **When something is lost:** a person whose computer is gone comes back with their recovery code. A server moves to another machine with a final backup, and starts again after its root key was replaced. An older copy of a server lets members read and accepts nothing.
 - **A second device of your own** that decides for you can be linked.
-- **Permissions that ended:** nobody got into a space by an invitation, link or approval that was withdrawn or had run out.
+- **Permissions that ended:** nobody got into a space by an invitation or approval that was withdrawn or had run out.
 - **Waking an agent:** a message starts a dormant agent, which answers.
+
+**How fast it is,** measured with release programs on a quiet machine of GitHub's: founding an installation takes 1.4 seconds, starting it again about 5, joining a server by invitation 1.8, and a first message to somebody on another computer 3. Everything else in the first steps took less than 1.5.
 
 ### What works in trials on Windows
 
@@ -58,7 +60,6 @@ No run through the shipped programs had passed for these when this was written. 
 - **Replacing the device that decides for you** with your recovery code when it is lost. Until this is shown, losing that device can mean a new identity.
 - **Opening your personal backup on a new computer.**
 - **Restoring a server whose journals are in an object store.**
-- **Joining a space by a link** (`rtk invite SPACE --link`).
 - **Bridges.** No complete journey through a bridge process has passed on this version yet.
 - **The installation as a system service** (`rtk install --system`), which keeps secrets from agents under your account. Its test has not yet passed from start to end.
 - **Calls on Linux.** Tests through the shipped programs passed on a version from midday and have not been repeated. The program labels every call "unproven in this build".
@@ -67,6 +68,7 @@ No run through the shipped programs had passed for these when this was written. 
 
 ### What is missing
 
+- **Joining a space, or enrolling, by a link.** Both answer `capability-absent`. Invite people by their ID or name, and enroll them with an invitation file. Links to text you share, and drop boxes, are not affected.
 - **Sharing a secret with somebody else.** A secret stays on its creator's own devices.
 - **A space with members on the servers of two organizations.**
 - **Telephones in calls,** and calls on Windows.
@@ -78,6 +80,12 @@ No run through the shipped programs had passed for these when this was written. 
 - **Going on with a space after its server signed two different histories.** Members start a new space.
 
 [The register](FOLLOWUPS.md) has all open points, and [the decisions](FOLLOWUPS.md#decisions-for-the-owner-to-confirm) that were made along the way with their price.
+
+### How it was checked
+
+AI models wrote this program and its tests, and other models read the changes. No independent person has reviewed it.
+
+**For two parts that reading is incomplete:** how secrets are used, and how somebody gets their identity back after a loss. A model of another maker was to read them, and its provider's filter stopped it before the end. Two fresh reviewers of the maker whose models wrote the code read both parts instead. They found four serious faults, which were then worked on. A later reading by the other maker's model is planned. **Until then be most careful with these two parts:** give the program no secret whose loss would hurt, and tell no one to rely on their recovery code as the only way back.
 
 ### If something goes wrong
 

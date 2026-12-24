@@ -2573,9 +2573,9 @@ async fn pump<P, J>(
         if !frames.is_empty() {
             continue;
         }
-        let catching_up = session.catching_up().await;
+        let pending = session.delivery_pending().await;
         tokio::select! {
-            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if catching_up => {}
+            () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
             live = session.next_live() => match live {
                 Some(live) => session.absorb(live).await,

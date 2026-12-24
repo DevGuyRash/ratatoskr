@@ -37,10 +37,14 @@ async fn native_attachment_retention_and_burn_survive_restart() {
         burn: None,
         derivative_policy: None,
     };
-    outcome(
-        daemon.call::<ops::MessageSend>(&request).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<ops::MessageSend>(&request).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let search = SearchRequest {
         space: Some(space),
         query: request.text.clone(),
@@ -322,10 +326,14 @@ fn text_request(space: rtk_types::SpaceId, key: u8, text: &str) -> MessageSendRe
 }
 
 async fn sent(daemon: &Daemon, input: &MessageSendRequest) -> rtk_types::MessageRef {
-    outcome(
-        daemon.call::<ops::MessageSend>(input).await,
-        Outcome::DurablyQueued,
-    );
+    assert!(matches!(
+        daemon.call::<ops::MessageSend>(input).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                ..
+            }
+    ));
     let search = SearchRequest {
         space: Some(input.space),
         query: input.text.clone(),

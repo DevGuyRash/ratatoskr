@@ -318,6 +318,27 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
     grant_link_rights(&mut policy);
     policy.generation = Generation(2);
+    // The broker dates what it sequences in order (§18.5), whatever order it arrives in.
+    let second = notice(
+        &pki,
+        space,
+        2,
+        Notice::JoinRequest {
+            requester: PrincipalId::from_bytes([172; 16]),
+            request: RequestId::from_bytes([173; 16]),
+            sealed: vec![0xff],
+        },
+    );
+    let third = notice(
+        &pki,
+        space,
+        3,
+        Notice::BudgetSettled {
+            request: RequestId::from_bytes([174; 16]),
+            ledger: "notice-test".into(),
+            settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
+        },
+    );
     let later = notice(&pki, space, 4, Notice::Policy(Box::new(policy)));
     // A notice past a gap cannot acknowledge missing deliveries.
     member
@@ -330,32 +351,8 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         Seq(1)
     );
     frames.send(later).await.unwrap();
-    frames
-        .send(notice(
-            &pki,
-            space,
-            2,
-            Notice::JoinRequest {
-                requester: PrincipalId::from_bytes([172; 16]),
-                request: RequestId::from_bytes([173; 16]),
-                sealed: vec![0xff],
-            },
-        ))
-        .await
-        .unwrap();
-    frames
-        .send(notice(
-            &pki,
-            space,
-            3,
-            Notice::BudgetSettled {
-                request: RequestId::from_bytes([174; 16]),
-                ledger: "notice-test".into(),
-                settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
-            },
-        ))
-        .await
-        .unwrap();
+    frames.send(second).await.unwrap();
+    frames.send(third).await.unwrap();
     eventually(&member.endpoint, || async {
         member.endpoint.space_info(space).await.unwrap().cursor == Seq(4)
     })
@@ -577,6 +574,7 @@ async fn join_notice_retries_recover_inputs_and_bound_attempts_without_holding_t
 
     // Repeated refreshes cannot keep an unknown requester in the retry set indefinitely.
     let unknown = Member::enroll(&pki, 179, rtk_proto::PrincipalKind::Human).await;
+    not_in_the_log(&pki, &unknown).await;
     let exhausted = RequestId::from_bytes([182; 16]);
     let sealed = unknown
         .endpoint
@@ -1555,15 +1553,17 @@ async fn only_a_matching_proof_carries_a_member_past_a_burned_position() {
         let burned = find(target);
         let genuine = tombstone(target.seq, burned.header.clone());
         let noticed = Seq(later.seq.0 + 1);
+        // One notice, signed once: another time for it would be another history.
+        let delivered: NoticeDeliver = notice(
+            &pki,
+            space,
+            noticed.0,
+            Notice::Burn(genuine.statement.notice().unwrap()),
+        )
+        .open()
+        .unwrap();
         let with = |proof| {
-            let mut delivered: NoticeDeliver = notice(
-                &pki,
-                space,
-                noticed.0,
-                Notice::Burn(genuine.statement.notice().unwrap()),
-            )
-            .open()
-            .unwrap();
+            let mut delivered = delivered.clone();
             delivered.burn_proof = proof;
             delivered
         };
@@ -1948,4 +1948,153 @@ async fn a_burn_by_somebody_who_lost_the_right_shows_once_the_log_catches_up() {
     bob.endpoint.body(target).await.unwrap();
     a.close().await;
     b.close().await;
+}
+
+/// PRD §8.6: a moderator burned from a device the member did not know yet, and lost the role before
+/// the member learned of the device. The log has the burn before the loss, so it counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_that_waited_counts_although_its_author_lost_the_right_since() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 213, rtk_proto::PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 214, rtk_proto::PrincipalKind::Human).await;
+    let mut carol = Member::enroll(&pki, 215, rtk_proto::PrincipalKind::Human).await;
+    for (left, right) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        common::introduce(left, right).await;
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    for member in [&bob, &carol] {
+        common::join(&pki, &alice, &a, member, space).await;
+        common::confirm_growth(&alice, space).await;
+    }
+    let burn = rtk_policy::Right::new("burn").unwrap();
+    let moderators = async |mutation, expected, holders: &[PrincipalId]| {
+        let write = rtk_sdk::RoleWrite {
+            role: "moderator".into(),
+            expected: Generation(expected),
+            rights: [burn.clone()].into(),
+            constraints: Default::default(),
+            holders: holders.iter().copied().collect(),
+            parents: Vec::new(),
+            expires: None,
+            reason: "who keeps order".into(),
+            stop: Default::default(),
+        };
+        let id = alice
+            .endpoint
+            .write_role(space, write, mutation)
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+    };
+    moderators(rtk_sdk::RoleMutation::Create, 0, &[carol.principal]).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "Bob holds this".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.body(target).await.is_ok()
+    })
+    .await;
+    b.close().await;
+    c.close().await;
+
+    let device = carol.link_device(&pki, 216).await;
+    let burned = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.message_ref() == target)
+        .unwrap();
+    let request = Signed::sign(
+        rtk_proto::BurnRequest {
+            target,
+            requester: device.device,
+            requested_at: pki.now(),
+        },
+        &device
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let tombstone = Signed::sign(
+        rtk_proto::Tombstone {
+            seq: target.seq,
+            signed_header: burned.header,
+            burn_authorization: rtk_proto::BurnAuthorization::Explicit(request),
+            time: pki.now(),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    let noticed = Seq(bob.endpoint.space_info(space).await.unwrap().cursor.0 + 1);
+    let mut delivered: NoticeDeliver = notice(
+        &pki,
+        space,
+        noticed.0,
+        Notice::Burn(tombstone.statement.notice().unwrap()),
+    )
+    .open()
+    .unwrap();
+    delivered.burn_proof = Some(Box::new((tombstone, burned.annotation)));
+    bob.endpoint
+        .apply_initial_broker_notice(delivered)
+        .await
+        .unwrap();
+    let state = async || {
+        (
+            bob.endpoint.erasure(target).await.unwrap(),
+            bob.endpoint.space_info(space).await.unwrap().state,
+        )
+    };
+    let waits = (rtk_sdk::Erasure::Held, rtk_sdk::SpaceState::Active);
+    assert_eq!(state().await, waits);
+
+    // This broker's log does not have the notice, so what follows it stands one position later.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    moderators(rtk_sdk::RoleMutation::Edit, 1, &[]).await;
+    for mut item in broker.log(space).await {
+        if item.annotation.statement.seq >= noticed {
+            item.annotation.statement.seq.0 += 1;
+            item.annotation = Signed::sign(item.annotation.statement, &pki.broker).unwrap();
+            bob.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    let rights = bob
+        .endpoint
+        .authority_view(space, carol.principal)
+        .await
+        .unwrap()
+        .rights;
+    assert!(!rights.contains(&burn), "Carol's role is gone here too");
+    assert_eq!(state().await, waits);
+
+    bob.endpoint
+        .record_principal(carol.facts.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        state().await,
+        (rtk_sdk::Erasure::Burned, rtk_sdk::SpaceState::Active)
+    );
+    a.close().await;
 }

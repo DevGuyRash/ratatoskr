@@ -343,7 +343,7 @@ pub use ops::{
     web_locator,
 };
 pub use outbound::OutboundEvent;
-pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader, Unsent};
+pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use push::{PushPlatform, PushStatus};

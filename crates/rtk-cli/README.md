@@ -56,7 +56,8 @@ command = ["/usr/bin/claude", "-p"]  # program and arguments; no shell reads the
 workspace = "/home/me/agent"         # where it works
 confined = false                     # see below; the default is true
 run_limit = "30m"
-wake_window = "2s"                   # wakes that arrive within it share one run
+wake_window = "3s"                   # wakes that arrive within it share one run; keep it
+                                     # above your broker's own window, which is 2 seconds
 pass_environment = ["CODEX_HOME"]    # further variables of the daemon's environment
 file_drop = "/var/lib/agent/inbox"   # also write messages as files (tier F)
 
@@ -198,12 +199,6 @@ Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies
 `rtk invite SPACE WHO` invites a principal, by its ID or handle, to a group space where you hold `invite`. It need not share a space with you. The daemon seals the invitation to the invitee's devices and admits the first that consents, then its others. What the invitee's consent says decides: an agent of your own organization joins by its operator's standing rule, and a person is asked. `rtk airlock list` shows them who invites them, to what, with which label and what they will see of earlier messages. They answer it like an introduction, below.
 
 The command prints where the invitation stands, and `rtk airlock list` keeps showing that. `accepted` means that the invitee is a member. A refusal says `declined-by-recipient-policy` and not who or what refused. No answer looks the same whether the invitee is away or thinks about it. When the space's terms change before anybody was added, the invitee is asked again about the new ones. Inviting a member again brings in devices it added since, and inviting yourself brings in your own. `rtk invite SPACE PRINCIPAL --withdraw` takes an invitation back until its admission is under way. One that nobody answers lapses after 14 days.
-
-## Join links
-
-`rtk invite SPACE --link` makes a link to a group space where you hold `invite` and `link:create:L1`, and prints it. Whoever has it and an identity on your server runs `rtk join '<the link>'` and is then a guest, who reads every thread from then on and writes in the main thread only. The link admits one, for 24 hours. `--uses N`, `--thread THREAD` and `--expires 12h` change that; 24 hours is the longest.
-
-A redeemer is shown a code and waits for you. `rtk link get LINK` shows who waits, their code and a proposal. Compare the code with them in person or on a call, then confirm the proposal on a device of yours that your agents cannot reach ([Confirming a decision](#confirming-a-decision)). With `--no-approval` nobody waits: anybody who gets the link joins, your server's host included, and the space shows as open-sealed while the link works. `rtk link revoke LINK` ends the link, and `--remove-guests` also removes who came by it.
 
 ## Introductions, archives and backups
 

@@ -44,14 +44,14 @@ async fn link(device: &Daemon, step: Value) -> Value {
     rtk(device, &["enroll", "--args", &request.to_string()]).await
 }
 
-/// The person reads `proposal` on their phone and confirms it there.
-async fn confirmed(desk: &secret::Fixture, proposal: &Value) {
+/// The person reads `proposal` of `device` on their phone and confirms it there.
+async fn confirmed(desk: &secret::Fixture, device: &Daemon, proposal: &Value) {
     let ask = json!({ "proposal": proposal }).to_string();
-    let shown = done(&desk.daemon, &["proposal", "get", "--args", &ask]).await;
+    let shown = done(device, &["proposal", "get", "--args", &ask]).await;
     let (_, answer) = desk
         .phone
         .confirm(&desk.binary, "confirm", &shown.to_string());
-    let reply = rtk(&desk.daemon, &["confirm", "--args", &answer]).await;
+    let reply = rtk(device, &["confirm", "--args", &answer]).await;
     assert!(
         reply["status"] == "completed" || reply["outcome"] == "durably-queued",
         "{reply}"
@@ -106,7 +106,7 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     let approve = json!({"step": "approve", "invitation": invitation, "offer": offer});
     let asked = link(&desk.daemon, approve.clone()).await;
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
-    confirmed(&desk, &asked["proposal_id"]).await;
+    confirmed(&desk, &desk.daemon, &asked["proposal_id"]).await;
     let approval = eventually("the approval", async || {
         let approved = link(&desk.daemon, approve.clone()).await;
         match &approved["result"]["approval"] {
@@ -137,13 +137,26 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     })
     .to_string();
     done(&desk.daemon, &["space", "invite", "--args", &own]).await;
+    // A person's device joins no space unasked, not even at the person's own invitation.
+    let invitation = eventually("the invitation on the laptop", async || {
+        let held = done(&laptop, &["airlock", "list"]).await;
+        match &held["held"][0]["proposal"] {
+            proposal @ Value::String(_) => Ok(proposal.clone()),
+            _ => Err(json!([held, rtk(&desk.daemon, &["airlock", "list"]).await])),
+        }
+    })
+    .await;
+    confirmed(&desk, &laptop, &invitation).await;
     let ask = json!({"space": space}).to_string();
     eventually("the space on the laptop", async || {
         let reply = rtk(&laptop, &["space", "get", "--args", &ask]).await;
         if reply["status"] == "completed" {
             Ok(())
         } else {
-            Err(reply)
+            Err(json!([
+                reply,
+                rtk(&desk.daemon, &["airlock", "list"]).await
+            ]))
         }
     })
     .await;
@@ -178,6 +191,51 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     let ran = uses(&laptop, handle, &origin).await;
     assert_eq!(ran["result"]["exit"], 0, "{ran}");
     assert_eq!(desk.api.authorized(), 1);
+    let answer = "{\"authorized\":true}";
+    let output = ran["result"]["output"].as_str().unwrap();
+    assert!(output.contains(answer), "the tool has its answer: {ran}");
+
+    // ---- Which nobody else in the space reads ----
+    // The desk is another member device: what the laptop posts reaches it as it reaches everybody.
+    let (runtime, client) = desk.offline().await;
+    let space = desk.up.solo.space;
+    let posted = async || {
+        let endpoint = runtime.endpoint();
+        let mut posted = Vec::new();
+        for row in endpoint.history(space).await.unwrap() {
+            match endpoint.body(row.message).await.map(|body| body.payload) {
+                Ok(rtk_proto::Payload::Result(result)) => posted.push(result.output),
+                Ok(rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails {
+                    details,
+                    ..
+                })) => posted.push(
+                    rtk_codec::from_slice::<rtk_sdk::ExternalResponse>(&details)
+                        .unwrap()
+                        .body,
+                ),
+                _ => {}
+            }
+        }
+        posted
+    };
+    let deadline = Instant::now() + WAIT;
+    while posted().await.len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let posted = posted().await;
+    assert!(
+        posted.len() >= 2,
+        "the outcome's details and the result: {}",
+        posted.len()
+    );
+    for posted in posted {
+        let told: rtk_custodian::protocol::UseAnswer = rtk_codec::from_slice(&posted).unwrap();
+        let rtk_proto::UseResult::Done { output, .. } = told.result else {
+            panic!("how the call ended: {:?}", told.result);
+        };
+        assert!(output.is_empty(), "another member reads of the answer");
+    }
+    desk.online(runtime, client).await;
 
     // ---- Revoked at the desk while the laptop is off ----
     drop(laptop.process.take());

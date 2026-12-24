@@ -568,7 +568,7 @@ pub(crate) fn apply_sequenced(
                 crate::delegate::receive(ctx, record.space, sender, bytes)?;
             }
             crate::derivation::CONSENT_CONTROL if !history_only => {
-                // A projection that is not newer than the one held is refused alike at every
+                // A projection that is wider or not newer than the one held is refused alike at every
                 // member, the author's own devices included: a void effect, not a fault. Another
                 // projection of the author's took this generation first. A tightening is carried
                 // to the next generation by this device, its author, and its decision stands
@@ -2407,7 +2407,7 @@ impl Endpoint {
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
-            let andon = crate::andon::in_force(ctx.tx, space, ctx.principal()?)?;
+            let andon = crate::andon::on_own_work(ctx, space)?;
             if change.lease().is_some_and(|lease| {
                 lease == rtk_types::DurationMs::ZERO || ctx.now.checked_add(lease).is_none()
             }) {
@@ -2869,9 +2869,7 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     // The notice of a burn takes a position, too.
-    if crate::contradiction::lost(ctx.tx, message.space)? {
-        return Err(Outcome::BrokerRecordRegressed.into());
-    }
+    crate::contradiction::require_whole(ctx.tx, message.space)?;
     let mut envelope = record.policy.envelope()?;
     let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
     envelope.retention = held.header.statement.retention_class;
@@ -3331,6 +3329,8 @@ pub(crate) fn queue_request(
             independently_reproducible_evidence,
         }),
     );
+    // A request states nothing about derivatives, so what its author decided for the space holds.
+    compose.derivative_policy = crate::derivation::standing_policy(ctx, spec.space)?;
     compose.budget_claim = budget;
     compose.audience = spec.audience;
     compose.wake = spec.wake;

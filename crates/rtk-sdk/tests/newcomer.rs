@@ -1092,14 +1092,24 @@ async fn an_unchecked_newcomer_vouches_for_nobody_and_only_incriminates_itself()
 
     // The body of a false anchor, as the endpoint would encode it.
     #[derive(serde::Serialize)]
+    struct Missed {
+        named: BTreeSet<Seq>,
+        more: bool,
+    }
+    #[derive(serde::Serialize)]
     struct Anchor {
         epoch: u64,
         digest: [u8; 32],
+        missed: Missed,
     }
     let epoch = carol.endpoint.space_info(t.space).await.unwrap().epoch;
     let forged = rtk_codec::to_vec(&Anchor {
         epoch,
         digest: [7; 32],
+        missed: Missed {
+            named: BTreeSet::new(),
+            more: false,
+        },
     })
     .unwrap();
     let forged = t.send_raw(&carol, ANCHOR, forged).await;
@@ -2843,6 +2853,7 @@ async fn a_root_rotation_only_some_have_heard_of_parts_nobody() {
     let (carol, c) = carol_of(&t, 10_103).await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;
+    common::confirm_growth(&t.bob, t.space).await;
     let (statement, _, root) = rotated_root(&t.pki, 10_109);
     let (erin, e) = person(&t, 10_104, &[&t.bob]).await;
     let elsewhere = erin
@@ -3087,7 +3098,7 @@ async fn a_refused_removal_of_somebody_who_leaves_is_not_repeated_at_once() {
     let (carol, c) = carol_of(&t, 10_313).await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;
-    t.broker.refuse_removals(true);
+    t.broker.keep(&[carol.device]);
     carol.endpoint.request_space_leave(t.space).await.unwrap();
     c.flush();
     eventually(&t.alice.endpoint, || async {
@@ -3098,11 +3109,137 @@ async fn a_refused_removal_of_somebody_who_leaves_is_not_repeated_at_once() {
     // Alice and Bob each asked at once, after 2 seconds and after another 4.
     assert!(t.broker.refused_removals() <= 6);
     assert_eq!(t.state(&carol).await, SpaceState::Leaving);
-    t.broker.refuse_removals(false);
+    t.broker.keep(&[]);
     eventually(&carol.endpoint, || async {
         t.state(&carol).await == SpaceState::Removed
     })
     .await;
+    t.close(vec![c]).await;
+}
+
+/// Carol leaves right after she wrote, before she heard that her text was sequenced. Her leave comes
+/// after it in her chain, so the others see nothing twice in one place (§6.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_follows_a_text_whose_answer_is_still_out() {
+    let t = team(10_331).await;
+    let (carol, c) = carol_of(&t, 10_333).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    let thread = carol.endpoint.space_info(t.space).await.unwrap();
+    let thread = thread.main_thread;
+    let sequenced = async || {
+        let log = t.broker.log(t.space).await;
+        let hers = |item: &&rtk_proto::Deliver| item.header.statement.sender_device == carol.device;
+        log.iter().filter(hers).count()
+    };
+    let before = sequenced().await;
+    t.broker.drop_next_acceptance();
+    let text = carol
+        .endpoint
+        .send_text(t.space, thread, "goodbye".into())
+        .await
+        .unwrap();
+    c.flush();
+    eventually(&t.alice.endpoint, || async { sequenced().await > before }).await;
+    assert!(!matches!(
+        carol.endpoint.outbox_status(text).await.unwrap(),
+        rtk_sdk::OutboxStatus::Accepted { .. }
+    ));
+
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    // The answer was lost with the connection.
+    t.broker.cut();
+    c.flush();
+    eventually(&carol.endpoint, || async {
+        t.state(&carol).await == SpaceState::Removed
+    })
+    .await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    for member in [&t.alice, &t.bob] {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+        let reasons = member.endpoint.contradictions(t.space).await.unwrap();
+        assert!(reasons.is_empty(), "{reasons:?}");
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert!(!info.members.contains(&carol.principal));
+    }
+    t.close(vec![c]).await;
+}
+
+/// Alice removes Carol while a text of her own is still being tried again. The removal follows the
+/// text in her chain, so it waits for it, and Bob sees no gap (§6.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_waits_for_what_was_signed_before_it() {
+    let t = team(10_341).await;
+    let (carol, c) = carol_of(&t, 10_343).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    common::confirm_growth(&t.alice, t.space).await;
+    let thread = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let thread = thread.main_thread;
+    let tried = t.broker.send_attempts();
+    t.broker.overload_sends(1, false);
+    let alice = &t.alice.endpoint;
+    let text = alice.send_text(t.space, thread, "one moment".into()).await;
+    t.a.flush();
+    eventually(alice, || async { t.broker.send_attempts() > tried }).await;
+    let removal = alice
+        .queue_native_removal(t.space, carol.device)
+        .await
+        .unwrap();
+    let removed = alice.commit_native_change(&t.a, removal).await.unwrap();
+    assert!(t.a.wait_accepted(text.unwrap(), WAIT).await.unwrap() < removed);
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    assert_eq!(t.state(&t.bob).await, SpaceState::Active);
+    let reasons = t.bob.endpoint.contradictions(t.space).await.unwrap();
+    assert!(reasons.is_empty(), "{reasons:?}");
+    let info = t.bob.endpoint.space_info(t.space).await.unwrap();
+    assert!(!info.members.contains(&carol.principal));
+    t.close(vec![c]).await;
+}
+
+/// Carol leaves with two devices, one of them switched off: that one asked for nothing yet, so the
+/// sequencer keeps it. The other is out, comes back by a new invitation, and stays, while the
+/// members go on trying to take out the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_comes_back_while_another_of_its_principal_still_leaves() {
+    let t = team(10_321).await;
+    let (mut carol, c) = carol_of(&t, 10_323).await;
+    t.admit(&carol).await;
+    let tablet = carol.link_device(&t.pki, 10_324).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &tablet).await;
+    }
+    let tc = BrokerClient::start(tablet.endpoint.clone(), t.broker.connector());
+    tc.connected(WAIT).await.unwrap();
+    t.admit(&tablet).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol, &tablet]).await;
+    tc.close().await;
+
+    t.broker.keep(&[tablet.device]);
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    c.flush();
+    eventually(&carol.endpoint, || async {
+        t.state(&carol).await == SpaceState::Removed
+    })
+    .await;
+    c.close().await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+
+    let tried = t.broker.refused_removals();
+    eventually(&t.alice.endpoint, || async {
+        t.broker.refused_removals() >= tried + 3
+    })
+    .await;
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    for member in [&t.alice, &t.bob, &carol] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert!(info.devices.contains(&carol.device));
+        assert!(info.devices.contains(&tablet.device));
+    }
+    t.agree(&[&t.alice, &t.bob, &carol]).await;
     t.close(vec![c]).await;
 }
 
@@ -3293,6 +3430,7 @@ async fn an_agent_starts_nothing_while_its_device_may_have_missed_a_stop() {
     t.admit(&carol).await;
     t.confirmed(&carol).await;
     t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    common::confirm_growth(&t.bob, t.space).await;
     c.close().await;
     t.away().await;
     let gone = aside(&t, &t.alice).await;
@@ -3324,8 +3462,71 @@ async fn an_agent_starts_nothing_while_its_device_may_have_missed_a_stop() {
     t.confirmed(&carol).await;
     let info = carol.endpoint.space_info(t.space).await.unwrap();
     assert!(!info.agents_held);
+    // Erin's joining pauses her as well, until it is confirmed (§20).
+    common::confirm_growth(&carol, t.space).await;
     carol.endpoint.dispatch(work).await.unwrap();
     t.close(vec![c, e]).await;
+}
+
+/// The agent Carol missed a control for good, and Bob did not. Alice gives Bob a role and a grant.
+/// Both judge them by the stops that were sequenced, so they hold the same policy afterwards. Carol's
+/// own work stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_may_be_behind_judges_what_others_do_as_everybody_does() {
+    let t = team(10_511).await;
+    let carol = Member::enroll(&t.pki, 10_513, PrincipalKind::Agent).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    c.close().await;
+
+    let gone = aside(&t, &t.alice).await;
+    let thread = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let thread = thread.main_thread;
+    let work = t.alice.endpoint.send_text(t.space, thread, "work".into());
+    let work = work.await.unwrap();
+    t.a.wait_accepted(work, WAIT).await.unwrap();
+    let work = t.alice.endpoint.sent_ref(work).await.unwrap();
+    let editors = write("editors", 0, &["role:edit"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, editors, &[&t.alice, &t.bob])
+        .await;
+    let until = t.alice.endpoint.now();
+    t.alice
+        .endpoint
+        .issue_grant(
+            t.space,
+            t.bob.principal,
+            t.bob.endpoint.device_key(),
+            rights(&["invite"]),
+            until.saturating_add(DurationMs::from_mins(30)),
+            None,
+        )
+        .await
+        .unwrap();
+    eventually(&t.bob.endpoint, || async {
+        let view = t.bob.endpoint.authority(t.space, t.bob.principal, None);
+        view.await.is_ok_and(|view| !view.grants.is_empty())
+    })
+    .await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    deliver_altered(&t, &carol, &[gone], withhold).await;
+
+    let theirs = t.bob.endpoint.space_info(t.space).await.unwrap();
+    let hers = carol.endpoint.space_info(t.space).await.unwrap();
+    assert!(!theirs.agents_held);
+    assert!(hers.agents_held);
+    assert_eq!(hers.policy_generation, theirs.policy_generation);
+    assert_eq!(hers.state, SpaceState::Active);
+    t.agree(&[&t.bob, &carol]).await;
+
+    let refused = carol.endpoint.dispatch(work).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+    t.close(vec![]).await;
 }
 
 /// The host keeps the admission data of an Add from Carol. She cannot judge the commit that rests on

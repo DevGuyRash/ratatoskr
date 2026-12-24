@@ -128,7 +128,11 @@ async fn away_with(seed: u64, away: DurationMs, what: Learned, ahead: Ahead) {
     join(&pki, &alice, &a, &bob, space).await;
 
     b.close().await;
+    // The committer sends a newcomer the space's locator key as a message, so Carol is there.
+    let c = connect(&carol);
+    c.connected(WAIT).await.unwrap();
     join(&pki, &alice, &a, &carol, space).await;
+    c.close().await;
     common::confirm_growth(&alice, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let said = alice
