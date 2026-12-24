@@ -3,6 +3,8 @@
 #![cfg(unix)]
 #[path = "../../rtkd-core/tests/support/ops_l_api.rs"]
 mod api;
+#[path = "support/second_device.rs"]
+mod second_device;
 #[path = "support/authority.rs"]
 mod support;
 use rtk_authority::{EnrollmentBearer, IssueTicket};
@@ -3779,8 +3781,9 @@ fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::V
 }
 
 /// An org's operator hands the ticket for an agent the org manages over by link (§4.2, §13.5). The
-/// box behind the URL opens nothing by itself. Once the link's creator compared the code, the new
-/// machine gets what opens the ticket, takes it to the org's enrollment service, and is the
+/// box behind the URL opens nothing by itself. The link's creator compares the code on a device their
+/// agents cannot drive (§20.1), which they link for it and the org's authority declares (§12.9). Then
+/// the new machine gets what opens the ticket, takes it to the org's enrollment service, and is the
 /// agent, admitted by the org.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_compared() {
@@ -3799,6 +3802,7 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     };
     let (creator, agents) = (machine(), machine());
     let human = enroll_approver(&mut org, &service, creator.path()).await;
+    support::keep_controllers(creator.path(), &human);
     // Whoever this authority enrolls gets the word of its log with the identity. The new machine
     // believes the link's creator by that alone.
     let of = rtk_kt::LookupIdentifier::Principal(human.principal);
@@ -3944,8 +3948,37 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
         proposal,
     };
     let confirm = serde_json::to_string(&confirm).unwrap();
-    let confirmed = at(&["confirm", "--args", &confirm]);
-    assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
+    // An agent could have given that answer, whatever the device says of its channel. The creator
+    // is told what it takes, and the code can still be confirmed.
+    let refused = at(&["confirm", "--args", &confirm]);
+    assert_eq!(refused["outcome"], "separation-required", "{refused}");
+    let reason = refused["reason"].as_str().unwrap();
+    assert!(reason.contains("rtkd device join"), "{reason}");
+
+    let rtkd = support::binary();
+    let pocket = tempfile::tempdir().unwrap();
+    let phone = second_device::SecondDevice::new(&pocket.path().join("phone"), None);
+    let done = |args: &[&str]| {
+        let mut reply = at(args);
+        assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+        reply["result"].take()
+    };
+    let admit = phone.join(&rtkd, &done(&["enroll", "--add-device"]));
+    phone.finish(&rtkd, &done(&admit.each_ref().map(String::as_str)));
+    assert_eq!(org.kt_devices(&service, human.principal).await.len(), 2);
+    let get = json!({ "proposal": waiting["proposal"] }).to_string();
+    let proposal = done(&["proposal", "get", "--args", &get]);
+    let (_, confirmation) = phone.confirm(&rtkd, "confirm", &proposal.to_string());
+    // It counts once the creator's daemon has read what the authority declares of the phone.
+    wait_for(|| async {
+        let confirmed = at(&["confirm", "--args", &confirmation]);
+        if confirmed["outcome"] != "durably-queued" {
+            assert_eq!(confirmed["outcome"], "separation-required", "{confirmed}");
+            return None;
+        }
+        Some(())
+    })
+    .await;
 
     let credential: rtk_api::dto::Rce<Signed<rtk_proto::PrincipalCredential>> =
         wait_for(|| async {

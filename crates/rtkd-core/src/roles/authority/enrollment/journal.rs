@@ -65,12 +65,14 @@ struct Held {
 pub(in super::super) struct Journals(BTreeMap<PrincipalId, Held>);
 
 impl Journals {
-    /// The whole journal of `principal`, where the broker handed over its end just now.
+    /// The whole journal of `principal`, where the broker handed over its end just now and what it
+    /// says was taken in.
     pub(super) fn read(&self, principal: PrincipalId) -> Option<&[JournaledIdentity]> {
         let held = self.0.get(&principal)?;
         let now = rtk_env::Clock::now(&rtk_env::SystemClock);
         held.complete
             .filter(|at| *at <= now && now.saturating_since(*at) <= JUST_NOW)
+            .filter(|_| held.judged.is_some() || held.entries.is_empty())
             .map(|_| held.entries.as_slice())
     }
     /// Something else than its journal changed what is said of `principal`.

@@ -162,7 +162,8 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
         custodian.publication(carried);
         custodian_published = carried;
     }
-    // An organization's authority that enrolled this device reads no journal: it is told.
+    // An organization's authority that enrolled this device is asked for the declaration at once: it
+    // reads the journal in rounds of its own.
     let certified_by = runtime
         .endpoint()
         .identity()

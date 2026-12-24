@@ -1588,8 +1588,9 @@ where
         head: read_page(shared, principal, u64::MAX).await?.head,
         ..Default::default()
     };
+    let mut read = None;
     loop {
-        let (sent, head) = (page.through, page.head);
+        let head = page.head;
         let Some(followed) = service.follow(principal, page).await? else {
             return Ok(None);
         };
@@ -1606,10 +1607,11 @@ where
         if followed.through >= head {
             return Ok(None);
         }
-        // An authority that takes nothing of a page would be sent it for ever.
-        if sent > 0 && followed.through < sent {
+        // Neither a page that leads nowhere nor one that is not taken is handed over for ever.
+        if read.is_some_and(|read| followed.through <= read) {
             return Err(BrokerError::refused(Outcome::CasConflict));
         }
+        read = Some(followed.through);
         page = read_page(shared, principal, followed.through).await?;
     }
 }

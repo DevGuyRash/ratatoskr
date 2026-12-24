@@ -872,7 +872,7 @@ pub(super) async fn dispatch(
                     operation,
                     Outcome::CeremonyRequired,
                     Some(proposal),
-                    Some(GAP_DECISION),
+                    Some(OWN_DEVICE_DECIDES),
                 ),
                 Err(error) if error.outcome() == Outcome::CapabilityAbsent => Err(Error::refused(
                     Outcome::CapabilityAbsent,
@@ -887,7 +887,7 @@ pub(super) async fn dispatch(
 
 /// How a person settles what the evidence does not (§20.1). With one machine there is no way: the
 /// gap stays open and in the inbox.
-pub(super) const GAP_DECISION: &str = "PRD §20.1: a person decides this on a device of theirs that no agent can drive. Without one, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours. Then show the proposal with `rtk proposal get` and confirm it there with `rtkd device confirm`.";
+pub(super) const OWN_DEVICE_DECIDES: &str = "PRD §20.1: a person decides this on a device of theirs that no agent can drive. Without one, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours. Then show the proposal with `rtk proposal get` and confirm it there with `rtkd device confirm`.";
 
 /// A message the request's record names. Its record stays when its content burns, so that is an
 /// answer here, not a refusal (§8.7).

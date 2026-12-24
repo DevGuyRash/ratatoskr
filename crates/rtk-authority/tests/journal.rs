@@ -1,0 +1,421 @@
+//! §4.1, §4.6, §4.7, §12.9. What the authority makes of its principals' identity journals, which
+//! their devices write at the broker.
+mod support;
+use rtk_authority::*;
+use rtk_crypto::*;
+use rtk_env::Clock;
+use rtk_identity::{
+    DeviceSetChange, IdentityEvent, IdentityRecord, JournaledIdentity, RecoveryAdmission,
+    RecoveryAnnouncement, RecoveryCode, RecoveryKeyRotation, SpentCode,
+};
+use rtk_proto::*;
+use rtk_store::*;
+use rtk_types::*;
+use std::{collections::BTreeSet, sync::Arc};
+use support::Fixture;
+
+type SA = Authority<SqlitePrimaryStore, SqliteJournalStore, MemoryKeyStore>;
+
+async fn open(f: &Fixture) -> SA {
+    f.open(
+        Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+        Arc::new(SqliteJournalStore::in_memory().unwrap()),
+    )
+    .await
+}
+
+/// A person with their first device and the journal the broker keeps of them.
+struct Person {
+    principal: PrincipalId,
+    certificate: Signed<DeviceCertificate>,
+    key: SigningKey,
+    journal: Vec<JournaledIdentity>,
+}
+impl Person {
+    /// With their recovery code.
+    async fn new(f: &mut Fixture, a: &SA, n: u8) -> (Self, RecoveryCode) {
+        let (enrolled, key) = f.enroll(a, n, PrincipalKind::Human).await;
+        let principal = enrolled.credential.statement.principal_id;
+        let person = Self {
+            principal,
+            certificate: enrolled.certificate,
+            key,
+            journal: Vec::new(),
+        };
+        (person, f.recovery.remove(&principal).unwrap())
+    }
+    fn device(&self) -> DeviceId {
+        self.certificate.statement.device
+    }
+    fn write(&mut self, f: &Fixture, event: IdentityEvent) {
+        self.journal.push(JournaledIdentity {
+            position: self.journal.len() as u64 + 1,
+            sequenced_at: f.clock.now(),
+            event,
+        });
+        f.clock.advance(DurationMs::from_secs(1));
+    }
+    fn changes(&mut self, f: &Fixture, change: DeviceSetChange) {
+        self.write(f, IdentityEvent::Record(IdentityRecord::DeviceSet(change)));
+    }
+    /// The device `by` links the device `id`, whose key is `key`.
+    fn links(
+        &mut self,
+        f: &Fixture,
+        (by, signer): (DeviceId, &SigningKey),
+        id: u8,
+        key: &SigningKey,
+    ) {
+        let certificate = DeviceCertificate {
+            admitted_by: Admitter::Device(by),
+            ..self.new_device(f, id, key)
+        };
+        self.changes(
+            f,
+            DeviceSetChange::Admitted {
+                certificate: Signed::sign(certificate, signer).unwrap(),
+                signer: signer.verifying_key(),
+            },
+        );
+    }
+    fn new_device(&self, f: &Fixture, id: u8, key: &SigningKey) -> DeviceCertificate {
+        DeviceCertificate {
+            device: device(id),
+            principal: self.principal,
+            device_key: key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::RecoverySigner(self.principal),
+            issued_at: f.clock.now(),
+        }
+    }
+    /// The first device and `code` put `next` in force.
+    fn replaces_code(&mut self, f: &Fixture, code: &RecoveryCode, next: &RecoveryCode) {
+        let rotation = RecoveryKeyRotation {
+            principal: self.principal,
+            new_key: next.verifying_key(),
+            rotated_at: f.clock.now(),
+        };
+        let change = DeviceSetChange::RecoveryRotated {
+            device_signature: self
+                .key
+                .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            signer: self.key.verifying_key(),
+            rotation: Signed {
+                signature: code.sign(&rotation).unwrap(),
+                statement: rotation,
+            },
+        };
+        self.changes(f, change);
+    }
+    /// What the new device `id` asks for with `code`, which gives way to `next`.
+    fn recovers(
+        &self,
+        f: &Fixture,
+        (code, next): (&RecoveryCode, &RecoveryCode),
+        id: u8,
+        key: &SigningKey,
+    ) -> RecoveryAdmission {
+        let certificate = self.new_device(f, id, key);
+        let rotation = RecoveryKeyRotation {
+            principal: self.principal,
+            new_key: next.verifying_key(),
+            rotated_at: f.clock.now(),
+        };
+        RecoveryAdmission {
+            device_signature: key
+                .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            announcement: Signed::sign(RecoveryAnnouncement::recovered(&certificate), key).unwrap(),
+            controllers: None,
+            certificate: Signed {
+                signature: code.sign(&certificate).unwrap(),
+                statement: certificate,
+            },
+            rotation: Signed {
+                signature: code.sign(&rotation).unwrap(),
+                statement: rotation,
+            },
+        }
+    }
+    /// The broker journals the recovery the authority admitted.
+    fn announces(&mut self, f: &Fixture, admission: &RecoveryAdmission, code: &RecoveryCode) {
+        self.write(
+            f,
+            IdentityEvent::Record(IdentityRecord::Recovery {
+                announcement: admission.announcement.clone(),
+                authority: None,
+                certificate: Some(admission.certificate.clone()),
+                controllers: None,
+                code: Some(SpentCode {
+                    signer: code.verifying_key(),
+                    rotation: admission.rotation.clone(),
+                    device_signature: admission.device_signature,
+                }),
+            }),
+        );
+    }
+    /// What the authority says once it read the journal, which has to be what KT says from then on.
+    async fn read_by(&self, a: &SA) -> JournalStanding {
+        let standing = a.follow_journal(self.principal, &self.journal).await;
+        let standing = standing.unwrap().expect("a set that can be built");
+        assert_eq!(listed(a, self.principal).await, standing.active);
+        standing
+    }
+}
+
+fn device(id: u8) -> DeviceId {
+    DeviceId::from_bytes([id; 16])
+}
+fn device_key(f: &mut Fixture) -> SigningKey {
+    SigningKey::generate(&mut f.rng, KeyClass::Device)
+}
+async fn listed(a: &SA, principal: PrincipalId) -> BTreeSet<DeviceId> {
+    let of = rtk_kt::LookupIdentifier::Principal(principal);
+    let rtk_kt::LookupResult::Found(found) = a.kt_lookup(of).await.unwrap() else {
+        panic!("the principal is in KT")
+    };
+    found.entry.devices.iter().map(|held| held.device).collect()
+}
+
+/// §4.1: a device that another one linked is a device of the principal for the authority too, until
+/// the journal says that it was removed.
+#[tokio::test]
+async fn a_linked_device_is_listed_until_the_journal_removes_it() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let first = person.device();
+    assert_eq!(person.read_by(&a).await.active, [first].into());
+
+    let phone = device_key(&mut f);
+    let signer = person.key.clone();
+    person.links(&f, (first, &signer), 80, &phone);
+    let read = person.read_by(&a).await;
+    assert_eq!(read.active, [first, device(80)].into());
+    assert_eq!(
+        a.active_device(device(80)).await.unwrap(),
+        phone.verifying_key()
+    );
+    // Reading the same again says the same.
+    let again = person.read_by(&a).await;
+    assert_eq!((again.record, again.entry), (read.record, read.entry));
+
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: person.principal,
+        device: device(80),
+        removed_at: f.clock.now(),
+    };
+    let removed = DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &signer).unwrap(),
+        signer: signer.verifying_key(),
+    };
+    person.changes(&f, removed);
+    assert_eq!(person.read_by(&a).await.active, [first].into());
+    assert!(a.active_device(device(80)).await.is_err());
+}
+
+/// §4.6: the code its owner put in force admits a device, and the one it replaced does not.
+#[tokio::test]
+async fn the_code_in_force_is_the_one_the_journal_says() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, first) = Person::new(&mut f, &a, 2).await;
+    let [second, third] = [(); 2].map(|()| RecoveryCode::generate(&mut f.rng));
+    person.replaces_code(&f, &first, &second);
+    person.read_by(&a).await;
+
+    let [thief, phone] = [(); 2].map(|()| device_key(&mut f));
+    let old = person.recovers(&f, (&first, &third), 80, &thief);
+    let refused = a.recover_device(old).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    let new = person.recovers(&f, (&second, &third), 81, &phone);
+    a.recover_device(new.clone()).await.unwrap();
+    // Before the journal has the recovery, and after it.
+    let both: BTreeSet<_> = [person.device(), device(81)].into();
+    assert_eq!(person.read_by(&a).await.active, both);
+    person.announces(&f, &new, &second);
+    let read = person.read_by(&a).await;
+    assert_eq!(read.active, both);
+    assert_eq!(read.record.recovery_key, Some(third.verifying_key()));
+}
+
+/// §4.6: a recovery by a code that the journal had replaced before it counts for no member. It counts
+/// for nothing here either, and its owner's own code goes on working.
+#[tokio::test]
+async fn a_recovery_the_journal_overtook_locks_nobody_out() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, first) = Person::new(&mut f, &a, 2).await;
+    let [theirs, second, third] = [(); 3].map(|()| RecoveryCode::generate(&mut f.rng));
+    let [thief, phone] = [(); 2].map(|()| device_key(&mut f));
+    // The authority had not read of the change when the old code was used.
+    let old = person.recovers(&f, (&first, &theirs), 80, &thief);
+    person.replaces_code(&f, &first, &second);
+    a.recover_device(old.clone()).await.unwrap();
+    person.announces(&f, &old, &first);
+    assert_eq!(person.read_by(&a).await.active, [person.device()].into());
+
+    let new = person.recovers(&f, (&second, &third), 81, &phone);
+    a.recover_device(new.clone()).await.unwrap();
+    person.announces(&f, &new, &second);
+    assert_eq!(
+        person.read_by(&a).await.active,
+        [person.device(), device(81)].into()
+    );
+}
+
+/// §4.6: what a recovered device links after somebody objected to its recovery is no device.
+#[tokio::test]
+async fn a_contested_recovery_links_nothing() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, first) = Person::new(&mut f, &a, 2).await;
+    let next = RecoveryCode::generate(&mut f.rng);
+    let [thief, before, after] = [(); 3].map(|()| device_key(&mut f));
+    let admission = person.recovers(&f, (&first, &next), 80, &thief);
+    let record = a.recover_device(admission.clone()).await.unwrap();
+    person.announces(&f, &admission, &first);
+    person.links(&f, (device(80), &thief), 81, &before);
+
+    let mut set = rtk_identity::DeviceSet::from_initial(
+        person.certificate.clone(),
+        &person.key.verifying_key(),
+        record.first_recovery_key(),
+    )
+    .unwrap();
+    let recovered = &admission.certificate;
+    let at = recovered.statement.issued_at;
+    set.admit_certificate(recovered.clone(), &first.verifying_key(), at)
+        .unwrap();
+    set.rotate_recovery_key(
+        admission.rotation.clone(),
+        admission.device_signature,
+        &thief.verifying_key(),
+    )
+    .unwrap();
+    let seen = rtk_identity::replay_recoveries(
+        &person.journal,
+        person.principal,
+        &set,
+        Some(&f.root),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        f.clock.now(),
+    )
+    .unwrap();
+    let objection = rtk_identity::DeviceControllerVeto {
+        principal: person.principal,
+        change: seen[0].event.as_ref().unwrap().digest().unwrap(),
+    };
+    let objection = Signed::sign(objection, &person.key).unwrap();
+    let objection = IdentityEvent::Record(IdentityRecord::DeviceVeto(objection));
+    person.write(&f, objection);
+    person.links(&f, (device(80), &thief), 82, &after);
+    // What it did before the objection stands, as for every member.
+    assert_eq!(
+        person.read_by(&a).await.active,
+        [person.device(), device(80), device(81)].into()
+    );
+}
+
+/// §4.1: nobody makes somebody else's device, or its key, their own.
+#[tokio::test]
+async fn a_device_of_somebody_else_is_passed_over() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let (other, _) = Person::new(&mut f, &a, 5).await;
+    let (first, signer) = (person.device(), person.key.clone());
+    let own = device_key(&mut f);
+    person.links(&f, (first, &signer), 5, &own);
+    person.links(&f, (first, &signer), 80, &other.key);
+    let own = device_key(&mut f);
+    person.links(&f, (first, &signer), 81, &own);
+    let read = person.read_by(&a).await;
+    assert_eq!(read.active, [first, device(81)].into());
+    assert_eq!(
+        a.active_device(other.device()).await.unwrap(),
+        other.key.verifying_key()
+    );
+    assert_eq!(other.read_by(&a).await.active, [other.device()].into());
+}
+
+/// §12.9: controllers that moved to other keys are the ones a declaration rests on.
+#[tokio::test]
+async fn controllers_that_moved_are_the_ones_in_force() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let old = f.controllers.remove(&person.principal).unwrap();
+    let new = [(); 2].map(|()| SigningKey::generate(&mut f.rng, KeyClass::Controller));
+    let material = |key: &SigningKey| KeyMaterial::Ed25519(key.verifying_key());
+    let before = person.read_by(&a).await.controllers.unwrap();
+    assert!(old.iter().all(|key| before.keys().contains(&material(key))));
+
+    let signers = [[&old[0], &old[1]], [&new[0], &old[1]]];
+    for (index, signers) in signers.into_iter().enumerate() {
+        let now = f.clock.now();
+        let statement = ControllerStatement {
+            principal: person.principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: before.version() + index as u64,
+                change: ControllerSetChange::ReplaceKey {
+                    old: material(&old[index]).id().unwrap(),
+                    new: material(&new[index]),
+                },
+                proposed_at: now,
+            },
+            signed_at: now,
+        };
+        let signed = SignedControllerStatement::sign_ed25519(statement, &signers).unwrap();
+        person.write(&f, IdentityEvent::Statement(signed));
+    }
+    let after = person.read_by(&a).await;
+    let expected: Vec<_> = new.iter().map(material).collect();
+    let set = after.controllers.unwrap();
+    assert_eq!(set.keys().len(), expected.len());
+    assert!(expected.iter().all(|key| set.keys().contains(key)));
+    assert_eq!(after.entry.controller_set, Some(set));
+}
+
+/// §4.7: for somebody it revoked, and for nobody else, the authority signs one word, and the broker
+/// learns of them from any place of its journal.
+#[tokio::test]
+async fn whoever_was_revoked_is_named_once() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (person, _) = Person::new(&mut f, &a, 2).await;
+    let (other, _) = Person::new(&mut f, &a, 5).await;
+    assert!(a.expulsion(person.principal).await.is_err());
+    assert!(a.revoked_since(0).await.unwrap().1.is_empty());
+
+    let command = f.command(Revoke {
+        id: RevocationId::from_bytes([9; 16]),
+        target: RevocationTarget::Principal(person.principal),
+        compromised_since: None,
+    });
+    a.revoke(command).await.unwrap();
+    let (next, revoked) = a.revoked_since(0).await.unwrap();
+    assert_eq!(revoked, [person.principal]);
+    assert!(a.revoked_since(next).await.unwrap().1.is_empty());
+
+    let word = a.expulsion(person.principal).await.unwrap();
+    f.clock.advance(DurationMs::from_hours(1));
+    assert_eq!(a.expulsion(person.principal).await.unwrap(), word);
+    let IdentityRecord::Expulsion {
+        expulsion,
+        authority,
+    } = word
+    else {
+        panic!("an expulsion")
+    };
+    let said = expulsion.verify(&authority.key).unwrap();
+    assert_eq!(
+        (said.principal, said.org),
+        (person.principal, f.config.statement.org)
+    );
+    assert!(a.expulsion(other.principal).await.is_err());
+    let after = a.follow_journal(person.principal, &person.journal).await;
+    assert!(after.is_err());
+}
