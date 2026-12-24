@@ -1126,7 +1126,6 @@ fn steps(proof: &mut Proof) {
     for told in ["do not count the keys as separated", "Full Disk Access"] {
         assert!(said.contains(told), "{told}: {said}");
     }
-    proof.stays_sc3("conformance record");
     result(proof.install(&["--uninstall".into()]));
     nothing_is_there();
     proof.step("`rtk install --system` installs at once, and tells whoever runs it what the installation does not keep apart");
