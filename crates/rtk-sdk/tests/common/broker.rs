@@ -139,6 +139,9 @@ struct Inner<P, J> {
     unreadable: StdMutex<BTreeMap<SpaceId, u64>>,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
+    /// Whether a commit that says whom it removes is refused, and how many were.
+    refuse_removals: AtomicBool,
+    refused_removals: AtomicU64,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
     /// and the position it read after.
@@ -225,6 +228,8 @@ where
                 unreadable: StdMutex::default(),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
+                refuse_removals: AtomicBool::new(false),
+                refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
                 identity_signer: StdMutex::new(None),
@@ -383,6 +388,16 @@ where
     pub fn overload_sends(&self, count: u64, hold: bool) {
         self.inner.overload_sends.store(count, Ordering::SeqCst);
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
+    }
+
+    /// Refuse every commit that says whom it removes, as the broker does where its sender has no
+    /// right to remove them, until told otherwise.
+    pub fn refuse_removals(&self, refuse: bool) {
+        self.inner.refuse_removals.store(refuse, Ordering::SeqCst);
+    }
+
+    pub fn refused_removals(&self) -> u64 {
+        self.inner.refused_removals.load(Ordering::SeqCst)
     }
 
     pub fn send_attempts(&self) -> u64 {
@@ -1021,6 +1036,24 @@ where
             }
             return Some(out);
         }
+        // A commit that says whom it adds and removes is sequenced like any other: who may make it
+        // the members decide, and the real broker's checks have their own tests.
+        let frame = if frame.is::<rtk_broker::wire::MembershipCommit>() {
+            let commit: rtk_broker::wire::MembershipCommit = frame.open().ok()?;
+            if !commit.removes.is_empty() && self.inner.refuse_removals.load(Ordering::SeqCst) {
+                self.inner.refused_removals.fetch_add(1, Ordering::SeqCst);
+                let outcome = Outcome::PolicyDenied;
+                return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
+            }
+            let send = SendMessage {
+                header: commit.header,
+                mls: commit.mls,
+                device_generation: commit.device_generation,
+            };
+            Frame::wrap(frame.corr, &send).unwrap()
+        } else {
+            frame
+        };
         if (frame.is::<SendMessage>() || frame.is::<SpaceCreate>())
             && self
                 .inner
