@@ -57,6 +57,7 @@ cell-hypervisor = ["dep:nix", "dep:tempfile"]
 
 [dependencies]
 rtk-types.workspace = true
+rtk-identity.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true

@@ -29,6 +29,8 @@ const TOOLS: &[&str] = &[
     "switch_root",
 ];
 const MODULES: &[&str] = &["9pnet_virtio", "9p"];
+/// A file in the shared directory by which a test that failed ends its guest.
+pub const ABANDONED: &str = "abandoned";
 
 const INIT: &str = r#"#!/usr/bin/bash
 export PATH=/usr/bin
@@ -227,6 +229,11 @@ impl Drop for Guest {
 /// Boot the guest with `directory`, whose `bin/program` is the program, shared at `/proof`, and
 /// wait for it to power off. Returns the guest's console.
 pub fn boot(directory: &Path, limit: Duration) -> String {
+    boot_with_network(directory, limit, "none")
+}
+
+/// [`boot`] with one network interface, as QEMU's `-nic` describes it. The guest configures it.
+pub fn boot_with_network(directory: &Path, limit: Duration, nic: &str) -> String {
     let (version, image) = kernel().unwrap();
     let work = tempfile::tempdir_in(directory.parent().unwrap()).unwrap();
     let initrd = initramfs(work.path(), &version);
@@ -235,7 +242,7 @@ pub fn boot(directory: &Path, limit: Duration) -> String {
         Command::new("/usr/bin/qemu-system-x86_64")
             .args([
                 "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "4096", "-nographic",
-                "-no-reboot", "-nic", "none", "-nodefaults", "-serial",
+                "-no-reboot", "-nic", nic, "-nodefaults", "-serial",
             ])
             .arg(format!("file:{}", console.display()))
             .arg("-kernel")
@@ -265,7 +272,7 @@ pub fn boot(directory: &Path, limit: Duration) -> String {
         let _ = fs::File::open(&console).and_then(|mut file| file.read_to_end(&mut text));
         String::from_utf8_lossy(&text).into_owned()
     };
-    while guest.0.try_wait().unwrap().is_none() {
+    while guest.0.try_wait().unwrap().is_none() && !directory.join(ABANDONED).exists() {
         assert!(
             Instant::now() < deadline,
             "the guest did not finish in {limit:?}; its console ends:\n{}",

@@ -5,58 +5,18 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/own_devices.rs"]
+mod own_devices;
 #[allow(dead_code)]
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
-use rtk_api::ops;
+use own_devices::{eventually, joins, provision, puts_on_the_laptop, rtk};
 use rtk_testkit::canary::Canary;
 use rtk_types::SecretHandleId;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use support::{Daemon, WAIT, completed};
-
-/// One `rtk` command and its reply.
-async fn rtk(device: &Daemon, arguments: &[&str]) -> Value {
-    let (_, mut answer) = device.cli(arguments, None).await;
-    answer["reply"].take()
-}
-async fn done(device: &Daemon, arguments: &[&str]) -> Value {
-    let mut reply = rtk(device, arguments).await;
-    assert_eq!(reply["status"], "completed", "{arguments:?}: {reply}");
-    reply["result"].take()
-}
-async fn eventually<T>(what: &str, mut probe: impl AsyncFnMut() -> Result<T, Value>) -> T {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        match probe().await {
-            Ok(found) => return found,
-            Err(last) => assert!(Instant::now() < deadline, "waiting for {what}: {last}"),
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-/// One step of the device link (§4.3), whose artifacts the person carries between the devices.
-async fn link(device: &Daemon, step: Value) -> Value {
-    let request = json!({
-        "new_device": false, "principal": null, "display_name": "", "org": null, "link": step,
-    });
-    rtk(device, &["enroll", "--args", &request.to_string()]).await
-}
-
-/// The person reads `proposal` of `device` on their phone and confirms it there.
-async fn confirmed(desk: &secret::Fixture, device: &Daemon, proposal: &Value) {
-    let ask = json!({ "proposal": proposal }).to_string();
-    let shown = done(device, &["proposal", "get", "--args", &ask]).await;
-    let (_, answer) = desk
-        .phone
-        .confirm(&desk.binary, "confirm", &shown.to_string());
-    let reply = rtk(device, &["confirm", "--args", &answer]).await;
-    assert!(
-        reply["status"] == "completed" || reply["outcome"] == "durably-queued",
-        "{reply}"
-    );
-}
+use support::{Daemon, WAIT};
 
 /// The tool's one request with the credential, on `device`.
 async fn uses(device: &Daemon, handle: SecretHandleId, origin: &str) -> Value {
@@ -87,107 +47,18 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
 
     // ---- The laptop joins the principal ----
     let state = tempfile::tempdir().unwrap();
-    for file in ["remote-broker.rce", "custodian-network.rce"] {
-        std::fs::copy(desk.daemon.state.path().join(file), state.path().join(file)).unwrap();
-    }
-    let trust = rtk_sdk::local_broker::kt_trust(&desk.env.path("secret-broker")).unwrap();
-    std::fs::write(
-        state.path().join("kt-trust.rce"),
-        rtk_codec::to_vec(&trust).unwrap(),
+    provision(&desk, state.path());
+    std::fs::copy(
+        desk.daemon.state.path().join("custodian-network.rce"),
+        state.path().join("custodian-network.rce"),
     )
     .unwrap();
     let mut laptop = Daemon::resume_binary_with_failpoints(state, desk.binary.clone(), None).await;
-    let invited = link(&desk.daemon, json!({"step": "invite"})).await;
-    let invitation = &invited["result"]["invitation"];
-    assert!(invitation.is_string(), "{invited}");
-    let answered = link(&laptop, json!({"step": "offer", "invitation": invitation})).await;
-    let offer = &answered["result"]["offer"];
-    assert!(offer.is_string(), "{answered}");
-    let approve = json!({"step": "approve", "invitation": invitation, "offer": offer});
-    let asked = link(&desk.daemon, approve.clone()).await;
-    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
-    confirmed(&desk, &desk.daemon, &asked["proposal_id"]).await;
-    let approval = eventually("the approval", async || {
-        let approved = link(&desk.daemon, approve.clone()).await;
-        match &approved["result"]["approval"] {
-            approval @ Value::String(_) => Ok(approval.clone()),
-            _ => Err(approved),
-        }
-    })
-    .await;
-    let installed = link(&laptop, json!({"step": "install", "approval": approval})).await;
-    assert_eq!(installed["status"], "completed", "{installed}");
-    laptop.restart().await;
-    let up = json!({"broker": desk.remote, "display_name": null}).to_string();
-    let up = eventually("the laptop at the broker", async || {
-        let reply = rtk(&laptop, &["up", "--args", &up]).await;
-        if reply["status"] == "completed" {
-            Ok(reply)
-        } else {
-            Err(reply)
-        }
-    })
-    .await;
-    assert_eq!(up["result"]["principal"], json!(desk.up.principal), "{up}");
-
-    // ---- And the space the desk keeps the credential in ----
-    let space = json!(desk.up.solo.space);
-    let own = json!({
-        "space": space, "target": {"kind": "id", "principal": desk.up.principal},
-    })
-    .to_string();
-    done(&desk.daemon, &["space", "invite", "--args", &own]).await;
-    // A person's device joins no space unasked, not even at the person's own invitation.
-    let invitation = eventually("the invitation on the laptop", async || {
-        let held = done(&laptop, &["airlock", "list"]).await;
-        match &held["held"][0]["proposal"] {
-            proposal @ Value::String(_) => Ok(proposal.clone()),
-            _ => Err(json!([held, rtk(&desk.daemon, &["airlock", "list"]).await])),
-        }
-    })
-    .await;
-    confirmed(&desk, &laptop, &invitation).await;
-    let ask = json!({"space": space}).to_string();
-    eventually("the space on the laptop", async || {
-        let reply = rtk(&laptop, &["space", "get", "--args", &ask]).await;
-        if reply["status"] == "completed" {
-            Ok(())
-        } else {
-            Err(json!([
-                reply,
-                rtk(&desk.daemon, &["airlock", "list"]).await
-            ]))
-        }
-    })
-    .await;
+    joins(&desk, &mut laptop).await;
 
     // ---- The credential goes to the laptop, and a tool there uses it ----
-    let (handle, proposal) = eventually("the laptop's custodian in key transparency", async || {
-        let (_, reply) = desk
-            .submit(canary.value(), |metadata| {
-                metadata["origin"] = "import-from-device".into();
-            })
-            .await;
-        if reply["reply"]["outcome"] == "imported, pending-activation" {
-            Ok(desk.proposal(&reply).await)
-        } else {
-            Err(reply)
-        }
-    })
-    .await;
-    let confirmation = desk.confirm(&proposal).await;
-    completed(desk.daemon.call::<ops::Confirm>(&confirmation).await);
+    let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |_| {}).await;
     let get = json!({ "handle": handle }).to_string();
-    let shows = async |laptop: &Daemon| rtk(laptop, &["secret", "get", "--args", &get]).await;
-    eventually("the credential on the laptop", async || {
-        let reply = shows(&laptop).await;
-        if reply["status"] == "completed" {
-            Ok(())
-        } else {
-            Err(reply)
-        }
-    })
-    .await;
     let ran = uses(&laptop, handle, &origin).await;
     assert_eq!(ran["result"]["exit"], 0, "{ran}");
     assert_eq!(desk.api.authorized(), 1);

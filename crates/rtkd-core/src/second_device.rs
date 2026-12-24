@@ -942,7 +942,7 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     }))
 }
 
-async fn read() -> Result<String> {
+pub(crate) async fn read() -> Result<String> {
     carried(&mut DeviceInput::stdin()).await
 }
 

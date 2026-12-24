@@ -74,10 +74,11 @@ impl DispatchContext {
 /// its construction is checked.
 async fn state_custodian(endpoint: &EndpointRuntime, custodian: &CustodianPeer) -> bool {
     let stated = async {
+        let info = custodian.describe().await?;
+        // What a remote one earns shows in its answer.
         let Some(class) = custodian.published_class() else {
             return Ok(());
         };
-        let info = custodian.describe().await?;
         let statement = &info.conformance.statement;
         endpoint
             .endpoint()

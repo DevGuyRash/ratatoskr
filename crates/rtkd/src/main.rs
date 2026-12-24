@@ -255,8 +255,86 @@ impl NextSigners {
             .collect()
     }
 }
+/// Each step reads what the other machine printed on its input, and prints what to carry back.
+#[cfg(feature = "remote-custodian")]
+#[derive(Subcommand)]
+enum RemoteStep {
+    /// On the custodian's machine: make the custodian. A machine the agent's machine controls,
+    /// such as a virtual machine it runs, is not a separate one.
+    Init {
+        /// A directory of its own for the custodian's keys and secrets.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Where the daemon reaches it, such as https://custodian.example:8443.
+        #[arg(long)]
+        url: String,
+        /// Each address that name has.
+        #[arg(long = "address", required = true)]
+        addresses: Vec<std::net::IpAddr>,
+        /// Where to listen, when not on every address at the URL's port.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+        /// The release trust to pin, and the release signers' conformance record for this build.
+        /// Without them the custodian states SC-3.
+        #[arg(long, requires = "conformance")]
+        release_trust: Option<PathBuf>,
+        #[arg(long, requires = "release_trust")]
+        conformance: Option<PathBuf>,
+    },
+    /// On the custodian's machine, after each update of this program: take the release signers'
+    /// conformance record for the new build. A running custodian states its class with it when it
+    /// restarts.
+    Records {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        conformance: PathBuf,
+        /// The release trust, where `init` had none or its signers changed.
+        #[arg(long)]
+        release_trust: Option<PathBuf>,
+    },
+    /// On the custodian's machine: show its keys and the class it states.
+    Status {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// On the agent's machine: print this daemon's request to the custodian.
+    Request {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// On the custodian's machine: admit the daemon whose request is on the input, in place of any
+    /// other. A running custodian takes it up when it restarts.
+    Admit {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The code the request was printed with.
+        #[arg(long)]
+        code: String,
+    },
+    /// On the agent's machine: use the custodian whose answer is on the input, from the daemon's
+    /// next start.
+    Connect {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The code the answer was printed with.
+        #[arg(long)]
+        code: String,
+    },
+    /// On the custodian's machine: serve the use API.
+    Serve {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+}
 #[derive(Subcommand)]
 enum Command {
+    /// Keep this daemon's secrets with a custodian on another machine (SC-1, §17.5).
+    #[cfg(feature = "remote-custodian")]
+    RemoteCustodian {
+        #[command(subcommand)]
+        step: RemoteStep,
+    },
     /// Your recovery code, on a device of your own that hosts no agent (PRD §4.6).
     #[cfg(any(unix, windows))]
     Recovery {
@@ -325,7 +403,7 @@ enum Command {
         /// Run as the installed endpoint service: its identity, state, credentials and
         /// custodian come from the system install (§17.5).
         #[cfg(target_os = "linux")]
-        #[arg(long, conflicts_with_all = ["state_dir", "config", "token_stdin"])]
+        #[arg(long, conflicts_with_all = ["state_dir", "config", "token_stdin", "token_file"])]
         service: bool,
         #[arg(long)]
         config: Option<PathBuf>,
@@ -729,6 +807,13 @@ fn entry() -> Result<()> {
                 DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,
             }
         }),
+        #[cfg(feature = "remote-custodian")]
+        Command::RemoteCustodian { step } => {
+            // Its keys and secrets are in no core dump, and no other process of its user reads them.
+            #[cfg(target_os = "linux")]
+            rtkd_core::process::prepare_service()?;
+            runtime()?.block_on(remote_custodian(step))
+        }
         #[cfg(any(unix, windows))]
         Command::Recovery { step } => runtime()?.block_on(async {
             match step {
@@ -1449,6 +1534,45 @@ fn install(args: InstallArgs) -> Result<()> {
         "system service installation on this platform",
     ))
 }
+#[cfg(feature = "remote-custodian")]
+async fn remote_custodian(step: RemoteStep) -> Result<()> {
+    use rtkd_core::custody::remote_host;
+    match step {
+        RemoteStep::Init {
+            state_dir,
+            url,
+            addresses,
+            listen,
+            release_trust,
+            conformance,
+        } => {
+            remote_host::init(
+                &state_dir,
+                &url,
+                addresses,
+                listen,
+                release_trust.as_deref(),
+                conformance.as_deref(),
+            )
+            .await
+        }
+        RemoteStep::Records {
+            state_dir,
+            conformance,
+            release_trust,
+        } => remote_host::records(&state_dir, release_trust.as_deref(), &conformance),
+        RemoteStep::Status { state_dir } => remote_host::status(&state_dir),
+        RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
+        RemoteStep::Admit { state_dir, code } => remote_host::admit(&state_dir, &code).await,
+        RemoteStep::Connect { state_dir, code } => remote_host::connect(&state_dir, &code).await,
+        RemoteStep::Serve { state_dir } => {
+            remote_host::serve(&state_dir, async {
+                let _ = shutdown_signal().await;
+            })
+            .await
+        }
+    }
+}
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(rtk_env::STACK)
@@ -1726,7 +1850,9 @@ async fn run(
                 ..Default::default()
             },
         );
-        let classes = class_report(&report, veiled_unavailable)?;
+        // Without a separated custodian; `current_classes` adds what one earns now. No cell runs
+        // beside a remote one (§7.11 T-CELL).
+        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
@@ -1755,9 +1881,14 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
-        #[cfg(target_os = "linux")]
-        let endpoint = match (&installed, &remote) {
-            (Some((_, custodian)), None) => endpoint.with_installed_custodian(custodian.clone()),
+        #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+        let endpoint = match &custodian_peer {
+            #[cfg(target_os = "linux")]
+            rtkd_core::custody::CustodianPeer::Service(peer) => endpoint
+                .with_custodian(rtkd_core::custody::Separated::Service(peer.clone())),
+            #[cfg(feature = "remote-custodian")]
+            rtkd_core::custody::CustodianPeer::Remote(remote) => endpoint
+                .with_custodian(rtkd_core::custody::Separated::Remote(remote.clone())),
             _ => endpoint,
         };
         endpoint

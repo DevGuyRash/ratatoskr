@@ -676,6 +676,26 @@ pub enum GateCall {
     /// The custodian's signed conformance statement (§25 F2).
     Conformance,
 }
+impl GateCall {
+    /// Whether this call puts a value into the custodian's care or uses one there, for which a
+    /// custodian on another machine has to be SC-1 (§7.11). Reading what it holds, and ending it,
+    /// need no class.
+    pub fn needs_class(&self) -> bool {
+        !matches!(
+            self,
+            Self::Inventory { .. }
+                | Self::Explain { .. }
+                | Self::Ledger { .. }
+                | Self::AdapterClasses { .. }
+                | Self::Conformance
+                | Self::ReserveStatus { .. }
+                | Self::Revoke { .. }
+                | Self::Burn { .. }
+                | Self::Retire { .. }
+                | Self::DestroyCell { .. }
+        )
+    }
+}
 
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

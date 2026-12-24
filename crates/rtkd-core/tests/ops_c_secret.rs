@@ -1295,8 +1295,8 @@ fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
 /// DMN-17.5-REMOTE-CUSTODIAN (§17.5 "Any platform, remote custodian": SC-1). A daemon configured
 /// with a remote custodian starts no custodian of its own: every gate call goes to that
 /// custodian's existing use API, over mutually authenticated TLS with pinned SPKIs, after its
-/// signed SC-1 statement verifies against the configured identity. The daemon reports SC-1 and
-/// lists, reads and explains the remote custodian's secrets; what only a custodian on this host
+/// signed statement verifies against the configured identity. The daemon reports SC-1 once its KT
+/// entry carries that statement, and lists, reads and explains the remote custodian's secrets; what only a custodian on this host
 /// can do (ingest, cells) is `capability-absent`. A pin that does not match the custodian's
 /// certificate starts nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1339,7 +1339,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
                 attested_until: None,
             },
             build_digest: [7; 32],
-            constructions: vec!["test fixture: a custodian on another machine".into()],
+            constructions: vec![rtkd_core::custody::REMOTE.into()],
         },
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
@@ -1364,6 +1364,8 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         .unwrap(),
         TrustRoots::Private(vec![ca.cert_der()]),
         vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+        // This process stands in for the other machine.
+        |name| rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another")),
         async {
             let _ = stopped.await;
         },
@@ -1378,7 +1380,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     )
     .unwrap();
     let identity = custodian.identity();
-    let configure = |pin: [u8; 32]| {
+    let configure = |port: u16, pin: [u8; 32]| {
         let toml = format!(
             "[custodian]\nendpoint = \"https://127.0.0.1:{port}\"\naddresses = [\"127.0.0.1\"]\nca = \"{ca}\"\nspki = [\"{pin}\", \"{backup}\"]\ncustodian_key = \"{key}\"\nstatement_key = \"{statement}\"\nclient_certificate = \"{certificate}\"\nclient_key = \"{client_key}\"\n",
             ca = files.path().join("ca.der").display(),
@@ -1393,7 +1395,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         std::fs::write(state.path().join("daemon.toml"), toml).unwrap();
     };
     // A pin that is not the custodian's certificate's: the daemon starts nothing.
-    configure([23; 32]);
+    configure(port, [23; 32]);
     let mut refused = Command::new(daemon_binary().await)
         .args(["run", "--state-dir"])
         .arg(state.path())
@@ -1426,34 +1428,44 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         !status.success(),
         "a daemon pinned to another custodian ran"
     );
-    configure(SpkiPin::from_certificate(&server.chain()[0]).unwrap().0);
-    // No custodian runs beside this daemon: its custodian is the remote one.
+    let pin = SpkiPin::from_certificate(&server.chain()[0]).unwrap().0;
+    let classes = async |daemon: &Daemon| {
+        completed(
+            daemon
+                .client
+                .call::<ops::DaemonStatus>(&Empty {}, DEADLINE)
+                .await
+                .unwrap(),
+        )
+        .classes
+    };
+    // A custodian that cannot be reached leaves the daemon running, with no S2.
+    let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = nobody.local_addr().unwrap().port();
+    drop(nobody);
+    configure(closed, pin);
+    let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
+    assert_eq!(classes(&daemon).await.custodian, CustodianClass::Sc3);
+    daemon.stop().await;
+    configure(port, pin);
+    // No custodian runs beside this daemon: its custodian is the remote one, at SC-1.
     let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
     let local = std::fs::read_dir(state.path())
         .unwrap()
         .flatten()
         .any(|entry| entry.file_name() == "custodian");
     assert!(!local, "no local custodian state");
-    let status = completed(
-        daemon
-            .client
-            .call::<ops::DaemonStatus>(&Empty {}, DEADLINE)
-            .await
-            .unwrap(),
-    );
-    // Its statement earned SC-1, and here it runs on this very machine: until something checks
-    // that, the daemon claims no more than SC-3 and says why.
-    assert_eq!(status.classes.custodian, CustodianClass::Sc3);
-    assert!(
-        status
-            .classes
-            .s2_guidance
-            .as_deref()
-            .is_some_and(|reason| reason.contains("another machine")),
-        "{:?}",
-        status.classes
-    );
     let up = up(&daemon).await;
+    // SC-1 is in force once the principal's KT entry carries the custodian's statement.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let classes = classes(&daemon).await;
+        if classes.custodian == CustodianClass::Sc1 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{classes:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let (handle, _) = remote_secret(&custodian, up.principal, up.solo.space, now).await;
     let listed = completed(
         daemon
