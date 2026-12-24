@@ -1227,6 +1227,9 @@ const DEVICE_GONE: &str = "the space to remove a device that one of its members 
 /// What a step of a join exchange lacks when an input of it is out of date.
 fn waits_for(phase: &Phase) -> &'static str {
     match phase {
+        Phase::Redeem => {
+            "the key-transparency log to show this device, by which the link's creator knows it"
+        }
         Phase::Invitation | Phase::Consent(_) => {
             "the key-transparency log's word on the device that invites"
         }
