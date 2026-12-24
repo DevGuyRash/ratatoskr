@@ -2177,9 +2177,9 @@ pub(crate) async fn veto(
             Ok(()) => {}
             // A recovered device may have removed this one: the broker still takes its objection.
             Err(error) if crate::appeal::may_be_removed(&error.outcome()) => {
-                let _ = crate::appeal::read(runtime).await;
+                let read = crate::appeal::read(runtime).await;
                 require_objector(runtime, proposal).await?;
-                crate::appeal::object(runtime, proposal).await?;
+                crate::appeal::object(runtime, proposal, read).await?;
             }
             Err(error) => return Err(error),
         }
