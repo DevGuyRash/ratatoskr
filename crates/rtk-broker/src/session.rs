@@ -912,7 +912,9 @@ where
 /// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
 ///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
 ///
-/// The certificate's signature is checked wherever the admitting key is known here.
+/// A certificate one device of the principal signed for another stays good when the signer rotates its
+/// key or is removed (§4.5, §4.7): the log holds it word for word, with the key the device proves here.
+/// One that a device of somebody else signed needs that person's confirmation by the authority.
 pub(crate) async fn verify_certificate<P, J>(
     shared: &Arc<Shared<P, J>>,
     certificate: &Signed<rtk_proto::DeviceCertificate>,
@@ -930,6 +932,17 @@ where
         // A proxied device's org is its home broker's to pin.
         Err(_) if vouched => None,
         Err(error) => return Err(error),
+    };
+    // Revoked in this principal's own journal: the signer was a device of this principal, and of
+    // nobody else.
+    let admitter_removed = match certificate.statement.admitted_by {
+        rtk_proto::Admitter::Device(admitter) if admitter != certificate.statement.device => {
+            shared
+                .journals
+                .is_revoked(certificate.statement.principal, admitter)
+                .await?
+        }
+        _ => false,
     };
     let certificate = certificate.clone();
     let credential = credential.clone();
@@ -975,45 +988,35 @@ where
                 Ok(())
             }
             rtk_proto::Admitter::Device(admitter) => {
-                let key = entry.as_ref().and_then(|entry| {
-                    entry
-                        .devices
-                        .iter()
-                        .find(|cert| cert.device == admitter)
-                        .map(|cert| cert.device_key)
+                let own = entry.as_ref().is_some_and(|entry| {
+                    entry.devices.iter().any(|listed| listed.device == admitter)
                 });
-                match key {
-                    Some(key) => {
-                        certificate.verify(&key)?;
-                        Ok(())
-                    }
-                    // The home broker checked the admitter's signature against its KT.
-                    None if vouched => Ok(()),
-                    None => {
-                        // A parent or separate human approved the agent. Its key is not
-                        // a member of the new set and cannot authorize subsequent adds.
-                        let proof = entry
-                            .as_ref()
-                            .and_then(|e| e.sponsored_admission())
-                            .ok_or_else(refused)?;
-                        let (root, authorities) = trusted()?;
-                        authorities
-                            .iter()
-                            .any(|authority| {
-                                rtk_identity::DeviceSet::from_sponsored(
-                                    certificate.clone(),
-                                    proof,
-                                    authority,
-                                    root,
-                                    credential.kind,
-                                    None,
-                                )
-                                .is_ok()
-                            })
-                            .then_some(())
-                            .ok_or_else(refused)
-                    }
+                // The home broker looked at a proxied device in its own log.
+                if own || admitter_removed || vouched {
+                    return Ok(());
                 }
+                // A parent or separate human approved the agent. Its key is not a member of the new
+                // set and cannot authorize subsequent adds.
+                let proof = entry
+                    .as_ref()
+                    .and_then(|e| e.sponsored_admission())
+                    .ok_or_else(refused)?;
+                let (root, authorities) = trusted()?;
+                authorities
+                    .iter()
+                    .any(|authority| {
+                        rtk_identity::DeviceSet::from_sponsored(
+                            certificate.clone(),
+                            proof,
+                            authority,
+                            root,
+                            credential.kind,
+                            None,
+                        )
+                        .is_ok()
+                    })
+                    .then_some(())
+                    .ok_or_else(refused)
             }
             // The recovery signer's key is not published; the KT listing (or the home broker)
             // vouches for the admission.
