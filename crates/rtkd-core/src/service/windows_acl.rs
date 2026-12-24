@@ -50,11 +50,15 @@ impl Right {
 }
 
 fn denied() -> Error {
-    Error::denied("installed files must belong to the administrators, and only they may change them")
+    Error::denied(
+        "installed files must belong to the administrators, and only they may change them",
+    )
 }
 
 fn text(sid: &Sid) -> Result<String> {
-    ConvertSidToStringSid(sid)?.into_string().map_err(|_| denied())
+    ConvertSidToStringSid(sid)?
+        .into_string()
+        .map_err(|_| denied())
 }
 
 fn open(path: &Path, access: u32) -> Result<File> {
@@ -79,7 +83,11 @@ fn policy(owner: Option<&str>, directory: bool, others: &[(&str, Right)]) -> Str
     }
     for (account, right) in others {
         // What says only who may do what is said of the one object.
-        let inherited = if *right == Right::Inspect { "" } else { inherited };
+        let inherited = if *right == Right::Inspect {
+            ""
+        } else {
+            inherited
+        };
         policy.push_str(&format!("(A;{inherited};{:#x};;;{account})", right.mask()));
     }
     policy
@@ -108,10 +116,7 @@ fn apply(file: &mut File, policy: &str) -> Result<()> {
 pub(super) fn administer(path: &Path, others: &[(&str, Right)]) -> Result<()> {
     let mut file = open(path, WRITE_DAC | WRITE_OWNER)?;
     let directory = file.metadata()?.is_dir();
-    apply(
-        &mut file,
-        &policy(Some(ADMINISTRATORS), directory, others),
-    )
+    apply(&mut file, &policy(Some(ADMINISTRATORS), directory, others))
 }
 
 /// Let `reader` read `file`, which this account just made, beside this account itself.
@@ -221,7 +226,9 @@ pub(super) fn open_handed(path: &Path, owner: &str) -> Result<File> {
         SecurityInformation::Owner,
     )?;
     if !file.metadata()?.is_file() || text(security.owner().ok_or_else(denied)?)? != owner {
-        return Err(Error::denied("a file is not from the account it should be from"));
+        return Err(Error::denied(
+            "a file is not from the account it should be from",
+        ));
     }
     Ok(file)
 }
@@ -231,8 +238,14 @@ pub(super) fn open_handed(path: &Path, owner: &str) -> Result<File> {
 /// Control holds it back until it is used: Windows elevates some of its own programs for a member
 /// without a question, and does not call that a boundary. An answer that cannot be had counts too.
 pub(super) fn administers(account: &str) -> bool {
-    // Backup operators read every file, and Hyper-V administrators every disk.
-    let powerful = [ADMINISTRATORS, "S-1-5-32-551", "S-1-5-32-578"];
+    // Server operators change every service, backup operators read every file, and Hyper-V
+    // administrators every disk.
+    let powerful = [
+        ADMINISTRATORS,
+        "S-1-5-32-549",
+        "S-1-5-32-551",
+        "S-1-5-32-578",
+    ];
     let listed: String = powerful
         .iter()
         .map(|group| format!("(A;;{FILE_GENERIC_READ:#x};;;{group})"))

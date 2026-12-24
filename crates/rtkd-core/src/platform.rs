@@ -92,6 +92,19 @@ fn container_evidence(cgroup: &str, mountinfo: &str, pid_one: &str) -> bool {
         })
         || !matches!(pid_one.trim(), "" | "init" | "systemd")
 }
+/// macOS runs no containers of its own: what is one there runs Linux in a virtual machine.
+#[cfg(target_os = "macos")]
+pub(crate) fn container_detected() -> bool {
+    false
+}
+/// Windows names the kind of container in the registry of every container it runs.
+#[cfg(windows)]
+pub(crate) fn container_detected() -> bool {
+    windows_registry::LOCAL_MACHINE
+        .open(r"SYSTEM\CurrentControlSet\Control")
+        .and_then(|control| control.get_u32("ContainerType"))
+        .is_ok()
+}
 
 #[cfg(all(test, target_os = "linux"))]
 mod container_tests {
@@ -204,8 +217,8 @@ pub struct ServiceSeparation {
 }
 impl ServiceSeparation {
     /// The service's authenticated peer UID and private key-store directory must belong to a
-    /// dedicated rtk-custodian account, distinct from the endpoint and root (§17.5 Linux system
-    /// row). No key values are opened, read, or serialized.
+    /// dedicated rtk-custodian account, distinct from the endpoint and root (§17.5, the system
+    /// rows of Linux and macOS). No key values are opened, read, or serialized.
     #[cfg(unix)]
     pub fn observe(peer: &rtk_ipc::AuthenticatedStream, key_store: &Path) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
@@ -228,6 +241,20 @@ impl ServiceSeparation {
                 "separate service identity and private key store",
             ));
         }
+        Ok(Self { _private: () })
+    }
+    /// The service's authenticated peer must be another account than this one and than the
+    /// administrators, and the only one its key-store directory lets in (§17.5, the system row of
+    /// Windows). No key values are opened, read, or serialized.
+    #[cfg(windows)]
+    pub fn observe(peer: &rtk_ipc::AuthenticatedStream, key_store: &Path) -> Result<Self> {
+        let account = peer.peer_credentials().uid;
+        if [rtk_ipc::current_user_id(), rtk_ipc::ADMINISTRATORS].contains(&account) {
+            return Err(Error::absent(
+                "separate service identity and private key store",
+            ));
+        }
+        crate::service::windows_acl::check_private(key_store, &rtk_ipc::account_sid(account)?)?;
         Ok(Self { _private: () })
     }
 }
@@ -406,18 +433,21 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     let sc2_reason: String = match (host.platform, install) {
         (_, InstallType::Container) => "separate-container custodian construction is not built".into(),
         (Platform::Linux, InstallType::User) => x2_reason.clone(),
-        (Platform::Linux, InstallType::System) => "dedicated rtk-custodian peer and private key store not established".into(),
+        (Platform::Linux | Platform::MacOs, InstallType::System) => "dedicated rtk-custodian peer and private key store not established".into(),
         (Platform::MacOs, InstallType::User) => "macOS user installs cannot separate custody from same-user agents".into(),
         (Platform::Windows, InstallType::User) => "Windows user installs cannot separate custody from same-user agents".into(),
-        (Platform::MacOs, _) => "macOS dedicated launchd custodian construction is not built".into(),
-        (Platform::Windows, _) => "Windows virtual service account custodian construction is not built".into(),
+        (Platform::Windows, _) => "the custodian's virtual service account and private key store not established".into(),
         (Platform::FreeBsd, _) => "FreeBSD dedicated-user/Capsicum custodian construction is not built (next-tier platform)".into(),
         _ => "local custodian separation is not built for this platform".into(),
     };
     let s2_guidance = (install == InstallType::User
         && matches!(host.platform, Platform::MacOs | Platform::Windows | Platform::FreeBsd)
         && sc.class == CustodianClass::Sc3)
-        .then_some("rtk install --system (when supported) or a remote custodian (SC-1) provides S2. Both are unavailable in this build.");
+        .then_some(match host.platform {
+            Platform::MacOs => "The programs of your account can reach your keys. S2 needs a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1).",
+            Platform::Windows => "The programs of your account can reach your keys. S2 needs a system install for an account that does not administer this computer, which an administrator makes with rtk install --system, or a remote custodian (SC-1).",
+            _ => "rtk install --system (when supported) or a remote custodian (SC-1) provides S2. Both are unavailable in this build.",
+        });
     PlatformReport {
         platform: host.platform,
         install,

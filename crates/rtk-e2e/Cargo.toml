@@ -89,6 +89,11 @@ path = "tests/system_install.rs"
 harness = false
 
 [[test]]
+name = "system_install_macos"
+path = "tests/system_install_macos.rs"
+harness = false
+
+[[test]]
 name = "hostile_host"
 path = "tests/hostile_host/main.rs"
 harness = false

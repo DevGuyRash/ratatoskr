@@ -1,4 +1,4 @@
-//! Applying, upgrading and removing a Linux system install as root (PRD §17.5, §20.1).
+//! Applying, upgrading and removing a system install as root (PRD §17.5, §20.1).
 //!
 //! Nothing here elevates: the caller is already root. Every path is checked for another
 //! account's write access before it is used, what may be installed is decided by the release
@@ -44,8 +44,12 @@
 //! A first installation has nothing to go back to and saves nothing; its next run goes on with the
 //! same accounts, seeds and stores. If a service of it served although another did not start, it
 //! stays installed, and the next run is an upgrade.
+#[cfg(target_os = "macos")]
+use super::macos as manager;
+#[cfg(target_os = "linux")]
+use super::systemd as manager;
 use super::{
-    CONFIGURATION, CUSTODIAN_USER, PREFIX, Service, SystemInstall, SystemInstallRequest,
+    CONFIGURATION, CUSTODIAN_USER, PREFIX, RUNTIME, Service, SystemInstall, SystemInstallRequest,
     custody_root,
     installation::{
         CONFORMANCE, CREDENTIALS, MAX_EXECUTABLE, MAX_FILE, OPERATOR, Progress, RECEIPT, RELEASE,
@@ -59,12 +63,10 @@ use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::Outcome;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
     fs,
     io::{Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 use zeroize::Zeroizing;
 
@@ -126,6 +128,7 @@ fn privilege(root: &Path) -> Result<()> {
     if !fs::metadata(root)?.is_dir() {
         return Err(Error::denied("installation root is not a directory"));
     }
+    manager::installable(root)?;
     check_path(&within(root, Path::new("/etc")))
 }
 
@@ -145,7 +148,7 @@ fn lock(root: &Path) -> Result<fs::File> {
     Ok(directory)
 }
 
-fn mkdir(path: &Path, mode: u32) -> Result<()> {
+pub(super) fn mkdir(path: &Path, mode: u32) -> Result<()> {
     check_path(path)?;
     if !path.exists() {
         if let Some(parent) = path.parent() {
@@ -158,7 +161,7 @@ fn mkdir(path: &Path, mode: u32) -> Result<()> {
 }
 
 /// Put `bytes` at `path` whole: a crash leaves the old file or the new one.
-fn replace(path: &Path, bytes: &[u8], mode: u32, owner: u32) -> Result<()> {
+pub(super) fn replace(path: &Path, bytes: &[u8], mode: u32, owner: u32) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::malformed("install file parent"))?;
@@ -176,51 +179,15 @@ fn replace(path: &Path, bytes: &[u8], mode: u32, owner: u32) -> Result<()> {
     Ok(())
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub(super) fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
 }
 
-fn tool(name: &str, arguments: &[OsString]) -> Result<()> {
-    let status = Command::new(format!("/usr/bin/{name}"))
-        .args(arguments)
-        .env_clear()
-        .env("PATH", "/usr/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        // The administrator sees why a system tool refused.
-        .stderr(Stdio::inherit())
-        .status()?;
-    if !status.success() {
-        return Err(Error::refused(
-            Outcome::Failed,
-            "a system tool failed; run the installer again, or uninstall",
-        ));
-    }
-    Ok(())
-}
-
-fn systemctl(root: &Path, action: &str, units: &[OsString]) -> Result<()> {
-    let mut args = Vec::new();
-    if root != Path::new("/") {
-        args.extend(["--root".into(), root.as_os_str().to_owned()]);
-    }
-    args.push(action.into());
-    args.extend_from_slice(units);
-    tool("systemctl", &args)
-}
-
-fn units(services: &BTreeSet<Service>) -> Vec<OsString> {
-    services
-        .iter()
-        .flat_map(|service| [service.custodian_unit().into(), service.unit().into()])
-        .collect()
-}
-
 /// `field` of `name`'s line in the root's own account file.
-fn account(root: &Path, file: &str, name: &str, field: usize) -> Result<Option<String>> {
+pub(super) fn account(root: &Path, file: &str, name: &str, field: usize) -> Result<Option<String>> {
     let path = within(root, Path::new("/etc")).join(file);
     match fs::read_to_string(path) {
         Ok(text) => Ok(text
@@ -404,7 +371,7 @@ impl SystemInstaller {
         match conformance {
             Some((_, bytes)) => put(CONFORMANCE.into(), bytes, 0o644),
             None => eprintln!(
-                "rtkd: no conformance record covers this build: its services report SC-3 and refuse S2 uses until one is installed with --conformance"
+                "rtkd: no conformance record covers this build, so do not count the keys as separated from the operator's agents: its services report SC-3 and refuse S2 uses until one is installed with --conformance"
             ),
         }
         for (platform, path) in &self.bridges {
@@ -451,14 +418,14 @@ impl SystemInstaller {
                 0o644,
             );
         }
-        let generated = SystemInstall::generate(&SystemInstallRequest {
+        let generated = SystemInstall::native(&SystemInstallRequest {
             executable: executable(),
             services: services.clone(),
             cells,
         })?;
         for file in generated.files {
             put(
-                Path::new("/etc").join(file.relative_path),
+                Path::new(manager::DEFINITIONS).join(file.relative_path),
                 file.text.into_bytes(),
                 0o644,
             );
@@ -556,13 +523,13 @@ impl SystemInstaller {
             // Without whole copies, on a full disk, the previous version simply goes on.
             give_up_undo(root)?;
             if live {
-                start(root, &known)?;
+                manager::start(root, &known)?;
             }
             return Err(error);
         }
         if live && upgrade.is_none() && old.is_some() {
             // Units an interrupted first run never wrote cannot be stopped.
-            let _ = systemctl(root, "stop", &units(&known));
+            manager::halt(root, &known);
         }
         let point = |name: &str| {
             rtk_env::failpoint!(name)
@@ -577,7 +544,7 @@ impl SystemInstaller {
                 write_receipt(root, &receipt)?;
                 point("install.complete")?;
                 if live {
-                    start(root, &services)?;
+                    manager::start(root, &services)?;
                 }
                 point("install.started")
             });
@@ -591,7 +558,7 @@ impl SystemInstaller {
             if receipt.progress != Progress::Complete || !served(root, &services, &receipt.attempt)
             {
                 if live {
-                    let _ = systemctl(root, "stop", &units(&services));
+                    manager::halt(root, &services);
                 }
                 receipt.progress = Progress::Installing;
                 write_receipt(root, &receipt)?;
@@ -663,9 +630,7 @@ impl SystemInstaller {
             new.push((CUSTODIAN_USER.into(), custody_root()));
         }
         for (user, state) in new {
-            if account(root, "passwd", &user, 0)?.is_some()
-                || account(root, "group", &user, 0)?.is_some()
-            {
+            if manager::account_exists(root, &user)? {
                 return Err(Error::denied("system service account already exists"));
             }
             if fs::symlink_metadata(within(root, &state)).is_ok() {
@@ -716,28 +681,10 @@ impl SystemInstaller {
         rtk_env::failpoint!("install.files_in_place").map_err(|_| {
             Error::refused(Outcome::Failed, "installation interrupted after its files")
         })?;
-        tool(
-            "systemd-sysusers",
-            &[
-                "--root".into(),
-                root.as_os_str().to_owned(),
-                within(root, Path::new("/etc/sysusers.d/ratatoskr.conf")).into_os_string(),
-            ],
-        )?;
-        tool(
-            "systemd-tmpfiles",
-            &[
-                "--root".into(),
-                root.as_os_str().to_owned(),
-                "--create".into(),
-                within(root, Path::new("/etc/tmpfiles.d/ratatoskr.conf")).into_os_string(),
-            ],
-        )?;
+        manager::prepare_accounts(root, services)?;
         credentials(root, services, operator)?;
-        if root == Path::new("/") {
-            systemctl(root, "daemon-reload", &[])?;
-        }
-        systemctl(root, "enable", &units(services))
+        manager::reload(root)?;
+        manager::enable(root, services)
     }
 }
 
@@ -782,11 +729,11 @@ fn prepare(root: &Path, old: &Receipt, services: &BTreeSet<Service>) -> Result<(
     save(root, old)?;
     point("install.files_saved")?;
     if root == Path::new("/") {
-        stop(root, services)?;
+        manager::stop(root, services)?;
     }
     save_state(root, services)?;
     point("install.stores_saved")?;
-    settle_disk(&saved_state(root))?;
+    manager::settle_disk(&saved_state(root))?;
     let bytes = serde_json::to_vec_pretty(&Undo { old: old.clone() })
         .map_err(|_| Error::malformed("installation receipt"))?;
     replace(&undo_path(root), &bytes, 0o600, 0)?;
@@ -811,7 +758,7 @@ fn settle(root: &Path) -> Result<Settled> {
     if current == undo.old {
         give_up_undo(root)?;
         if live {
-            start(root, &services)?;
+            manager::start(root, &services)?;
         }
         return Ok(Settled::Back);
     }
@@ -823,10 +770,10 @@ fn settle(root: &Path) -> Result<Settled> {
     }
     if live {
         // One that is just starting may serve until it is stopped.
-        stop(root, &services)?;
+        manager::stop(root, &services)?;
         if kept() {
             give_up_undo(root)?;
-            start(root, &services)?;
+            manager::start(root, &services)?;
             return Ok(Settled::Kept);
         }
     }
@@ -858,7 +805,7 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
     point("install.going_back")?;
     let added: BTreeSet<_> = services.difference(&kept).copied().collect();
     if !added.is_empty() {
-        let _ = systemctl(root, "disable", &units(&added));
+        let _ = manager::disable(root, &added);
     }
     for path in failed.files.keys() {
         if !old.files.contains_key(path) {
@@ -884,9 +831,7 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
     point("install.files_back")?;
     restore_state(root, &kept)?;
     credentials(root, &kept, operator_account(root, &old.operator)?)?;
-    if live {
-        systemctl(root, "daemon-reload", &[])?;
-    }
+    manager::reload(root)?;
     for service in &added {
         remove_service(root, *service)?;
     }
@@ -906,7 +851,7 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
     point("install.old_receipt")?;
     give_up_undo(root)?;
     if live {
-        start(root, &kept)?;
+        manager::start(root, &kept)?;
     }
     Ok(())
 }
@@ -962,33 +907,12 @@ fn stores(root: &Path, services: &BTreeSet<Service>) -> Vec<(PathBuf, PathBuf)> 
         .collect()
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    tool(
-        "cp",
-        &[
-            "--archive".into(),
-            "--reflink=auto".into(),
-            "--no-target-directory".into(),
-            from.as_os_str().to_owned(),
-            to.as_os_str().to_owned(),
-        ],
-    )
-}
-
-/// Everything written to the file system of `path` so far is on the disk.
-fn settle_disk(path: &Path) -> Result<()> {
-    tool(
-        "sync",
-        &["--file-system".into(), path.as_os_str().to_owned()],
-    )
-}
-
 fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     remove_tree(&saved_state(root))?;
     mkdir(&saved_state(root), 0o700)?;
     for (state, copy) in stores(root, services) {
         if state.exists() {
-            copy_tree(&state, &copy)?;
+            manager::copy_tree(&state, &copy)?;
         }
     }
     Ok(())
@@ -1009,8 +933,8 @@ fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
             // Another file system: the copy stays whole until the receipt names the version it
             // belongs to, and is spare then.
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                copy_tree(&copy, &state)?;
-                settle_disk(&state)?;
+                manager::copy_tree(&copy, &state)?;
+                manager::settle_disk(&state)?;
             }
             renamed => {
                 renamed?;
@@ -1038,7 +962,7 @@ fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Resu
             operator,
         )?;
     }
-    Ok(())
+    manager::hand_over(root, services)
 }
 
 /// Keep what an upgrade replaces: the executable beside itself, the small files with the
@@ -1094,63 +1018,18 @@ fn seed(root: &Path, service: Service, name: &str) -> Result<Zeroizing<[u8; 32]>
     Ok(seed)
 }
 
-/// Stop every service, and make sure of it: a store that is still written to cannot be saved, nor
-/// another put in its place.
-fn stop(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
-    // A unit that was never put in place cannot be stopped, and is not running.
-    let _ = systemctl(root, "stop", &units(services));
-    for unit in units(services) {
-        let state = Command::new("/usr/bin/systemctl")
-            .args(["show", "--property=ActiveState", "--value"])
-            .arg(&unit)
-            .env_clear()
-            .output()?;
-        if !matches!(
-            String::from_utf8_lossy(&state.stdout).trim(),
-            "inactive" | "failed"
-        ) {
-            return Err(Error::refused(
-                Outcome::Failed,
-                "a service did not stop; nothing was changed",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Start every service: the custodians, which act for nobody yet, and then each service in turn.
-/// The units report readiness, so one that cannot serve fails here.
-fn start(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
-    // An earlier failure must not count against this start's limit.
-    let _ = systemctl(root, "reset-failed", &units(services));
-    let custodians: Vec<OsString> = services
-        .iter()
-        .map(|service| service.custodian_unit().into())
-        .collect();
-    systemctl(root, "start", &custodians)?;
-    for service in services {
-        let unit: OsString = service.unit().into();
-        systemctl(root, "start", std::slice::from_ref(&unit))?;
-        systemctl(root, "is-active", &[unit])?;
-    }
-    // `is-active` with several names succeeds if any one is active.
-    for unit in custodians {
-        systemctl(root, "is-active", &[unit])?;
-    }
-    Ok(())
-}
-
 /// Delete one service's accounts and state, after its units stopped.
 fn remove_service(root: &Path, service: Service) -> Result<()> {
     remove_tree(&within(root, &service.custodian_state()))?;
     remove_account(root, &service.user(), &service.state())?;
+    manager::take_back(root, service)?;
     for name in ["link", "api"] {
         remove(&within(root, &credential_file(service, name)))?;
     }
     remove(&within(root, &operator_file(service)))
 }
 
-fn remove_tree(path: &Path) -> Result<()> {
+pub(super) fn remove_tree(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => Ok(fs::remove_dir_all(path)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1158,6 +1037,7 @@ fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
+/// Delete `user` with its private `state` and its sockets.
 fn remove_account(root: &Path, user: &str, state: &Path) -> Result<()> {
     let state = within(root, state);
     check_path(
@@ -1166,15 +1046,8 @@ fn remove_account(root: &Path, user: &str, state: &Path) -> Result<()> {
             .ok_or_else(|| Error::malformed("service state parent"))?,
     )?;
     remove_tree(&state)?;
-    remove_tree(&within(root, &Path::new("/run").join(user)))?;
-    let root = root.as_os_str().to_owned();
-    if account(Path::new(&root), "passwd", user, 0)?.is_some() {
-        tool("userdel", &["--root".into(), root.clone(), user.into()])?;
-    }
-    if account(Path::new(&root), "group", user, 0)?.is_some() {
-        tool("groupdel", &["--root".into(), root, user.into()])?;
-    }
-    Ok(())
+    remove_tree(&within(root, &Path::new(RUNTIME).join(user)))?;
+    manager::delete_account(root, user)
 }
 
 /// Remove the installation at `root`: its services, their state and keys, their accounts and
@@ -1202,21 +1075,12 @@ pub fn uninstall(root: &Path) -> Result<()> {
     let mut removing = receipt.clone();
     removing.progress = Progress::Removing;
     write_receipt(root, &removing)?;
-    // Only units that were put in place can be stopped and disabled.
-    let present: Vec<OsString> = units(&services)
-        .into_iter()
-        .filter(|unit| within(root, &Path::new("/etc/systemd/system").join(unit)).exists())
-        .collect();
-    if !present.is_empty() {
-        if root == Path::new("/") {
-            systemctl(root, "stop", &present)?;
-        }
-        systemctl(root, "disable", &present)?;
-    }
+    manager::retire(root, &services)?;
     for service in &services {
         remove_service(root, *service)?;
     }
     remove_account(root, CUSTODIAN_USER, &custody_root())?;
+    manager::clear(root)?;
     for path in receipt.files.keys().chain(receipt.previous.keys()) {
         remove(&within(root, path))?;
     }
@@ -1229,9 +1093,7 @@ pub fn uninstall(root: &Path) -> Result<()> {
     for directory in [CREDENTIALS, OPERATOR] {
         remove_tree(&within(root, Path::new(directory)))?;
     }
-    if root == Path::new("/") {
-        systemctl(root, "daemon-reload", &[])?;
-    }
+    manager::reload(root)?;
     // The receipt goes last: until then a run started again finishes the removal. An unfinished
     // upgrade's copies hold keys, so they go before it.
     remove_tree(&within(root, Path::new(STATE)))?;

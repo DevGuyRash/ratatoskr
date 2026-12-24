@@ -89,7 +89,9 @@ fn administrator() -> Result<ServiceManager> {
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
     .map_err(|_| {
-        Error::denied("system installation needs an administrator: run it from an elevated terminal")
+        Error::denied(
+            "system installation needs an administrator: run it from an elevated terminal",
+        )
     })
 }
 
@@ -773,14 +775,15 @@ impl SystemInstaller {
     /// The operator's account, by its SID.
     fn operator(&self, old: Option<&Receipt>) -> Result<String> {
         let Some(name) = &self.operator else {
-            return old
-                .map(|old| old.operator.clone())
-                .ok_or_else(|| Error::malformed("a first installation names its operator account"));
+            return old.map(|old| old.operator.clone()).ok_or_else(|| {
+                Error::malformed("a first installation names its operator account")
+            });
         };
         let (sid, person) = rtk_ipc::account_named(name)
             .map_err(|_| Error::refused(Outcome::NotFound, "operator account"))?;
         // The built-in administrator's programs are elevated without a question.
-        if !person || !sid.starts_with("S-1-5-21-") && !sid.starts_with("S-1-12-1-")
+        if !person
+            || !sid.starts_with("S-1-5-21-") && !sid.starts_with("S-1-12-1-")
             || sid.starts_with("S-1-5-21-") && sid.ends_with("-500")
         {
             return Err(Error::denied(

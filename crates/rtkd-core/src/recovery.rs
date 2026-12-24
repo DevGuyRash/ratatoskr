@@ -268,7 +268,7 @@ pub(crate) fn backup_key_name(key: &X25519Public) -> String {
 }
 
 /// What [`backup_key`] printed, in a file.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
     printed(text, "recovery_key", "backup key")
 }
@@ -294,7 +294,7 @@ fn said_of_backups(principal: PrincipalId, code: &RecoveryCode) -> Result<serde_
     Ok(serde_json::json!({
         "recovery_key": text(&binding)?,
         "name": backup_key_name(&binding.statement.key),
-        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever installed a service as root gives it this text in a file and compares the name.",
+        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever administers an installed service gives it this text in a file and compares the name.",
     }))
 }
 

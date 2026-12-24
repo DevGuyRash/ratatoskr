@@ -1,4 +1,4 @@
-//! PRD §17.5. Stage Linux service files without applying them on the build host.
+//! PRD §17.5. Stage the service files without applying them on the build host.
 use std::process::Command;
 
 #[test]
@@ -26,6 +26,18 @@ fn staged_units_use_the_target_executable_and_reject_relative_paths() {
         ("run", "run --service"),
         ("custodian", "custodian --service endpoint"),
     ] {
+        if cfg!(target_os = "macos") {
+            let definition =
+                std::fs::read_to_string(stage.join(format!("org.ratatoskr.rtkd-{role}.plist")))
+                    .unwrap();
+            let arguments: String = ["/opt/ratatoskr/rtkd"]
+                .into_iter()
+                .chain(command.split(' '))
+                .map(|argument| format!("<string>{argument}</string>"))
+                .collect();
+            assert!(definition.contains(&arguments), "{definition}");
+            continue;
+        }
         let unit =
             std::fs::read_to_string(stage.join(format!("systemd/system/rtkd-{role}.service")))
                 .unwrap();
@@ -36,7 +48,8 @@ fn staged_units_use_the_target_executable_and_reject_relative_paths() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Windows has a system install, but only for the computer it runs on.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn native_system_install_and_uninstall_report_unavailable() {
     let root = tempfile::tempdir().unwrap();

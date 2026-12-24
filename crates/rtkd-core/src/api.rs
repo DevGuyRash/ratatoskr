@@ -1551,7 +1551,7 @@ impl<E: ApiExecutor> LocalApi<E> {
     }
     /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
     /// caller is only by an elevation the operator's agents cannot make.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub async fn bind_installed(
         socket: impl AsRef<FsPath>,
         operator: u32,
@@ -1560,7 +1560,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
         let socket = socket.as_ref();
-        let local = PeerListener::bind_for(socket, &[operator, 0]).await?;
+        let local = PeerListener::bind_for(socket, &[operator, rtk_ipc::ADMINISTRATORS]).await?;
         Self::serving(local, socket, operator, tokens, executor, loopback).await
     }
     async fn serving(
@@ -1640,7 +1640,8 @@ impl<E: ApiExecutor> LocalApi<E> {
                     match accepted {
                         Ok((socket, peer)) => {
                             let mut state = Connection::new(self.shared.clone(), None);
-                            state.administrator = peer.uid == 0 && self.shared.uid != 0;
+                            state.administrator = peer.uid == rtk_ipc::ADMINISTRATORS
+                                && self.shared.uid != rtk_ipc::ADMINISTRATORS;
                             tasks.spawn(connection(socket, state));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},

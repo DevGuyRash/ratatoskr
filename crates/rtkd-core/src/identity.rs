@@ -95,7 +95,12 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     let custodian = match runtime.separated_custodian() {
         Some(custodian) => custodian
             .certify(runtime.endpoint())
@@ -133,7 +138,12 @@ pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> 
     }
     // The class waits for what KT holds, whoever publishes this principal's entry.
     let mut custodian_published = true;
-    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        feature = "remote-custodian"
+    ))]
     if let Some(custodian) = custodian {
         let current: KtCurrent = client
             .request(
@@ -2267,7 +2277,11 @@ async fn require_objector(runtime: &EndpointRuntime, proposal: ProposalId) -> Re
     if recovery {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "root objects to a recovery on a system install: `sudo /opt/ratatoskr/rtkd device object --service NAME --proposal ID`; or your own device does, with `rtkd recovery object`",
+            crate::service::administrator!(
+                " objects to a recovery on a system install: ",
+                "device object --service NAME --proposal ID",
+                "; or your own device does, with `rtkd recovery object`"
+            ),
         ));
     }
     Ok(())

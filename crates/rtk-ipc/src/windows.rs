@@ -211,7 +211,10 @@ pub(super) async fn bind(path: impl AsRef<Path>, accounts: &[u32]) -> Result<Lis
     let name = name(path)?;
     let own = current_account()?;
     let mut policies = Vec::new();
-    for &account in accounts {
+    for (place, &account) in accounts.iter().enumerate() {
+        if accounts[..place].contains(&account) {
+            continue;
+        }
         policies.push(if account == super::current_user_id() {
             (name.clone(), format!("O:{own}D:P(A;;GA;;;{own})"), None)
         } else {

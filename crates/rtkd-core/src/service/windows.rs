@@ -133,7 +133,9 @@ impl Service {
     }
     /// The path that names the local API's pipe its operator reaches it by.
     pub fn api_socket(self) -> PathBuf {
-        service_directory(&self.user()).join("run").join("rtkd.sock")
+        service_directory(&self.user())
+            .join("run")
+            .join("rtkd.sock")
     }
     /// The directory the keys of the custodian that serves it are under: private to that
     /// custodian's account, and what a client observes to verify that they are.
@@ -149,8 +151,7 @@ impl Service {
     }
     /// Every service an installation can have.
     fn all() -> impl Iterator<Item = Self> {
-        std::iter::once(Self::Endpoint)
-            .chain(crate::process::BridgePlatform::ALL.map(Self::Bridge))
+        std::iter::once(Self::Endpoint).chain(crate::process::BridgePlatform::ALL.map(Self::Bridge))
     }
     /// The service whose private state `directory` is.
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
@@ -358,7 +359,9 @@ impl Installation {
     pub fn verify(&self) -> Result<()> {
         let damaged = |reason| Error::absent(reason);
         let current = read_receipt()
-            .map_err(|_| damaged("the installation receipt cannot be read or is not the administrators'"))?
+            .map_err(|_| {
+                damaged("the installation receipt cannot be read or is not the administrators'")
+            })?
             .ok_or_else(|| damaged("the installation receipt is missing"))?;
         if current != self.receipt {
             return Err(damaged(
