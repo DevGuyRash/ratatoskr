@@ -4428,9 +4428,25 @@ where
         commit: &MembershipCommit,
         now: Timestamp,
     ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
+        // Read once for the whole commit: a large one names as many packages as it adds devices.
         #[cfg(feature = "gateway-links")]
-        let packages = crate::mls::welcome_references(&commit.welcome)
-            .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+        let mut redeemed: Vec<(rtk_links::tickets::PackageUse, rtk_links::machine::LinkRecord)> =
+            Vec::new();
+        #[cfg(feature = "gateway-links")]
+        for package in crate::mls::welcome_references(&commit.welcome)
+            .map_err(|_| BrokerError::refused(Outcome::Malformed))?
+        {
+            let package = rtk_links::tickets::package_key(package);
+            let Some(held) = txn.get(StateTable::Registers, package).await? else {
+                continue;
+            };
+            let held: rtk_links::tickets::PackageUse = decode(&held)?;
+            let row = txn
+                .get(StateTable::Registers, held.link_row())
+                .await?
+                .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+            redeemed.push((held, decode(&row)?));
+        }
         #[cfg(not(feature = "gateway-links"))]
         let _ = txn;
         let mut guests = BTreeMap::new();
@@ -4443,24 +4459,9 @@ where
                 guests.insert(device, guest.clone());
             }
             #[cfg(feature = "gateway-links")]
-            for package in &packages {
-                let Some(held) = txn
-                    .get(
-                        StateTable::Registers,
-                        rtk_links::tickets::package_key(*package),
-                    )
-                    .await?
-                else {
-                    continue;
-                };
-                let held: rtk_links::tickets::PackageUse = decode(&held)?;
-                let row = txn
-                    .get(StateTable::Registers, held.link_row())
-                    .await?
-                    .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
-                let link: rtk_links::machine::LinkRecord = decode(&row)?;
+            for (held, link) in &redeemed {
                 let Some(guest) = held
-                    .admits(principal, device, &link, now)
+                    .admits(principal, device, link, now)
                     .map_err(|e| BrokerError::from_outcome(&e))?
                 else {
                     continue;
