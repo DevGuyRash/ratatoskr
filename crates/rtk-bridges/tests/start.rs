@@ -22,7 +22,7 @@ use rtk_bridges::{
     principal,
     registration::Registration,
     service::{Round, Service},
-    start::{PAIRING_UNAVAILABLE, UNREACHABLE},
+    start::{HAS_JOINED, NOT_IN_YET, PAIRING_UNAVAILABLE, UNREACHABLE},
     store::BridgeStore,
 };
 use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
@@ -183,14 +183,12 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     let round = j.talks("U-dan", BOB_HANDLE).await;
     let starts = round.attachments[0].starts.as_ref().unwrap();
     assert_eq!((starts.handled, starts.refused.len()), (1, 0), "{starts:?}");
-    // The user is told what the bridge made, in words that never say "direct".
-    let told = j.told("U-dan");
-    assert_eq!(
-        told,
-        [format!(
-            "Bridged conversation with U-dan through {bridge} on Slack. The bridge operator and Slack read everything here."
-        )]
+    // The user is told what the bridge made, in words that never say "direct", and that nobody reads
+    // there yet.
+    let opening = format!(
+        "Bridged conversation with U-dan through {bridge} on Slack. The bridge operator and Slack read everything here."
     );
+    assert_eq!(j.told("U-dan"), [format!("{opening} {NOT_IN_YET}")]);
     // Nothing the user typed entered the space as a message.
     assert!(j.s.bridged_messages().await.is_empty());
     // Bob's daemon judges the invitation by his own consent and answers it; the bridge admits
@@ -201,7 +199,43 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     })
     .await;
     assert_eq!(report.offered.len(), 1);
+    // Bob agreed and the bridge let him in. He is not there before his daemon has joined.
+    let member = &j.s.member.endpoint;
+    until(member, || async {
+        j.service.round().await;
+        let pair = member.spaces().await.unwrap().into_iter();
+        for space in pair.filter(|space| *space != j.s.space) {
+            let info = member.space_info(space).await.unwrap();
+            if info.members.contains(&j.s.bob.principal)
+                && matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. })
+            {
+                return Some(());
+            }
+        }
+        None
+    })
+    .await;
+    j.service.round().await;
+    assert_eq!(j.told("U-dan").len(), 1);
     let pair = j.joined(&j.s.bob).await;
+    // The user hears that once, by the name they gave, also from a bridge that started again.
+    until(member, || async {
+        j.service.round().await;
+        (j.told("U-dan").len() > 1).then_some(())
+    })
+    .await;
+    let joined = HAS_JOINED.replace("{handle}", BOB_HANDLE);
+    let again = rtk_bridges::dialogue::Dialogue::PairJoined {
+        registration: report.offered[0],
+        space: pair,
+    };
+    rtk_bridges::dialogue::send(&j.s.bob.endpoint, &j.s.b, j.s.space, &again)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        j.service.round().await;
+    }
+    assert_eq!(&j.told("U-dan")[1..], std::slice::from_ref(&joined));
     let info = j.s.bob.endpoint.space_info(pair).await.unwrap();
     assert!(matches!(
         info.kind,
@@ -213,7 +247,17 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     // changes nothing.
     assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
     j.talks("U-dan", BOB_HANDLE).await;
-    assert_eq!(j.told("U-dan").len(), 1, "told once, nothing else created");
+    assert_eq!(j.told("U-dan").len(), 2, "told once, nothing else created");
+    assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
+    // Asked for once more, Bob is in already: he is not asked again, although his invitation is over.
+    member
+        .end_invitations(pair, j.s.bob.principal)
+        .await
+        .unwrap();
+    j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+    assert_eq!(j.told("U-dan")[1..], [joined, opening]);
+    j.s.says(&j.s.bob, &j.s.b, "later than any invitation")
+        .await;
     assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
 }
 
@@ -354,6 +398,9 @@ async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_us
             .then_some(())
     })
     .await;
+    // Asking again says the same, and asks him nothing.
+    j.talks("U-eve", &format!("{BOB_HANDLE} ")).await;
+    assert_eq!(j.told("U-eve")[1..], [UNREACHABLE, UNREACHABLE]);
     // Carol's consent holds the invitation in her airlock; nothing is offered until she decides.
     let held = until(&j.s.carol.endpoint, || async {
         let report = j.counterpart(&j.s.carol).await;
@@ -363,6 +410,23 @@ async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_us
     assert_eq!(held.held.len(), 1);
     assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
     let pair = j.s.carol.endpoint.airlock().await.unwrap().remove(0).space;
+    // Two invitations for one pair do not displace each other: the last one is before her, once.
+    let bridge = &j.s.member.endpoint;
+    let another = rtk_bridges::dialogue::Dialogue::PairInvitation {
+        registration: held.held[0],
+        space: pair,
+        invitation: bridge.invite(pair, j.s.carol.principal).await.unwrap(),
+    };
+    rtk_bridges::dialogue::send(bridge, &j.s.m, j.s.space, &another)
+        .await
+        .unwrap();
+    until(&j.s.carol.endpoint, || async {
+        let report = j.counterpart(&j.s.carol).await;
+        (report.held == held.held).then_some(())
+    })
+    .await;
+    assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
+    assert_eq!(j.s.carol.endpoint.airlock().await.unwrap().len(), 1);
     sdk::accept_from_airlock(&j.s.carol, pair).await;
     // Her accepted consent is sent to the bridge by her daemon's next pass, and she joins.
     assert_eq!(j.joined(&j.s.carol).await, pair);
@@ -442,20 +506,22 @@ async fn asks_again_world() {
     j.talks("U-dan", BOB_HANDLE).await;
     j.talks("U-dan", CAROL_HANDLE).await;
     j.talks("U-eve", CAROL_HANDLE).await;
-    // Carol leaves one undecided and declines one.
     assert_eq!(hears(carol).await.held.len(), 2);
-    let declined = held().await.unwrap().space;
-    carol.endpoint.decline_from_airlock(declined).await.unwrap();
-    let undecided = held().await.unwrap().space;
-    assert_eq!(j.counterpart(carol).await, Default::default());
     // Asking again before the end asks nobody twice.
     j.talks("U-eve", &again(CAROL_HANDLE)).await;
     assert_eq!(j.counterpart(carol).await, Default::default());
     // Bob agrees, and the bridge does not get to it.
     let offered = hears(bob).await.offered;
     assert_eq!(offered.len(), 1);
+    // Carol leaves one undecided and declines one, and her daemon does not get to that before the
+    // invitation ends.
+    let declined = held().await.unwrap().space;
+    carol.endpoint.decline_from_airlock(declined).await.unwrap();
+    let undecided = held().await.unwrap().space;
 
     j.s.pass_time(&clock, DurationMs::from_days(15)).await;
+    // Nobody can accept it any more, so it is not before her either.
+    assert!(held().await.is_none());
     // The bridge is handed the log's proofs of the handles anew.
     for (who, handle) in [(bob, BOB_HANDLE), (carol, CAROL_HANDLE)] {
         let certificate = who.endpoint.identity().await.unwrap().certificate.statement;
@@ -469,6 +535,10 @@ async fn asks_again_world() {
     // He agrees again. (MLS reads the machine's own clock and takes no key made after the leap, so
     // nobody comes in here.)
     assert_eq!(hears(bob).await.offered, offered);
+    // The pair is served for a whole term again.
+    let registration = j.s.bridge.registration(offered[0]).await.unwrap();
+    let left = registration.config().expires.as_millis() - j.s.member.endpoint.now().as_millis();
+    assert!(left > DurationMs::from_days(29).as_millis(), "{left}");
     // Only the one she left undecided is before her again.
     assert_eq!(hears(carol).await.held.len(), 1);
     assert_eq!(j.counterpart(carol).await, Default::default());
@@ -495,35 +565,52 @@ async fn only_the_counterpart_world() {
             .pop()
     })
     .await;
-    // Carol, who is not the counterpart, says Bob declined.
-    rtk_bridges::dialogue::send(
-        &j.s.carol.endpoint,
-        &j.s.c,
-        j.s.space,
-        &rtk_bridges::dialogue::Dialogue::PairDeclined {
-            registration,
-            space: pair,
-        },
-    )
-    .await
-    .unwrap();
-    let round = until(&j.s.member.endpoint, || async {
+    // Carol, who is not the counterpart, says that Bob declined, and that he joined. Bob says that he
+    // joined and did not.
+    use rtk_bridges::dialogue::Dialogue;
+    let declined = Dialogue::PairDeclined {
+        registration,
+        space: pair,
+    };
+    let joined = Dialogue::PairJoined {
+        registration,
+        space: pair,
+    };
+    for (who, client, said) in [
+        (&j.s.carol, &j.s.c, &declined),
+        (&j.s.carol, &j.s.c, &joined),
+        (&j.s.bob, &j.s.b, &joined),
+    ] {
+        rtk_bridges::dialogue::send(&who.endpoint, client, j.s.space, said)
+            .await
+            .unwrap();
+    }
+    let refused = Mutex::new(Vec::new());
+    until(&j.s.member.endpoint, || async {
         let round = j.service.round().await;
-        (!round.attachments[0]
-            .dialogue
-            .as_ref()
-            .unwrap()
-            .refused
-            .is_empty())
-        .then_some(round)
+        let mut refused = refused.lock().unwrap();
+        refused.extend(
+            round.attachments[0]
+                .dialogue
+                .as_ref()
+                .unwrap()
+                .refused
+                .clone(),
+        );
+        (refused.len() == 3).then_some(())
     })
     .await;
     assert_eq!(
-        round.attachments[0].dialogue.as_ref().unwrap().refused,
-        [Outcome::PolicyDenied]
+        *refused.lock().unwrap(),
+        [
+            Outcome::PolicyDenied,
+            Outcome::PolicyDenied,
+            Outcome::NotAdmitted
+        ]
     );
-    assert!(
-        !j.told("U-dan").contains(&UNREACHABLE.to_owned()),
-        "a stranger's word does not tell the user anything"
+    assert_eq!(
+        j.told("U-dan").len(),
+        1,
+        "none of it tells the user anything"
     );
 }

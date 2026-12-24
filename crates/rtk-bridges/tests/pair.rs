@@ -365,6 +365,7 @@ async fn a_counterparts_consent_waits_for_the_bridges_own_change_of_the_pair() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
     let (id, pair, invitation) = started(&s, dan()).await;
+    let used = invitation.clone();
     // The bridge changes the pair's terms, and the change is on its way when the consent comes.
     hold(&s, &[pair], false);
     let changed = s
@@ -390,6 +391,88 @@ async fn a_counterparts_consent_waits_for_the_bridges_own_change_of_the_pair() {
     let after = s.bridge.serve_dialogue(&registration).await.unwrap();
     assert_eq!((after.refused, after.waiting), (vec![], vec![]));
     assert_eq!(told_unreachable(&s), 0);
+    let kept = s.member.endpoint.native_admission(&used).await.unwrap();
+    assert!(kept.is_none(), "the record of a finished admission");
+}
+
+/// The broker does not answer while the invitation goes out. Dan's request is tried again, as often
+/// as it takes, and he asks once more: Bob holds one invitation.
+#[test]
+fn a_slow_broker_does_not_make_two_invitations_of_one() {
+    world::on_large_stack(slow_broker_world);
+}
+async fn slow_broker_world() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let start = async || {
+        let template = s.world.pki.template(SpaceTemplate::Team);
+        s.bridge
+            .start_talking(&registration, dan(), s.bob.principal, template, false)
+            .await
+    };
+    hold(&s, &[s.space], false);
+    assert_eq!(start().await.unwrap_err().0, Outcome::DurablyQueued);
+    let_go(&s);
+    let (id, _, invitation) = started(&s, dan()).await;
+    assert_eq!(start().await.unwrap().registration, Some(id));
+    s.says(&s.alice, &s.a, "later than any invitation").await;
+    sdk::eventually(&s.bob.endpoint, || async {
+        s.bob.endpoint.space_info(s.space).await.unwrap().cursor
+            >= s.alice.endpoint.space_info(s.space).await.unwrap().cursor
+    })
+    .await;
+    let read = dialogue::read_all(&s.bob.endpoint, s.space, rtk_types::Seq(0));
+    let sent: Vec<_> = read
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, said)| match said? {
+            Dialogue::PairInvitation { invitation, .. } => Some(invitation),
+            _ => None,
+        })
+        .collect();
+    assert!(!sent.is_empty() && sent.iter().all(|sent| *sent == invitation));
+}
+
+/// Bob is taken out of the space he shares with the bridge while it brings him into the pair. Dan is
+/// told once that Bob cannot be reached. Once Bob is back he finds his Welcome.
+#[test]
+fn whoever_is_away_while_being_let_in_gets_the_welcome_once_back() {
+    world::on_large_stack(away_world);
+}
+async fn away_world() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let (id, pair, invitation) = started(&s, dan()).await;
+    let offer = consent(&s.bob, invitation).await;
+    hold(&s, &[pair], true);
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    let request = carol_asks(&s).await;
+    let (_, waiting) = serves_carol(&s, request).await;
+    assert_eq!(waiting, [Outcome::DurablyQueued]);
+    let bob = s.bob.endpoint.device();
+    s.world.remove((&s.alice, &s.a), s.space, bob).await;
+    until(&s.member.endpoint, || async {
+        let here = s.member.endpoint.space_info(s.space).await.unwrap();
+        (!here.members.contains(&s.bob.principal)).then_some(())
+    })
+    .await;
+    let_go(&s);
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    until(&s.member.endpoint, || async {
+        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        (report.waiting == [Outcome::TargetUnavailable]).then_some(())
+    })
+    .await;
+    s.bridge.serve_dialogue(&registration).await.unwrap();
+    assert_eq!(told_unreachable(&s), 1);
+    s.world.join(&s.alice, &s.a, &s.bob, s.space).await;
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    assert_eq!(told_unreachable(&s), 1);
 }
 
 /// An admission the broker does not answer in time holds up nobody else, and nobody can end it with

@@ -349,6 +349,27 @@ impl Registration {
             .await?;
         Self::persisted(config, store).await
     }
+    /// Serve the pair `id` until `expires`, which is later than before.
+    pub(crate) async fn extend_pair(
+        store: BridgeStore,
+        id: RegistrationId,
+        expires: Timestamp,
+    ) -> Result<Self> {
+        let held = Self::open(store, id).await?;
+        if !held.is_pair().await? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let key = held.key()?;
+        held.store
+            .transaction(move |tx| {
+                let mut stored: Stored =
+                    crate::store::get(tx, &key)?.ok_or(Error(Outcome::NotFound))?;
+                stored.config.expires = stored.config.expires.max(expires);
+                crate::store::put(tx, &key, &stored)
+            })
+            .await?;
+        Self::open(held.store, id).await
+    }
     /// Whether this registration is a bridged pair's: the pair's lock, not an authority
     /// registration, says whether it still stands.
     pub async fn is_pair(&self) -> Result<bool> {

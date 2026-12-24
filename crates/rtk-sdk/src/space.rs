@@ -1845,11 +1845,18 @@ impl Endpoint {
     pub async fn decline_from_airlock(&self, space: SpaceId) -> Result<()> {
         self.run_changed(move |ctx| {
             for (key, entry) in airlock_entries(ctx, space)? {
-                burn(ctx, &key, &entry)?;
+                decline(ctx, &key, &entry)?;
             }
             Ok(())
         })
         .await
+    }
+
+    /// Whether this principal declined `invitation` in the airlock, as far as this device remembers:
+    /// until [`DECLINE_KEPT`] after the invitation ended.
+    pub async fn invitation_declined(&self, invitation: &Signed<Invitation>) -> Result<bool> {
+        let digest = invitation_digest(invitation)?;
+        self.run(move |ctx| ctx.tx.exists(DECLINED, &digest)).await
     }
 
     /// Decline the one invitation `proposal` asks about. Others to the same space, from other
@@ -1864,7 +1871,7 @@ impl Endpoint {
                 .into_iter()
                 .find(|(_, entry)| entry.proposal == proposal)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            burn(ctx, &key, &entry)
+            decline(ctx, &key, &entry)
         })
         .await
     }
@@ -3548,6 +3555,8 @@ fn consider_by(
     match rtk_identity::JoinState::invited(decision, ctx.now, ctx.operational()?.airlock_window) {
         rtk_identity::JoinState::Ended => Ok(JoinDecision::Declined),
         rtk_identity::JoinState::AirlockHeld { until } => {
+            // Nobody can accept it after its own end.
+            let until = until.min(invitation.statement.expires);
             // Endpoint backpressure (§15.2): at most 128 pending introductions/asks.
             if ctx
                 .tx
@@ -3810,6 +3819,25 @@ fn airlock_entries(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, Airloc
 fn burn(ctx: &Ctx<'_>, key: &[u8], entry: &AirlockEntry) -> Result<()> {
     ctx.tx.delete(kind::PROPOSAL, entry.proposal.as_bytes())?;
     ctx.tx.delete(kind::AIRLOCK, key)
+}
+
+/// When an invitation ends that was declined in the airlock, by its digest.
+const DECLINED: &str = "invitation-declined";
+/// How long a decline is remembered after its invitation ended: whoever has to act on it may have been
+/// offline until then.
+const DECLINE_KEPT: DurationMs = DurationMs::from_days(30);
+
+/// The controller said no: the entry is burned, and the same invitation is not put to them again.
+fn decline(ctx: &Ctx<'_>, key: &[u8], entry: &AirlockEntry) -> Result<()> {
+    for (digest, ends) in ctx.tx.scan::<Timestamp>(DECLINED, &[])? {
+        if ends.saturating_add(DECLINE_KEPT) <= ctx.now {
+            ctx.tx.delete(DECLINED, &digest)?;
+        }
+    }
+    let digest = invitation_digest(&entry.invitation)?;
+    let ends = entry.invitation.statement.expires;
+    ctx.tx.put(DECLINED, &digest, &ends)?;
+    burn(ctx, key, entry)
 }
 
 /// Whether this invitation to `space` still waits for this principal's controller.

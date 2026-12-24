@@ -8,6 +8,7 @@
 //! offered a direct space, and keeps to the platform by saying `talk <handle> here`. A pairing code
 //! needs the key exchange this build does not have, so it is refused with its exact outcome.
 use crate::bridge::{Bridge, transient};
+use crate::dialogue::Progress;
 use crate::error::mapped;
 use crate::identity::{Account, StartOffer};
 use crate::outbound::PlatformTransport;
@@ -26,6 +27,14 @@ pub const PAIRING_UNAVAILABLE: &str =
     "Pairing codes are not available in this build. Use a handle: `talk name@org`.";
 /// What a user is told when the person cannot be reached this way, whatever the reason.
 pub const UNREACHABLE: &str = "That person cannot be reached from here.";
+
+/// What a user is told beside the opening words while the other person is not in the conversation:
+/// nobody reads there what was said before they came in.
+pub const NOT_IN_YET: &str =
+    "They have to join first. What you write before that does not reach them.";
+
+/// What such a user is told once the other person, by the `{handle}` the user gave, is in.
+pub const HAS_JOINED: &str = "{handle} has joined. What you write now reaches them.";
 
 /// Requests kept at once for one attachment; more wait on the platform's own retry.
 const PENDING: usize = 64;
@@ -166,22 +175,43 @@ impl<T: PlatformTransport> Bridge<T> {
         };
         // Said first, once: what the bridge would create, before it creates anything.
         let (_, offer, said) = self.start_plan(&start.account, keep).await?;
+        let asks = keep || !matches!(offer, StartOffer::NativeOrBridged { .. });
+        // Nobody is asked again who said no, and the user was told these words then.
+        let progress = self.progress(&start.account, counterpart).await?;
+        if asks && progress == Progress::Declined {
+            tell(UNREACHABLE).await?;
+            return Err(Outcome::NotFound.into());
+        }
+        let waits = progress == Progress::Waits;
+        let said = if asks && waits {
+            format!("{said} {NOT_IN_YET}")
+        } else {
+            said
+        };
         self.deliver_direct(registration, about, user, Some(said))
             .await?;
         // A configured failpoint stands for the process stopping here: told, and nothing created.
         rtk_env::failpoint!("bridge.start.said").map_err(|_| Error(Outcome::JournalUnavailable))?;
-        if matches!(offer, StartOffer::NativeOrBridged { .. }) && !keep {
+        if !asks {
             return Ok(());
         }
-        self.start_talking(
-            registration,
-            start.account.clone(),
-            counterpart,
-            template.clone(),
-            keep,
-        )
-        .await
-        .map(drop)
+        let started = self
+            .start_talking(
+                registration,
+                start.account.clone(),
+                counterpart,
+                template.clone(),
+                keep,
+            )
+            .await?;
+        // Whoever was told that nobody reads them yet is told when that changes.
+        if let Some(pair) = started.registration
+            && waits
+        {
+            let awaited = key("pair-awaited", &pair)?;
+            self.store.put(awaited, target.to_owned()).await?;
+        }
+        Ok(())
     }
 
     /// The principal a start request names: a handle resolved from authenticated, current identity
