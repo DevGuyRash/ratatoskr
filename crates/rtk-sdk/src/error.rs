@@ -73,7 +73,15 @@ pub enum SdkError {
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
+    /// A server dated its own answer further from this device's clock than two clocks may differ:
+    /// `policy-input-stale`, and why.
+    #[error("policy-input-stale: {}", CLOCKS_APART)]
+    ClocksApart,
 }
+
+/// What a person is told for [`SdkError::ClocksApart`].
+pub const CLOCKS_APART: &str =
+    "the clocks of this machine and of the server are more than a minute apart; set both right";
 
 /// Why a device of a recovered principal has no high-risk right now (§4.6), as its person reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -153,6 +161,7 @@ impl HasOutcome for SdkError {
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
             SdkError::SpaceIsPublic => Outcome::PolicyDenied,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::ClocksApart => Outcome::PolicyInputStale,
         }
     }
 
@@ -166,6 +175,7 @@ impl HasOutcome for SdkError {
     fn explanation(&self) -> Option<String> {
         match self {
             SdkError::Withheld(why) => Some(why.to_string()),
+            SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             _ => None,
         }
     }

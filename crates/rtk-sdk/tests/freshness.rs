@@ -314,6 +314,64 @@ async fn feeds_go_on_after_a_clock_that_ran_ahead_is_set_right() {
     );
 }
 
+/// The clocks of two machines never agree exactly. What the server dates up to a minute ahead of this
+/// device counts everywhere at once, and for five minutes from its date (§3.9). The date decides no
+/// order: nothing older comes back with it, and a revocation journaled later is not held off by it.
+#[tokio::test]
+async fn feeds_a_server_dates_a_minute_ahead_count_and_order_nothing() {
+    let start = SystemClock.now();
+    let clock = Arc::new(ManualClock::new(start));
+    let pki = Pki::new(clock.clone());
+    let alice = Member::enroll(&pki, 3512, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    // The marks of the enrollment have run out.
+    let now = start.saturating_add(DurationMs::from_hours(2));
+    let minute = DurationMs::from_mins(1);
+    let dated = |ahead: DurationMs, position| {
+        clock.set(now.saturating_add(ahead));
+        let feeds = pki.feeds(position);
+        clock.set(now);
+        feeds
+    };
+    let millisecond = DurationMs::from_millis(1);
+    let too_far = alice
+        .endpoint
+        .apply_feeds(dated(minute.saturating_add(millisecond), 6))
+        .await
+        .unwrap_err();
+    assert_eq!(too_far.outcome(), Outcome::PolicyInputStale);
+    let said = too_far.explanation().unwrap();
+    assert!(said.contains("clocks"), "{said}");
+    assert!(alice.endpoint.require_fresh_authority().await.is_err());
+
+    alice.endpoint.apply_feeds(dated(minute, 6)).await.unwrap();
+    alice.endpoint.require_fresh_authority().await.unwrap();
+    assert!(!alice.endpoint.authority_due().await.unwrap());
+    assert!(!alice.endpoint.automation_paused(space).await.unwrap());
+    let checked = alice.endpoint.checked_conditions(space).await.unwrap();
+    assert!(checked.conditions["fresh KT head"]);
+
+    // Older news stays out, whatever its date.
+    let older = alice.endpoint.apply_feeds(dated(minute, 5)).await;
+    assert_eq!(older.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    // Newer news is taken although its date is the earlier one.
+    alice
+        .endpoint
+        .apply_feeds(dated(DurationMs::ZERO, 7))
+        .await
+        .unwrap();
+    alice.endpoint.apply_feeds(dated(minute, 8)).await.unwrap();
+
+    clock.set(now.saturating_add(DurationMs::from_mins(6)));
+    alice.endpoint.require_fresh_authority().await.unwrap();
+    clock.advance(millisecond);
+    assert!(alice.endpoint.require_fresh_authority().await.is_err());
+}
+
 #[tokio::test]
 async fn forged_feeds_and_kt_lookups_are_refused() {
     let pki = common::system_pki();

@@ -599,7 +599,7 @@ impl RateWindow {
 
 pub fn check_freshness(as_of: Timestamp, now: Timestamp, freshness: DurationMs) -> Result<()> {
     Param::RevocationFeedFreshness.check(defaults::Value::Duration(freshness))?;
-    if !rtk_policy::revocations_fresh(as_of, now, freshness) {
+    if !as_of.is_fresh(now, freshness) {
         return Err(Outcome::PolicyInputStale.into());
     }
     Ok(())

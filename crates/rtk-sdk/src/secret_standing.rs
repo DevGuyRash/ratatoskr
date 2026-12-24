@@ -236,7 +236,7 @@ pub(crate) fn read_through(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, head: S
 
 /// Whether `at` is no older than a revocation may be when it is acted on (§3.9).
 fn recent(ctx: &Ctx<'_>, at: Timestamp) -> bool {
-    at <= ctx.now && ctx.now.saturating_since(at) <= defaults::REVOCATION_FEED_FRESHNESS
+    at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
 }
 
 /// Whether this device has read the feed and the log of `record`'s space lately.

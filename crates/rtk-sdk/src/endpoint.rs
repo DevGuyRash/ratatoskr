@@ -635,7 +635,7 @@ impl Endpoint {
             .clock_ahead
             .load(std::sync::atomic::Ordering::Relaxed);
         let by = DurationMs::from_millis(ahead.unsigned_abs());
-        (by > DurationMs::from_mins(1)).then_some((by, ahead > 0))
+        (by > rtk_types::defaults::CLOCK_LEAD).then_some((by, ahead > 0))
     }
 
     /// Supply the adopted WebAuthn verifier that checks passkey assertions (§4.11). Without

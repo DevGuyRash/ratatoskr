@@ -62,7 +62,7 @@ pub struct Seen {
 }
 
 fn apart(one: Timestamp, other: Timestamp) -> bool {
-    one.max(other).saturating_since(one.min(other)) > defaults::REVOCATION_FEED_LEAD
+    one.max(other).saturating_since(one.min(other)) > defaults::CLOCK_LEAD
 }
 
 /// A remote gate client. This object contains only its own TLS key and the custodian's public

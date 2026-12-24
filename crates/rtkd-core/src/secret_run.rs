@@ -18,7 +18,7 @@ pub(crate) async fn run(
         match Box::pin(implementation::run(input, context, behalf)).await {
             Ok(reply) => Ok(reply),
             Err(error) => {
-                crate::api::reported(OperationId::Run, error.outcome(), None, error.context())
+                crate::api::reported(OperationId::Run, error.outcome(), None, error.reason())
             }
         }
     }

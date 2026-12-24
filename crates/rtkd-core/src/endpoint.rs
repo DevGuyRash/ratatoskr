@@ -1782,7 +1782,10 @@ impl EndpointRuntime {
                 Ok(()) => true,
                 // A space that removed this device while it was away answers `not-found` until the
                 // device has read its removal, which it can only once it is attached.
-                Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale | Outcome::NotFound)) => {
+                Err(
+                    rtk_sdk::SdkError::Outcome(Outcome::PolicyInputStale | Outcome::NotFound)
+                    | rtk_sdk::SdkError::ClocksApart,
+                ) => {
                     eprintln!(
                         "rtkd: startup authority feeds are stale; execution remains suspended"
                     );
@@ -2141,7 +2144,10 @@ fn domain(error: impl rtk_types::HasOutcome) -> Error {
 }
 
 pub(crate) fn assembly(error: impl rtk_types::HasOutcome, context: &'static str) -> Error {
-    Error::refused(error.outcome(), context)
+    match error.explanation() {
+        Some(_) => crate::ops::domain(error),
+        None => Error::refused(error.outcome(), context),
+    }
 }
 
 /// Provisioned names lead to their provisioned addresses, and every other name to what the

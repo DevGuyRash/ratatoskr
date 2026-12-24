@@ -72,7 +72,7 @@ pub use templates::{
 pub use token::{
     Attenuation, BearerClass, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
     MAX_FACTS, MAX_ITERATIONS, MAX_STEPS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification,
-    capability_constraints, revocations_fresh, verify_capability,
+    capability_constraints, verify_capability,
 };
 pub use withdrawal::{
     ADAPTER_PREFIX, CAPABILITY_WITHDRAWAL, CapabilityWithdrawal, MAX_WITHDRAWAL_REASON,

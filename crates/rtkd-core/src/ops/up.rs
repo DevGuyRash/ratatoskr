@@ -34,7 +34,7 @@ pub(super) async fn dispatch(
                 operation,
                 error.outcome(),
                 None,
-                error.context().or(Some("remote broker attachment")),
+                error.reason().or(Some("remote broker attachment")),
             );
         }
         false
@@ -44,7 +44,7 @@ pub(super) async fn dispatch(
                 operation,
                 error.outcome(),
                 None,
-                error.context().or(Some("embedded broker attachment")),
+                error.reason().or(Some("embedded broker attachment")),
             );
         }
         true
@@ -68,7 +68,7 @@ pub(super) async fn dispatch(
         Ok(proposal) => proposal,
         Err(error) => {
             let error = super::super::endpoint::assembly(error, "recovery proposal");
-            return crate::api::reported(operation, error.outcome(), None, error.context());
+            return crate::api::reported(operation, error.outcome(), None, error.reason());
         }
     };
     let recovery_note = match proposal {
