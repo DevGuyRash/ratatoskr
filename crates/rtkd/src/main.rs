@@ -1955,9 +1955,10 @@ async fn run(
                 custodian.wait_running().await?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
                 // Veiled use is reported unavailable, with the custodian's reason, where this
-                // host constructs no T-CELL (§7.11).
+                // host constructs no T-CELL (§7.11). Most people's machines construct none, so the
+                // default log says it only when a secret is refused for it.
                 if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
+                    tracing::warn!(%reason, "veiled use is unavailable");
                     veiled_unavailable = true;
                 }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
