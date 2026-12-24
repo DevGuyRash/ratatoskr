@@ -691,6 +691,86 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
     process.stop().await;
 }
 
+/// PRD §19 step 4: an evidence journal that is whole as far as it goes, but behind what the broker
+/// had applied, leaves the outcome of every open effect of its space unknown. The operator is told
+/// each of them, and only them, and a broker that can't read what was open does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_is_told_every_effect_a_short_journal_leaves_open() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.dir.path().join("broker");
+    broker_directory(&state);
+    let secret = credentials(&state);
+    let (endpoint, store, _s3) = rtk_testkit::s3::serve_s3(
+        &env.ca,
+        rtk_testkit::s3::Authentication::SigV4(secret.clone()),
+    )
+    .await;
+    let config = configure(&env, &state, &object_store(&endpoint));
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut alice = Client::connect(process.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+    let (short, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (whole, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut requests = Vec::new();
+    for space in [short, short, whole] {
+        requests.push(request_and_claim(&mut bob, space, EffectClass::E3).await);
+    }
+    let tries = async |bob: &mut Client, space, request| {
+        let attempt = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
+        open_or_refusal::<AttemptAck>(&bob.call(&attempt).await).unwrap();
+    };
+    tries(&mut bob, short, requests[0]).await;
+    tries(&mut bob, whole, requests[2]).await;
+    let earlier = store.objects.lock().unwrap().clone();
+    tries(&mut bob, short, requests[1]).await;
+    alice.close().await;
+    bob.close().await;
+    process.stop().await;
+
+    // The evidence of one space is again what it was before the last attempt.
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(short)).unwrap();
+    let path = format!(
+        "/bucket/journals/evidence/{}/",
+        data_encoding::HEXLOWER.encode(&scope)
+    );
+    {
+        let mut objects = store.objects.lock().unwrap();
+        assert!(objects.keys().any(|name| name.starts_with(&path)));
+        objects.retain(|name, _| !name.starts_with(&path));
+        let before = earlier.into_iter();
+        objects.extend(before.filter(|(name, _)| name.starts_with(&path)));
+    }
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "FailClosed");
+    let lines = process.lines.clone();
+    process.stop().await;
+    let mut told: Vec<_> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.starts_with("evidence-gap "))
+        .cloned()
+        .collect();
+    let mut open: Vec<_> = requests[..2]
+        .iter()
+        .map(|request| {
+            format!(
+                "evidence-gap space={short} request={request} outcome=outcome-unknown: evidence-gap"
+            )
+        })
+        .collect();
+    told.sort();
+    open.sort();
+    assert_eq!(told, open);
+
+    env.execute(Db::Primary, "UPDATE claims SET value = x'00'", &[])
+        .await;
+    let (status, why) = Process::refused(&config).await;
+    assert!(!status.success(), "{why}");
+}
+
 /// The brokers of a cluster share their journals but no seed, so they share a key file (§19).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cluster_over_an_object_store_shares_one_key() {
