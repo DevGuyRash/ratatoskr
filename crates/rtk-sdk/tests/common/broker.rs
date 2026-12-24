@@ -163,6 +163,8 @@ struct Inner<P, J> {
     identity_signer: StdMutex<Option<SigningKey>>,
     /// The identity-journal pages this broker answers with.
     journal_pages: StdMutex<JournalPage>,
+    /// The identity journal of one principal, where it answers with [`JournalPage::Kept`].
+    kept_journal: StdMutex<Vec<rtk_broker::wire::IdentityLogEntry>>,
     /// The peers in the directory this broker signs.
     peers: StdMutex<Vec<rtk_broker::wire::PeerKey>>,
     /// What every search of a transparent space finds.
@@ -183,6 +185,9 @@ pub enum JournalPage {
     /// The page claiming to cover through `through`, under progress for that signed with a key
     /// nobody names.
     Forged { through: u64 },
+    /// What the devices of one principal submitted, in that order. Only here this broker takes any of
+    /// it, and like the shipped one it does not judge whether a change counts.
+    Kept,
 }
 
 /// The in-test broker.
@@ -253,6 +258,7 @@ where
                 identity_reads: StdMutex::new(Vec::new()),
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
+                kept_journal: StdMutex::new(Vec::new()),
                 peers: StdMutex::new(Vec::new()),
                 found: StdMutex::new(Vec::new()),
             }),
@@ -370,6 +376,75 @@ where
     /// Answer identity-journal reads with `pages` from now on.
     pub fn serve_journal_pages(&self, pages: JournalPage) {
         *self.inner.journal_pages.lock().unwrap() = pages;
+    }
+
+    /// Journal `event` behind what it holds. The same event again gets its first receipt.
+    fn keep(
+        &self,
+        event: rtk_proto::AuthorityEvent,
+    ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
+        let rtk_proto::AuthorityEvent::IdentityRecord { principal, .. } = &event else {
+            return None;
+        };
+        let principal = *principal;
+        let digest = event.dedup_key().ok()?.0;
+        let mut kept = self.inner.kept_journal.lock().unwrap();
+        if let Some(held) = kept
+            .iter()
+            .find(|held| held.receipt.statement.event == digest)
+        {
+            return Some(held.receipt.clone());
+        }
+        let receipt = Signed::sign(
+            rtk_broker::wire::IdentitySequenced {
+                principal,
+                position: kept.len() as u64 + 1,
+                event: digest,
+                sequenced_at: self.inner.clock.now(),
+            },
+            &self.inner.key,
+        )
+        .ok()?;
+        kept.push(rtk_broker::wire::IdentityLogEntry {
+            receipt: receipt.clone(),
+            event,
+        });
+        Some(receipt)
+    }
+
+    /// The page of that journal behind the position `after`.
+    fn kept_after(
+        &self,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+    ) -> Option<rtk_broker::wire::IdentityLog> {
+        let entries: Vec<_> = self
+            .inner
+            .kept_journal
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|held| held.receipt.statement.position > after)
+            .cloned()
+            .collect();
+        let through = entries
+            .last()
+            .map_or(after, |last| last.receipt.statement.position);
+        let progress = Signed::sign(
+            rtk_broker::wire::IdentityLogProgress {
+                principal,
+                after,
+                through,
+                receipts: rtk_broker::wire::IdentityLogProgress::receipts(&entries).ok()?,
+            },
+            &self.inner.key,
+        )
+        .ok()?;
+        Some(rtk_broker::wire::IdentityLog {
+            progress: Some(progress),
+            entries,
+            through,
+        })
     }
 
     /// Sign identity-journal receipts with `key` from now on, as a peer homing the principals
@@ -1307,6 +1382,19 @@ where
             }
             return Some(vec![reply]);
         }
+        if *self.inner.journal_pages.lock().unwrap() == JournalPage::Kept {
+            if frame.is::<rtk_broker::wire::IdentitySubmit>() {
+                let submit: rtk_broker::wire::IdentitySubmit = frame.open().ok()?;
+                let receipt = self.keep(submit.event)?;
+                let reply = rtk_broker::wire::IdentityReceipt { receipt };
+                return Some(vec![Frame::wrap(frame.corr, &reply).ok()?]);
+            }
+            if frame.is::<rtk_broker::wire::IdentityLogRead>() {
+                let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
+                let log = self.kept_after(read.principal, read.after)?;
+                return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
+            }
+        }
         // Every principal's identity journal holds one more controller statement than any read
         // reaches: a journal that never runs out.
         if frame.is::<rtk_broker::wire::IdentityLogRead>() {
@@ -1367,6 +1455,8 @@ where
             };
             let pages = *self.inner.journal_pages.lock().unwrap();
             let log = match pages {
+                // Answered above.
+                JournalPage::Kept => return None,
                 JournalPage::Genuine => rtk_broker::wire::IdentityLog {
                     progress: Some(progress(position, &signer)?),
                     entries,
