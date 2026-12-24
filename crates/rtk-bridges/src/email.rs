@@ -737,6 +737,9 @@ pub struct ReceivedMail {
     pub(crate) bridge_origin: bool,
     pub(crate) signed_digest: Option<[u8; 32]>,
     pub from: String,
+    /// The address its header names. Anybody can write any: it is shown as a claim to whoever is
+    /// asked to decide a command, and identifies nobody.
+    pub(crate) claimed_from: String,
     pub text: String,
     pub files: Vec<crate::outbound::File>,
     pub operation: Option<crate::identity::Operation>,
@@ -779,6 +782,7 @@ impl ReceivedMail {
             // The MIME header is controlled by the sender. A trusted mailbox/MTA attestation
             // is not part of this interface, so unsigned mail never mints an identity from it.
             from: UNAUTHENTICATED_SENDER.into(),
+            claimed_from: from.addr.clone(),
             text: String::new(),
             files: Vec::new(),
             operation: None,
