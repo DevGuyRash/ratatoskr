@@ -445,17 +445,7 @@ impl Base {
     }
     /// Alice admits one more human, whom everyone knows and has accepted: a new epoch.
     pub async fn admits_another(&self) -> (sdk::Member, Arc<BrokerClient>) {
-        let member = self
-            .world
-            .member(9205, PrincipalKind::Human, KeyCustody::PrincipalHeld)
-            .await;
-        for known in [&self.alice, &self.bob, &self.carol, &self.member] {
-            sdk::introduce(known, &member).await;
-        }
-        let client = self.world.client(&member).await;
-        self.world
-            .join(&self.alice, &self.a, &member, self.space)
-            .await;
+        let (member, client) = self.late_member(self.space).await;
         for human in [&self.bob, &self.carol] {
             acknowledge_growth(human, self.space, member.principal).await;
         }
