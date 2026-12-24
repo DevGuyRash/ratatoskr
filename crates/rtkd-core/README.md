@@ -104,7 +104,8 @@ Do this when somebody may have seen the code, while you still have it and your d
 
 1. On the daemon's machine, run `rtk enroll --change-code`. It prints a `handover`.
 2. On a device of your own that hosts no agent, run `rtkd recovery change` with that text on its input, and type the code you have. It shows the new one; write that down, confirm, and keep both.
-3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. Once that says that the new code counts, destroy the old one. If it was cut off, the same command goes on.
+3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. If it was cut off, the same command goes on.
+4. Once that says that the new code counts, make a new backup with it, and only then destroy the old code and the old backups. The old code still opens the backups made with it, and the new one does not.
 
 It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it. A member of an organization with an authority service of its own cannot change the code yet, because that service would go on asking for the old one.
 

@@ -39,7 +39,7 @@ use rtk_identity::{
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
-use rtk_types::{ClientClass, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
+use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -401,6 +401,7 @@ pub async fn change() -> Result<()> {
     let mut input = DeviceInput::stdin();
     let request: CodeChangeRequest =
         carried(&mut input, "handover", "request for a new recovery code").await?;
+    dated(request.not_before)?;
     print(&serde_json::json!({
         "rendered": format!(
             "Replace the recovery code of principal {}, which device {} asks for. The code you have now is used up by it. Type the recovery code.",
@@ -419,9 +420,22 @@ pub async fn change() -> Result<()> {
         .bind_backup_key(request.principal)
         .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
-    let at = rtk_env::Clock::now(&rtk_env::SystemClock).max(request.not_before);
+    let at = dated(request.not_before)?;
     let rotation = handed_over(&old, request.principal, &next, at)?;
     print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
+}
+
+/// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
+/// of the code has to be dated later, so one far ahead would leave the person without another.
+fn dated(not_before: Timestamp) -> Result<Timestamp> {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    if not_before > now.saturating_add(DurationMs::from_hours(1)) {
+        return Err(Error::refused(
+            Outcome::PolicyInputStale,
+            "the daemon asks for a date far ahead of this device's clock: compare the two clocks and start again",
+        ));
+    }
+    Ok(now.max(not_before))
 }
 
 fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
@@ -452,6 +466,7 @@ async fn written_down(
 pub async fn settle() -> Result<()> {
     let mut input = DeviceInput::stdin();
     let request: SettlementRequest = carried(&mut input, "handover", "removal request").await?;
+    dated(request.not_before)?;
     print(&serde_json::json!({
         "rendered": format!(
             "Remove device {} of principal {}, together with its device {}. It cannot object to that, also if it is the one that decides for you, and every objection to a recovery that was made so far is settled. Type the recovery code.",
@@ -464,7 +479,7 @@ pub async fn settle() -> Result<()> {
         .bind_backup_key(request.principal)
         .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
-    let at = rtk_env::Clock::now(&rtk_env::SystemClock).max(request.not_before);
+    let at = dated(request.not_before)?;
     let consent = DeviceSetRecoveryRemoval {
         principal: request.principal,
         device: request.removed,

@@ -1665,7 +1665,7 @@ pub(crate) async fn enroll_link(
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some("The new recovery code counts from now on: destroy the old one, and every copy of it that a security key seals.".into()),
+                    note: Some("The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups.".into()),
                     ..result(runtime)
                 },
             )
