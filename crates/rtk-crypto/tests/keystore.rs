@@ -322,6 +322,43 @@ fn only_one_store_holds_a_key_file_at_a_time() {
 
 #[cfg(unix)]
 #[test]
+fn a_key_file_is_free_as_soon_as_its_store_is_gone_whatever_programs_start_meanwhile() {
+    // A program started by another thread holds every open file of this process until it execs.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("nobody else has this file".into());
+    let here = machine("a");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let held = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::process::Command::new("true").status().unwrap();
+                }
+            });
+        }
+        // Without a key file an open takes the lock, finds nothing and lets go of the lock.
+        let held = (0..20_000)
+            .filter(
+                |_| match FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here) {
+                    Err(KeyStoreError::Io(error)) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                        false
+                    }
+                    Err(KeyStoreError::InUse) => true,
+                    Err(error) => panic!("{error}"),
+                    Ok(_) => panic!("opened a key file that is not there"),
+                },
+            )
+            .count();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        held
+    });
+    assert_eq!(held, 0, "times the key file was in use by nobody");
+}
+
+#[cfg(unix)]
+#[test]
 fn the_size_limit_holds_for_writes_as_well_as_reads() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.key");
