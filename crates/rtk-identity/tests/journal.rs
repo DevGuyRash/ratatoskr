@@ -2340,7 +2340,13 @@ fn a_recovery_brings_no_controllers_without_every_condition() {
         closed
     };
 
-    let open = p.replay_with(&new.devices, &set, &[announced.clone()], &[], 11 * HOUR);
+    let open = p.replay_with(
+        &new.devices,
+        &set,
+        std::slice::from_ref(&announced),
+        &[],
+        11 * HOUR,
+    );
     let veto = DeviceControllerVeto {
         principal: p.id,
         change: open.recoveries[0].event.as_ref().unwrap().digest().unwrap(),
