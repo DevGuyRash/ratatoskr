@@ -492,6 +492,8 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         &set,
         &[device].into(),
         &records,
+        // Only the principal's journal says which device holds a controller now.
+        None,
         None,
         rtk_env::Clock::now(&rtk_env::SystemClock),
     )

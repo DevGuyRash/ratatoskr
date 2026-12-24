@@ -153,6 +153,14 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     .await?;
     restores.replaceable = false;
     custodian.stand_apart();
+    match crate::service::key_pins(service) {
+        Ok(Some(pins)) => custodian.pin_keys(pins),
+        Ok(None) => {}
+        // It serves on, and lets nothing out to a key somebody names.
+        Err(error) => {
+            tracing::warn!(target: "rtk_service", %error, "this custodian cannot check named keys");
+        }
+    }
     custodian.establish_conformance(false);
     let socket = service.custodian_socket();
     let (tokens, token) = token_from_entropy(credential("link")?)?;
@@ -274,6 +282,8 @@ pub struct ServicePeer {
     token: ClientToken,
     /// Whether this host is a container, where the §17.5 system row does not apply.
     container: bool,
+    /// Whether root pinned what the custodian checks a named key with.
+    checks_keys: bool,
     /// The digest of the conformance statement this client verified for the installed build.
     accepted: Mutex<Option<[u8; 32]>>,
     /// The digest the principal's KT entry was last seen to publish.
@@ -300,6 +310,7 @@ impl ServicePeer {
             installation: Arc::new(installation),
             token,
             container: crate::platform::container_detected(),
+            checks_keys: crate::service::key_pins(service).is_ok_and(|pins| pins.is_some()),
             accepted: Mutex::new(None),
             published: Mutex::new(None),
             certified: Mutex::new(None),
@@ -307,6 +318,9 @@ impl ServicePeer {
     }
     pub fn installation(&self) -> &Installation {
         &self.installation
+    }
+    pub(super) fn checks_keys(&self) -> bool {
+        self.checks_keys
     }
     pub(super) fn custodian_uid(&self) -> u32 {
         self.installation.custodian_uid()

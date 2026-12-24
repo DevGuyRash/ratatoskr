@@ -172,7 +172,7 @@ mod identity_card;
 mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
-pub use identity_kt::{MailEncryptionBinding, MailSigningBinding};
+pub use identity_kt::{MailEncryptionBinding, MailSigningBinding, NamedKey};
 mod contact;
 mod identity_link;
 mod identity_recovery;
@@ -297,7 +297,7 @@ pub use client::{
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
-pub use declaration::IssuedPosture;
+pub use declaration::{DeviceKeys, IssuedPosture};
 pub use delegate::{
     DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,
 };

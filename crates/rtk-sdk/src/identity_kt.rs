@@ -566,6 +566,15 @@ impl crate::Endpoint {
         principal: rtk_types::PrincipalId,
         source: Option<&crate::KtSource>,
     ) -> Result<KtEntry> {
+        Ok(self.proven_kt(principal, source).await?.lookup.entry)
+    }
+
+    /// The lookup [`Self::proven_kt_entry`] reads the entry from, for somebody who checks it again.
+    async fn proven_kt(
+        &self,
+        principal: rtk_types::PrincipalId,
+        source: Option<&crate::KtSource>,
+    ) -> Result<crate::KtProof> {
         let read = match source {
             Some(source) => {
                 crate::transparency::fetch_proof(&source.network, &source.broker, principal)
@@ -599,7 +608,8 @@ impl crate::Endpoint {
             {
                 return Err(rtk_kt::KtError::Contradicted.into());
             }
-            fresh_entry(ctx, &proof, principal)
+            fresh_entry(ctx, &proof, principal)?;
+            Ok(proof)
         })
         .await
         .map_err(|error| match error {
@@ -610,4 +620,42 @@ impl crate::Endpoint {
             error => error,
         })
     }
+
+    /// The evidence for whose key the key of `principal`'s `device` is, for a custodian that takes
+    /// no key on this endpoint's word (§7.11, §17.5): what the org's identity authority says of it
+    /// and the log's current entry. `policy-input-stale` until the authority has named the device,
+    /// which it does in the declarations it journals.
+    pub async fn named_key(
+        &self,
+        principal: rtk_types::PrincipalId,
+        device: rtk_types::DeviceId,
+        source: Option<&crate::KtSource>,
+    ) -> Result<NamedKey> {
+        let issued = self
+            .run(move |ctx| {
+                let posture = crate::posture::signed(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+                    .map(|signed| signed.statement)
+                    .filter(|posture| posture.principal == principal);
+                Ok(posture.and_then(|posture| posture.issued))
+            })
+            .await?;
+        let stale = || crate::SdkError::Outcome(rtk_types::Outcome::PolicyInputStale);
+        let issued = issued.ok_or_else(stale)?;
+        Ok(NamedKey {
+            named: issued.named.ok_or_else(stale)?,
+            authority: issued.authority,
+            proof: self.proven_kt(principal, source).await?,
+        })
+    }
+}
+
+/// What shows whose key a device's key is ([`crate::Endpoint::named_key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedKey {
+    /// The identity authority that says it.
+    pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
+    /// Its word.
+    pub named: rtk_proto::Signed<rtk_identity::NamedDevice>,
+    /// The principal's current log entry.
+    pub proof: crate::KtProof,
 }

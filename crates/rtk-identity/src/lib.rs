@@ -125,8 +125,8 @@ pub use rotation::{
 pub use separation::{
     CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
     DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian, DeviceStanding, HostMark,
-    KeyCustodyClass, ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SignedOrgCustody,
-    controller_custody, render_device_removal,
+    KeyCustodyClass, NAMED_DEVICE, NamedDevice, ORG_CONTROLLER_CUSTODY, OrgControllerCustody,
+    OrgHolder, SignedOrgCustody, controller_custody, render_device_removal,
 };
 pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;

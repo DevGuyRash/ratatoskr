@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The custodian's own facts.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Meta {
     pub custodian: X25519Public,
     /// Set when this custodian detected its own restoration (§4.6): every slice it held was
@@ -29,10 +29,37 @@ pub(crate) struct Meta {
     /// The key store's counter when this custodian last detected its restoration, 0 if never.
     /// Every sequenced count command since is salted with it: a winner proved before the
     /// restoration may already have been used, and authorizes nothing more.
-    #[serde(default)]
     pub count_epoch: u64,
     /// Next use-ledger sequence number.
     pub ledger_seq: u64,
+    /// Size and root of the newest log head a named key was accepted at ([`crate::KeyEvidence`]).
+    /// Omitted until there is one, which keeps the encoding stores had before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_head: Option<(u64, [u8; 32])>,
+}
+impl<'de> Deserialize<'de> for Meta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use rtk_proto::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            custodian: X25519Public,
+            restored_at: Option<Timestamp>,
+            #[serde(default)]
+            count_epoch: u64,
+            ledger_seq: u64,
+            #[serde(default)]
+            log_head: compat::Newer<Option<(u64, [u8; 32])>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(Self {
+            custodian: fields.custodian,
+            restored_at: fields.restored_at,
+            count_epoch: fields.count_epoch,
+            ledger_seq: fields.ledger_seq,
+            log_head: fields.log_head.0,
+        })
+    }
 }
 
 /// One secret this custodian can open.
@@ -361,6 +388,7 @@ impl State {
                 restored_at: None,
                 count_epoch: 0,
                 ledger_seq: 0,
+                log_head: None,
             },
             registry: LineageRegistry::default(),
             passports: PassportBook::default(),

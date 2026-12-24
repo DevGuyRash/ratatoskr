@@ -462,7 +462,8 @@ pub struct RelayCall {
 /// separate device must have confirmed exactly this reveal to its ephemeral key. The custodian
 /// verifies that confirmation itself; the gate supplies the device key from KT and, for a
 /// `controller` reveal, the creator controller's grant with its evidence. A custodian that stands
-/// apart from its gate takes no key on that word and reveals nothing (`capability-absent`).
+/// apart from its gate takes no key on that word: it checks `evidence` against what root pinned,
+/// and without pins reveals nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealCall {
     /// The secret.
@@ -492,6 +493,8 @@ pub struct RevealCall {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// That device's key, from KT.
     pub device_key: VerifyingKey,
+    /// Whose key that is, for a custodian that does not take it from its gate.
+    pub evidence: Option<Box<crate::KeyEvidence>>,
 }
 
 /// The child policy a relay asks for. The custodian checks that it is the parent intersected with
