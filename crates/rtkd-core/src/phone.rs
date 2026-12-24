@@ -85,8 +85,9 @@ const UNHEARD: Duration = Duration::from_secs(30);
 const WRITE: Duration = Duration::from_secs(2);
 /// How long a call may go on without a completed look at its rights, consents and recordings.
 const UNSEEN: Duration = Duration::from_secs(15);
-/// How long the provider may take to report that it finished what it was given to say: the greeting,
-/// and whatever waits behind it.
+/// How long it may take until the provider reports that it finished what it was given to say: the
+/// greeting, and whatever waits behind it. Whoever does not know after this long that they are
+/// recorded is let go, whatever kept it from being said.
 const SPOKEN: Duration = Duration::from_secs(45);
 /// How far the audio may fall behind the clock before the rest is let go.
 const BEHIND: Duration = Duration::from_millis(200);
@@ -1050,6 +1051,8 @@ impl<G: Gate + 'static> Telephone<G> {
         // when until it was heard to its end.
         let mut saying: Option<(Notice, Beside<rtk_bridges::Result<Done>>)> = None;
         let mut spoken: Option<(Notice, Instant)> = None;
+        // Since when the call has been recorded without the person knowing.
+        let mut unwarned: Option<Instant> = None;
         loop {
             if self.speaking == 0
                 && let Some((notice, _)) = spoken.take()
@@ -1085,12 +1088,16 @@ impl<G: Gate + 'static> Telephone<G> {
                     if seen_at.elapsed() > UNSEEN {
                         return Err(End::Over(Outcome::TimedOut));
                     }
-                    match spoken.take_if(|(_, since)| since.elapsed() > SPOKEN) {
-                        Some((Notice::Recorded(_), _)) => {
-                            return Err(End::Over(Outcome::OutcomeUnknown { reason: None }));
-                        }
-                        Some((notice, _)) => watch.told(notice),
-                        None => {}
+                    if watch.recorded == watch.recorded_told {
+                        unwarned = None;
+                    } else if unwarned.get_or_insert_with(Instant::now).elapsed() > SPOKEN {
+                        return Err(End::Over(Outcome::TimedOut));
+                    }
+                    let late = spoken.take_if(|(notice, since)| {
+                        matches!(notice, Notice::Withheld(_)) && since.elapsed() > SPOKEN
+                    });
+                    if let Some((notice, _)) = late {
+                        watch.told(notice);
                     }
                     if looking.is_none() {
                         let telephone = self.view();
@@ -1108,6 +1115,8 @@ impl<G: Gate + 'static> Telephone<G> {
                         let leg = placed.leg.clone().unwrap_or_default();
                         let text = notice.text();
                         saying = Some((notice, Beside::start(async move {
+                            rtk_env::failpoint!("phone.say")
+                                .map_err(|_| rtk_bridges::Error(Outcome::TargetUnavailable))?;
                             bridge.phone(&registration, announcement, Phone::Say { leg, text }).await
                         })));
                     }
