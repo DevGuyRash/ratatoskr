@@ -2407,7 +2407,7 @@ impl Endpoint {
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
-            let andon = crate::andon::in_force(ctx.tx, space, ctx.principal()?)?;
+            let andon = crate::andon::on_own_work(ctx, space)?;
             if change.lease().is_some_and(|lease| {
                 lease == rtk_types::DurationMs::ZERO || ctx.now.checked_add(lease).is_none()
             }) {
