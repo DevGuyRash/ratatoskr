@@ -287,6 +287,7 @@ impl OperationSpec {
                 | IdentityVeto
                 | Confirm
                 | SpaceClose
+                | SpaceInviteWithdraw
                 | ReportDeclare
         ) {
             result.push(F::DurablyQueued);
