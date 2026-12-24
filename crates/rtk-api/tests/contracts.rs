@@ -242,7 +242,7 @@ fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
         reply,
     };
     assert!(serde_json::to_vec(&response).is_err());
-    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/4");
+    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/5");
 }
 
 #[test]

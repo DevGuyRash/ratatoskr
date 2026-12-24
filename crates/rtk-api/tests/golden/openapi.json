@@ -4809,7 +4809,8 @@
               "group": {
                 "properties": {
                   "members": {
-                    "format": "uint",
+                    "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   }
@@ -70170,6 +70171,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
