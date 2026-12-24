@@ -900,8 +900,9 @@ pub struct HeldAttachment {
     pub device: DeviceId,
     /// Where its announcement was sequenced.
     pub begun: Seq,
-    /// Where it ended before its expiry. The row stays until then, so that a second copy of the
-    /// announcement does not bring the attachment back.
+    /// Where it ended: before its expiry, or at the first item sequenced after that. The row stays
+    /// part of the state until the expiry, so that a second copy of the announcement does not bring
+    /// the attachment back.
     pub ended: Option<Seq>,
 }
 impl HeldAttachment {
@@ -982,6 +983,37 @@ pub(crate) fn standing(
     Ok(standing)
 }
 
+/// Whether `member` is a bridge whose attachment to `space` ended in this stay, by whatever ended it,
+/// while no other stands for it (PRD §17.6). One that this endpoint cannot judge now may stand. What
+/// ended before the member was let in again says nothing of it: its new attachment is announced only
+/// once it is in.
+pub(crate) fn ended_for(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    member: &DeviceCertificate,
+) -> Result<bool> {
+    let since = if member.device == ctx.inner.device {
+        Some(space::load(ctx.tx, space)?.joined_at)
+    } else {
+        crate::acknowledgment::member_since(ctx.tx, space, member.device)?
+    };
+    let mut rows = ctx.tx.scan::<HeldAttachment>(ANNOUNCED, space.as_bytes())?;
+    rows.extend(ctx.tx.scan(PAST, space.as_bytes())?);
+    let mut over = false;
+    for (_, row) in rows {
+        if row.attachment.bridge != member.principal
+            || row.ended.is_some_and(|at| Some(at) <= since)
+        {
+            continue;
+        }
+        if row.stands(ctx.now) && !matches!(row.revoked(ctx)?, Ok(Some(_))) {
+            return Ok(false);
+        }
+        over = true;
+    }
+    Ok(over)
+}
+
 /// Check the attachments a newcomer was handed at `commit` as far as it can: whether the space
 /// approved them is what a second holder confirms.
 pub(crate) fn check_held(
@@ -1045,6 +1077,7 @@ pub(crate) fn follow(
             ctx.tx.put(ANNOUNCED, &key, &row)?;
         }
         if at >= row.attachment.expires {
+            row.ended = row.ended.or(Some(seq));
             ctx.tx.delete(ANNOUNCED, &key)?;
             ctx.tx.put(PAST, &key, &row)?;
         }

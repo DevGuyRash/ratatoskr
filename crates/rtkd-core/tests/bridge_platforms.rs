@@ -29,8 +29,8 @@ use member_daemon::Daemon;
 use platform_custody::{Custody, Use};
 use rtk_api::{
     dto::{
-        BridgeAttachRequest, BridgeLinkRequest, BridgeView, BurnCopyState, Committed,
-        ConfirmRequest, Rce, RegistrationRequest, Reply,
+        BridgeAttachRequest, BridgeDetached, BridgeLinkRequest, BridgeView, BurnCopyState,
+        Committed, ConfirmRequest, Rce, RegistrationRequest, Reply,
     },
     ops,
 };
@@ -967,7 +967,7 @@ impl Running {
     /// Alice detaches the bridge: an authority event, after which nothing crosses either way.
     async fn detach(&self) {
         let before = self.fake.posts().len();
-        let _: Committed = completed(
+        let _: BridgeDetached = completed(
             self.alice
                 .call::<ops::BridgeDetach>(&RegistrationRequest {
                     registration: self.view.registration,

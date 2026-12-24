@@ -69,7 +69,8 @@ pub(super) async fn preflight(
 pub(crate) mod enabled {
     use super::*;
     use rtk_api::dto::{
-        BridgeProposalView, BridgeView, Committed, PageRequest, Platform, ProposalView, Rce,
+        BridgeDetached, BridgeProposalView, BridgeView, Committed, PageRequest, Platform,
+        ProposalView, Rce,
     };
     use rtk_bridges::{
         attach::{self, AttachPlan},
@@ -87,6 +88,9 @@ pub(crate) mod enabled {
     /// the bridge serves its dialogue every few seconds.
     const DIALOGUE_WAIT: Duration = Duration::from_secs(40);
     const POLL: Duration = Duration::from_millis(250);
+    /// How long a detach waits for the bridge to be out of the space. Its service asks to leave
+    /// within a few seconds, and an administrator's device removes it at once.
+    const TAKING_OUT: Duration = Duration::from_secs(10);
 
     /// An attachment this endpoint made, as the daemon keeps it between calls. The codec it is kept in
     /// reads a record only with every field there, so none is ever left out.
@@ -616,6 +620,7 @@ pub(crate) mod enabled {
         else {
             return detach_as_administrator(operation, id, context, runtime, &client).await;
         };
+        let (space, bridge) = (record.space, record.attachment.bridge);
         let registration = Registration::open(store(context)?, id)
             .await
             .map_err(domain)?;
@@ -627,7 +632,7 @@ pub(crate) mod enabled {
         record.removed = true;
         record.withdrawn = None;
         save(context, &records).await?;
-        // The bridge is still a member: the space is told that it speaks for the platform no more.
+        // The space is told that the bridge speaks for the platform no more, and so has to leave.
         // Should this fail or the daemon stop here, the worker says it.
         if let Some(record) = records.iter_mut().find(|record| record.id() == id) {
             match end_in_space(runtime.endpoint(), record).await {
@@ -641,14 +646,16 @@ pub(crate) mod enabled {
                 }
             }
         }
+        let still_member = take_out(runtime.endpoint(), &client, space, bridge).await;
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
         crate::api::completed(
             operation,
-            Committed {
+            BridgeDetached {
                 generation: head.generation,
                 seq: rtk_types::Seq(head.position),
+                still_member,
             },
         )
     }
@@ -666,12 +673,13 @@ pub(crate) mod enabled {
         let mut found = None;
         for space in endpoint.spaces().await.map_err(domain)? {
             let held = endpoint.bridge_attachments(space).await.map_err(domain)?;
-            if held.iter().any(|row| row.attachment.registration == id) {
-                found = Some(space);
+            if let Some(row) = held.iter().find(|row| row.attachment.registration == id) {
+                found = Some((space, row.attachment.bridge));
                 break;
             }
         }
-        let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
+        let (space, bridge) =
+            found.ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
         let head = attach::detach_as_administrator(endpoint, client, space, id)
             .await
             .map_err(domain)?;
@@ -680,16 +688,95 @@ pub(crate) mod enabled {
             .await
             .map_err(domain)?;
         client.flush();
+        let still_member = take_out(endpoint, client, space, bridge).await;
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
         crate::api::completed(
             operation,
-            Committed {
+            BridgeDetached {
                 generation: head.generation,
                 seq: rtk_types::Seq(head.position),
+                still_member,
             },
         )
+    }
+
+    /// Remove the devices of `bridge` from `space`, where this principal administers it.
+    pub(crate) async fn remove(
+        endpoint: &rtk_sdk::Endpoint,
+        client: &rtk_sdk::BrokerClient,
+        space: SpaceId,
+        bridge: PrincipalId,
+    ) -> rtk_sdk::Result<()> {
+        for device in endpoint.managed_member_devices(space, bridge, true).await? {
+            let commit = endpoint.queue_native_removal(space, device).await?;
+            endpoint.commit_native_change(client, commit).await?;
+        }
+        Ok(())
+    }
+    /// Take `bridge`, whose attachment to `space` was just ended, out of the space, as far as that
+    /// goes within [`TAKING_OUT`]: it asks to leave by itself, and this device removes it where it
+    /// may. Returns what is true of it if it is still a member. The attachment is over either way.
+    async fn take_out(
+        endpoint: &rtk_sdk::Endpoint,
+        client: &rtk_sdk::BrokerClient,
+        space: SpaceId,
+        bridge: PrincipalId,
+    ) -> Option<String> {
+        let words = match taken_out(endpoint, client, space, bridge).await {
+            Ok(Out::Yes) => return None,
+            Ok(Out::Attached) => {
+                "The bridge is still a member and can read the space, because it is attached there a second time, or because the space has not yet taken note that this attachment ended. `rtk bridge list` shows which.".to_owned()
+            }
+            Ok(Out::Waits) => {
+                format!("The bridge carries nothing any more, but it is still a member and can read the space. It leaves when its service or the device of a space administrator is next online. An administrator takes it out by hand with `rtk space remove {space} {bridge}`.")
+            }
+            Err(error) => {
+                tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "whether a detached bridge is out is not known");
+                "The bridge carries nothing any more. This device cannot tell whether it is still a member that can read the space: `rtk space get` lists who has to leave.".to_owned()
+            }
+        };
+        Some(words)
+    }
+    /// Whether a bridge is out of a space.
+    enum Out {
+        Yes,
+        /// An attachment still stands for it.
+        Attached,
+        Waits,
+    }
+    async fn taken_out(
+        endpoint: &rtk_sdk::Endpoint,
+        client: &rtk_sdk::BrokerClient,
+        space: SpaceId,
+        bridge: PrincipalId,
+    ) -> rtk_sdk::Result<Out> {
+        let deadline = tokio::time::Instant::now() + TAKING_OUT;
+        let mut may_remove = true;
+        loop {
+            let info = endpoint.space_info(space).await?;
+            if !info.members.contains(&bridge) {
+                return Ok(Out::Yes);
+            }
+            let held = endpoint.bridge_attachments(space).await?;
+            let stands = held.iter().any(|row| row.attachment.bridge == bridge);
+            if !stands && may_remove {
+                let removal = remove(endpoint, client, space, bridge);
+                match tokio::time::timeout_at(deadline, removal).await {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(error)) => {
+                        may_remove =
+                            rtk_types::HasOutcome::outcome(&error) != Outcome::PolicyDenied;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(if stands { Out::Attached } else { Out::Waits });
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     async fn list(

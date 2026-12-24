@@ -429,8 +429,9 @@ impl<T> Bridge<T> {
     }
 
     /// Before anything is served: whether the attachment still stands. One that does not is removed
-    /// here before any queued post can proceed, and the plaintext inventory stops naming this
-    /// bridge. While that cannot be decided, the error keeps the pass from serving anything.
+    /// here before any queued post can proceed. The plaintext inventory goes on naming this bridge:
+    /// it can read the space until it is out ([`Self::leave_where_ended`]). While that cannot be
+    /// decided, the error keeps the pass from serving anything.
     pub async fn sync(&self, registration: &Registration) -> Result<()> {
         if stands(&self.endpoint, &self.client, registration).await? {
             return Ok(());
@@ -443,15 +444,54 @@ impl<T> Bridge<T> {
                 kind: RegistrationKind::Bridge,
             })
             .await?;
-        if !registration.is_pair().await?
-            && let Ok(outbox) = self
-                .endpoint
-                .publish_bridge_destination(config.space, registration.destination()?, true)
-                .await
-        {
-            let _ = self.client.wait_accepted(outbox, WAIT).await;
-        }
         Ok(())
+    }
+
+    /// Leave `space` once the attachment that brought this bridge there ended (PRD §17.6): it has
+    /// nothing to do there and still holds the keys. Any member's device then takes it out. Returns
+    /// whether it is leaving. An attachment that ended before the space heard of it is known to the
+    /// authority journal alone.
+    pub async fn leave_where_ended(&self, space: SpaceId) -> Result<bool> {
+        match self.endpoint.space_info(space).await {
+            Ok(info) if info.state == rtk_sdk::SpaceState::Active => {}
+            _ => return Ok(false),
+        }
+        let me = self.endpoint.identity().await.map_err(mapped)?;
+        let me = me.certificate.statement.principal;
+        let departures = self.endpoint.departures(space).await.map_err(mapped)?;
+        let mut over = departures.iter().any(|departure| {
+            departure.principal == me
+                && departure.reason == rtk_sdk::DepartureReason::AttachmentEnded
+        });
+        if !over {
+            let brought: Option<RegistrationId> = self.store.get(key("joined-by", &space)?).await?;
+            let held = self.endpoint.bridge_attachments(space).await;
+            let stands = held.map_err(mapped)?;
+            over = match brought {
+                Some(id) if !stands.iter().any(|row| row.attachment.bridge == me) => {
+                    self.journal_removed(space, id).await?
+                }
+                _ => false,
+            };
+        }
+        if over {
+            let leaving = self.endpoint.request_space_leave(space).await;
+            leaving.map_err(mapped)?;
+            self.client.flush();
+        }
+        Ok(over)
+    }
+
+    async fn journal_removed(&self, space: SpaceId, id: RegistrationId) -> Result<bool> {
+        let read = rtk_broker::wire::BridgeGet {
+            space,
+            registration: id,
+            // Whether the attacher's device was revoked is not asked here.
+            device: self.endpoint.device(),
+        };
+        let status: rtk_broker::wire::BridgeStatus =
+            self.client.request(&read, WAIT).await.map_err(mapped)?;
+        Ok(status.removed)
     }
 
     /// Serve the admission handoffs of `space`, a space this bridge's operator serves: answer
@@ -483,16 +523,26 @@ impl<T> Bridge<T> {
             }
         }
         for (registration, bytes) in handoffs.welcomes {
-            // A welcome is applied once: a bridge that is already in the space has it.
-            if self.endpoint.space_info(space).await.is_ok() {
+            // A welcome is applied once: a bridge that is already in the space has it, and one that
+            // was taken out again waits for the next.
+            let inside = self.endpoint.space_info(space).await;
+            if inside.is_ok_and(|info| info.state != rtk_sdk::SpaceState::Removed) {
                 break;
+            }
+            let brought: Option<RegistrationId> = self.store.get(key("joined-by", &space)?).await?;
+            if brought == Some(registration) {
+                continue;
             }
             let joined = match rtk_codec::from_slice::<rtk_sdk::Welcome>(&bytes) {
                 Ok(welcome) => self.accept_welcome(space, welcome).await,
                 Err(_) => Err(crate::Error(Outcome::Malformed)),
             };
             match joined {
-                Ok(_) => report.joined = true,
+                Ok(_) => {
+                    report.joined = true;
+                    let joined_by = key("joined-by", &space)?;
+                    self.store.put(joined_by, registration).await?;
+                }
                 Err(error) => {
                     self.tell_refusal(space, registration, &bytes, &error.0)
                         .await?;

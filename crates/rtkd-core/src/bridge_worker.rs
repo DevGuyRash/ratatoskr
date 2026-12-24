@@ -181,6 +181,9 @@ async fn keep(
         {
             client.flush();
         }
+        if record.withdrawn.is_some() && !record.stood {
+            take_out(endpoint, client, record).await;
+        }
         return Ok(());
     }
     let registration = Registration::open(store.clone(), id).await?;
@@ -230,7 +233,31 @@ async fn keep(
         }
         .into(),
     );
+    if !record.stood {
+        take_out(endpoint, client, record).await;
+    }
     Ok(())
+}
+
+/// Take the bridge of `record` out again, which was let in for an attachment that the space never held.
+/// So no other member knows that it has no business there, and it may not have come in to know it
+/// itself. What stops that now is tried again with the next pass.
+async fn take_out(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    record: &enabled::Record,
+) {
+    let (space, bridge) = (record.space, record.attachment.bridge);
+    let inside = endpoint.space_info(space).await;
+    let held = endpoint.bridge_attachments(space).await;
+    if !inside.is_ok_and(|info| info.members.contains(&bridge))
+        || !held.is_ok_and(|held| held.iter().all(|row| row.attachment.bridge != bridge))
+    {
+        return;
+    }
+    if let Err(error) = enabled::remove(endpoint, client, space, bridge).await {
+        tracing::debug!(outcome = %error.outcome(), "a bridge that was not attached stays in the space for now");
+    }
 }
 
 fn domain(error: impl HasOutcome) -> Error {

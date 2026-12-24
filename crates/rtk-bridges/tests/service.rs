@@ -431,6 +431,55 @@ async fn a_detached_attachment_holds_up_no_other() {
     assert!(served.joined && served.answered.is_empty(), "{served:?}");
 }
 
+/// A bridge that came in for an attachment leaves once that has ended, also where the space was never
+/// told of the attachment, and not before. The members' devices take it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_leaves_the_space_when_its_attachment_ended() {
+    let _serial = SERIAL.lock().await;
+    let bridge_in = async |s: &Scenario| {
+        let info = s.bob.endpoint.space_info(s.space).await.unwrap();
+        info.members.contains(&s.member.principal)
+    };
+    for announced in [false, true] {
+        let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+        let service = Service {
+            bridge: s.bridge.clone(),
+            source: Connection(Default::default()),
+            files: NoFiles,
+            spaces: vec![s.space],
+            pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+        };
+        service.round().await;
+        let (alice, store) = (&s.alice.endpoint, &s.attacher_store);
+        rtk_bridges::attach::admit_offers(alice, &s.a, None, store, s.space)
+            .await
+            .unwrap();
+        assert!(service.round().await.handoffs[0].1.as_ref().unwrap().joined);
+        if announced {
+            s.settled().await;
+            s.adopted().await;
+        }
+        let stays = service.round().await.left;
+        assert!(
+            matches!(stays[..], [(space, Ok(false))] if space == s.space),
+            "{stays:?}"
+        );
+        rtk_bridges::attach::detach(alice, &s.a, &s.attacher)
+            .await
+            .unwrap();
+        if announced {
+            let ended = alice.announce_detached(s.space, s.id).await.unwrap();
+            s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+        }
+        until(&s.member.endpoint, || async {
+            let left = service.round().await.left;
+            matches!(left[..], [(_, Ok(true))]).then_some(())
+        })
+        .await;
+        sdk::eventually(&s.bob.endpoint, || async { !bridge_in(&s).await }).await;
+    }
+}
+
 /// An answer that did not reach the broker is given again: the same consent over the same
 /// KeyPackage, however many rounds it takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

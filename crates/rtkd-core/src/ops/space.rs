@@ -884,7 +884,7 @@ async fn auto_admit(
     )
     .await
 }
-/// A space as it is held here, with the revoked members that are still in it.
+/// A space as it is held here, with the members that have to leave and are still in it.
 async fn held(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
@@ -901,6 +901,7 @@ async fn held(
             reason: match member.reason {
                 rtk_sdk::DepartureReason::DeviceRemoved => RevokedReason::DeviceRemoved,
                 rtk_sdk::DepartureReason::Expelled => RevokedReason::Expelled,
+                rtk_sdk::DepartureReason::AttachmentEnded => RevokedReason::AttachmentEnded,
             },
         })
         .collect();

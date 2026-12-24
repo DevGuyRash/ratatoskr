@@ -1123,15 +1123,10 @@ impl Scenario {
 
 impl Base {
     pub async fn says(&self, who: &sdk::Member, client: &BrokerClient, text: &str) -> MessageRef {
-        let thread = who
-            .endpoint
-            .space_info(self.space)
-            .await
-            .unwrap()
-            .main_thread;
+        let info = who.endpoint.space_info(self.space).await.unwrap();
         let mut compose = rtk_sdk::Compose::new(
             self.space,
-            thread,
+            info.main_thread,
             rtk_proto::Payload::Text(rtk_proto::TextPayload {
                 text: text.into(),
                 supersedes: None,
@@ -1145,10 +1140,12 @@ impl Base {
         let id = who.endpoint.send(compose).await.unwrap();
         client.wait_accepted(id, sdk::WAIT).await.unwrap();
         let reference = who.endpoint.sent_ref(id).await.unwrap();
-        sdk::eventually(&self.member.endpoint, || async {
-            self.member.endpoint.message_facts(reference).await.is_ok()
-        })
-        .await;
+        if info.members.contains(&self.member.principal) {
+            sdk::eventually(&self.member.endpoint, || async {
+                self.member.endpoint.message_facts(reference).await.is_ok()
+            })
+            .await;
+        }
         reference
     }
     pub fn texts(&self) -> Vec<String> {

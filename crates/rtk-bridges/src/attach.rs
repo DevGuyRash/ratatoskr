@@ -522,8 +522,7 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
-    // Nothing the bridge still answers lets it in. Should it be coming in right now, it becomes the
-    // member an attached bridge stays after this.
+    // Nothing the bridge still answers lets it in. Should it be coming in right now, it leaves again.
     if let Some(bridge) = registration.bridge().await? {
         match endpoint
             .end_invitations(registration.config().space, bridge)

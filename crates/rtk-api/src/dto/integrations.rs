@@ -806,6 +806,19 @@ pub struct BridgeView {
     pub withdrawn: Option<String>,
 }
 
+/// A bridge attachment ended: the bridge carries nothing any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeDetached {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// The bridge is still a member of the space and can read along: until when, and how to end that
+    /// by hand. Absent once it is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_member: Option<String>,
+}
+
 /// Prepare the two-sided platform-account-linking ceremony.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
