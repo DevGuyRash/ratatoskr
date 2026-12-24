@@ -2164,10 +2164,11 @@ async fn an_orphaned_credential_is_revoked_at_its_issuer() {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
     fixture.api.lose_tokens();
+    let settlement_url = format!("{}/oauth/settle", fixture.api.origin());
     let (_, proposal) = fixture
         .exchange_with(
             rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes(),
-            true,
+            |request| request["exchange"]["settlement_url"] = settlement_url.into(),
         )
         .await;
     let (rendered, _) = rtkd_core::ops::secret::render_activation(&proposal, &[]).unwrap();
@@ -2191,6 +2192,136 @@ async fn an_orphaned_credential_is_revoked_at_its_issuer() {
     assert_eq!(fixture.api.redeemed(), 1);
     settled(&fixture.daemon).await;
     assert_eq!(fixture.api.revoked(), 1);
+    assert_eq!(fixture.api.redeemed(), 1);
+    fixture.stop().await;
+}
+
+/// §10.6, §7.11 "rotate": a rotation by an exchange whose end nobody knows is not replaced by another
+/// one, because its record alone leads to the credential. A person who says that the credential
+/// exists has not said that it is gone. Settled as abandoned, which they confirm on their other
+/// device, the secret rotates again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_exchange_holds_its_rotation_until_it_is_abandoned() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let token = serde_json::json!({"kind": "token", "bytes": 32});
+    let (handle, first) = fixture.generate(token.clone(), None, |_| {}).await;
+    let first = first.expect_err("the pass-through use's grant needs the ceremony");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&first).await)
+            .await,
+    );
+    fixture.api.lose_tokens();
+    let (rotated, rotation) = fixture
+        .exchange_with(
+            rtk_testkit::credential_api::AUTHORIZATION_CODE.as_bytes(),
+            |request| request["rotates"] = serde_json::json!(handle),
+        )
+        .await;
+    assert_eq!(rotated, handle);
+    let unknown = fixture
+        .daemon
+        .call::<ops::Confirm>(&fixture.confirm(&rotation).await)
+        .await;
+    assert!(
+        matches!(
+            unknown.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::OutcomeUnknown { .. },
+                ..
+            }
+        ),
+        "{:?}",
+        unknown.reply
+    );
+    let open = unknown_effects(&fixture.daemon).await;
+    let [effect] = open.as_slice() else {
+        panic!("exactly the exchange: {open:?}");
+    };
+    let request = effect.request;
+    let resolve = async |resolution: rtk_proto::Resolution| {
+        let arguments = serde_json::json!({
+            "request": request, "attempt": null, "resolution": resolution, "note": "",
+        })
+        .to_string();
+        let (_, reply) = fixture
+            .daemon
+            .cli(&["reconcile", "--args", &arguments], None)
+            .await;
+        reply["reply"].clone()
+    };
+    let rotate = async || {
+        let metadata = fixture.metadata(0, |metadata| {
+            metadata["origin"] = "generate".into();
+            metadata["declared_entropy_bits"] = serde_json::Value::Null;
+        });
+        let arguments =
+            serde_json::json!({"metadata": metadata, "generate": token, "rotates": handle});
+        let (_, reply) = fixture
+            .daemon
+            .cli(
+                &["secret", "put", "--metadata", &arguments.to_string()],
+                None,
+            )
+            .await;
+        reply["reply"].clone()
+    };
+    let held = |reply: &serde_json::Value| {
+        let reason = reply["reason"].as_str().unwrap_or_default();
+        reason.contains(&request.to_string()) && reason.contains("`abandoned`")
+    };
+    let refused = rotate().await;
+    assert!(held(&refused), "{refused}");
+    let said = resolve(rtk_proto::Resolution::ConfirmedDone).await;
+    assert_eq!(said["outcome"], "durably-queued", "{said}");
+    assert!(unknown_effects(&fixture.daemon).await.is_empty());
+    let refused = rotate().await;
+    assert!(held(&refused), "{refused}");
+
+    // It was decided before, so a person changes it.
+    let asked = resolve(rtk_proto::Resolution::Abandoned).await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let proposal = completed(
+        fixture
+            .daemon
+            .call::<ops::ProposalGet>(&ProposalRequest {
+                proposal: serde_json::from_value(asked["proposal_id"].clone()).unwrap(),
+            })
+            .await,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    let rendered = rtk_sdk::render_proposal(&proposal).unwrap();
+    let confirmation = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        rendered.digest,
+        rtk_proto::CeremonyChannel::SeparateDevice,
+        rtk_proto::CeremonyDecision::Confirm,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+        &[],
+    );
+    let confirmed = fixture.daemon.call::<ops::Confirm>(&confirmation).await;
+    assert!(
+        matches!(
+            confirmed.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+        ),
+        "{:?}",
+        confirmed.reply
+    );
+    let next = rotate().await;
+    assert_eq!(next["outcome"], "ceremony-required", "{next}");
+    assert_ne!(next["proposal_id"], serde_json::json!(rotation.id));
     assert_eq!(fixture.api.redeemed(), 1);
     fixture.stop().await;
 }
