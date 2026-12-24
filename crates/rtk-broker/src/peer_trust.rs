@@ -7,7 +7,6 @@
 //!
 //! [`KT_MAX_STALENESS`]: rtk_types::defaults::KT_MAX_STALENESS
 
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;

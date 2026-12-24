@@ -131,7 +131,7 @@ impl Custodian {
         if let Some(custodian) = &named.custodian
             && !entry.custodian_keys.contains(&custodian.statement)
         {
-            return unlisted("the log does not list the named custodian");
+            return Err(Error::policy("the log does not list the named custodian"));
         }
         self.accept_head(evidence.checkpoint.head()).await?;
         Ok(named.clone())
