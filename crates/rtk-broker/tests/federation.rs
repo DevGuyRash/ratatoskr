@@ -19,7 +19,7 @@ use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
     IdentitySubmit, JoinEvidence, KtPublication, KtPublish, KtPublished, ParentProof,
-    PeerDirectoryRead, PeerDirectoryResult, RevokeSubmit,
+    PeerDirectoryRead, PeerDirectoryResult, RevokeSubmit, SecretRevocationAck,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -133,8 +133,12 @@ async fn secret_entitlement(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
+    // An answer of its own: the asker's departure ended there what it gave.
     let reply = outside.call(&request()).await;
-    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    assert_eq!(
+        open_or_refusal::<SecretRevocationAck>(&reply).unwrap(),
+        SecretRevocationAck::NoneOfYours
+    );
     assert!(
         !broker
             .running
@@ -144,7 +148,10 @@ async fn secret_entitlement(env: Env) {
             .unwrap()
     );
     let reply = client.call(&request()).await;
-    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&reply).unwrap();
+    assert!(matches!(
+        open_or_refusal::<SecretRevocationAck>(&reply).unwrap(),
+        SecretRevocationAck::Committed { position } if position > 0
+    ));
     assert!(broker.running.authority().revoked(target).await.unwrap());
     client.close().await;
     outside.close().await;
@@ -168,7 +175,7 @@ async fn secret_stays_home(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
-    open_or_refusal::<AuthorityAck>(&client.call(&revoke(secret.clone())).await).unwrap();
+    open_or_refusal::<SecretRevocationAck>(&client.call(&revoke(secret.clone())).await).unwrap();
     // What follows it on the same link arrives, so the link stood.
     let binding = |byte| RevocationTarget::ExternalBinding {
         principal: owner.principal,

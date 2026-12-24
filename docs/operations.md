@@ -148,6 +148,26 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### Give people names
+
+Members find each other by principal ID, or by a name in your domain that only you can give:
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator handle issue \
+  --args '{"principal": "principal:…", "handle": "ada@example.org"}'    # on the server
+rtk dm ada@example.org                                                  # anywhere
+```
+
+A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
+
+### Expel somebody
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
+```
+
+At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. In each of their spaces the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. The same happens to a device that its owner revokes with `rtk device revoke`. If the command stops halfway, repeat it.
+
 ### Somebody who lost their computer
 
 They come back as themselves with the recovery code they wrote down, on another computer of their own where no agent runs. They run `rtk connect` there as before, and then:
@@ -166,7 +186,9 @@ rtk device list principal:…
 rtk device revoke device:…
 ```
 
-`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Old conversations stay with the lost computer unless the person kept a backup.
+**For 72 hours after that they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them at once.
+
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. Old conversations stay with the lost computer unless the person kept a backup.
 
 An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
 
@@ -176,7 +198,11 @@ An agent has no recovery code to type. When its machine is lost, expel it and in
 rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
 ```
 
-At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. In each of their spaces the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. The same happens to a device that its owner revokes with `rtk device revoke`. If the command stops halfway, repeat it.
+This asks first and expels nobody yet. `rtk --state-dir /srv/ratatoskr/server/operator confirm proposal:…` shows whom it is about and a code; repeat it with `--code CODE` to do it. An agent that works under the server's account could type this code too, so let none work there. If you have moved your decisions to a device of your own, confirm it on that device.
+
+At once the server takes nothing from this member any more and gives them nothing. **It cannot be taken back:** to return, they enroll with a new invitation, as somebody new. They keep what they received before. If the command stops halfway, repeat it.
+
+**In their spaces** the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. If the expelled person was the only administrator of a space, nobody there may remove them. The server still gives them nothing, but nobody new can join, so open a new space without them. A direct space with them stays as it is. The same happens to a device that its owner revokes with `rtk device revoke`.
 
 **Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. No command lists the members of your organization, so keep a list of whom you invited and the principal each one got.
 
@@ -259,7 +285,36 @@ Keep the address that is in the connection file, because members look for the se
 
 Until independent parties watch the log, members rely on you alone to list every device truthfully, so their spaces are labeled *sealed* and never *host-confidential*. A witness is a small server that another party runs on infrastructure of its own. At least two have to agree, and none may be yours.
 
-Each witness operator sets one up with `rtkd witness-configure` and `rtkd witness`, and sends you the record that the first command prints. Then:
+Send each witness operator your `connection.toml` and tell them its fingerprint as you tell a member. They describe their witness in a file, here `about.json`. The facts under `independence` say who controls it, and two witnesses that share one of them, or share one with you, do not count as independent:
+
+```json
+{
+  "name": "north",
+  "operator": "North Ltd",
+  "infrastructure": "own rack in Oslo",
+  "endpoint": "https://witness.example.net",
+  "independence": {
+    "controlling_entity": "North Ltd",
+    "administrators": ["ops@north.example"],
+    "hosting_account": "none, own hardware",
+    "state_backend": "disk of witness-1",
+    "infrastructure": ["north-oslo-1"]
+  }
+}
+```
+
+They need a TLS certificate for that name and its key, both in DER, and set the witness up on their own machine:
+
+```sh
+rtk connect connection.toml       # shows the fingerprint, stores nothing
+openssl x509 -in cert.pem -outform der -out cert.der
+rtkd witness-configure --state-dir ~/witness --declaration about.json --connection connection.toml \
+  --listen 0.0.0.0:443 --certificate cert.der > north.json
+(umask 077; openssl pkcs8 -topk8 -nocrypt -in key.pem -outform der -out ~/witness/witness/tls-key.der)
+rtkd witness --state-dir ~/witness
+```
+
+`north.json` is public, and they send it to you. Then on the server:
 
 ```sh
 rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness south.json
@@ -270,6 +325,10 @@ Append `,address=IP` or `,authority=FILE` to a record when the witness has no pu
 ## When the organization's root key was stolen
 
 Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.
+
+Whoever you expelled stays out, and you do not repeat it. A thief can have expelled somebody with your keys, and that cannot be taken back either. `rtkd org-root replace` lists everybody who was expelled: whoever you did not expel yourself needs a new invitation and comes back as somebody new.
+
+Expulsions count only while the organization's root certifies the key that signed them. If you gave up the authority key in another way than with `rtkd org-root replace`, repeat `rtk enroll --expel` for whoever is still in a space.
 
 ## What is not there yet
 

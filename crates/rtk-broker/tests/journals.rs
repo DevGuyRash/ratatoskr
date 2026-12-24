@@ -621,6 +621,7 @@ async fn decided_removal(env: Env) {
     };
     // The daemon the principal began on states itself before anything else is journaled.
     let standing = IdentityRecord::DeviceStanding;
+    let mut journal = 0;
     for record in [
         standing(stated(&founder, "server", true, None)),
         recovery,
@@ -635,13 +636,14 @@ async fn decided_removal(env: Env) {
                 authority: None,
             })
             .await;
-        open_or_refusal::<IdentityReceipt>(&reply).unwrap();
+        let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap().receipt;
+        journal = receipt.statement.position;
     }
     let publication = env.org.sign_as_authority(KtPublication {
         org: env.org.id,
         entry,
         previous: None,
-        journal: 0,
+        journal,
         issued_at: now(),
     });
     let reply = session.call(&KtPublish { publication }).await;
@@ -771,7 +773,7 @@ async fn appealed(env: Env) {
         1,
     )
     .unwrap();
-    let publication = |devices: &[&Identity], previous| {
+    let publication = |devices: &[&Identity], previous, journal| {
         let certificates: Vec<_> = devices.iter().map(|device| &device.certificate).collect();
         let mut entry = kt_entry_of(principal, &founder.credential, &certificates);
         entry.controller_set = Some(set.clone());
@@ -780,13 +782,13 @@ async fn appealed(env: Env) {
             org: env.org.id,
             entry,
             previous,
-            journal: 0,
+            journal,
             issued_at: now(),
         });
         (KtPublish { publication }, digest)
     };
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
-    let (publish, digest) = publication(&[&founder, &phone, &further, &earlier], None);
+    let (publish, digest) = publication(&[&founder, &phone, &further, &earlier], None, 0);
     let reply = session.call(&publish).await;
     open_or_refusal::<KtPublished>(&reply).unwrap();
     let holding = ControllerHolding {
@@ -835,7 +837,11 @@ async fn appealed(env: Env) {
     };
     let reply = session.call(&submit(announced)).await;
     let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap().receipt;
-    let (publish, _) = publication(&[&founder, &phone, &further, &thief], Some(digest));
+    let (publish, _) = publication(
+        &[&founder, &phone, &further, &thief],
+        Some(digest),
+        receipt.statement.position,
+    );
     let reply = session.call(&publish).await;
     open_or_refusal::<KtPublished>(&reply).unwrap();
     let mut stolen = Client::connect(broker.addr, &env.ca, &thief).await;

@@ -147,6 +147,21 @@ pub(crate) fn held_plaintext(tx: &Tx<'_>, held: &MessageRecord) -> Result<Zeroiz
     }
 }
 
+/// A held body padded again to the size its signed header names. A sent message keeps its body
+/// unpadded, so whoever checks it again restores the zero padding that the signed size was taken
+/// over. A body that arrived is stored padded and stays as it is. `None` for a body longer than
+/// the header names.
+pub(crate) fn as_sent(header: &rtk_proto::PublicHeader, body: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let size = usize::try_from(header.size_bucket.0).ok()?;
+    if body.len() > size {
+        return None;
+    }
+    let mut padded = Zeroizing::new(Vec::with_capacity(size));
+    padded.extend_from_slice(body);
+    padded.resize(size, 0);
+    Some(padded)
+}
+
 /// The sealed body of a message this endpoint holds, as it stored it: it decoded when the
 /// endpoint composed or opened it, so what no longer decodes is a fault of its own storage.
 pub(crate) fn held_body(tx: &Tx<'_>, held: &MessageRecord) -> Result<SealedBody> {
@@ -795,7 +810,9 @@ pub(crate) fn operation_authority_constraints(
 )> {
     let gateway_registry;
     let registry = if intersect_member {
-        gateway_registry = crate::delegate::authority_registry(ctx, &operation.op)?;
+        let mut amended = crate::delegate::authority_registry(ctx, &operation.op)?;
+        crate::links::amend_registry(&mut amended, operation);
+        gateway_registry = amended;
         &gateway_registry
     } else {
         &ctx.inner.registry
@@ -2134,6 +2151,10 @@ pub(crate) fn accept_entry(
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                if let Payload::Secret(secret) = &body.payload {
+                    let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
+                    crate::secret_standing::given(ctx, message, me, device, secret)?;
+                }
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
                     crate::ops::apply_sequenced(
@@ -2450,6 +2471,11 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
+    // Before this member's own rules judge the message: a generation they refuse still ends the
+    // one before it.
+    if let Payload::Secret(secret) = &opened.body().payload {
+        crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
+    }
     let deadline = match &opened.body().payload {
         Payload::Request(request) => Some(request.deadline),
         _ => None,
@@ -2792,6 +2818,7 @@ impl Endpoint {
                     handle: secret.handle.clone(),
                     envelopes: Vec::new(),
                     policy: Vec::new(),
+                    authority: None,
                 }),
                 other => other.clone(),
             };

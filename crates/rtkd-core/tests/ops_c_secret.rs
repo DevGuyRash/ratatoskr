@@ -334,7 +334,6 @@ async fn seed(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
-        authority: None,
         activation: None,
         grants: Vec::new(),
     }
@@ -385,6 +384,7 @@ async fn seed(
                 relay_signers: Vec::new(),
                 activation: None,
                 recipient_root: None,
+                held_before: false,
             },
         )
         .await
@@ -1663,7 +1663,6 @@ async fn remote_secret(
         relays: Vec::new(),
         token: credential.token().to_bytes(),
         grant: None,
-        authority: None,
         activation: None,
         grants: Vec::new(),
     }
@@ -1710,6 +1709,7 @@ async fn remote_secret(
                 relay_signers: Vec::new(),
                 activation: None,
                 recipient_root: None,
+                held_before: false,
             },
         )
         .await

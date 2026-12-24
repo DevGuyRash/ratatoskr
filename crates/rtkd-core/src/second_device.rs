@@ -71,6 +71,8 @@ const HANDOVER: StatementClass =
 pub struct Invitation {
     pub link: LinkInvitation,
     pub broker: RemoteBrokerProvision,
+    /// The log the identity it gets is proved in.
+    pub log: rtk_sdk::KtTrust,
     /// The set in force, and which of its keys the daemon holds and would replace.
     pub controllers: Option<(ControllerSet, Vec<ControllerKeyId>)>,
 }
@@ -286,6 +288,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     let invitation = Invitation {
         link: endpoint.link_invitation().await.map_err(domain)?,
         broker: runtime.broker_provision().await?,
+        log: endpoint.kt_trust().clone(),
         controllers,
     };
     text(&Signed::sign(invitation, &device_key(runtime)?).map_err(domain)?)
@@ -310,14 +313,23 @@ pub async fn join(state: &Path) -> Result<()> {
         return print(&serde_json::json!({ "handover": answer, "code": code }));
     }
     let invitation = invitation(&read().await?)?;
-    let runtime = begin(state, &invitation.statement.broker).await?;
+    let runtime = begin(
+        state,
+        &invitation.statement.broker,
+        &invitation.statement.log,
+    )
+    .await?;
     let host = host_mark(invitation.statement.link.principal);
     let (answer, code) = answer(&runtime, invitation, host).await?;
     print(&serde_json::json!({ "handover": answer, "code": code }))
 }
 
 /// Open `state` as a person's own device, which no daemon ever serves an agent from.
-pub(crate) async fn begin(state: &Path, broker: &RemoteBrokerProvision) -> Result<EndpointRuntime> {
+pub(crate) async fn begin(
+    state: &Path,
+    broker: &RemoteBrokerProvision,
+    log: &rtk_sdk::KtTrust,
+) -> Result<EndpointRuntime> {
     if state.join("endpoint.db").try_exists()? && !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -329,6 +341,10 @@ pub(crate) async fn begin(state: &Path, broker: &RemoteBrokerProvision) -> Resul
     std::fs::write(
         state.join("remote-broker.rce"),
         rtk_codec::to_vec(broker).map_err(domain)?,
+    )?;
+    std::fs::write(
+        state.join("kt-trust.rce"),
+        rtk_codec::to_vec(log).map_err(domain)?,
     )?;
     EndpointRuntime::open(state).await
 }
@@ -482,6 +498,23 @@ pub async fn revoke_as_root(
     let request = rtk_api::dto::DeviceRequest { device };
     asked_as_root::<rtk_api::ops::DeviceRevoke>(service, &request).await?;
     print(&serde_json::json!({ "removed": device }))
+}
+
+/// As root, expel `member` from the organization that the installed `service` runs.
+#[cfg(target_os = "linux")]
+pub async fn expel_as_root(
+    service: crate::service::Service,
+    member: rtk_types::PrincipalId,
+) -> Result<()> {
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(rtk_api::dto::EnrollLink::Expel { principal: member }),
+    };
+    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    print(&serde_json::json!({ "expelled": member, "note": result.note }))
 }
 
 /// As root, object to the recovery of the installed `service`'s principal that is shown under

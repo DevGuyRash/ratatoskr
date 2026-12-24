@@ -210,16 +210,7 @@ async fn a_shared_view_is_not_counted_for_a_refusal_known_beforehand() {
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
     let phone = bob.link_device(&pki, 4203).await;
-    alice
-        .endpoint
-        .record_principal(bob.facts.clone())
-        .await
-        .unwrap();
-    phone
-        .endpoint
-        .record_principal(alice.facts.clone())
-        .await
-        .unwrap();
+    introduce(&alice, &phone).await;
     let c = BrokerClient::start(phone.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();
     join(&pki, &alice, &a, &phone, space).await;

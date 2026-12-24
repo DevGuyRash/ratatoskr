@@ -167,6 +167,7 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
             handle,
             envelopes: Vec::new(),
             policy: vec![1, 2, 3],
+            authority: None,
         }),
     );
     compose.derivative_policy = DerivativePolicy {

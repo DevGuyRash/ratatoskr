@@ -120,30 +120,35 @@ fn aad(custodian: X25519Public, declaration: &str) -> Vec<u8> {
 impl Custodian {
     /// Back up this custodian's keys and the secrets it holds, sealed to `recovery`, on the
     /// user's opt-in with the exact declaration (`ceremony-required` otherwise). A revoked,
-    /// burned or expired secret, and any with a partitioned budget slice, is left out. Returns
+    /// burned or expired secret, any with a partitioned budget slice, and any not named in
+    /// `standing` with its generation is left out: only the endpoint knows whether an end, or a
+    /// newer value, is on its way here. Returns
     /// the backup and the secrets in it, with their spaces.
     pub async fn backup_custody(
         &self,
         recovery: X25519Public,
         declaration: &str,
+        standing: &std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
     ) -> Result<(CustodyBackup, Vec<(SecretHandleId, SpaceId)>)> {
         let keys = self.inner.keys.backup(recovery, declaration)?;
         let now = self.now();
         let (records, retired) = self
             .read(|state, _| {
-                let (kept, retired): (Vec<_>, Vec<_>) =
-                    state.handles.values().cloned().partition(|record| {
-                        record.envelope.is_some()
-                            && record.bundle.policy.budget.mode.backed_up()
-                            && record.state.live(&record.bundle.policy, now, now).is_ok()
-                    });
-                Ok((
-                    kept,
-                    retired
-                        .into_iter()
-                        .map(|record| record.bundle.policy.handle)
-                        .collect::<Vec<_>>(),
-                ))
+                let (mut kept, mut retired) = (Vec::new(), Vec::new());
+                for record in state.handles.values() {
+                    let policy = &record.bundle.policy;
+                    let backed_up = policy.budget.mode.backed_up();
+                    if record.state.live(policy, now, now).is_err()
+                        || record.envelope.is_some() && !backed_up
+                    {
+                        retired.push(policy.handle);
+                    } else if record.envelope.is_some()
+                        && standing.contains(&(policy.handle, policy.generation))
+                    {
+                        kept.push(record.clone());
+                    }
+                }
+                Ok((kept, retired))
             })
             .await?;
         let mut held = Vec::with_capacity(records.len());
@@ -158,6 +163,7 @@ impl Custodian {
                     handle: self.render(&record).await?,
                     envelopes: vec![envelope],
                     policy: record.bundle.encode()?,
+                    authority: record.authority.clone(),
                 },
                 facts: AcceptFacts {
                     creator_root: record.creator_root,
@@ -168,6 +174,7 @@ impl Custodian {
                     relay_signers: record.relay_signers.clone(),
                     activation: None,
                     recipient_root: record.recipient_root,
+                    held_before: false,
                 },
             });
         }

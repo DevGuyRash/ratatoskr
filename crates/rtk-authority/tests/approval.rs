@@ -77,9 +77,16 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     a.enroll(issued.ticket.id, issued.token, proof, None)
         .await
         .unwrap();
-    let body = ControllerStatementBody::Reveal {
-        secret: SecretHandleId::from_bytes([5; 16]),
+    let expiry = f.clock.now().saturating_add(DurationMs::from_days(30));
+    let carried_by = |operator: &str| ControllerStatementBody::BridgeOptIn {
+        target: BridgeTarget::Platform {
+            platform: "slack".into(),
+            operator: operator.into(),
+        },
+        space: None,
+        expiry,
     };
+    let body = carried_by("Acme Bridges");
     let manifest = ConsentManifest {
         principal: subject,
         version: 1,
@@ -109,12 +116,7 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         permitted_bodies: vec![body.clone()],
         approvers: vec![security],
     };
-    assert!(
-        reviewed
-            .render()
-            .unwrap()
-            .contains(&SecretHandleId::from_bytes([5; 16]).to_string())
-    );
+    assert!(reviewed.render().unwrap().contains("Acme Bridges"));
     let confirmation = confirm(
         &f,
         reviewed.proposal().unwrap(),
@@ -188,9 +190,7 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             .unwrap()
     );
     let mut outside = statement.clone();
-    outside.body = ControllerStatementBody::Reveal {
-        secret: SecretHandleId::from_bytes([6; 16]),
-    };
+    outside.body = carried_by("Somebody Else");
     request.statement =
         SignedControllerStatement::sign_ed25519(outside.clone(), &[&operator_key]).unwrap();
     request.confirmation = Some(confirm(
@@ -217,6 +217,22 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             .unwrap()
             .verify_ed25519(&service)
             .unwrap()
+    );
+    // Nobody can say what a statement is about that names its subject by an ID alone, so nobody
+    // approves it here, whatever they confirmed.
+    let mut unreadable = statement.clone();
+    unreadable.body = ControllerStatementBody::Reveal {
+        secret: SecretHandleId::from_bytes([6; 16]),
+    };
+    assert_eq!(
+        render_approval(&unreadable).unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    request.statement =
+        SignedControllerStatement::sign_ed25519(unreadable, &[&operator_key]).unwrap();
+    assert_eq!(
+        a.cosign(request.clone()).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
     );
     // A 60-day-old reviewed version can renew routine allowances without another ceremony.
     f.clock.advance(DurationMs::from_days(60));

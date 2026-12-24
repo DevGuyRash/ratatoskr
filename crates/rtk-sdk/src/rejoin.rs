@@ -385,12 +385,11 @@ impl Endpoint {
                     }));
                 }
             }
-            // The execution-evidence journal cannot be read back from the broker by this
-            // library, so it cannot be shown complete: every effect this endpoint touched without
-            // a recorded outcome is an evidence gap (§4.6 rules 97–98, spec 02 §4.5 step 10). E3
-            // effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
-            // resolved by lookup only. Effects it never logged are gaps too when claimed again
-            // (a claim above the first generation without evidence is never re-executed).
+            // Every effect this endpoint touched without a recorded outcome is an evidence gap,
+            // unless the journal just replayed covers it (§4.6 rules 97–98, spec 02 §4.5 step 10).
+            // E3 effects stay `outcome-unknown: evidence-gap` for the reconciler; E2 effects are
+            // resolved by lookup only. Effects it never logged are gaps too when claimed again (a
+            // claim above the first generation without evidence is never re-executed).
             crate::effect::mark_evidence_gaps(ctx)?;
             state.resync_pending = false;
             ctx.tx.put(kind::SINGLETON, REJOIN, &state)
@@ -677,17 +676,23 @@ impl Endpoint {
     /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to
     /// sign a leave with, so it gives up the readmission, and the space no longer holds E2/E3
     /// work in the others. It is the way out of a space that nobody is left to readmit it to.
-    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<()> {
+    ///
+    /// Returns whether it was alone there. Otherwise its old leaf stays until a member removes it,
+    /// and so does what it gave there after the backup it was restored from, which it knows nothing
+    /// of.
+    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<bool> {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
             if record.state != SpaceState::Rejoining {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
+            let alone = stranded(ctx, &record)?;
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
-            ctx.tx.delete(FLOW, space.as_bytes())
+            ctx.tx.delete(FLOW, space.as_bytes())?;
+            Ok(alone)
         })
         .await
     }

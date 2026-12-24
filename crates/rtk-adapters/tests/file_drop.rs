@@ -58,6 +58,7 @@ fn secret_file_bytes_contain_only_the_handle() {
             },
         }],
         policy: b"secret-policy-sentinel".to_vec(),
+        authority: None,
     };
     let handle = secret.handle.id().to_string();
     let message = common::dispatch(Payload::Secret(secret), WakeLevel::None);

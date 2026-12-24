@@ -42,8 +42,8 @@ struct Permission {
     exchange: Option<Exchange>,
     /// The space's admission agent gave it, so it rests on the rule (§13.2).
     by_rule: bool,
-    /// The one commit this yes ordered itself: it takes out a device of theirs that was admitted
-    /// and never joined, and does not end what was decided together with it.
+    /// The one removal of this person that does not end this yes: the yes ordered it itself, to take
+    /// out a device of theirs that never joined, or it was under way before the yes was given.
     ordered: Option<OutboxId>,
 }
 
@@ -70,6 +70,7 @@ pub(crate) fn give(
     invitation: &Signed<Invitation>,
     exchange: Option<Exchange>,
     by_rule: bool,
+    ordered: Option<OutboxId>,
 ) -> Result<()> {
     let statement = &invitation.statement;
     let (space, person) = (statement.space, statement.invitee);
@@ -85,7 +86,7 @@ pub(crate) fn give(
         until: exchange.map_or(statement.expires, |of| of.until.min(statement.expires)),
         exchange,
         by_rule,
-        ordered: None,
+        ordered,
     };
     let key = key(space, person, &space::invitation_digest(invitation)?);
     ctx.tx.put(PERMISSION, &key, &permission)
@@ -198,15 +199,17 @@ pub(crate) fn is_open(
 ) -> Result<bool> {
     Ok(open_until(ctx, space, person, invitation)?.is_some())
 }
-/// Until when it does.
+/// Until when it does, and which removal does not end it.
 pub(crate) fn open_until(
     ctx: &Ctx<'_>,
     space: SpaceId,
     person: PrincipalId,
     invitation: &InvitationDigest,
-) -> Result<Option<Timestamp>> {
+) -> Result<Option<(Timestamp, Option<OutboxId>)>> {
     let held: Option<Permission> = ctx.tx.get(PERMISSION, &key(space, person, invitation))?;
-    Ok(held.map(|held| held.until).filter(|until| ctx.now < *until))
+    Ok(held
+        .filter(|held| ctx.now < held.until)
+        .map(|held| (held.until, held.ordered)))
 }
 /// Whether the yes given in the exchange `request` still lets anybody in.
 pub(crate) fn exchange_open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
@@ -311,12 +314,12 @@ pub(crate) fn end_elsewhere(ctx: &mut Ctx<'_>, space: SpaceId, person: Principal
         return Err(Outcome::NotFound.into());
     }
     end(ctx, space, Which::Person(person))?;
+    // What they asked and nobody decided is no permission: it stays for whoever may decide it.
     let payload = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
         name: ENDED_CONTROL.into(),
         body: rtk_codec::to_vec(&AdmissionsEnded { person })?,
     });
-    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload))?;
-    crate::join_flow::end_requests(ctx, space, Some(person))
+    crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload)).map(drop)
 }
 /// Another member ended what lets a person in. It changes nothing members agree on: whether it is
 /// heeded is each device's own matter.
@@ -335,7 +338,9 @@ pub(crate) fn apply_ended(
     if author.principal == ctx.principal()?
         || policy.holds_at(author.principal, "space:admin", ctx.now)
     {
-        ended_for(ctx, space, Some(person))?;
+        crate::contact::note_ended(ctx, space, person, author.principal)?;
+        ctx.tx
+            .delete_prefix(PERMISSION, &of_person(space, person))?;
     }
     Ok(())
 }

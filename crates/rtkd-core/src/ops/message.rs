@@ -129,6 +129,12 @@ pub(super) async fn dispatch(
                 .endpoint()
                 .send_idempotent(compose, input.idempotency_key, intent)
                 .await;
+            if let Err(error) = &queued_send
+                && error.outcome() == Outcome::PolicyDenied
+                && let Some(reason) = stopped(&endpoint, input.space).await
+            {
+                return Err(Error::refused(Outcome::PolicyDenied, reason));
+            }
             // A one-command client shuts its daemon down as soon as we reply. Let the
             // resumed local sequencer acknowledge the message while it is still running. Whoever
             // asks to wake somebody waits for a remote one too: only its answer says whether it
@@ -425,11 +431,13 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
+            // Refused here where the message may not be burned, before anything ends.
             let signed = endpoint
                 .endpoint()
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
+            crate::secret_ends::burning(&context, &endpoint, input.message).await?;
             let client = endpoint.sequencer().await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             crate::api::completed(
@@ -754,6 +762,24 @@ async fn progress_send(
     .await
 }
 
+/// Why nothing can be sent to `space` from here, where its state says so.
+async fn stopped(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> Option<&'static str> {
+    use rtk_sdk::SpaceState;
+    match endpoint.endpoint().space_info(space).await.ok()?.state {
+        SpaceState::Removed | SpaceState::Leaving => {
+            Some("you left this space or were removed from it. A member has to invite you again")
+        }
+        SpaceState::Closed => Some("this space was closed for good"),
+        SpaceState::Contradicted => Some(
+            "this space stopped, because what this device received of it does not fit together. `rtk space recovery SPACE` shows the evidence and how to go on",
+        ),
+        SpaceState::Rejoining => {
+            Some("this device was restored and waits until a member lets it into the space again")
+        }
+        SpaceState::Active | SpaceState::PendingPublication => None,
+    }
+}
+
 pub(super) fn intent_digest<T: serde::Serialize>(
     operation: OperationId,
     input: &T,
@@ -793,7 +819,14 @@ pub(super) async fn queued_changes(
                     Some("PRD §7.7: queued; it is sent once a comparison verifies the space"),
                 );
             }
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            crate::api::reported(
+                operation,
+                Outcome::DurablyQueued,
+                None,
+                Some(
+                    "saved here, and it goes out by itself: do not send it again. `rtk daemon status` shows whether the broker runs",
+                ),
+            )
         }
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)

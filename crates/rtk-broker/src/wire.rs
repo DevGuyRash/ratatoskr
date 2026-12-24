@@ -117,6 +117,8 @@ pub mod ops {
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
     pub const AUTHORITY_ACK: &str = "authority.ack";
+    /// [`SecretRevocationAck`](super::SecretRevocationAck).
+    pub const SECRET_REVOCATION_ACK: &str = "authority.secret-revocation-ack";
     /// [`PushRegister`](super::PushRegister).
     pub const PUSH_REGISTER: &str = "push.register";
     /// [`CardPublish`](super::CardPublish).
@@ -958,6 +960,21 @@ pub struct AuthorityAck {
     pub deduplicated: bool,
 }
 
+/// The answer to a revocation of a secret (§7.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretRevocationAck {
+    /// The end is in the space's authority journal, at this position.
+    Committed {
+        /// The journal position.
+        position: u64,
+    },
+    /// No device of the asking principal is in the space, so nothing is journaled: what it gave
+    /// there ended for each holder with the removal. An answer, so that no refusal, whatever its
+    /// cause, can be taken for it.
+    NoneOfYours,
+}
+
 /// A push platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1532,6 +1549,11 @@ frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
 frame_body!(QuietHoursRead, AUTHORITY_CAP, ops::QUIET_HOURS_READ);
 frame_body!(QuietHoursCurrent, AUTHORITY_CAP, ops::QUIET_HOURS_CURRENT);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
+frame_body!(
+    SecretRevocationAck,
+    AUTHORITY_CAP,
+    ops::SECRET_REVOCATION_ACK
+);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
 frame_body!(CardRead, AUTHORITY_CAP, ops::CARD_READ);

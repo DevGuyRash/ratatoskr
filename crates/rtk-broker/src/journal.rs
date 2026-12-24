@@ -1243,6 +1243,12 @@ pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::
         RevocationTarget::Device { device, .. } => revoked_device_key(*device),
         RevocationTarget::Principal(_) => revoked_principal_key(),
         RevocationTarget::Secret { handle, .. } => state_key("revoked-secret", handle.as_bytes()),
+        RevocationTarget::SecretThrough {
+            handle, through, ..
+        } => state_key(
+            "ended-secret-generations",
+            &[handle.as_bytes().as_slice(), &through.0.to_be_bytes()].concat(),
+        ),
         RevocationTarget::ExternalBinding { key, .. } => {
             state_key("revoked-binding", key.as_bytes())
         }
@@ -1251,7 +1257,9 @@ pub(crate) fn revocation_state(target: &RevocationTarget) -> (Scope, rtk_proto::
         RevocationTarget::Device { principal, .. }
         | RevocationTarget::ExternalBinding { principal, .. }
         | RevocationTarget::Principal(principal) => Scope::Principal(*principal),
-        RevocationTarget::Secret { space, .. } => Scope::Space(*space),
+        RevocationTarget::Secret { space, .. } | RevocationTarget::SecretThrough { space, .. } => {
+            Scope::Space(*space)
+        }
     };
     (scope, key)
 }

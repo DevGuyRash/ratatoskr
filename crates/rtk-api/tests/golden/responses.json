@@ -324,7 +324,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.list/2"
+    "schema": "cli.json.bridge.list/3"
   },
   "bridge.proposals": {
     "operation": "bridge.proposals",
@@ -1032,7 +1032,9 @@
     "operation": "device.get",
     "reply": {
       "result": {
-        "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ=="
+        "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ==",
+        "device": "device:ambqgaydambqgaydambqgaydam",
+        "this_device": true
       },
       "status": "completed"
     },
@@ -1044,7 +1046,9 @@
       "result": {
         "items": [
           {
-            "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ=="
+            "certificate": "AglzaWduYXR1cmVApQ2Aapy58zXCCmCn31qePXNn/XpY2Siwn4toKR6O6Ghtm5uUZ26nHCcenHEeudW+Fv5Wbqx1OSr3WeUS9E5MBQlzdGF0ZW1lbnQHBmRldmljZSFkZXZpY2U6YW1icWdheWRhbWJxZ2F5ZGFtYnFnYXlkYW0JaXNzdWVkX2F0gNjBoow0CXByaW5jaXBhbCRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUKZGV2aWNlX2tleRChhg7gH6Da0XVDtB+lb04JhwgQABn1987B/FmyzA/sC2FkbWl0dGVkX2J5BmRldmljZSFkZXZpY2U6YXFjYWliYWVhcWNhaWJhZWFxY2FpYmFlYXELa2V5X2N1c3RvZHkOcHJpbmNpcGFsLWhlbGQMY2xpZW50X2NsYXNzBm5hdGl2ZQ==",
+            "device": "device:ambqgaydambqgaydambqgaydam",
+            "this_device": true
           }
         ],
         "next_cursor": "page-2"
@@ -1134,7 +1138,8 @@
             "infrastructure": "Example Cloud"
           }
         ],
-        "untrusted_note": "Please admit me"
+        "untrusted_note": "Please admit me",
+        "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
       },
       "status": "completed"
     },
@@ -1166,7 +1171,8 @@
                 "infrastructure": "Example Cloud"
               }
             ],
-            "untrusted_note": "Please admit me"
+            "untrusted_note": "Please admit me",
+            "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           }
         ],
         "next_cursor": "page-2"
@@ -1197,7 +1203,14 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ]
       },
       "status": "completed"
     },
@@ -1298,7 +1311,14 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ]
       },
       "status": "completed"
     },
@@ -7565,7 +7585,8 @@
           "granted": "none",
           "requested": "normal",
           "tier": "E"
-        }
+        },
+        "receipts": []
       },
       "status": "completed"
     },
@@ -8052,7 +8073,8 @@
             "handle": "builder@example.org",
             "kind": "human",
             "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "who": "`builder@example.org` (principal:aaaaaaaaaaaaaaaaaaaaaaaaaa), a person of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           },
           "space_name": "Example"
         },
@@ -9796,7 +9818,14 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ]
       },
       "status": "completed"
     },
@@ -9824,7 +9853,14 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ]
       },
       "status": "completed"
     },
@@ -9852,7 +9888,14 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ]
       },
       "status": "completed"
     },
@@ -9949,7 +9992,14 @@
               "verified_at": 1000,
               "required_within": 3600000,
               "content_held": false
-            }
+            },
+            "size_buckets": [
+              256,
+              1024,
+              4096,
+              16384,
+              65536
+            ]
           }
         ],
         "next_cursor": "page-2"
@@ -10071,7 +10121,14 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ]
       },
       "status": "completed"
     },
@@ -10231,7 +10288,14 @@
           "verified_at": 1000,
           "required_within": 3600000,
           "content_held": false
-        }
+        },
+        "size_buckets": [
+          256,
+          1024,
+          4096,
+          16384,
+          65536
+        ]
       },
       "status": "completed"
     },
@@ -10357,7 +10421,14 @@
             "verified_at": 1000,
             "required_within": 3600000,
             "content_held": false
-          }
+          },
+          "size_buckets": [
+            256,
+            1024,
+            4096,
+            16384,
+            65536
+          ]
         }
       },
       "status": "completed"
@@ -10564,7 +10635,8 @@
             "label": "sealed",
             "history": "none",
             "without_separation": true,
-            "confidentiality": "sealed"
+            "confidentiality": "sealed",
+            "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           }
         ],
         "sent": [
@@ -10672,6 +10744,19 @@
         "expires": 5000,
         "notices": [
           "notice"
+        ],
+        "spaces": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "build",
+            "messages": 1,
+            "omitted": [
+              {
+                "reason": "burn-class",
+                "messages": 2
+              }
+            ]
+          }
         ]
       },
       "status": "completed"
@@ -10685,7 +10770,20 @@
         "contacts": 2,
         "consent": true,
         "messages": 1,
-        "expires": 5000
+        "expires": 5000,
+        "spaces": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "build",
+            "messages": 1,
+            "omitted": [
+              {
+                "reason": "not-restored",
+                "messages": 1
+              }
+            ]
+          }
+        ]
       },
       "status": "completed"
     },
@@ -10943,7 +11041,8 @@
               "directory": "/var/lib/agent/inbox",
               "messages": 0,
               "outcome": null,
-              "protection": "only this account writes here"
+              "protection": "only this account writes here",
+              "withheld": 1
             }
           }
         ]
@@ -10982,7 +11081,8 @@
             "seq": 7,
             "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
-        ]
+        ],
+        "named": []
       },
       "status": "completed"
     },

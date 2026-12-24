@@ -458,6 +458,24 @@ async fn either_side_may_be_away_for_hours() {
     team.close().await;
 }
 
+/// A daemon that ran for a while without doing anything else holds stale authority. It reads what
+/// counts now before it admits somebody, and does not wait for a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inviter_that_was_idle_admits_all_the_same() {
+    let _serial = FAILPOINTS.lock().await;
+    let start = SystemClock.now().as_millis() - DurationMs::from_hours(1).as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let team = Team::new_on(clock.clone(), 7491, 2).await;
+    clock.advance(DurationMs::from_mins(20));
+    let alice = &team.members[ALICE].endpoint;
+    assert!(alice.require_fresh_authority().await.is_err());
+    team.invite(ALICE, BOB).await;
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expired_invitation_admits_nobody() {
     let _serial = FAILPOINTS.lock().await;
@@ -638,6 +656,90 @@ async fn an_invitation_that_replaces_a_dead_device_ends_like_any_other() {
             .await;
         team.close().await;
     }
+}
+
+/// Alice removes Bob, and invites him again before that removal left her device: the invitation is
+/// what she decided last, so the removal does not end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_made_while_a_removal_is_under_way_counts() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7481, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.settled(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    let alice = &team.members[ALICE].endpoint;
+    let removal = alice
+        .queue_native_removal(team.space, team.members[BOB].device)
+        .await
+        .unwrap();
+    team.invite(ALICE, BOB).await;
+    let committed = alice.commit_native_change(&team.clients[ALICE], removal);
+    committed.await.unwrap();
+    let bob = &team.members[BOB].endpoint;
+    sdk::eventually(bob, || async { !team.is_in(BOB).await }).await;
+    team.until("Bob's return", async || team.is_in(BOB).await)
+        .await;
+    team.close().await;
+}
+
+/// Alice and Bob both invited Carol. Alice, who administers the space, withdraws hers, and with it
+/// ends Bob's: Carol is in by neither, and Bob reads who ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrators_withdrawal_ends_what_another_member_sent_too() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7491, 3).await;
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    team.settled(ALICE, BOB).await;
+    let (alice, bob) = (&team.members[ALICE], &team.members[BOB]);
+    let rights = ["read", "send", "invite"].map(|right| rtk_policy::Right::new(right).unwrap());
+    let given = alice
+        .endpoint
+        .extend_authority(
+            &team.clients[ALICE],
+            team.space,
+            bob.principal,
+            rights.into(),
+        )
+        .await
+        .unwrap();
+    let accepted = team.clients[ALICE].wait_accepted(given, sdk::WAIT).await;
+    let accepted = accepted.unwrap();
+    sdk::eventually(&bob.endpoint, || async {
+        let info = bob.endpoint.space_info(team.space).await.unwrap();
+        info.cursor >= accepted
+    })
+    .await;
+    team.invite(ALICE, CAROL).await;
+    team.invite(BOB, CAROL).await;
+    let carol = &team.members[CAROL];
+    team.until("both invitations", async || {
+        carol.endpoint.airlock().await.unwrap().len() == 2
+    })
+    .await;
+    let withdrawn = alice
+        .endpoint
+        .withdraw_invitation(team.space, carol.principal)
+        .await;
+    assert_eq!(withdrawn.unwrap(), rtk_sdk::Withdrawn::OnItsWay);
+    team.until("the end of both", async || {
+        carol.endpoint.airlock().await.unwrap().is_empty()
+    })
+    .await;
+    let sent = bob.endpoint.sent_introductions().await.unwrap();
+    let [his] = sent.as_slice() else {
+        panic!("he sent one: {sent:?}");
+    };
+    assert_eq!(his.status, IntroductionStatus::Ended(Outcome::NotAdmitted));
+    assert_eq!(his.ended_by, Some(alice.principal));
+    assert_eq!(team.status(ALICE, CAROL).await, None);
+    assert!(!team.is_in(CAROL).await);
+    team.close().await;
 }
 
 /// Bob is invited with two devices. The first is in and he is removed; the second answers what it

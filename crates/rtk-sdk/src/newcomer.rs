@@ -464,6 +464,7 @@ pub(crate) fn epoch_started(
             },
         );
     }
+    crate::secret_standing::roster_changed(ctx, space, seq, &group.members, adds)?;
     let mut record = space::load(ctx.tx, space)?;
     settle(
         &crate::join_link::holders(&record.policy, &group.members),

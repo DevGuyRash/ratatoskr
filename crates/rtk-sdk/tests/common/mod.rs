@@ -306,7 +306,10 @@ impl Pki {
 
     /// Fresh authority feed heads, as the broker would serve them.
     pub fn feeds(&self, position: u64) -> Signed<AuthorityFeeds> {
-        let now = self.now();
+        Self::feeds_at(&self.broker, self.now(), position)
+    }
+    /// The same, for whoever serves them beside the deployment.
+    pub fn feeds_at(broker: &SigningKey, now: Timestamp, position: u64) -> Signed<AuthorityFeeds> {
         Signed::sign(
             AuthorityFeeds {
                 kt_at: Some(now),
@@ -331,7 +334,7 @@ impl Pki {
                     root_hash: [position as u8; 32],
                 }),
             },
-            &self.broker,
+            broker,
         )
         .unwrap()
     }
