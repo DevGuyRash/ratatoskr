@@ -790,6 +790,7 @@ async fn explain_endpoint(
                     published_reason: revealed_rule
                         .as_ref()
                         .map(|rule| format!("{} ({:?})", rule.subject, rule.action)),
+                    meaning: None,
                 },
             })
             .collect();

@@ -6,7 +6,7 @@
 //! and answer that it knows of no such member. Nobody signed that, so the space stays as it was here
 //! and stands still, as it does where a broker lost its record.
 
-use rtk_types::{PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -16,6 +16,8 @@ use crate::{Result, contradiction};
 
 /// The last removal of this device that a member signed, by space.
 const REMOVAL: &str = "own-removal";
+/// The commit that last took another device out of a space, by space and device.
+const DEPARTED: &str = "member-departed";
 
 /// Why this device is no member of a space any more, or may not be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,21 @@ pub(crate) fn note(
 /// This device is in `space` again, or gave it up by itself: an earlier removal is over.
 pub(crate) fn forget(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(REMOVAL, space.as_bytes())
+}
+
+fn departed_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), device.as_bytes()].concat()
+}
+
+/// The commit at `seq` takes `device` out of `space`.
+pub(crate) fn departed(tx: &Tx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -> Result<()> {
+    tx.put(DEPARTED, &departed_key(space, device), &seq)
+}
+
+/// Whether this device saw `device` leave `space` after the item at `seq`.
+pub(crate) fn left_after(tx: &Tx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -> Result<bool> {
+    let left: Option<Seq> = tx.get(DEPARTED, &departed_key(space, device))?;
+    Ok(left.is_some_and(|left| seq < left))
 }
 
 pub(crate) fn of(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<Removal>> {

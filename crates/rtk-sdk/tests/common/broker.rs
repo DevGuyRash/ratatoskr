@@ -558,6 +558,14 @@ where
         self.inner.forward_receipts.store(true, Ordering::SeqCst);
     }
 
+    /// Hand `receipts` to the connected `device`, whoever may have reported them.
+    pub async fn hand_receipts(&self, device: DeviceId, receipts: Vec<Signed<rtk_proto::Receipt>>) {
+        let frame = Frame::wrap(0, &Receipts { receipts }).unwrap();
+        let state = self.inner.state.lock().await;
+        let handle = state.sessions.values().find(|held| held.device == device);
+        handle.unwrap().outbound.try_send(frame).unwrap();
+    }
+
     /// Receipts endpoints reported.
     pub fn receipts(&self) -> u64 {
         self.inner.receipts.load(Ordering::SeqCst)

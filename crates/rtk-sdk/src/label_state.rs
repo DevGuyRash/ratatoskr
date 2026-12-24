@@ -172,10 +172,6 @@ fn refused(error: rtk_labels::Error) -> SdkError {
 fn admission_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
-/// Whether `device` was ever admitted to `space`, as far as this device saw.
-pub(crate) fn was_admitted(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
-    tx.exists(ADMISSION, &admission_key(space, device))
-}
 pub(crate) fn record_admission(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,

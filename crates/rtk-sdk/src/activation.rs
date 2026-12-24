@@ -10,6 +10,9 @@
 //! The unread index lists the messages an agent has not acknowledged and the wake tier that
 //! presented each one, so a briefing shows a message's content once.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
 use rtk_types::{
     ActivationId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq,
@@ -291,6 +294,8 @@ pub(crate) fn keep_receipt(tx: &Tx<'_>, receipt: &Signed<Receipt>) -> Result<()>
 /// Record the receipts a broker forwarded for this principal's own messages (§9.2). Each is
 /// checked against the issuing device's certificate; the broker's word for one is not enough.
 pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>) -> Result<()> {
+    // Reading a roster loads the space's MLS group, and a page of reports is about one space.
+    let mut rosters = BTreeMap::new();
     for receipt in receipts {
         let rtk_proto::Issuer::Device(device) = receipt.statement.issuer() else {
             continue;
@@ -310,7 +315,12 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         if held.as_ref() == Some(&receipt) {
             continue;
         }
-        if issued_by_member(ctx, message.space, device, &receipt)? {
+        let roster = match rosters.entry(message.space) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
+        };
+        let member = roster.iter().find(|member| member.device == device);
+        if issued_by_member(ctx, *message, device, member, &receipt)? {
             keep_receipt(ctx.tx, &receipt)?;
         } else {
             tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
@@ -319,24 +329,25 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
     Ok(())
 }
 
-/// Whether `device` signed `receipt` as a member of `space`. One that has left since still
-/// answers for what it said before.
+/// Whether `device` signed `receipt` as a member who could receive `message`; `member` is what the
+/// space has of it now. One that has left since still answers for what was sent before that, and
+/// one that changed its key since for what it signed with the earlier one.
 fn issued_by_member(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    ctx: &Ctx<'_>,
+    message: MessageRef,
     device: DeviceId,
+    member: Option<&rtk_proto::DeviceCertificate>,
     receipt: &Signed<Receipt>,
 ) -> Result<bool> {
-    let member = space::roster(ctx, space)?
-        .into_iter()
-        .find(|certificate| certificate.device == device);
-    if let Some(member) = member {
-        return Ok(receipt.verify(&member.device_key).is_ok());
-    }
-    if !crate::label_state::was_admitted(ctx.tx, space, device)? {
-        return Ok(false);
-    }
-    let Some(principal) = crate::facts::principal_of(ctx.tx, device)? else {
+    let principal = match member {
+        Some(member) if receipt.verify(&member.device_key).is_ok() => return Ok(true),
+        Some(member) => Some(member.principal),
+        None if crate::removal::left_after(ctx.tx, message.space, device, message.seq)? => {
+            crate::facts::principal_of(ctx.tx, device)?
+        }
+        None => None,
+    };
+    let Some(principal) = principal else {
         return Ok(false);
     };
     let (at, trust) = (receipt.statement.observed_at(), &ctx.inner.trust);
