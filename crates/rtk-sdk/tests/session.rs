@@ -334,9 +334,13 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
             .is_empty()
     );
     a.close().await;
+    // The first broker never had the other space, so that one was lost there meanwhile. Here it is
+    // whole, and this one is short.
     let a = BrokerClient::start(alice.endpoint.clone(), restored.connector());
     eventually(&alice.endpoint, || async {
-        alice.endpoint.broker_regressed()
+        let here = alice.endpoint.trouble(space).await.unwrap().regressions;
+        let there = alice.endpoint.trouble(other).await.unwrap().regressions;
+        !here.is_empty() && there.is_empty() && alice.endpoint.broker_regressed()
     })
     .await;
     a.close().await;
