@@ -20,6 +20,17 @@ pub(super) async fn dispatch(
             ) {
                 return Err(Error::malformed("key binding statement"));
             }
+            // It would say that this key recovers the principal, and none but the code does.
+            if matches!(
+                &statement.statement.body,
+                rtk_proto::ControllerStatementBody::RoleBinding(binding)
+                    if binding.role == rtk_proto::BindingRole::RecoverySigner
+            ) {
+                return Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "no key recovers you by itself: a FIDO2 key keeps your recovery code, with `rtkd recovery seal` on a device of your own",
+                ));
+            }
             let evidence = input
                 .evidence
                 .decode()

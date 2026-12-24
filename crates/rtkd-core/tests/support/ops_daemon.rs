@@ -149,8 +149,8 @@ impl Daemon {
         )
     }
 
-    /// The message with this text, once the daemon's broker sequenced it. A daemon that keeps
-    /// running answers a send with `durably-queued` and does not wait for that.
+    /// The message with this text, once the daemon's broker sequenced it. A send waits for that
+    /// only briefly and then answers `durably-queued`.
     pub async fn sequenced(&self, space: rtk_types::SpaceId, text: &str) -> rtk_types::MessageRef {
         let search = rtk_api::dto::SearchRequest {
             space: Some(space),

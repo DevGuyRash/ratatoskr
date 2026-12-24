@@ -19,6 +19,11 @@ struct ApiState {
     authorized: AtomicUsize,
     refused: AtomicUsize,
     redeemed: AtomicUsize,
+    /// While set, the token endpoint answers 500, also where it issued the credential.
+    loses_tokens: std::sync::atomic::AtomicBool,
+    /// The idempotency key the credential was issued under.
+    issued_under: std::sync::Mutex<Option<String>>,
+    revoked: AtomicUsize,
     /// The `max_tokens` of every chat completion asked for, in order.
     completions: std::sync::Mutex<Vec<u64>>,
     /// While set, an accepted chat completion's answer waits until the test releases it.
@@ -51,6 +56,9 @@ impl CredentialApi {
             authorized: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             redeemed: AtomicUsize::new(0),
+            loses_tokens: std::sync::atomic::AtomicBool::new(false),
+            issued_under: std::sync::Mutex::new(None),
+            revoked: AtomicUsize::new(0),
             completions: std::sync::Mutex::new(Vec::new()),
             hold: std::sync::atomic::AtomicBool::new(false),
             accepted: tokio::sync::Notify::new(),
@@ -66,6 +74,7 @@ impl CredentialApi {
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
             .route("/oauth/token", post(token))
+            .route("/oauth/settle", post(settle))
             .route("/v1/chat/completions", post(chat_completion))
             .with_state(state.clone());
         Self {
@@ -114,6 +123,14 @@ impl CredentialApi {
         self.state.hold.store(false, Ordering::SeqCst);
         self.state.release.notify_one();
     }
+    /// From now on the token endpoint's answers are lost: it issues, and answers 500.
+    pub fn lose_tokens(&self) {
+        self.state.loses_tokens.store(true, Ordering::SeqCst);
+    }
+    /// How many issued credentials were revoked because their exchange was closed.
+    pub fn revoked(&self) -> usize {
+        self.state.revoked.load(Ordering::SeqCst)
+    }
     /// How many authorization-code redemptions issued a credential.
     pub fn redeemed(&self) -> usize {
         self.state.redeemed.load(Ordering::SeqCst)
@@ -156,7 +173,7 @@ async fn chat_completion(
 
 /// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,
 /// for the expected value as a bearer access token; every other request is `invalid_grant`.
-async fn token(State(state): State<Arc<ApiState>>, body: String) -> Json {
+async fn token(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: String) -> Json {
     let json = [(CONTENT_TYPE, "application/json")];
     let fields: std::collections::BTreeMap<&str, &str> = body
         .split('&')
@@ -183,10 +200,45 @@ async fn token(State(state): State<Arc<ApiState>>, body: String) -> Json {
             "{\"error\":\"invalid_grant\"}".into(),
         );
     }
+    *state
+        .issued_under
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = headers
+        .get("idempotency-key")
+        .and_then(|key| key.to_str().ok())
+        .map(str::to_owned);
+    if state.loses_tokens.load(Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, json, "{}".into());
+    }
     let body = serde_json::json!({
         "access_token": value, "token_type": "Bearer", "expires_in": 3600
     });
     (StatusCode::OK, json, body.to_string())
+}
+/// The issuer's settlement endpoint (docs/operations.md, "When an exchange ends without an
+/// answer"): it revokes what was issued under the key and says so.
+async fn settle(State(state): State<Arc<ApiState>>, body: String) -> Json {
+    let key = body
+        .split('&')
+        .find_map(|field| field.strip_prefix("idempotency_key="))
+        .unwrap_or_default();
+    let mut issued = state
+        .issued_under
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let credential = if issued.as_deref() == Some(key) {
+        *issued = None;
+        state.revoked.fetch_add(1, Ordering::SeqCst);
+        "revoked"
+    } else {
+        "never-issued"
+    };
+    let body = serde_json::json!({"idempotency_key": key, "credential": credential});
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
 }
 async fn resource(
     State(state): State<Arc<ApiState>>,

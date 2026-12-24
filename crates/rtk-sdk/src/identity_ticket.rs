@@ -558,8 +558,8 @@ impl Endpoint {
         self.redeem_claim(claim, authority, None).await
     }
 
-    /// As [`Self::redeem_enrollment_ticket`], with the ticket judged at `at` where its use was
-    /// decided then.
+    /// As [`Self::redeem_enrollment_ticket`]. `at` is for a ticket behind a link, whose use was
+    /// taken and judged then.
     pub(crate) async fn redeem_claim(
         &self,
         claim: TicketClaim,
@@ -584,6 +584,9 @@ impl Endpoint {
                 } else {
                     Err(not_usable())
                 };
+            }
+            if at.is_none() && crate::link_enroll::behind_link(ctx, id)? {
+                return Err(not_usable());
             }
             let (ticket, principal, enrolled) = enrollable(ctx, &claim, at.unwrap_or(ctx.now))?;
             let credential = Signed::sign(

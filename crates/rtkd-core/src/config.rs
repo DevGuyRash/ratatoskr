@@ -258,8 +258,9 @@ struct WebAuthnConfig {
 }
 /// A remote custodian (§17.5 "Any platform, remote custodian": SC-1). When configured, the
 /// daemon starts no custodian of its own and sends every gate call to this one's use API, over
-/// mutually authenticated TLS 1.3, after its signed SC-1 conformance statement verifies against
-/// the identity named here. Only file paths and public keys are configured, never a key.
+/// mutually authenticated TLS 1.3, after its signed conformance statement verifies against the
+/// identity named here. `rtkd remote-custodian connect` writes it. Only file paths and public keys
+/// are configured, never a private key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteCustodian {

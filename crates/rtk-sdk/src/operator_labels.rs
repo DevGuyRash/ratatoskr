@@ -79,7 +79,7 @@ pub(crate) fn record(
     let storage = space
         .as_ref()
         .map_or(b"broker".as_slice(), |s| s.as_bytes());
-    signed.verify(&ctx.inner.trust.broker)?;
+    let signer = signer(ctx, space, &signed)?;
     let logged = match (inclusion, release) {
         (Some(inclusion), Some(trust)) => {
             if inclusion.origin != trust.origin {
@@ -98,7 +98,7 @@ pub(crate) fn record(
             )?;
             rtk_kt::verify_operator_statement(
                 &signed,
-                &ctx.inner.trust.broker,
+                &signer,
                 &freshness,
                 inclusion.log_index,
                 &inclusion.inclusion_proof,
@@ -179,6 +179,26 @@ pub(crate) fn record(
     )?;
     ctx.tx.put("label-operator-parties", storage, &parties)?;
     ctx.tx.put("label-operator-effects", storage, &effects)
+}
+
+/// Which broker made `signed`: this endpoint's own or, in a space, also the one that sequences it or
+/// a listed partner's (§18.1). Two brokers handle the traffic of a space with members at both, and a
+/// member that lets somebody in hands on what each of them said of itself.
+fn signer(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: Option<SpaceId>,
+    signed: &rtk_kt::SignedOperatorStatement,
+) -> Result<rtk_crypto::VerifyingKey> {
+    let mut keys = vec![ctx.inner.trust.broker];
+    if let Some(space) = space {
+        keys.push(crate::sequencer::key(ctx, space)?);
+        for org in crate::partner::orgs(ctx.tx)? {
+            keys.extend(crate::partner::find(ctx.tx, org)?.map(|partner| partner.broker.broker));
+        }
+    }
+    keys.into_iter()
+        .find(|key| signed.verify(key).is_ok())
+        .ok_or_else(|| Outcome::SignatureInvalid.into())
 }
 
 pub(crate) fn embedded(tx: &crate::store::Tx<'_>) -> Result<bool> {

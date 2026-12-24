@@ -310,6 +310,14 @@ impl Endpoint {
     /// constructor owns initial header authority (including creation's administrative right);
     /// the endpoint retains its stricter MLS policy and the authenticated membership lock.
     pub async fn publish_space(&self, client: &BrokerClient, space: SpaceId) -> Result<()> {
+        let elsewhere = self
+            .run(move |ctx| Ok(crate::sequencer::partner(ctx.tx, space)?.is_some()))
+            .await?;
+        // A partner's broker has it already, and this endpoint's own is not to make another one
+        // of the same name (§18.1).
+        if elsewhere {
+            return self.activate_published_space(space).await;
+        }
         let request = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;

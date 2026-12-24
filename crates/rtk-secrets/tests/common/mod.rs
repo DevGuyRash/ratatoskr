@@ -158,6 +158,7 @@ pub fn request(
             nonce: [nonce; 32],
             cell_key: key.verifying_key(),
             attestation: vec![1, 2, 3],
+            on_behalf_of: None,
         },
         key,
     )

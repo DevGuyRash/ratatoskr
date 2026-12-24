@@ -51,10 +51,11 @@ pub mod up;
 mod webhook;
 pub mod withdrawal;
 
-/// The background owners of one endpoint: its join exchanges and its link duties.
+/// The background owners of one endpoint: its join exchanges, its link duties and its reconciler.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
     _links: tokio_util::task::AbortOnDropHandle<()>,
+    _reconciler: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 /// Shared state made available to every family module.
@@ -101,14 +102,17 @@ impl DispatchContext {
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
         }
+        #[cfg(feature = "remote-custodian")]
+        if let Some(CustodianPeer::Remote(remote)) = &self.custodian {
+            return remote.classes(self.classes.clone());
+        }
         let mut classes = self.classes.clone();
-        if let Some(custodian) = &self.custodian {
-            if let Some(class) = custodian.published_class() {
-                classes.custodian = class;
-            }
-            if let Some(reason) = custodian.withheld() {
-                classes.s2_guidance = Some(reason.to_owned());
-            }
+        if let Some(class) = self
+            .custodian
+            .as_ref()
+            .and_then(CustodianPeer::published_class)
+        {
+            classes.custodian = class;
         }
         classes
     }
@@ -151,11 +155,15 @@ impl DispatchContext {
         let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
             crate::link_duties::run(Arc::new(self.for_owned_task())),
         ));
+        let reconciler = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            crate::reconciler::run(Arc::new(self.for_owned_task())),
+        ));
         drivers.insert(
             device,
             Drivers {
                 joins: driver,
                 _links: links,
+                _reconciler: reconciler,
             },
         );
     }

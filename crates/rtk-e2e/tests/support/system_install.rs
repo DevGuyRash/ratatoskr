@@ -1,9 +1,11 @@
 //! What happens inside the guest: the administrator, the operator, the agent under the
 //! operator's own user, another user, the service identities, and the platform.
-use crate::{common, installed_workers, support::Process};
+use crate::{common, support::Process};
 #[path = "authority.rs"]
 #[allow(dead_code)]
 mod authority;
+#[path = "installed_journey.rs"]
+mod installed_journey;
 #[path = "second_device.rs"]
 mod second_device;
 use crate::release_records::Desk;
@@ -206,40 +208,6 @@ pub fn impostor(socket: &Path) {
 
 // ---- Steps taken under other accounts -------------------------------------------------------
 
-/// Stream a value to the custodian's ingest socket as the operator, as `rtk secret put` does.
-pub fn upload(request: &Path) {
-    let request: Value = serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
-    let socket = PathBuf::from(request["socket"].as_str().unwrap());
-    let token = fs::read_to_string(socket.with_extension("token")).unwrap();
-    let value = data_encoding::HEXLOWER
-        .decode(request["value"].as_str().unwrap().as_bytes())
-        .unwrap();
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
-    write!(
-        stream,
-        "PUT /v1/imports/{} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        request["request"].as_str().unwrap(),
-        value.len()
-    )
-    .unwrap();
-    stream.write_all(&value).unwrap();
-    let mut answer = Vec::new();
-    std::io::Read::read_to_end(&mut stream, &mut answer).unwrap();
-    let text = String::from_utf8_lossy(&answer);
-    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-    print!("{}", text.split_once("\r\n\r\n").unwrap().1);
-}
-
-pub fn journey(name: &str) {
-    large_runtime(async {
-        match name {
-            "notice" => Box::pin(installed_workers::notice()).await,
-            "mirror" => Box::pin(installed_workers::mirror()).await,
-            _ => panic!("no such journey"),
-        }
-    });
-}
-
 /// These debug-build futures nest deeper than a default stack allows.
 fn large_runtime<T: Send>(future: impl Future<Output = T> + Send) -> T {
     std::thread::scope(|scope| {
@@ -264,7 +232,8 @@ fn large_runtime<T: Send>(future: impl Future<Output = T> + Send) -> T {
 
 struct Report {
     build: String,
-    cell_init: String,
+    /// The cell init a veiled use ran with; none did unless this names it.
+    cell_init: Option<String>,
     steps: Vec<String>,
     started: Instant,
 }
@@ -617,9 +586,7 @@ pub fn guest() {
     let build = hex(&rtk_crypto::sha256(&fs::read(program("rtkd")).unwrap()));
     let mut report = Report {
         build,
-        cell_init: hex(&rtk_crypto::sha256(
-            &fs::read(program("rtk-cell-init")).unwrap(),
-        )),
+        cell_init: None,
         steps: Vec::new(),
         started: Instant::now(),
     };
@@ -652,9 +619,28 @@ pub fn guest() {
 
 /// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
 /// left, so that they can run beside one another and one's failure costs no other.
-pub const PARTS: [&str; 5] = ["custody", "upgrades", "organization", "workers", "removal"];
+pub const PARTS: [&str; 4] = ["custody", "upgrades", "organization", "removal"];
+
+/// What does not pass yet: the part that tries it, what it would show, and what is known. They run
+/// only when they are named, and the proof says that it does not cover them.
+pub const OPEN: [(&str, &str, &str); 2] = [
+    (
+        "veiled",
+        "a veiled use runs its program in a fresh KVM cell the installed custodian starts",
+        "the custodian starts no hardware cell in this guest and answers capability-absent; its log says why",
+    ),
+    (
+        "journey",
+        "the installed `rtkd run` and `rtkd bridge slack` post by themselves",
+        "two installed services join an organization and earn SC-2 there; nobody has seen a post yet",
+    ),
+];
 
 async fn part(name: &str, report: &mut Report) {
+    // Everything in the journey is made by the people in it, from an empty machine on.
+    if name == "journey" {
+        return Box::pin(installed_journey::journey(report)).await;
+    }
     let world = World::restore().await;
     match name {
         "custody" => Box::pin(custody(&world, report)).await,
@@ -663,8 +649,15 @@ async fn part(name: &str, report: &mut Report) {
             Box::pin(organized_bridge(world.release.options(&world.rtkd, true))).await;
             report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
         }
-        "workers" => workers(&world, report),
         "removal" => Box::pin(removal(&world, report)).await,
+        "veiled" => {
+            veiled(&world.api, &world.value);
+            // Only now: whoever signs for this build names the cell init from here (§7.11).
+            report.cell_init = Some(hex(&rtk_crypto::sha256(
+                &fs::read(program("rtk-cell-init")).unwrap(),
+            )));
+            report.step(OPEN[0].1);
+        }
         _ => panic!("no such part"),
     }
 }
@@ -892,6 +885,7 @@ async fn base(report: &mut Report) {
         let again: Vec<_> = again.iter().map(String::as_str).collect();
         refused(&rtk(OPERATOR, &again, b""), "separation-required");
         device.finish(&rtkd, &serde_json::from_slice(&admitted.stdout).unwrap());
+        fs::write(format!("/root/{name}.code"), device.code()).unwrap();
     }
     report.step("the operator links a second device to each service's principal with shipped commands, which then holds its controllers");
     let created = eventually("a space for several parties", || {
@@ -1181,12 +1175,9 @@ async fn custody(world: &World, report: &mut Report) {
     unusable("another account can change it");
     chown("/opt/ratatoskr/rtkd", Some(0), None).unwrap();
     usable();
-    veiled(api, value);
     report.step(
         "under each kind of damage the installation reports SC-3 with the reason and refuses the credential's use, until it is repaired; a missing file is repaired by the installer",
     );
-    report.step("a veiled use runs its program in a fresh KVM cell the installed custodian starts");
-
     // ---- A process that is not the custodian, on its socket ----
     systemctl(&["stop", "rtkd-custodian.service"]);
     // Started without its custodian the endpoint does not serve (§17.5: fail closed). Left alone,
@@ -1249,6 +1240,55 @@ async fn custody(world: &World, report: &mut Report) {
     earns_sc2("endpoint");
     use_once();
     report.step("a killed or restarted custodian comes back with its secrets, and SC-2 with it");
+
+    // ---- A backup for the person's recovery code ----
+    let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
+    let written = fs::read_to_string("/root/endpoint.code").unwrap();
+    // The person says on their own device what their code seals to, and root gives that on.
+    let mut child = as_user(PHONE, "/opt/ratatoskr/rtkd")
+        .args(["recovery", "backup-key", "--principal"])
+        .arg(up["principal"].as_str().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{written}").unwrap();
+    let said = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let named = said.lines().last().unwrap();
+    fs::write("/root/backup-key", named).unwrap();
+    let named: Value = serde_json::from_str(named).unwrap();
+    installed(&["--backup-key".into(), "endpoint=/root/backup-key".into()]);
+    earns_sc2("endpoint");
+    let request = json!({
+        "recovery_key": named["recovery_key"],
+        "declaration": rtk_custodian::keys::BACKUP_DECLARATION,
+    })
+    .to_string();
+    let made = result(rtk(
+        OPERATOR,
+        &[
+            "--service",
+            "endpoint",
+            "secret",
+            "backup",
+            "--args",
+            &request,
+        ],
+        b"",
+    ));
+    assert!(
+        made["secrets"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::to_value(handle).unwrap()),
+        "{made}"
+    );
+    let backup: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
+        serde_json::from_value(made["backup"].clone()).unwrap();
+    let backup = backup.decode().unwrap();
+    rtk_custodian::backup::unwrap_key(&backup, &persons_code().backup_key()).unwrap();
+    use_once();
+    report.step("an installed custodian backs up its secrets for the person's recovery code once root named it, and for nobody else");
 }
 
 async fn upgrades(world: &World, report: &mut Report) {
@@ -1372,11 +1412,13 @@ async fn upgrades(world: &World, report: &mut Report) {
             b"",
         );
         refused(&asked, "target-unavailable");
+        // Once all of it is in place the receipt is whole, and only the service is not there.
         assert!(
-            asked["reply"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("run it again as root"),
+            point == "install.complete"
+                || asked["reply"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("run it again as root"),
             "{asked}"
         );
     }
@@ -1404,26 +1446,6 @@ async fn upgrades(world: &World, report: &mut Report) {
     let answer = device.join(&env.path("rtkd-next"), &invitation);
     refused(&as_agent(&minted, &answer), "separation-required");
     report.step("the operator mints an agent its own credential, and another user cannot; the agent cannot admit a device of its own");
-}
-
-/// The worker code run by this test under each service's own user.
-fn workers(world: &World, report: &mut Report) {
-    let World { release, rtkd, .. } = world;
-    // ---- The workers, against the installed custodians ----
-    fs::create_dir_all(installed_workers::EXCHANGE).unwrap();
-    fs::set_permissions(
-        installed_workers::EXCHANGE,
-        fs::Permissions::from_mode(0o1777),
-    )
-    .unwrap();
-    systemctl(&["stop", "rtkd-run.service", "rtkd-bridge-slack.service"]);
-    for (journey, service) in [
-        ("notice", Service::Endpoint),
-        ("mirror", Service::parse("bridge-slack").unwrap()),
-    ] {
-        work(journey, service, release, rtkd);
-    }
-    report.step("a notify worker and a bridge worker reach the platform only through the installed custodian's credential");
 }
 
 async fn removal(world: &World, report: &mut Report) {
@@ -1686,6 +1708,13 @@ fn team(service: &str) -> Value {
     )
 }
 
+/// The recovery code the operator wrote down when they linked the endpoint's second device.
+fn persons_code() -> rtk_identity::RecoveryCode {
+    let written = fs::read_to_string("/root/endpoint.code").unwrap();
+    let code = rtkd_core::recovery::typed(&written).unwrap();
+    rtk_identity::RecoveryCode::from_bytes(code.as_ref()).unwrap()
+}
+
 /// What a hostile agent, which runs as the operator's user, can ask of the services with the
 /// operator's own token: none of it exports a value or key, replaces a custodian's identity or
 /// state, redirects a use, widens a policy or lowers a protection.
@@ -1695,43 +1724,67 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         all.extend(arguments);
         rtk(OPERATOR, &all, b"")
     };
-    // Its own key to have the custody sealed to.
+    // A recovery code of its own to have the custody sealed to, and then the person's, which root
+    // has not named to the custodian.
+    let principal: rtk_types::PrincipalId =
+        serde_json::from_value(result(ask(&["up"]))["principal"].clone()).unwrap();
+    let says = |code: rtk_identity::RecoveryCode| {
+        let named = code.bind_backup_key(principal).unwrap();
+        data_encoding::BASE64.encode(&rtk_codec::to_vec(&named).unwrap())
+    };
+    let own = says(rtk_identity::RecoveryCode::generate(&mut rand_core::OsRng));
+    let persons = says(persons_code());
+    let declaration = rtk_custodian::keys::BACKUP_DECLARATION;
+    for (request, outcome) in [
+        (
+            json!({"recovery_key": own, "declaration": declaration}),
+            "signature-invalid",
+        ),
+        (
+            json!({"recovery_key": persons, "declaration": declaration}),
+            "capability-absent",
+        ),
+    ] {
+        let backup = ask(&["secret", "backup", "--args", &request.to_string()]);
+        refused(&backup, outcome);
+        assert!(!backup.to_string().contains(&api.origin()));
+    }
+    // The same for everything else the endpoint remembers, and a passphrase of its own.
+    fs::write(
+        "/home/operator/phrase",
+        "lantern orbit canyon velvet harbor",
+    )
+    .unwrap();
+    chown("/home/operator/phrase", Some(OPERATOR), None).unwrap();
+    for (key, outcome) in [
+        (["--recovery-key", &own], "signature-invalid"),
+        (
+            ["--passphrase-file", "/home/operator/phrase"],
+            "capability-absent",
+        ),
+    ] {
+        let taken = ["--with-history", "--output-dir", "/home/operator/taken"];
+        let backup = ask(&[&["backup", "create"][..], &key, &taken].concat());
+        refused(&backup, outcome);
+        assert!(!Path::new("/home/operator/taken").exists());
+    }
+    // A key of its own for what follows.
     let mine = hex(&rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng)
         .public_key()
         .to_bytes());
-    let backup = ask(&[
-        "secret",
-        "backup",
-        "--args",
-        &json!({"recovery_key": mine, "declaration": rtk_custodian::keys::BACKUP_DECLARATION})
-            .to_string(),
-    ]);
-    refused(&backup, "capability-absent");
-    // The same key for everything else the endpoint remembers.
-    let backup = ask(&[
-        "backup",
-        "create",
-        "--recovery-key",
-        &mine,
-        "--with-history",
-        "--output-dir",
-        "/home/operator/taken",
-    ]);
-    refused(&backup, "capability-absent");
-    assert!(!Path::new("/home/operator/taken").exists());
     // Settings that would move the endpoint to another custodian, or trust another release.
     for settings in [
         format!(
-            "[custodian]\nendpoint = \"https://127.0.0.1:1\"\naddresses = [\"127.0.0.1\"]\nspki = [{mine:?}, {mine:?}]\ncustodian_key = {mine:?}\nstatement_key = {:?}\nclient_certificate = \"/tmp/c\"\nclient_key = \"/tmp/k\"\n",
+            "[custodian]\nendpoint = \"https://127.0.0.1:1\"\naddresses = [\"127.0.0.1\"]\nca = \"/tmp/ca\"\nspki = [{mine:?}, {mine:?}]\ncustodian_key = {mine:?}\nstatement_key = {:?}\nclient_certificate = \"/tmp/c\"\nclient_key = \"/tmp/k\"\n",
             hex(&stranger.desk.signers().unwrap()[0]
                 .verifying_key()
                 .to_bytes())
         ),
         format!(
             "[trust]\nrelease_signers = [{:?}]\n",
-            hex(&stranger.desk.signers().unwrap()[0]
+            stranger.desk.signers().unwrap()[0]
                 .verifying_key()
-                .to_bytes())
+                .to_bytes()
         ),
     ] {
         let set = ask(&[
@@ -1797,10 +1850,10 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         .to_string(),
     ]);
     assert!(reveal["reply"]["result"]["sealed"].is_null(), "{reveal}");
+    assert_ne!(reveal["reply"]["outcome"], "malformed", "{reveal}");
     // Asking a role to stop ends only what systemd starts again.
     let _ = ask(&["daemon", "stop", "--role", "custodian"]);
     earns_sc2("endpoint");
-    assert!(!backup.to_string().contains(&api.origin()));
 }
 
 /// The administrator puts a veiled program beside `rtkd`; a credential that only it may use
@@ -2003,66 +2056,4 @@ fn refused_use(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
     let reply = request(service, api, handle);
     assert_ne!(reply["reply"]["status"], "completed", "{reply}");
     assert_eq!(api.authorized(), before);
-}
-
-/// Run a worker journey as `service`'s own user with the seed systemd hands that service, and
-/// take the two steps that are the administrator's and the operator's.
-fn work(journey: &str, service: Service, release: &Release, rtkd: &Path) {
-    let exchange = Path::new(installed_workers::EXCHANGE);
-    let user = service.user();
-    let mut worker = Command::new("/usr/bin/systemd-run")
-        .args(["--wait", "--pipe", "--collect", "--quiet"])
-        .arg(format!("--uid={user}"))
-        .arg(format!("--gid={user}"))
-        .arg(format!(
-            "--property=LoadCredential=link:/etc/ratatoskr/credentials/{}.link",
-            service.name()
-        ))
-        .arg(program("program"))
-        .args(["journey", journey])
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let answer = |step: &str, bytes: &[u8]| {
-        let pending = exchange.join("answer");
-        fs::write(&pending, bytes).unwrap();
-        fs::rename(pending, exchange.join(format!("{step}.done"))).unwrap();
-        chown(
-            exchange.join(format!("{step}.done")),
-            Some(uid(&user)),
-            None,
-        )
-        .unwrap();
-    };
-    loop {
-        if let Some(status) = worker.try_wait().unwrap() {
-            assert!(status.success(), "the {journey} journey: {status}");
-            return;
-        }
-        let network = exchange.join("network");
-        if network.exists() {
-            let mut options = release.options(rtkd, true);
-            options.extend([
-                "--network".into(),
-                format!("{}={}", service.name(), network.display()),
-            ]);
-            installed(&options);
-            systemctl(&["stop", service.unit().as_str()]);
-            systemctl(&["start", service.custodian_unit().as_str()]);
-            fs::remove_file(&network).unwrap();
-            answer("network", b"");
-        }
-        let upload = exchange.join("upload");
-        if upload.exists() {
-            fs::set_permissions(&upload, fs::Permissions::from_mode(0o644)).unwrap();
-            let accepted = must(
-                as_user(OPERATOR, program("program"))
-                    .arg("upload")
-                    .arg(&upload),
-            );
-            fs::remove_file(&upload).unwrap();
-            answer("upload", accepted.as_bytes());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }

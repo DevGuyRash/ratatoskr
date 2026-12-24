@@ -86,11 +86,16 @@ pub struct BackupCreateRequest {
     pub space: Option<SpaceId>,
     #[serde(default)]
     pub history: BackupHistory,
-    /// A recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits. No command
-    /// makes one yet, so a passphrase is how a backup is opened.
+    /// What the recovery code says backups are sealed to, as `rtkd recovery backup-key` prints it.
+    /// It is needed once for each code, and only where the code was not made here: this device
+    /// remembers it. Every backup is sealed to that key while it is known.
     #[serde(default)]
-    pub recovery_key: Option<String>,
-    /// A completed private transfer holding a passphrase that opens it. One of the two is needed.
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
+    )]
+    pub recovery_key: Option<Rce<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>>,
+    /// A completed private transfer holding a passphrase that opens it as well. It is needed where
+    /// the recovery code opens none.
     #[serde(default)]
     pub passphrase: Option<TransferId>,
     /// When the backup, and every copy restored from it, stops being readable.
@@ -155,7 +160,8 @@ pub struct BackupRestoreRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum BackupKey {
-    /// A completed transfer holding the 32-byte recovery key seed.
+    /// A completed transfer holding the backup's own 32-byte key, which the recovery code unwraps
+    /// on a device of the person's own (`rtkd recovery open-backup`).
     Recovery { upload: TransferId },
     /// A completed transfer holding the passphrase.
     Passphrase { upload: TransferId },

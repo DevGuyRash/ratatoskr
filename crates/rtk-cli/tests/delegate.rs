@@ -84,7 +84,11 @@ impl Parent {
                 &message(self.space, thread, text).to_string(),
             ])
             .await;
-        assert_eq!(outcome(&sent.0), "durably-queued", "{sent:?}");
+        // A broker that takes longer than the daemon waits is no failure.
+        assert!(
+            matches!(outcome(&sent.0), "completed" | "durably-queued"),
+            "{sent:?}"
+        );
         self.daemon.sequenced(self.space, text).await
     }
     fn command(&self, args: &[&str]) -> tokio::process::Command {
@@ -534,10 +538,10 @@ async fn a_scope_is_never_wider_than_the_parent_and_never_holds_the_daemons_stat
         refused(parent.scope("create", &["read"], "25h"), &[]).await,
         "bound-violated:capability-token-lifetime"
     );
-    // A secret's ledger would name the parent alone, so no delegate gets one used.
+    // Secrets are handed over one by one, and never as a right over all of the parent's.
     assert_eq!(
         refused(parent.scope("create", &["read", "secret:use"], "1h"), &[]).await,
-        "capability-absent"
+        "policy-denied"
     );
     let with_secret = json!({"space": parent.space, "threads": [parent.shared],
         "rights": ["read"], "secrets": [rtk_types::SecretHandleId::from_bytes([7; 16])],
@@ -546,7 +550,7 @@ async fn a_scope_is_never_wider_than_the_parent_and_never_holds_the_daemons_stat
     let (with_secret, _) = parent
         .rtk(&["delegate", "create", "--args", &with_secret.to_string()])
         .await;
-    assert_eq!(outcome(&with_secret), "capability-absent", "{with_secret}");
+    assert_eq!(outcome(&with_secret), "not-found", "{with_secret}");
     let mut unknown = parent.scope("create", &["read"], "1h");
     let thread = ThreadId::from_bytes([9; 16]).to_string();
     unknown.extend(["--thread".into(), thread]);

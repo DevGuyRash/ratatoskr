@@ -458,7 +458,7 @@ impl Endpoint {
     /// changed once bound.
     pub async fn register_bridge_route(&self, route: crate::IngestRoute) -> Result<()> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, route.space)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;
@@ -628,8 +628,8 @@ impl Endpoint {
     ///
     /// The general derivative decision is the author's own and is carried through unchanged: a
     /// bridge opt-in is a separate, scoped grant and never widens it, and withdrawing the opt-in
-    /// leaves exactly the narrower decision that was there. An author who published no general
-    /// decision has made none, which is `deny`. A projection older than half the consent
+    /// leaves exactly the decision that was there. An author who published no general decision has
+    /// made none, which is the default, `within-space`. A projection older than half the consent
     /// freshness bound is published again with the same content and the next generation, so a
     /// stable opt-in does not lapse into withholding while its rule is live (PRD §17.6: each
     /// post uses the author's fresh projection). Returns `None` when there is nothing to
@@ -671,7 +671,7 @@ impl Endpoint {
                     .map_or(0, |p| p.cg)
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                value: old.map_or(rtk_proto::DerivativeValue::Deny, |p| p.value),
+                value: old.map_or(rtk_proto::DerivativeValue::WithinSpace, |p| p.value),
                 bridge_attachments: named,
                 published_at: ctx.now,
             };
@@ -720,6 +720,13 @@ impl Endpoint {
             .into_iter()
             .map(|candidate| candidate.platform)
             .collect();
+        // A message that forbids cross-posts outright crosses no bridge, and their opt-in to this
+        // one is a decision of its own (§12.9).
+        if !policy.bridge_platforms.is_empty()
+            && policy.cross_post == rtk_proto::DerivativeValue::Deny
+        {
+            policy.cross_post = rtk_proto::DerivativeValue::WithinSpace;
+        }
         Ok(policy)
     }
 }

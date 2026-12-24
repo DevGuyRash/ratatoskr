@@ -12,6 +12,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         (
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
+                | ControllerStatementBody::DerivativeLoosen { .. }
         ) | (
             OperationId::ConsentReplace,
             ControllerStatementBody::ConsentReplace(_)
@@ -211,9 +212,7 @@ pub(super) async fn dispatch(
                 return answer;
             }
             // What becomes of a request without evidence is recorded only as a person decided it.
-            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) =
-                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
-            {
+            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) = decision {
                 let client = endpoint.sequencer().await?;
                 let settled = rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
                     .reconcile_evidence_gap(&client, input.proposal, confirmation)
@@ -239,9 +238,7 @@ pub(super) async fn dispatch(
                 return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
             }
             // An allowance for mentions is this endpoint's own (§6.8): nothing is sequenced.
-            if let rtk_sdk::TypedDecision::MentionPull { space, .. } =
-                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
-            {
+            if let rtk_sdk::TypedDecision::MentionPull { space, .. } = decision {
                 endpoint
                     .endpoint()
                     .confirm_mention_pull(confirmation)
@@ -282,8 +279,8 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return Ok(answer);
             }
-            // Codes were compared with a device that redeemed a join link: its admission runs
-            // in the exchange the redemption opened (§13.8).
+            // Codes were compared with a device that redeemed a join link or asked to join: its
+            // admission runs in the exchange that opened with it (§13.8, §13.9).
             if let rtk_sdk::TypedDecision::Admission(_) = decision {
                 endpoint
                     .endpoint()
@@ -606,6 +603,15 @@ pub(super) async fn dispatch(
                 .map_err(|_| Error::malformed("controller statement"))?;
             if !statement_matches(operation, &statement.statement.body) {
                 return crate::api::reported(operation, Outcome::Malformed, None, None);
+            }
+            // What others may derive in one space is decided in the order of that space.
+            if matches!(
+                statement.statement.body,
+                rtk_proto::ControllerStatementBody::DerivativeLoosen { .. }
+            ) {
+                crate::consent::publish_widening(&endpoint, statement).await?;
+                let said = Some(crate::consent::WIDENED);
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, said);
             }
             let sdk = endpoint.endpoint();
             let lifts = sdk.denials_lifted(&statement).await.map_err(domain)?;
@@ -1077,9 +1083,10 @@ async fn join(
         .space_join_key(endpoint.endpoint(), space, kt.as_ref())
         .await
         .map_err(|error| match rtk_types::HasOutcome::outcome(&error) {
-            // Said by the person's own broker of a space that a peer sequences (§18.1).
-            Outcome::CapabilityAbsent => Error::absent(
-                "this space is run by another organization's server, and this version cannot join it",
+            // Neither the own log nor a partner's knows the space's owner (§18.1).
+            Outcome::NotAdmitted => Error::refused(
+                Outcome::NotAdmitted,
+                "this space is run by an organization that yours does not list as a partner: whoever runs your organization can add it with `rtkd org-root partners`",
             ),
             _ => domain(error),
         })?;
@@ -1096,12 +1103,18 @@ async fn join(
         .prepare_join_request_with_key(space, request, key, input.note)
         .await
         .map_err(domain)?;
+    let asked = endpoint.endpoint().join_request(request).await;
+    let code = asked.map_err(domain)?.code;
     let progress = endpoint
         .endpoint()
         .queue_join_submission(sealed)
         .await
         .map_err(domain)?;
-    crate::api::completed(OperationId::Join, join_view(progress, None))
+    let view = rtk_api::dto::JoinView {
+        code,
+        ..join_view(progress, None)
+    };
+    crate::api::completed(OperationId::Join, view)
 }
 
 fn join_view(
@@ -1178,6 +1191,8 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
         approved_by: request
             .approved_by
             .map(|(principal, device)| rtk_api::dto::JoinApprover { principal, device }),
+        comparison_code: request.code,
+        proposal: request.proposal,
     }
 }
 
@@ -1303,6 +1318,19 @@ async fn join_approve(
         .map_err(domain)?;
     if redemption {
         return crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None);
+    }
+    if input.proposal.is_some() {
+        let waiting = endpoint.endpoint().join_requests(input.space).await;
+        let waiting = waiting.map_err(domain)?;
+        if !waiting
+            .iter()
+            .any(|asked| asked.request == input.request && asked.proposal == input.proposal)
+        {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "ceremony of this request",
+            ));
+        }
     }
     endpoint
         .endpoint()

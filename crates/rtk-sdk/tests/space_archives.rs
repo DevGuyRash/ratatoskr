@@ -469,3 +469,48 @@ async fn a_reply_whose_quoted_message_burned_holds_up_no_archive() {
         close_broker_client(client).await;
     }
 }
+
+/// §7.9, §12.5: whoever fetches a message from the archive learns that a delegate wrote it, though
+/// the statement that says so was sent before they joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_message_names_the_delegate_that_wrote_it() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, carol] = world.members(7341).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    say((&alice, &a), space, "mine", |_| {}).await;
+    refresh((&alice, &a)).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let delegate = sdk::local_delegate(&alice.endpoint, space, thread, world.clock.now()).await;
+    let id = alice
+        .endpoint
+        .as_local_delegate(delegate, rtk_types::RequestId::from_bytes([1; 16]))
+        .await
+        .unwrap()
+        .send_text(space, thread, "my helper's".into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    archived(&bob, space, 2).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    world.answered(&carol, &bob, &seats, space).await;
+    for member in [&bob, &carol] {
+        let held = member.endpoint.archived_messages(space, Seq(0), 64).await;
+        let writers: Vec<_> = held
+            .unwrap()
+            .iter()
+            .map(|held| (held.sender, held.on_behalf_of))
+            .collect();
+        assert_eq!(
+            writers,
+            [(alice.principal, None), (alice.principal, Some(delegate))]
+        );
+    }
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}

@@ -418,7 +418,7 @@ impl Gateway {
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
                 // What it may not see answers like what does not exist (§13.9).
                 let info = endpoint
-                    .request_info(args.space, args.request)
+                    .open_request_info(args.space, args.request)
                     .await
                     .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {
@@ -505,7 +505,7 @@ impl Gateway {
                 );
                 let endpoint = self.endpoint.delegate(auth.context(idempotency)?);
                 let info = endpoint
-                    .request_info(args.space, args.result.request)
+                    .open_request_info(args.space, args.result.request)
                     .await
                     .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {
@@ -615,12 +615,27 @@ impl Gateway {
                 .await?;
             let mut messages = Vec::new();
             let mut consumed = after;
+            let mut awaited = None;
             // Leave room for the response envelope and cursor. A bounded reference page
             // must also stay within the public API's byte bound after JSON expansion.
             let mut bytes_left = dto::MAX_JSON_BYTES - 4096;
             let recipients = self.disclosure(&registration.services).await?;
             for reference in references {
-                match endpoint.prepare_read(reference, recipients.clone()).await {
+                let mut read = endpoint.prepare_read(reference, recipients.clone()).await;
+                // Its author's `allow` ran out and is renewed when their daemon is back. A cursor past
+                // the message would lose it for good, so the page ends before it.
+                let lapsed =
+                    matches!(&read, Err(e) if e.outcome() == Outcome::PolicyStaleSyncRequired);
+                if lapsed {
+                    if endpoint.awaits_author(reference).await? {
+                        next = consumed;
+                        awaited = Some(reference);
+                        break;
+                    }
+                    // Nobody is waited for, or the renewal came just now.
+                    read = endpoint.prepare_read(reference, recipients.clone()).await;
+                }
+                match read {
                     Ok(read) => {
                         let view = read.view;
                         let size = serde_json::to_vec(&view)
@@ -659,7 +674,23 @@ impl Gateway {
                     next_cursor: Some(next.0.to_string()),
                 });
             }
-            let _ = tokio::time::timeout_at(deadline, changes.changed()).await;
+            let Some(reference) = awaited else {
+                let _ = tokio::time::timeout_at(deadline, changes.changed()).await;
+                continue;
+            };
+            // The read above counts as a change itself, and so does another delegate's. Reading again
+            // for each of them would never rest, so this asks without reading.
+            loop {
+                changes.mark_unchanged();
+                if !endpoint.awaits_author(reference).await?
+                    || !matches!(
+                        tokio::time::timeout_at(deadline, changes.changed()).await,
+                        Ok(Ok(()))
+                    )
+                {
+                    break;
+                }
+            }
         }
     }
     async fn stream(
