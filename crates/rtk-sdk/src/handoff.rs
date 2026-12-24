@@ -136,7 +136,7 @@ impl Endpoint {
     /// host-confidential space refuses a host-operated verifier.
     pub async fn register_ingest_route(&self, route: IngestRoute) -> Result<()> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, route.space)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;
@@ -184,7 +184,7 @@ impl Endpoint {
     ) -> Result<VerifiedSecret> {
         let (secret, once) = self
             .run_changed(move |ctx| {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, message.space)?;
                 crate::recovery_evidence::require_ready(ctx)?;
                 if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
                     return Ok(Err(outcome));
@@ -305,7 +305,7 @@ impl Endpoint {
         space: rtk_types::SpaceId,
     ) -> Result<SecretDeliveryConstraints> {
         self.run(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
             constraints(ctx, &record)
         })

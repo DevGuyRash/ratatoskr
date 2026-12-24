@@ -95,11 +95,12 @@ pub enum MessageStateView {
     /// Accepted from a stale bundle as history (§5.1): its request is never executable.
     HistoryOnly,
     /// Read from this endpoint's archive or a restored backup (§7.3, §7.9): history, never
-    /// executable, and nothing about it was checked again. It does not say whether a delegate of
-    /// the author wrote it.
+    /// executable, and nothing about it was checked again. A delegate that wrote it for
+    /// its author is named where this endpoint knows of one.
     Archived,
     /// From a link's snapshot: the link's creator vouches for it, this endpoint did not validate
-    /// the original (§13.4). It does not say whether a delegate of the author wrote it.
+    /// the original (§13.4). A delegate that wrote it for its author is named
+    /// where the link's creator knew of one.
     LinkSnapshot,
     /// A `view-once` or `after-n-reads` message (§8.4). Its content is withheld here;
     /// `message.read` takes one of the views it permits.

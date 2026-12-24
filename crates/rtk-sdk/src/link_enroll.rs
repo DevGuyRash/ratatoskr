@@ -570,6 +570,13 @@ pub(crate) fn ended(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
         None => Ok(()),
     }
 }
+/// Whether this device's `ticket` is behind a link. Whoever has the link's URL can read the ticket's
+/// token, so only the link's own way redeems it: there its creator compares the code, and a link
+/// that ended ends it (§13.5, §13.8).
+pub(crate) fn behind_link(ctx: &Ctx<'_>, ticket: EnrollmentTicketId) -> Result<bool> {
+    let issued = ctx.tx.scan::<EnrollmentTicketId>(ISSUED, &[])?;
+    Ok(issued.iter().any(|(_, issued)| *issued == ticket))
+}
 /// Whether the use of a link was asked for with this device's `ticket`.
 pub(crate) fn in_use(ctx: &Ctx<'_>, ticket: EnrollmentTicketId) -> Result<bool> {
     for (link, issued) in ctx.tx.scan::<EnrollmentTicketId>(ISSUED, &[])? {

@@ -108,7 +108,11 @@ impl Custody {
                     attested_until: None,
                 },
                 build_digest: [7; 32],
-                constructions: vec!["linux-system: separate custodian service user".into()],
+                constructions: vec![if class == CustodianClass::Sc1 {
+                    rtkd_core::custody::REMOTE.into()
+                } else {
+                    "linux-system: separate custodian service user".into()
+                }],
             },
             cells: CellBackend::Unavailable,
             rng: Box::new(OsRng),
@@ -155,10 +159,15 @@ impl Custody {
             _dir: dir,
         }
     }
-    /// The custodian as a daemon reaches a remote one (PRD §17.5). It runs on this very machine:
-    /// a test for which it stands on another says so (`RemoteCustodian::assume_apart`).
+    /// The custodian as a daemon reaches a remote one (PRD §17.5), whose KT entry carries its
+    /// statement: `elsewhere`, for which this process stands in, or on the daemon's own machine.
+    #[cfg(feature = "test-support")]
     #[allow(dead_code)]
-    pub async fn remote(&self, files: &Path) -> rtkd_core::custody::RemoteCustodian {
+    pub async fn remote(
+        &self,
+        files: &Path,
+        elsewhere: bool,
+    ) -> rtkd_core::custody::RemoteCustodian {
         use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
         let ca = rtk_testkit::TestCa::new();
         let (server, client) = (ca.issue_localhost(), ca.issue_client("rtkd.test"));
@@ -175,6 +184,13 @@ impl Custody {
             .unwrap(),
             TrustRoots::Private(vec![ca.cert_der()]),
             vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+            move |name| {
+                if elsewhere {
+                    rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+                } else {
+                    rtkd_core::second_device::host_mark(name)
+                }
+            },
             std::future::pending::<()>(),
         ));
         let file = |name: &str, bytes: &[u8]| {
@@ -197,9 +213,11 @@ impl Custody {
             client_certificate: file("custodian-client.der", client.chain()[0].as_ref()),
             client_key: file("custodian-client.key", client.key_der().secret_der()),
         };
-        rtkd_core::custody::RemoteCustodian::connect(&config)
+        let remote = rtkd_core::custody::RemoteCustodian::connect(&config)
             .await
-            .unwrap()
+            .unwrap();
+        remote.assume_published();
+        remote
     }
     /// What the bridge process holds of it: an authenticated socket.
     pub fn gate(&self) -> SocketGate {
@@ -520,6 +538,7 @@ fn record(
         replaced: bool,
         outbox: Option<()>,
         held: bool,
+        exchanging: Option<()>,
     }
     const WRAP: &str = "rtkd.secret-policy-wrap";
     let authority = state.join("secret-authority");
@@ -577,6 +596,7 @@ fn record(
         outbox: None,
         // The custodian activated it above.
         held: true,
+        exchanging: None,
     };
     let directory = state.join("secret-policies");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();

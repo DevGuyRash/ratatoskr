@@ -170,6 +170,35 @@ pub struct ExchangeSpec {
     pub attempt_id: rtk_types::AttemptId,
     /// Its external idempotency key.
     pub ext_key: rtk_proto::ExtKey,
+    /// The issuer's endpoint that closes this key, where it offers one ([`crate::settle`]). The
+    /// exchange then carries the key in its `Idempotency-Key` header.
+    #[serde(default)]
+    pub settlement_url: Option<String>,
+}
+
+/// How a journaled call ended, by the custodian's own record ([`crate::settle`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AttemptReport {
+    /// It was answered.
+    Done {
+        /// For an `exchange`, what it created. Of a use, nothing that it returned.
+        created: Option<Box<IngestAnswer>>,
+    },
+    /// The issuer of an `exchange` refused it: nothing was issued.
+    Refused(Outcome),
+    /// This custodian does not know, or knows no such call.
+    Unknown,
+}
+
+/// What an issuer said about a closed key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExchangeEnd {
+    /// It had issued a credential, and revoked it.
+    Revoked,
+    /// It issued nothing under the key and will not.
+    NeverIssued,
+    /// It said nothing that settles the exchange.
+    Unknown,
 }
 
 /// The twin half of an exchange.
@@ -462,7 +491,8 @@ pub struct RelayCall {
 /// separate device must have confirmed exactly this reveal to its ephemeral key. The custodian
 /// verifies that confirmation itself; the gate supplies the device key from KT and, for a
 /// `controller` reveal, the creator controller's grant with its evidence. A custodian that stands
-/// apart from its gate takes no key on that word and reveals nothing (`capability-absent`).
+/// apart from its gate takes no key on that word: it checks `evidence` against what root pinned,
+/// and without pins reveals nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealCall {
     /// The secret.
@@ -492,6 +522,8 @@ pub struct RevealCall {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// That device's key, from KT.
     pub device_key: VerifyingKey,
+    /// Whose key that is, for a custodian that does not take it from its gate.
+    pub evidence: Option<Box<crate::KeyEvidence>>,
 }
 
 /// The child policy a relay asks for. The custodian checks that it is the parent intersected with
@@ -675,6 +707,34 @@ pub enum GateCall {
     },
     /// The custodian's signed conformance statement (§25 F2).
     Conformance,
+    /// How the call a principal made under this external key ended (§10.2). It calls nobody.
+    Attempted {
+        /// Who made the call.
+        principal: PrincipalId,
+        /// The key it was journaled under.
+        ext_key: rtk_proto::ExtKey,
+    },
+}
+impl GateCall {
+    /// Whether this call puts a value into the custodian's care or uses one there, for which a
+    /// custodian on another machine has to be SC-1 (§7.11). Reading what it holds, and ending it,
+    /// need no class.
+    pub fn needs_class(&self) -> bool {
+        !matches!(
+            self,
+            Self::Inventory { .. }
+                | Self::Explain { .. }
+                | Self::Ledger { .. }
+                | Self::AdapterClasses { .. }
+                | Self::Conformance
+                | Self::Attempted { .. }
+                | Self::ReserveStatus { .. }
+                | Self::Revoke { .. }
+                | Self::Burn { .. }
+                | Self::Retire { .. }
+                | Self::DestroyCell { .. }
+        )
+    }
 }
 
 /// Answers on the use socket.
@@ -727,6 +787,8 @@ pub enum GateAnswer {
     Conformance(Signed<crate::conformance::ConformanceStatement>),
     /// Refused with a typed outcome.
     Refused(Outcome),
+    /// How a journaled call ended.
+    Attempted(AttemptReport),
 }
 
 /// The custodian's public identity for KT and the endpoint.

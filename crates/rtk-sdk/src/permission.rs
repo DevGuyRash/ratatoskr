@@ -139,7 +139,7 @@ pub(crate) fn stands(
         return Err(Outcome::NotAdmitted.into());
     }
     if let Some(asked) = asked {
-        crate::auto_admit::judge_request(ctx, record, person, asked.device, by_rule)?;
+        crate::auto_admit::judge_request(ctx, record, person, asked, by_rule)?;
     }
     Ok(())
 }
@@ -348,6 +348,11 @@ pub(crate) fn apply_ended(
 /// This device's disk is older than what it did since, so nothing it permitted counts any more.
 pub(crate) fn forget(tx: &crate::store::Tx<'_>) -> Result<()> {
     tx.delete_prefix(PERMISSION, &[])
+}
+
+/// [`forget`] for one space.
+pub(crate) fn forget_in(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete_prefix(PERMISSION, space.as_bytes())
 }
 
 /// A commit was applied that took out the leaves in `removes`; `own` names it if this device made

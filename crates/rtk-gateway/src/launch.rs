@@ -516,10 +516,16 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                 note("expired credentials were not removed", swept.await);
             }
             _ = log.tick() => {
-                note(
-                    "key transparency was not refreshed",
-                    session::observe(&gateway.endpoint, &gateway.observer).await,
-                );
+                let observed = session::observe(&gateway.endpoint, &gateway.observer).await;
+                if observed.is_err() {
+                    // A log that cannot be checked stops counting at once, and every read with it.
+                    // The broker's own word on the log comes with the feeds, as at the start.
+                    note(
+                        "revocations and burns were not refreshed",
+                        gateway.broker.refresh_authority().await.map_err(Error::from),
+                    );
+                }
+                note("key transparency was not refreshed", observed);
                 note(
                     "the organization's root was not read",
                     session::root(&gateway.endpoint, &gateway.broker).await,

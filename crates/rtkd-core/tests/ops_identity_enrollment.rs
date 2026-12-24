@@ -78,6 +78,10 @@ fn run<F: Future<Output = ()> + 'static>(test: fn() -> F) {
 
 const REQUEST: Duration = Duration::from_secs(20);
 
+/// How long `rtk` waits for an answer. A device whose authority is not attached is told so only once
+/// the broker has held its request for 25 seconds.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// The key of the native client that asks for a ticket or a recovery code.
 fn native_key() -> X25519Secret {
     X25519Secret::generate(&mut rand_core::OsRng)
@@ -711,31 +715,34 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         new_key: next.verifying_key(),
         rotated_at: now,
     };
+    let recover = enroll(EnrollLink::RecoverWithKey {
+        certificate: Rce::new(&Signed {
+            signature: code.sign(&recovered).unwrap(),
+            statement: recovered.clone(),
+        })
+        .unwrap(),
+        rotation: Rce::new(&Signed {
+            signature: code.sign(&rotation).unwrap(),
+            statement: rotation,
+        })
+        .unwrap(),
+    });
+    let patient = n.another_client();
     let admission = api::completed(
-        n.call::<ops::Enroll>(&enroll(EnrollLink::RecoverWithKey {
-            certificate: Rce::new(&Signed {
-                signature: code.sign(&recovered).unwrap(),
-                statement: recovered.clone(),
-            })
+        patient
+            .call::<ops::Enroll>(&recover, PATIENCE)
+            .await
             .unwrap(),
-            rotation: Rce::new(&Signed {
-                signature: code.sign(&rotation).unwrap(),
-                statement: rotation,
-            })
-            .unwrap(),
-        }))
-        .await,
     )
     .admission
     .unwrap();
     // A daemon of the person that is not their authority only carries the admission: whatever runs
     // there cannot announce a recovery (§4.6).
-    let carried = api::completed(
-        d.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
-            admission: admission.clone(),
-        }))
-        .await,
-    );
+    let carry = enroll(EnrollLink::AdmitRecovery {
+        admission: admission.clone(),
+    });
+    let patient = d.another_client();
+    let carried = api::completed(patient.call::<ops::Enroll>(&carry, PATIENCE).await.unwrap());
     assert!(carried.approval.is_none());
     assert_eq!(
         carried.admission.unwrap().decode().unwrap(),
@@ -1050,6 +1057,9 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
     let f = Fixture::new().await;
     let first = &f.members[0];
     let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    // As the first `rtk up` does: only a device that is alone makes the code.
+    let made = first.endpoint().prepare_recovery_handoff().await.unwrap();
+    assert!(made.is_some());
     let (d_dir, d_runtime) = new_device(&f).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = linked(&f, &a, &d).await;
@@ -1109,7 +1119,10 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = linked(&f, &a, &d).await;
     rtkd_core::identity::maintain(first).await.unwrap();
+    // The log shows the new device to both of them.
+    f.list(first).await;
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    f.list(&d_runtime).await;
     assert_eq!(d_runtime.principal(), first.principal());
 
     let join = JoinRequest {
@@ -1852,6 +1865,16 @@ async fn controllers_on_the_agents_own_machine_are_refused_on_either_device() {
         ),
         Outcome::SeparationRequired
     );
+    let named = runtime
+        .endpoint()
+        .posture(second.device())
+        .await
+        .unwrap()
+        .and_then(|posture| posture.statement.issued?.named)
+        .unwrap()
+        .statement;
+    assert_eq!(named.key, second.endpoint().device_key());
+    assert_eq!(named.controllers, [], "a custodian reveals nothing to it");
     let reason = refused("same machine").await;
     assert!(reason.contains(&second.device().to_string()), "{reason}");
 
@@ -1912,6 +1935,43 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
             2
         ]
     );
+    // It says whose each key is, too, for a custodian that takes no key on this daemon's word
+    // (§7.11, §17.5): the second device decides, and this one, where the agents are, does not.
+    let runtime_endpoint = runtime.endpoint();
+    let root = runtime_endpoint
+        .org_root(issued.authority.org)
+        .await
+        .unwrap();
+    for (device, key, decides) in [
+        (second.device(), second.endpoint().device_key(), true),
+        (runtime.device(), runtime_endpoint.device_key(), false),
+    ] {
+        let evidence = runtime_endpoint
+            .named_key(principal, device, None)
+            .await
+            .unwrap();
+        let named = rtk_identity::NamedDevice::verify(
+            &evidence.named,
+            &evidence.authority,
+            &root,
+            runtime_endpoint.now(),
+        )
+        .unwrap();
+        assert_eq!(
+            (named.principal, named.device, named.key),
+            (principal, device, key)
+        );
+        assert_eq!(named.controllers.len(), if decides { 2 } else { 0 });
+        assert!(
+            evidence
+                .proof
+                .lookup
+                .entry
+                .devices
+                .iter()
+                .any(|listed| listed.device == device && listed.device_key == key)
+        );
+    }
     let space = api::completed(d.call::<ops::SpaceCreate>(&team("separated")).await).space;
     assert!(
         runtime
@@ -2373,9 +2433,24 @@ async fn a_key_an_agent_left_among_the_controllers_is_named() {
         note.contains("stay in force") && note.contains(&named),
         "{note}"
     );
-    // Nothing is said where nothing is left.
+    // Nothing is said where nothing is left. The org's classifier found this member's keys on its
+    // agents' machine; the fixture had declared them apart, and then no shell links a device.
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let member = f.members[1].principal();
+    let set = f.members[1].endpoint().controller_set().await.unwrap();
+    let reachable = classified(
+        &f,
+        member,
+        f.members[1].device(),
+        &set,
+        f.members[1].endpoint().now(),
+        rtk_types::ControllerSeparation::Cc3,
+    );
+    f.members[1]
+        .endpoint()
+        .record_posture(reachable)
+        .await
+        .unwrap();
     let (_third_dir, _third, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
     let note = admitted.note.unwrap();
     assert!(!note.contains("stay in force"), "{note}");

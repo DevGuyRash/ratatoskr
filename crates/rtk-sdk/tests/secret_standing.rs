@@ -329,7 +329,7 @@ async fn a_message_that_waits_is_not_sent_once_its_secret_ended() {
     let (sent, stands) = queued(2).await;
     creator
         .endpoint
-        .withdraw_secret(space, over.handle)
+        .withdraw_secret(space, over.handle, None)
         .await
         .unwrap();
     let creators = world.client(&creator).await;
@@ -399,7 +399,7 @@ async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
     .await;
     creator
         .endpoint
-        .withdraw_secret(space, gift.handle)
+        .withdraw_secret(space, gift.handle, None)
         .await
         .unwrap();
     // The answer went with the session, and the next one sends again what it did not answer.

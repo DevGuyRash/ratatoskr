@@ -11,7 +11,7 @@ use rtk_types::{
     AttemptId, DeviceId, Generation, Outcome, PrincipalId, RequestId, SecretHandleId, SecretKind,
     Seq, SpaceId,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ProtoError;
 use crate::body::SecretPayload;
@@ -47,7 +47,7 @@ pub enum ExternalClass {
 /// `secret.use{handle, use, parameters}` from the gate to the custodian's use API (§7.11). Signed
 /// by the attested cell's ephemeral key, which makes it the use passport: caller-bound proof over
 /// the request, a nonce, the policy clause, and the attestation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseRequest {
     /// The secret.
     pub handle: SecretHandleId,
@@ -71,6 +71,48 @@ pub struct UseRequest {
     /// The attestation binding the cell key to its cell.
     #[serde(with = "serde_bytes")]
     pub attestation: Vec<u8>,
+    /// The caller's own delegate that asked for the use (§12.5), as the caller's gate says. The
+    /// use ledger names it. Omitted where the caller asks for itself, which keeps the encoding
+    /// passports had before they could name one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<PrincipalId>,
+}
+
+impl<'de> Deserialize<'de> for UseRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            handle: SecretHandleId,
+            use_name: String,
+            #[serde(with = "serde_bytes")]
+            parameters: Vec<u8>,
+            space: SpaceId,
+            request_id: RequestId,
+            effect: UseEffect,
+            clause: String,
+            nonce: [u8; 32],
+            cell_key: VerifyingKey,
+            #[serde(with = "serde_bytes")]
+            attestation: Vec<u8>,
+            #[serde(default)]
+            on_behalf_of: crate::compat::Newer<Option<PrincipalId>>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            handle: fields.handle,
+            use_name: fields.use_name,
+            parameters: fields.parameters,
+            space: fields.space,
+            request_id: fields.request_id,
+            effect: fields.effect,
+            clause: fields.clause,
+            nonce: fields.nonce,
+            cell_key: fields.cell_key,
+            attestation: fields.attestation,
+            on_behalf_of: fields.on_behalf_of.0,
+        })
+    }
 }
 
 impl Statement for UseRequest {
@@ -304,16 +346,19 @@ pub enum ReserveResult {
 }
 
 /// An opt-in custody backup (§7.9 "Endpoint backups", §7.11 "Backups"): a custodian's keys and
-/// the `secret` messages it holds, each part sealed (HPKE) to the user's recovery key, with the
-/// declaration the user opted in with. It is only ciphertext; whoever holds the recovery key can
+/// the `secret` messages it holds, each part sealed (HPKE) to this backup's own key, which is
+/// sealed to the key of the user's recovery code, with the declaration the user opted in with. It is only ciphertext; whoever holds the recovery key can
 /// open every secret sealed to the custodian. No secret with a partitioned budget slice is in
 /// it, so a restore cannot re-spend uses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyBackup {
     /// The custodian whose keys these are.
     pub custodian: X25519Public,
-    /// The recovery key both parts are sealed to.
+    /// The key of the recovery code this backup's own key is sealed to.
     pub recovery_key: X25519Public,
+    /// The 32-byte seed of this backup's own key, to which both parts are sealed. It opens this
+    /// backup and no other.
+    pub backup_key: HpkeEnvelope,
     /// The declaration the user opted in with, word for word.
     pub declaration: String,
     /// The custodian's key seeds.

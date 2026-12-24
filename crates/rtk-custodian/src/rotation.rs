@@ -46,7 +46,7 @@ impl KeyRotation {
             || self.new.statement.custodian_key != new
             || self.new.statement.issued_at < self.old.statement.issued_at
         {
-            return Err(Error::denied(
+            return Err(Error::policy(
                 "the certificates are not of this custodian's present and next key",
             ));
         }
@@ -114,7 +114,7 @@ impl Custodian {
             )
             .any(|policy| keys.would_forget(policy))
         {
-            return Err(Error::denied(
+            return Err(Error::policy(
                 "a held secret was issued too many rotations ago to be kept through another: issue it again or burn it first",
             ));
         }

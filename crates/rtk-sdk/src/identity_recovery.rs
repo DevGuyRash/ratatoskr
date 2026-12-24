@@ -19,7 +19,7 @@ use rtk_identity::{
     RecoveryAdmission, RecoveryAnnouncement, RecoveryKeyRotation, RecoveryState,
 };
 use rtk_proto::{Admitter, DeviceCertificate, Signed};
-use rtk_types::{ClientClass, DeviceId, HasOutcome, KeyCustody, Outcome, PrincipalId};
+use rtk_types::{ClientClass, DeviceId, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
 
 use crate::endpoint::Ctx;
 use crate::facts::{ChainEntry, PrincipalFacts, RecoveryChange};
@@ -206,6 +206,44 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
         tracing::info!(target: "rtk_sdk", %principal, %error, "a recovered device did not check against the recovery signer");
     }
     Ok(())
+}
+
+/// This principal's facts and its recovery code in force, where this device may agree to a change of
+/// it. A device that came through a contested recovery changes nothing any more, and a void code
+/// hands over to none.
+fn changeable(ctx: &Ctx<'_>) -> Result<(PrincipalFacts, rtk_crypto::VerifyingKey)> {
+    let principal = ctx.principal()?;
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    let code = set
+        .recovery_key()
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let state = crate::identity_journal::state_of(ctx, principal)?;
+    if state.void_codes.contains(&code) {
+        return Err(Outcome::NotFound.into());
+    }
+    let through = set.recovered_through(ctx.inner.device);
+    if state.recoveries.iter().any(|record| {
+        record.state == RecoveryState::Vetoed
+            && through.is_some()
+            && record.announcement.statement.device == through
+    }) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok((facts, code))
+}
+
+/// Whether `rotation` is part of `principal`'s history as this endpoint holds it.
+fn rotated(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    rotation: &Signed<RecoveryKeyRotation>,
+) -> Result<bool> {
+    Ok(crate::facts::load(ctx.tx, principal)?.is_some_and(|facts| {
+        let mut changes = facts.recovery_changes.iter();
+        changes.any(|held| held.rotation == *rotation)
+    }))
 }
 
 /// Another device of the principal announced this one's recovery where `held` has that entry.
@@ -489,6 +527,7 @@ impl Endpoint {
         proof: rtk_identity::SettlementProof,
     ) -> Result<rtk_types::DeviceId> {
         let removed = proof.consent.statement.device;
+        let asked = proof.rotation.clone();
         let settlement = self
             .run(move |ctx| {
                 let held: Option<rtk_identity::RecoverySettlement> =
@@ -562,9 +601,95 @@ impl Endpoint {
                 Ok(settlement)
             })
             .await?;
-        self.submit_identity_record(client, IdentityRecord::Settlement(Box::new(settlement)))
+        self.submit_in_order(client, IdentityRecord::Settlement(Box::new(settlement)))
             .await?;
+        let done = self
+            .run(move |ctx| rotated(ctx, ctx.principal()?, &asked))
+            .await?;
+        if !done {
+            // Another use of the code came first, and this one decides nothing.
+            self.abandon_device_removal(removed).await?;
+            return Err(Outcome::PolicyInputStale.into());
+        }
         Ok(removed)
+    }
+
+    /// What the person's recovery client is asked, so that the code in force hands over to a fresh
+    /// one while this device is still there (§4.6, §4.11).
+    pub async fn code_change_request(&self) -> Result<rtk_identity::CodeChangeRequest> {
+        self.run(move |ctx| {
+            let (facts, signer) = changeable(ctx)?;
+            Ok(rtk_identity::CodeChangeRequest {
+                principal: facts.principal(),
+                device: ctx.inner.device,
+                signer,
+                not_before: facts.next_change_at(ctx.now),
+            })
+        })
+        .await
+    }
+
+    /// Hand over to the next recovery code with `rotation`, which the recovery client signed with the
+    /// one it uses up; this device agrees to it. Nothing changes here before the principal's journal
+    /// holds it, because a recovery with the old code may be there first. The same rotation again goes
+    /// on where it stopped.
+    pub async fn change_recovery_code(
+        &self,
+        client: &BrokerClient,
+        rotation: Signed<RecoveryKeyRotation>,
+    ) -> Result<()> {
+        let asked = rotation.clone();
+        let change = self
+            .run(move |ctx| {
+                let principal = ctx.principal()?;
+                if rotated(ctx, principal, &rotation)? {
+                    return Ok(None);
+                }
+                let (mut tried, _) = changeable(ctx)?;
+                let at = rotation.statement.rotated_at;
+                if at > tried.next_change_at(ctx.now)
+                    || at < tried.next_change_at(Timestamp::UNIX_EPOCH)
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let next = rotation.statement.new_key;
+                let keys = ctx.inner.keys();
+                let signer = keys.verifying_key();
+                let device_signature = keys
+                    .signing()
+                    .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation.statement)?;
+                tried.recovery_changes.push(RecoveryChange {
+                    after_certificates: tried.chain.len(),
+                    signer,
+                    rotation: rotation.clone(),
+                    device_signature,
+                });
+                let after = tried.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
+                if crate::receive::verdict(after)?
+                    .ok()
+                    .and_then(|set| set.recovery_key())
+                    != Some(next)
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                Ok(Some(rtk_identity::DeviceSetChange::RecoveryRotated {
+                    rotation,
+                    device_signature,
+                    signer,
+                }))
+            })
+            .await?;
+        let Some(change) = change else {
+            return Ok(());
+        };
+        self.submit_in_order(client, IdentityRecord::DeviceSet(change))
+            .await?;
+        let done = self
+            .run(move |ctx| rotated(ctx, ctx.principal()?, &asked))
+            .await?;
+        // Another use of the old code came first, and this one counts for nobody.
+        done.then_some(())
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
     }
 
     /// Journal the settlement that decided the removal of `device`, if one did: the broker revokes the

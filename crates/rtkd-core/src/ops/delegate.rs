@@ -97,12 +97,27 @@ async fn create(input: dto::DelegateCreateRequest, context: Arc<DispatchContext>
         );
     }
     if !input.secrets.is_empty() {
-        return crate::api::reported(
-            OperationId::DelegateCreate,
-            Outcome::CapabilityAbsent,
-            None,
-            Some("a secret's journal and ledger cannot name a delegate yet, so none may use one"),
-        );
+        let endpoint = context.endpoint()?;
+        if context.custodian.is_none() {
+            return Err(Error::absent(
+                "this agent has no custodian: the daemon's first identity uses secrets",
+            ));
+        }
+        for handle in &input.secrets {
+            let record = crate::secret_state::Usable::load(
+                &context.state_dir,
+                *handle,
+                endpoint.principal(),
+                endpoint.endpoint(),
+            )
+            .await?;
+            if record.space != input.space {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "the secret is not of this space",
+                ));
+            }
+        }
     }
     let program = input
         .program
@@ -117,6 +132,7 @@ async fn create(input: dto::DelegateCreateRequest, context: Arc<DispatchContext>
                     threads: input.threads.into_iter().collect(),
                     rights: input.rights.into_iter().collect(),
                     expires: input.expiry,
+                    secrets: input.secrets.into_iter().collect(),
                 },
                 program,
             },
@@ -148,7 +164,7 @@ fn view(
         space: delegate.scope.space,
         threads: delegate.scope.threads.into_iter().collect(),
         rights: delegate.scope.rights.into_iter().collect(),
-        secrets: Vec::new(),
+        secrets: delegate.scope.secrets.into_iter().collect(),
         expires: delegate.scope.expires,
         state,
         credential_proposal: None,
@@ -165,7 +181,7 @@ fn view(
 }
 
 /// Carry out one operation of a delegate, within its scope and never beyond it.
-pub async fn serve(live: &Live, request: Request) -> Result<Value> {
+pub async fn serve(live: &Arc<Live>, request: Request) -> Result<Value> {
     let operation = request.operation();
     match act(live, request).await {
         Ok(value) => Ok(value),
@@ -175,7 +191,7 @@ pub async fn serve(live: &Live, request: Request) -> Result<Value> {
     }
 }
 
-async fn act(live: &Live, request: Request) -> Result<Value> {
+async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
     let operation = request.operation();
     let context = &live.parent;
     // The daemon may have stopped the endpoint since this delegate was created.
@@ -416,12 +432,75 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
             accepted(live, id).await?;
             crate::api::completed(operation, request_view(live, request).await?)
         }
+        Request::SecretUse(input) => {
+            space(input.space)?;
+            handed(live, input.handle)?;
+            let using = super::secret::use_secret(input, context.clone(), Some(live.clone()));
+            context.delegates.carry_through(live, using).await
+        }
+        Request::Run(input) => {
+            for mount in &input.secrets {
+                handed(live, mount.handle)?;
+            }
+            if input.budget.is_some() {
+                return Err(Error::refused(
+                    Outcome::UnsupportedForReachClass,
+                    "a delegate spends no budget of its parent",
+                ));
+            }
+            // The daemon opens the program for it, and could read what a confined delegate cannot.
+            if input
+                .command
+                .first()
+                .is_none_or(|name| name.is_empty() || name.contains(['/', '\\']) || name == "..")
+            {
+                return Err(Error::denied(
+                    "a delegate names a program of /usr/bin or /bin without its path",
+                ));
+            }
+            let using = crate::secret_run::run(input, context.clone(), Some(live.clone()));
+            context.delegates.carry_through(live, using).await
+        }
         _ => Err(Error::denied("an operation outside a delegate's reach")),
     }
 }
 
+/// Refuse a secret the delegate was not handed like one that does not exist.
+fn handed(live: &Live, secret: rtk_types::SecretHandleId) -> Result<()> {
+    if live.delegate.scope.secrets.contains(&secret) {
+        Ok(())
+    } else {
+        Err(Error::refused(Outcome::NotFound, "secret"))
+    }
+}
+
+/// The parent's endpoint under a capability for this delegate's one use of `secret`, on current
+/// authority.
+#[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+pub(crate) async fn using(
+    live: &Live,
+    secret: rtk_types::SecretHandleId,
+    request: RequestId,
+) -> Result<rtk_sdk::DelegatedEndpoint> {
+    refresh(live).await?;
+    live.endpoint
+        .endpoint()
+        .as_local_delegate_using(live.delegate.principal, secret, request)
+        .await
+        .map_err(domain)
+}
+
 /// The parent's endpoint under this delegate's capability, on current authority.
 async fn acting(live: &Live, request: RequestId) -> Result<rtk_sdk::DelegatedEndpoint> {
+    refresh(live).await?;
+    live.endpoint
+        .endpoint()
+        .as_local_delegate(live.delegate.principal, request)
+        .await
+        .map_err(domain)
+}
+
+async fn refresh(live: &Live) -> Result<()> {
     let sdk = live.endpoint.endpoint();
     if sdk.require_fresh_authority().await.is_err() {
         live.endpoint
@@ -431,9 +510,7 @@ async fn acting(live: &Live, request: RequestId) -> Result<rtk_sdk::DelegatedEnd
             .await
             .map_err(domain)?;
     }
-    sdk.as_local_delegate(live.delegate.principal, request)
-        .await
-        .map_err(domain)
+    Ok(())
 }
 
 async fn accepted(live: &Live, id: rtk_sdk::OutboxId) -> Result<Seq> {

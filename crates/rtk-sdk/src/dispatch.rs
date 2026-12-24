@@ -551,7 +551,7 @@ fn revalidate_at(
     };
     let opened = open(
         unopened,
-        &ctx.inner.trust.broker,
+        &crate::sequencer::key(ctx, message.space)?,
         &sender.device_key,
         &aad,
         &plaintext,

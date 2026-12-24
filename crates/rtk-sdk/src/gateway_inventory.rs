@@ -258,7 +258,7 @@ impl Endpoint {
         host_parties: BTreeSet<OperatingParty>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+            crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
             let mut host = record.policy.labels.host_parties.clone();
             host.extend(host_parties.iter().cloned());

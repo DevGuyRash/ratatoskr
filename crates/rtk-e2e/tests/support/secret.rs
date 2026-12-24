@@ -155,6 +155,8 @@ impl Fixture {
         .await
         .unwrap();
         let ca = env.ca.cert_der().to_vec();
+        let log = rtk_codec::to_vec(&rtk_sdk::local_broker::kt_trust(&broker_state).unwrap());
+        let log = log.unwrap();
         let mut owner = Some((env, broker));
         let mut ready = Vec::new();
         for ((canary, anchor), (state, importing_device)) in
@@ -184,6 +186,9 @@ impl Fixture {
                 rtk_codec::to_vec(&remote).unwrap(),
             )
             .unwrap();
+            // `rtk connect` pins the broker's log with the broker. Without it the daemon believes only
+            // its own broker's log, and nobody is introduced to it.
+            std::fs::write(state.path().join("kt-trust.rce"), &log).unwrap();
             let postgres = if let Some(pg) = &env.pg {
                 let db = pg.cluster.create_database().await;
                 Some(pg.conninfo(&db))
@@ -583,11 +588,19 @@ impl Fixture {
     /// endpoint (§7.11 "exchange"): the CLI streams the code straight to the custodian, which
     /// holds it until the activation.
     pub async fn exchange(&self, code: &[u8]) -> (SecretHandleId, rtk_proto::Proposal) {
+        self.exchange_with(code, |_| {}).await
+    }
+    /// The same with the put's request adjusted by `adjust`.
+    pub async fn exchange_with(
+        &self,
+        code: &[u8],
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
         // The issuer documents its tokens as 64 hexadecimal characters: 256 bits.
         let metadata = self.metadata(code.len(), |metadata| {
             metadata["origin"] = "exchange".into();
         });
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "metadata": metadata,
             "exchange": {
                 "token_url": format!("{}/oauth/token", self.api.origin()),
@@ -595,6 +608,7 @@ impl Fixture {
                 "redirect_uri": "https://localhost/callback"
             }
         });
+        adjust(&mut request);
         let (status, response) = self
             .daemon
             .cli(

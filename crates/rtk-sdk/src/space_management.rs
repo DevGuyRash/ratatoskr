@@ -620,7 +620,7 @@ impl Endpoint {
                         _ => false,
                     });
             if !protective {
-                crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+                crate::facts::require_fresh_in(ctx, space)?;
             }
             next.policy.history_none = matches!(group.history, rtk_mls::HistoryPolicy::None);
             if group.membership != record.group.membership {
@@ -1358,6 +1358,7 @@ impl Endpoint {
                 if matches!(
                     outcome,
                     Outcome::PolicyDenied
+                        | Outcome::PolicyInputStale
                         | Outcome::NotFound
                         | Outcome::EpochStale
                         | Outcome::HeaderMismatch
@@ -1379,7 +1380,10 @@ impl Endpoint {
             }
         };
         self.run_changed(move |ctx| {
-            accepted.receipt.verify(&ctx.inner.trust.broker)?;
+            let space = accepted.annotation.statement.space;
+            accepted
+                .receipt
+                .verify(&crate::sequencer::key(ctx, space)?)?;
             crate::receive::take(
                 ctx,
                 crate::receive::Sequenced::Accepted {
@@ -1437,29 +1441,6 @@ impl Endpoint {
         .await
     }
 }
-pub(crate) fn admission_trust(
-    trust: &crate::KtTrust,
-    record: &SpaceRecord,
-) -> Result<crate::KtTrust> {
-    let mut selected = trust.clone();
-    // A log without independent witnesses has no quorum for the space to choose (§7.6).
-    if selected.witnesses.is_member_operated() {
-        return Ok(selected);
-    }
-    selected.witnesses.k = u8::try_from(record.policy.witness_k)
-        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
-    if !record.group.witness_keys.is_empty() {
-        selected.witnesses.witnesses.retain(|witness| {
-            record
-                .group
-                .witness_keys
-                .iter()
-                .any(|key| key.to_bytes() == witness.public_key.to_bytes())
-        });
-    }
-    Ok(selected)
-}
-
 pub(crate) fn bind_admission(ctx: &Ctx<'_>, pending: crate::PendingAdmission) -> Result<()> {
     let entry =
         crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -1541,16 +1522,18 @@ pub(crate) fn leaving(
 /// far it has read each: its stay there began before that.
 pub(crate) fn leaving_here(ctx: &mut Ctx<'_>) -> Result<BTreeMap<SpaceId, Seq>> {
     let mut spaces = BTreeMap::new();
-    for (key, request) in ctx.tx.scan::<LeaveRequest>(LEAVING, &[])? {
-        if request.devices.contains(&ctx.inner.device) {
-            let space = SpaceId::from_bytes(crate::store::exact(
-                key.get(..16).unwrap_or_default(),
-                "leave request",
-            )?);
-            let record = space::load(ctx.tx, space)?;
-            if record.state == crate::SpaceState::Leaving {
-                spaces.insert(space, record.cursor);
-            }
+    if !ctx.tx.any_with_prefix(LEAVING, &[])? {
+        return Ok(spaces);
+    }
+    // The requests of a space that this device stays in are for the pass that carries them out,
+    // which names the space where one cannot be read.
+    for record in space::all(ctx.tx)? {
+        if record.state == crate::SpaceState::Leaving
+            && leaving(ctx.tx, record.space)?
+                .values()
+                .any(|request| request.devices.contains(&ctx.inner.device))
+        {
+            spaces.insert(record.space, record.cursor);
         }
     }
     Ok(spaces)

@@ -31,7 +31,7 @@ impl UseGate for CustodianPeer {
 }
 
 /// The platform credential `handle`, created here or received from whoever holds the account.
-pub(crate) fn usable(
+pub(crate) async fn usable(
     context: &DispatchContext,
     handle: SecretHandleId,
 ) -> Result<secret_state::Usable> {
@@ -40,8 +40,9 @@ pub(crate) fn usable(
         &context.state_dir,
         handle,
         runtime.principal(),
-        runtime.endpoint().secret_sequencer_key(),
+        runtime.endpoint(),
     )
+    .await
 }
 
 struct Cell {
@@ -158,7 +159,8 @@ impl BoundUses {
     }
 
     /// The signed call for one use of the clause `name` of the secret `handle`, with the
-    /// adapter's parameters in their RCE encoding, and the secret's record.
+    /// adapter's parameters in their RCE encoding, and the secret's record. `behalf` is this
+    /// endpoint's own delegate that asked for it, which the use ledger names.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call(
         &self,
@@ -170,10 +172,11 @@ impl BoundUses {
         content: Option<Vec<u8>>,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
+        behalf: Option<rtk_types::PrincipalId>,
     ) -> Result<(UseCall, secret_state::Usable)> {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
-        let record = usable(context, handle)?;
+        let record = usable(context, handle).await?;
         let clause: &UseClause = record
             .policy
             .uses
@@ -211,6 +214,7 @@ impl BoundUses {
                 nonce,
                 cell_key: key.verifying_key(),
                 attestation,
+                on_behalf_of: behalf,
             },
             &key,
         )

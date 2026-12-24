@@ -708,6 +708,23 @@ impl Endpoint {
         self.run(|ctx| crate::facts::authority_due(ctx.tx, ctx.now))
             .await
     }
+    /// Whether a partner's broker has to be asked again
+    /// ([`follow_partners`](crate::BrokerClient::follow_partners)) for the spaces it sequences.
+    pub async fn partners_due(&self) -> Result<bool> {
+        self.run(|ctx| {
+            for partner in crate::sequencer::partners(ctx)? {
+                if !crate::sequencer::is_compared(ctx, &partner)
+                    || crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
+                    || crate::sequencer::is_open(ctx, &partner)
+                    || !crate::rejoin::held_with(ctx, &partner)?.is_empty()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
     pub async fn require_fresh_authority(&self) -> Result<()> {
         self.run(|ctx| {
             crate::recovery_evidence::require_ready(ctx)?;
@@ -724,7 +741,7 @@ fn queue_authority(
     principal: PrincipalId,
     rules: AuthorityRules,
 ) -> Result<OutboxId> {
-    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
     if ctx.principal()? != record.policy.creator || !record.policy.rights.contains_key(&principal) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));

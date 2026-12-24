@@ -1,8 +1,8 @@
 //! Secrets given to somebody else (PRD §7.11 "Import from another device", "Relaying a secret",
 //! "Revoke and burn", §12.9, §4.7), through the members' daemons and a broker: a person's daemon
 //! with the custodian process it supervises, and agents whose custodians are reached over mutually
-//! authenticated TLS. Those run on this machine and are taken to run on another
-//! ([`RemoteCustodian::assume_apart`]), except where the test is that nothing shows it. The value
+//! authenticated TLS. Those run on this machine and say that they run on another, except where the
+//! test is that they do not. The value
 //! is planted as a canary and looked for in everything the endpoints and the broker store.
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-bridges/tests/support/deployment.rs"]
@@ -69,8 +69,6 @@ async fn find_refused(
 /// another machine; and that agent's daemon puts nothing into such a custodian's custody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
-    // What is built behind the gate that this version keeps closed.
-    rtkd_core::secret_sharing::open();
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let member = async |seed, kind| world.member(seed, kind, KeyCustody::PrincipalHeld).await;
@@ -89,7 +87,7 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let (_custodian, unplaced) = separate_custodian(apart.path()).await;
+    let (_custodian, unplaced) = separate_custodian(apart.path(), false).await;
     let peer = CustodianPeer::Remote(Arc::new(unplaced));
     let mut person = Party::start(
         &world,
@@ -160,7 +158,7 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
         (
             remote.member.principal,
             Outcome::UnsupportedForRecipient,
-            "a custodian not known to run on another machine",
+            "a custodian on the agent's own machine",
         ),
     ] {
         assert_eq!(
@@ -188,7 +186,10 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
         .await
         .expect_err("no use is prepared there");
     assert_eq!(refused.outcome(), Outcome::UnsupportedForRecipient);
-    assert!(refused.to_string().contains("another machine"), "{refused}");
+    assert!(
+        refused.to_string().contains("runs on this machine"),
+        "{refused}"
+    );
     for party in [person, remote, shared] {
         party.stop().await;
     }
@@ -203,8 +204,6 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
 /// Leaving the space ends the rest, and the value is in nothing an endpoint or the broker stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back() {
-    // What is built behind the gate that this version keeps closed.
-    rtkd_core::secret_sharing::open();
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let agent = async |seed| {
@@ -232,10 +231,10 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let (b_custodian, b_peer) = separate_custodian(homes[1].path()).await;
-    let (c_custodian, c_peer) = separate_custodian(homes[2].path()).await;
-    let (_, d_peer) = separate_custodian(homes[3].path()).await;
-    let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_apart()));
+    let (b_custodian, b_peer) = separate_custodian(homes[1].path(), true).await;
+    let (c_custodian, c_peer, mut c_serving) = served_custodian(homes[2].path(), true).await;
+    let (_, d_peer) = separate_custodian(homes[3].path(), true).await;
+    let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_vouched()));
     let person_peer = CustodianPeer::Local(role);
     let mut person = Party::start(&world, human, Some(person_peer.clone())).await;
     let mut b = Party::start(&world, agent(9103).await, Some(apart(b_peer))).await;
@@ -359,6 +358,23 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         assert!(!held.burned && !held.revoked, "somebody else ended it");
     }
 
+    // ---- What arrives while a custodian's program is updated waits for its new statement ----
+    let c_custodian = c_serving.update(c_custodian).await;
+    let during = given(&person, &[(who(&c), 3)], None).await;
+    eventually("the new statement at the daemon", || async {
+        c.daemon.context.current_classes().await.custodian == CustodianClass::Sc3
+    })
+    .await;
+    assert_eq!(c.remaining(during).await, None, "SC-1 is not in force");
+    let Some(CustodianPeer::Remote(peer)) = &c.daemon.context.custodian else {
+        panic!("a remote custodian");
+    };
+    peer.assume_published();
+    eventually("the secret once the statement is published", || async {
+        c.remaining(during).await == Some(3)
+    })
+    .await;
+
     let before = backup(homes[2].path());
 
     // ---- A rotation ends the value for whoever it leaves out (§7.11 "rotate") ----
@@ -437,7 +453,8 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await;
 
     // ---- A custodian brought back from before all that is told again (§7.11 "Backups") ----
-    let (c_custodian, c_peer) = separate_custodian(before.path()).await;
+    let (c_custodian, c_peer) = separate_custodian(before.path(), true).await;
+    c_peer.assume_published();
     assert!(!ended(&c_custodian, revoked).await, "it knows of no end");
     let (member, state) = c.stop().await;
     let c = Party::resume(&world, member, state, Some(apart(c_peer))).await;
@@ -497,25 +514,20 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     .await;
 
     // ---- The value is in nothing an endpoint, the person's daemon or the broker stored ----
+    // What a running device holds open, its socket among it, is no stored file to read.
+    let mut stored = Vec::new();
+    for party in [person, b, c, d] {
+        stored.push(party.stop().await);
+    }
+    supervisor.shutdown().await.unwrap();
     let scanner = CanaryScanner::new(planted.into_inner().unwrap()).unwrap();
-    let databases = [&person, &b, &c, &d].map(|party| party.member.dir.path().to_owned());
-    let states = [&person, &b, &c, &d].map(|party| party.state.path().to_owned());
-    for root in databases
+    for root in stored
         .iter()
-        .chain(&states)
-        .chain([&world.dir.path().to_owned(), &homes[0].path().to_owned()])
-        .chain(
-            &homes[1..]
-                .iter()
-                .map(|home| home.path().to_owned())
-                .collect::<Vec<_>>(),
-        )
+        .flat_map(|(member, state)| [member.dir.path(), state.path()])
+        .chain([world.dir.path()])
+        .chain(homes.iter().map(|home| home.path()))
     {
         let leaks = scanner.scan_dir(root).unwrap();
         assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
     }
-    for party in [person, b, c, d] {
-        party.stop().await;
-    }
-    supervisor.shutdown().await.unwrap();
 }
