@@ -109,7 +109,7 @@ Do this when somebody may have seen the code, while you still have it and your d
 3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. If it was cut off, the same command goes on.
 4. Once that says that the new code counts, make a new backup with it, and only then destroy the old code and the old backups. The old code still opens the backups made with it, and the new one does not.
 
-It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it. A member of an organization with an authority service of its own cannot change the code yet, because that service would go on asking for the old one.
+It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it.
 
 ## Keeping your recovery code under a security key
 
@@ -153,7 +153,7 @@ What somebody else can do with a part of this:
 - **Your code and your daemon's machine together** are enough for everything.
 
 
-Members of an organization that runs the separate authority service cannot save a code yet, because that service does not learn of their second devices (`docs/FOLLOWUPS.md`).
+This holds as well in an organization that runs the separate authority service: it reads which devices you linked and which code counts.
 
 ## Changing an org's root
 
@@ -165,10 +165,10 @@ The root key and the keys of the signers who must agree to change it stay offlin
 
 1. On the authority's host, run `rtkd authority-key --state-dir DIR --namespace org.example`. It prints the authority's public keys.
 2. On an offline machine, run `rtkd org-root create --key-dir ROOT`. Each signer runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Both print the public `key`.
-3. Run `rtkd org-root certify --key-dir ROOT` and give it one line of JSON with `authority` (what step 1 printed), `namespace`, `operators`, `org_recovery_controller`, `reidentification_threshold`, `signers` (the keys of step 2) and `signer_threshold`. `feed_readers` and `security_owners` are optional. It prints `trust`, which is public, and `rotate_before`. **Keep the `trust` line: every later step needs the newest one.**
+3. Run `rtkd org-root certify --key-dir ROOT` and give it one line of JSON with `authority` (what step 1 printed), `namespace`, `operators`, `org_recovery_controller`, `reidentification_threshold`, `signers` (the keys of step 2) and `signer_threshold`. `feed_readers` and `security_owners` are optional. It prints `trust`, which is public, and `renew_before`. **Keep the `trust` line: every later step needs the newest one.**
 4. On the authority's host, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the `trust` line, where `ANCHOR` is the file the broker's configuration names under `[trust] anchors`. Start both.
 
-The authority's certificate lasts a year. **On the date `rotate_before`, nobody in the org can connect any more unless the root was rotated before.** The authority warns in its log from 60 days before. Members' own credentials last 30 days at most from their first renewal, and never longer than that certificate. Each member's daemon asks the authority for a new one from 10 days before, and gets it unless the member was revoked.
+The authority's certificate lasts a year. **On the date `renew_before`, nobody in the org can connect any more unless the authority was certified again before.** The authority warns in its log from 60 days before. To certify it for another year, run `rtkd org-root renew --key-dir ROOT` on the offline machine with the newest `trust` line, then repeat step 4 with what it prints and restart the authority and its broker. A broker elsewhere takes the `pin` line with `rtkd org-root install --anchor ANCHOR`. The root stays, so members do nothing. It also works after the date has passed. A rotation of the root certifies the authority for another year as well. Members' own credentials last 30 days at most from their first renewal, and never longer than that certificate. Each member's daemon asks the authority for a new one from 10 days before, and gets it unless the member was revoked.
 
 ### Rotating the root
 

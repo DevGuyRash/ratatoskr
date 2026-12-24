@@ -1655,7 +1655,6 @@ pub(crate) async fn enroll_link(
             )
         }
         EnrollLink::AskCodeChange => {
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             let request = endpoint.code_change_request().await.map_err(domain)?;
@@ -1673,7 +1672,6 @@ pub(crate) async fn enroll_link(
             let rotation = rotation
                 .decode()
                 .map_err(|_| Error::malformed("change of the recovery code"))?;
-            crate::recovery::require_changeable(runtime).await?;
             let client = runtime.sequencer().await?;
             endpoint.sync_identity(&client).await.map_err(domain)?;
             endpoint

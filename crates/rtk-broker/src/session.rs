@@ -732,8 +732,14 @@ impl Sessions {
             return;
         };
         let watch = async {
-            loop {
+            // Whom the authority revoked is asked from the beginning at every start: what was done
+            // about it already changes nothing, and what a stop cut off goes on.
+            let mut revoked = 0;
+            for round in 1u64.. {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if round.is_multiple_of(EXPULSIONS) {
+                    revoked = self.expel_revoked(&shared, service, revoked).await;
+                }
                 let live: Vec<_> = self
                     .live
                     .lock()
@@ -741,6 +747,16 @@ impl Sessions {
                     .values()
                     .cloned()
                     .collect();
+                // A declaration lapses, and an objection window ends, though nobody writes anything.
+                if round.is_multiple_of(JOURNALS) {
+                    let principals: std::collections::BTreeSet<_> = live
+                        .iter()
+                        .map(|session| session.caller.principal)
+                        .collect();
+                    for principal in principals {
+                        crate::identity::followed(&shared, principal).await;
+                    }
+                }
                 for session in live {
                     if session.ended(shared.now()).is_some() {
                         continue;
@@ -762,6 +778,43 @@ impl Sessions {
         tokio::select! { () = shared.cancel.cancelled() => {}, () = watch => {} }
     }
 
+    /// Put out whom the org's authority revoked since `from` (§4.7), and return from where to ask
+    /// next: whoever could not be put out now is met again.
+    async fn expel_revoked<P, J>(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        service: &Arc<dyn crate::DeviceCodeService>,
+        from: u64,
+    ) -> u64
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let (mut next, principals) = match service.revoked(from).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::debug!(outcome = %error.outcome(), "the organization's authority does not say now whom it revoked");
+                return from;
+            }
+        };
+        for principal in principals {
+            let put_out = async {
+                match crate::identity::follow(shared, principal).await? {
+                    Some(expelled) => {
+                        crate::authority::expel(shared, self, principal, expelled).await
+                    }
+                    None => Ok(()),
+                }
+            };
+            // One that has to wait holds up nobody else.
+            if let Err(error) = put_out.await {
+                tracing::warn!(%principal, outcome = %error.outcome(), "a member whom the organization's authority revoked is put out in a later round");
+                next = from;
+            }
+        }
+        next
+    }
+
     /// The live sessions of `principal`'s devices.
     pub(crate) fn devices_of(&self, principal: PrincipalId) -> Vec<DeviceId> {
         self.live
@@ -773,6 +826,11 @@ impl Sessions {
             .collect()
     }
 }
+
+/// Every how many rounds of [`Sessions::watch_authority`], a second each, the broker asks whom the
+/// authority revoked, and has it read the journals of the principals that are connected.
+const EXPULSIONS: u64 = 5;
+const JOURNALS: u64 = 60;
 
 /// How long a session lasts that a device opened with a lapsed credential its identity authority
 /// has renewed in the log: enough to read the renewal from the principal's journal. Only its length
@@ -878,6 +936,8 @@ where
             retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
         });
     }
+    // Another device of the principal may have linked it, which the principal's journal says.
+    crate::identity::followed(shared, certificate.principal).await;
     match service
         .listing(certificate.principal, certificate.device)
         .await?
@@ -2747,10 +2807,12 @@ where
                 removal: None,
             };
             let ack = crate::authority::revoke(shared, sessions, &caller, removal).await?;
+            crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::REMOVE_DECIDED) => {
             let ack = crate::authority::revoke(shared, sessions, &caller, frame.open()?).await?;
+            crate::identity::followed(shared, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {
@@ -2815,6 +2877,7 @@ where
         (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
+            crate::identity::followed(shared, receipt.receipt.statement.principal).await;
             Ok(vec![Frame::wrap(0, &receipt)?])
         }
         (AUTHORITY_CAP, wire::ops::IDENTITY_MEMBERSHIP) => {

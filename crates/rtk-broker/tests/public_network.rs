@@ -32,6 +32,16 @@ async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
         ) -> Pending<'_, BrokerResult<DeviceCodeReply>> {
             panic!("a rejected listener must never forward a request")
         }
+        fn follow(
+            &self,
+            _: rtk_types::PrincipalId,
+            _: rtk_broker::JournalPage,
+        ) -> Pending<'_, BrokerResult<Option<rtk_broker::Followed>>> {
+            panic!("a rejected listener has no journal to read")
+        }
+        fn revoked(&self, _: u64) -> Pending<'_, BrokerResult<(u64, Vec<rtk_types::PrincipalId>)>> {
+            panic!("a rejected listener must never put anybody out")
+        }
     }
 
     let env = Env::new(Backend::Sqlite).await.unwrap();

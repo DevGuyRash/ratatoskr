@@ -724,3 +724,89 @@ async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
     }
     running.stop().await;
 }
+
+/// An org whose authority's certificate is about to lapse has it certified again under the same root,
+/// with the shipped steps. Nobody pins anything anew, and a member whose credential ended with the
+/// earlier certificate comes back by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
+    use rtk_crypto::KeyStore;
+    use rtk_types::DurationMs;
+    let mut org = Org::new();
+    let (mut offline, mut provision, kt, broker) = certified(&mut org);
+    // The same org a year later: its certificate has a minute left.
+    let ends = SystemClock.now().saturating_add(DurationMs::from_mins(1));
+    let mut trust = trust_of(&offline.trust);
+    {
+        let directory = offline.path("root");
+        let machine = rtk_crypto::MachineId::detect().unwrap();
+        let unlock =
+            rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+        let keys = rtk_crypto::FileKeyStore::open(
+            &directory.join("keys.rce"),
+            rtk_crypto::Unlock::MachineKey(&unlock),
+            &machine,
+        )
+        .unwrap();
+        let root = keys.signing_key("org-root").unwrap().unwrap();
+        let mut organization = trust.configuration.organization.statement.clone();
+        let held = &organization.authority;
+        organization.authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+            held.org,
+            held.key,
+            held.issued_at,
+            ends,
+            &root,
+        )
+        .unwrap();
+        organization.version += 1;
+        trust.anchor.authorities = vec![organization.authority.clone()];
+        trust.configuration.organization = rtk_proto::Signed::sign(organization, &root).unwrap();
+    }
+    let encoded = data_encoding::BASE64.encode(&rtk_codec::to_vec(&trust).unwrap());
+    offline.trust = serde_json::json!({ "trust": encoded });
+    let lapsing = offline.trust.clone();
+    offline.install(&mut org, &broker, &lapsing);
+    provision.anchor = trust.anchor.clone();
+    let running = host(&org).await;
+    let member = Member::new(&provision, &kt);
+    let human = member.enroll(&mut org, &running, 2).await;
+    assert_eq!(member.up(&provision)["status"], "completed");
+    member.stop();
+    running.stop().await;
+
+    // Another root renews nothing.
+    let renew = |offline: &Offline, key: &str| {
+        let directory = offline.path(key);
+        offline.step(
+            &["renew", "--key-dir", directory.to_str().unwrap()],
+            &offline.trust,
+        )
+    };
+    let stranger = offline.path("stranger");
+    step(&["create", "--key-dir", stranger.to_str().unwrap()], "").unwrap();
+    assert!(renew(&offline, "stranger").is_err());
+    let renewed = renew(&offline, "root").unwrap().remove(0);
+    let (before, after) = (trust.anchor, trust_of(&renewed).anchor);
+    assert_eq!(
+        (after.root, after.generation, after.signers),
+        (before.root, before.generation, before.signers)
+    );
+    offline.install(&mut org, &broker, &renewed);
+    // What it replaced is not put back over it.
+    let state = org.state.path().to_str().unwrap().to_owned();
+    assert!(
+        offline
+            .step(&["install", "--state-dir", &state], &lapsing)
+            .is_err()
+    );
+
+    let running = host(&org).await;
+    let left = ends.saturating_since(SystemClock.now()).as_millis();
+    tokio::time::sleep(std::time::Duration::from_millis(left + 1_000)).await;
+    let back = member.up(&provision);
+    assert_eq!(back["status"], "completed", "{back}");
+    let entry = org.kt_entry(&running, human.principal).await.unwrap();
+    assert!(entry.credentials.iter().all(|held| held.expiry > ends));
+    running.stop().await;
+}

@@ -597,7 +597,8 @@ where
 ///
 /// - The authority beside this broker names it: in its answer to the recovery itself, to an
 ///   approved code, to a device's declaration of itself (its own or another device's of the same
-///   principal), or to this broker's question about a device that connects. All of them come here.
+///   principal), to this broker's question about a device that connects, or once it read the
+///   principal's journal. All of them come here or to [`list_principal`].
 /// - A daemon that is its org's authority publishes it:
 ///   [`crate::identity::publish_kt`], for its own principal and for those it enrolled.
 /// - The operator names it in a `bootstrap_kt` file. That is the operator's own word about people
@@ -614,22 +615,40 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let refused = || BrokerError::refused(Outcome::NotAdmitted);
     let crate::Listing {
         authority,
         device,
         entry,
         recoveries,
     } = listing;
+    if shared
+        .is_revoked(entry.principal, device)
+        .await
+        .unwrap_or(true)
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    list_principal(shared, authority, entry, recoveries).await
+}
+
+/// [`list`] on the authority's own word about a principal, not on behalf of one of its devices: it
+/// may have none left.
+pub(crate) async fn list_principal<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    authority: rtk_identity::IdentityAuthorityKeyCertificate,
+    entry: KtEntry,
+    recoveries: Vec<rtk_identity::IdentityRecord>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let refused = || BrokerError::refused(Outcome::NotAdmitted);
     let org = authority.org;
     let trust = crate::org_root::trust(shared, org).await?;
     let (root, authorities) = trust.current()?;
     if !authorities.contains(&authority)
         || authority.verify(root, shared.now()).is_err()
-        || shared
-            .is_revoked(entry.principal, device)
-            .await
-            .unwrap_or(true)
         || shared.journals.mode() != crate::ServingMode::Serving
     {
         return Err(refused());

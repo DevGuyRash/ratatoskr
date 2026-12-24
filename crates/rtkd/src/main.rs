@@ -223,6 +223,13 @@ enum OrgRootStep {
         #[arg(long)]
         key_dir: PathBuf,
     },
+    /// Certify the identity authority for another year. The root stays, and nobody pins anything
+    /// again. Give what it prints to `install`.
+    Renew {
+        /// The present root's directory.
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
     /// Make the next root and sign the change with the present one.
     Rotate {
         /// The present root's directory.
@@ -419,7 +426,8 @@ enum Command {
         step: RecoveryStep,
     },
     /// An org's root key, on the offline machine that holds it: make it, certify the identity
-    /// authority, rotate it with the org's signers, or give up a stolen one (PRD §18.6).
+    /// authority and renew that each year, rotate it with the org's signers, or give up a stolen one
+    /// (PRD §4.1, §18.6).
     #[cfg(any(unix, windows))]
     OrgRoot {
         #[command(subcommand)]
@@ -954,6 +962,7 @@ fn entry() -> Result<()> {
             match step {
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
                 OrgRootStep::Certify { key_dir } => org_root::certify(&key_dir).await,
+                OrgRootStep::Renew { key_dir } => org_root::renew(&key_dir).await,
                 OrgRootStep::Rotate {
                     key_dir,
                     new_key_dir,
