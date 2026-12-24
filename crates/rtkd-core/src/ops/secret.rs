@@ -1542,13 +1542,24 @@ async fn explain(
             }
             // A secret this endpoint created and published that its custodian does not hold
             // yet (the first `rtk run` delivers it into a confined cell): its published handle.
+            // One that is for others alone never comes to this custodian.
             if let Ok(record) = crate::secret_state::load(&context.state_dir, handle)
                 && record.creator.principal == endpoint.principal()
                 && let Some(payload) = &record.payload
             {
+                let recipients = &record.policy.recipients;
+                let shown = if recipients.is_empty()
+                    || recipients
+                        .iter()
+                        .any(|recipient| recipient.principal == endpoint.principal())
+                {
+                    payload.handle.clone()
+                } else {
+                    given_away(&payload.handle)
+                };
                 return crate::api::completed(
                     operation,
-                    noted_view(&context, &endpoint, &payload.handle).await?,
+                    noted_view(&context, &endpoint, &shown).await?,
                 );
             }
             // One another device of this person's sent here waits for its first use the same way.
@@ -1594,6 +1605,22 @@ async fn explain(
         }
         _ => Err(Error::malformed("custodian handle reply")),
     }
+}
+
+/// `handle` as its creator sees it who gave every use of it to others (§7.11 "Budgets"): the uses that
+/// are left are theirs, so none is counted here.
+fn given_away(handle: &rtk_types::SecretHandle) -> rtk_types::SecretHandle {
+    let mut labels = handle.labels().to_vec();
+    labels.insert(0, "every use of it is for others, none for you".to_owned());
+    rtk_types::SecretHandle::new(
+        handle.id(),
+        handle.display_name().to_owned(),
+        handle.kind(),
+        handle.uses().to_vec(),
+        None,
+        handle.expiry(),
+        labels,
+    )
 }
 
 /// A handle as the API shows it: never a value, and for a generated key its public part.
