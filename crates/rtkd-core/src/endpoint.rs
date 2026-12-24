@@ -551,7 +551,15 @@ impl EndpointRuntime {
                     .map_err(|_| Error::malformed("principal id"))?,
             ),
         };
-        let session = client.map(|client| BrokerSession::new(&endpoint, client, None, None, None));
+        // A client of a standalone broker reaches it as its provisioning says.
+        let remote = load_remote_provision(&state_dir)?.map(|provision| RemoteRoute {
+            endpoint: provision.endpoint,
+            ca: provision.ca,
+            addresses: provision.addresses,
+            identity: None,
+        });
+        let session =
+            client.map(|client| BrokerSession::new(&endpoint, client, None, None, remote));
         Ok(Self {
             principal,
             enrollment: None,

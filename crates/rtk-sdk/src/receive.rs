@@ -1476,7 +1476,24 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
     loop {
         let mut again = false;
         for record in space::all(ctx.tx)? {
-            again |= drain_space(ctx, record.space, &mut Vec::new())?.1;
+            // A space that cannot go on keeps its items. It costs neither the others theirs, nor the
+            // item that asked for this.
+            ctx.tx.raw().execute_batch("SAVEPOINT rtk_retry")?;
+            match drain_space(ctx, record.space, &mut Vec::new()) {
+                Ok((_, learned)) => {
+                    ctx.tx.raw().execute_batch("RELEASE rtk_retry")?;
+                    again |= learned;
+                }
+                Err(error) => {
+                    ctx.tx
+                        .raw()
+                        .execute_batch("ROLLBACK TO rtk_retry; RELEASE rtk_retry")?;
+                    if !item_error(&error) {
+                        return Err(error);
+                    }
+                    tracing::warn!(target: "rtk_sdk", space = %record.space, outcome = %error.outcome(), "the items that wait in a space were not applied");
+                }
+            }
         }
         crate::native_broker::retry_notices(ctx)?;
         // Each further round follows an item that was applied, so it ends with the held items.

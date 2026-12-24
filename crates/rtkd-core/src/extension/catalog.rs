@@ -9,7 +9,7 @@ use crate::{Error, Result};
 use rtk_crypto::{KeyClass, SigningKey, VerifyingKey};
 use rtk_policy::{OperationDescriptor, OperationRegistry, Right};
 use rtk_types::HasOutcome;
-use rtk_wasm::{Budgets, Capability, ExtensionPackage, Manifest, Placement, Runtime, Side};
+use rtk_wasm::{Budgets, Capability, ExtensionPackage, Manifest, Runtime, Side};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, net::IpAddr, path::Path, sync::Arc};
 
@@ -275,18 +275,13 @@ pub(crate) fn check(state_dir: &Path) -> Result<()> {
     let provision = catalog.provision();
     let host = provision.runtime.host().map_err(refused)?;
     for held in &provision.packages {
-        host.compile(
-            &held.package,
-            &provision.signer,
-            held.pin,
-            Placement::Endpoint,
-        )
-        .map_err(|error| {
-            Error::refused(
-                error.outcome(),
-                "this build cannot load the extension module",
-            )
-        })?;
+        host.check(&held.package, &provision.signer, held.pin)
+            .map_err(|error| {
+                Error::refused(
+                    error.outcome(),
+                    "this build cannot load the extension module",
+                )
+            })?;
     }
     Ok(())
 }

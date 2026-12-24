@@ -8,7 +8,7 @@ use rtk_policy::{TemplateDocument, TemplatePolicy};
 use rtk_proto::{ControlPayload, HeaderBurnClass, Payload, Signed};
 use rtk_types::{
     BurnClass, BurnTrigger, DeviceId, DurationMs, Generation, Outcome, PrincipalId, RetentionClass,
-    SpaceId, ThreadId,
+    SpaceId, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1469,10 +1469,35 @@ impl Endpoint {
 
 pub(crate) const LEAVE_CONTROL: &str = "rtk-sdk.leave-request";
 const LEAVING: &str = "incoming-space-leave";
+/// The device that a commit of this device removes because it asked to leave, by outbox entry.
+const SELF_REMOVE: &str = "automatic-self-remove";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaveRequest {
     principal: PrincipalId,
     devices: BTreeSet<DeviceId>,
+}
+/// When this device tries again to remove a member that asked to leave, after the sequencer refused
+/// its commit: by space and principal.
+const LEAVING_REFUSED: &str = "incoming-space-leave-refused";
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct RefusedRemoval {
+    times: u32,
+    at: Timestamp,
+}
+impl RefusedRemoval {
+    const FIRST: DurationMs = DurationMs::from_secs(2);
+    const LONGEST: DurationMs = DurationMs::from_mins(10);
+
+    /// How long to wait after the last refusal: twice as long after each, up to a limit (§10.1).
+    fn wait(self) -> DurationMs {
+        let doubled = 1_u64 << self.times.saturating_sub(1).min(16);
+        let wait = Self::FIRST.as_millis().saturating_mul(doubled);
+        DurationMs::from_millis(wait.min(Self::LONGEST.as_millis()))
+    }
+    /// A clock set back since does not make the wait longer.
+    fn is_over(self, now: Timestamp) -> bool {
+        now < self.at || now.saturating_since(self.at) >= self.wait()
+    }
 }
 fn leave_key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), principal.as_bytes()].concat()
@@ -1507,6 +1532,7 @@ pub(crate) fn drop_left(
             .all(|member| !request.devices.contains(&member.device))
         {
             tx.delete(LEAVING, &leave_key(space, principal))?;
+            tx.delete(LEAVING_REFUSED, &leave_key(space, principal))?;
         }
     }
     Ok(())
@@ -1619,6 +1645,7 @@ pub(crate) fn apply_leave(
         return Err(Outcome::PolicyDenied.into());
     }
     ctx.tx.put(LEAVING, &leave_key(space, sender), &request)?;
+    ctx.tx.delete(LEAVING_REFUSED, &leave_key(space, sender))?;
     if sender == ctx.principal()? {
         crate::outbox::cancel_space_sends(ctx, space)?;
         let mut record = space::load(ctx.tx, space)?;
@@ -1647,7 +1674,14 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         return Ok(());
     }
     // The roster loads the space's MLS group, so read it only where somebody is leaving.
-    let leaving = leaving(ctx.tx, space)?;
+    let mut leaving = leaving(ctx.tx, space)?;
+    for principal in leaving.keys().copied().collect::<Vec<_>>() {
+        let key = leave_key(space, principal);
+        let refused = ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)?;
+        if refused.is_some_and(|refused| !refused.is_over(ctx.now)) {
+            leaving.remove(&principal);
+        }
+    }
     if leaving.is_empty() {
         return Ok(());
     }
@@ -1659,8 +1693,27 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
             .collect::<Vec<_>>();
         if let Some(member) = remaining.first() {
             let id = space::remove_device(ctx, space, member.device)?;
-            ctx.tx.put("automatic-self-remove", &id.0, &member.device)?;
+            ctx.tx.put(SELF_REMOVE, &id.0, &member.device)?;
             return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// The sequencer refused this device's commit `id`. If that was to remove a member that asked to
+/// leave, the next try waits: every pass over the outbox would make another one otherwise.
+pub(crate) fn self_remove_refused(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    let Some(device) = ctx.tx.get::<DeviceId>(SELF_REMOVE, &id.0)? else {
+        return Ok(());
+    };
+    ctx.tx.delete(SELF_REMOVE, &id.0)?;
+    for (principal, request) in leaving(ctx.tx, space)? {
+        if request.devices.contains(&device) {
+            let key = leave_key(space, principal);
+            let before = ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)?;
+            let times = before.map_or(0, |before| before.times).saturating_add(1);
+            let refused = RefusedRemoval { times, at: ctx.now };
+            ctx.tx.put(LEAVING_REFUSED, &key, &refused)?;
         }
     }
     Ok(())
@@ -1673,7 +1726,7 @@ pub(crate) async fn self_remove_frame(
     corr: u64,
 ) -> Result<Option<rtk_proto::Frame>> {
     let device = endpoint
-        .run(move |ctx| ctx.tx.get::<DeviceId>("automatic-self-remove", &id.0))
+        .run(move |ctx| ctx.tx.get::<DeviceId>(SELF_REMOVE, &id.0))
         .await?;
     device
         .map(|device| {

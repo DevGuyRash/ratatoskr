@@ -371,7 +371,7 @@ fn a_member_that_was_away_comes_back_to_the_same_space_as_the_others() {
             &home,
             &format!("gone in a minute, round {round}"),
             json!({
-                "burn": [{"after-duration": {"after": 60_000}}],
+                "burn": {"triggers": [{"after-duration": {"after": 60_000}}]},
             }),
         );
         let taken_back = format!("taken back, round {round}");

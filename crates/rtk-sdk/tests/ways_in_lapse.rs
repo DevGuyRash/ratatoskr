@@ -92,7 +92,7 @@ async fn a_right_that_ran_out_and_is_given_again_revives_no_invitation() {
         })
         .await;
     };
-    let evening = DurationMs::from_mins(10);
+    let evening = DurationMs::from_mins(2);
     host(
         Generation(0),
         clock.now().saturating_add(evening),
@@ -108,7 +108,7 @@ async fn a_right_that_ran_out_and_is_given_again_revives_no_invitation() {
         Ok::<_, rtk_sdk::SdkError>(*offer)
     };
     let held = invite().await.unwrap();
-    clock.advance(DurationMs::from_mins(11));
+    clock.advance(DurationMs::from_mins(3));
     assert_eq!(invite().await.unwrap_err().outcome(), Outcome::PolicyDenied);
     host(
         Generation(1),

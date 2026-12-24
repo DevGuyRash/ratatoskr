@@ -1358,7 +1358,7 @@
   "security.answer": {
     "outcomes": "6a5b5c6899e6da5d5c9c280fa997db38cce02c9318fa1936ac65a68ac8fa26b3",
     "request": "6611f827d77efe093f5618bc8ed9d0d79e510ff2c349d71cce9f3ad0281ba6ed",
-    "response": "12ccaefc42520eee0a03b0f3490a011d890e97df618565188dcb81f23d47cb2b",
+    "response": "1756562a70ab6096af88759f378f77bffb6d8fb17e44e54cba47b9ce0b8f39e7",
     "schema": "cli.json.security.answer/1"
   },
   "space.auto_admit": {
@@ -1404,7 +1404,7 @@
     "schema": "cli.json.space.invite/3"
   },
   "space.invite-withdraw": {
-    "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
+    "outcomes": "309ab223be4cc778092a5ec42272f1741fd93873f1ca41c45dc7c616957c8876",
     "request": "face6fbfee3679948ab0d074967d905d493c5f9d91926fbf0bdd8c4ac64657ec",
     "response": "036d7fb04242293aae4345178a2afe380cc92eca94c992763c8f8486e62af641",
     "schema": "cli.json.space.invite-withdraw/1"
