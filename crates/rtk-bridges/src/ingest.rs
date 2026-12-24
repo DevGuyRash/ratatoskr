@@ -70,6 +70,15 @@ pub struct InboundMessage {
     #[serde(default)]
     pub mentions: Vec<rtk_proto::Mention>,
 }
+
+/// Where a platform says a file is. Slack gives `url_private` for every file and
+/// `url_private_download` for some; either takes the same token.
+fn file_url(file: &serde_json::Value) -> Option<&str> {
+    ["url_private_download", "url_private", "contentUrl", "url"]
+        .into_iter()
+        .find_map(|name| file.get(name)?.as_str())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AttachmentRefusal {
     pub index: usize,
@@ -220,12 +229,7 @@ impl VerifiedEvent {
                     result.push(Err(Outcome::CapabilityAbsent.into()));
                     continue;
                 }
-                let Some(url) = f
-                    .get("url_private_download")
-                    .or_else(|| f.get("contentUrl"))
-                    .or_else(|| f.get("url"))
-                    .and_then(|v| v.as_str())
-                else {
+                let Some(url) = file_url(f) else {
                     result.push(Err(Outcome::CapabilityAbsent.into()));
                     continue;
                 };
@@ -1084,12 +1088,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
     let mut attachment_urls = Vec::new();
     if let Some(files) = files {
         for f in files.iter().take(16) {
-            if let Some(url) = f
-                .get("url_private_download")
-                .or_else(|| f.get("contentUrl"))
-                .or_else(|| f.get("url"))
-                .and_then(|v| v.as_str())
-            {
+            if let Some(url) = file_url(f) {
                 attachment_urls.push(url.to_owned());
             }
         }

@@ -550,6 +550,10 @@ impl<T> Bridge<T> {
             if batch.is_empty() {
                 break;
             }
+            // The source waits for something to be said, and the attachment may have ended while it
+            // waited.
+            self.sync(registration).await?;
+            drop(registration.admit_ingest(self.clock.now()).await?);
             let mut acks = Vec::with_capacity(batch.len());
             for (inbound, ack) in batch {
                 match inbound {

@@ -1,5 +1,5 @@
 #![cfg(all(unix, feature = "notify"))]
-//! GitHub, Discord, SMS (Telnyx and Twilio), Teams, Matrix and Telegram through a running bridge
+//! GitHub, Discord, Slack, SMS (Telnyx and Twilio), Teams, Matrix and Telegram through a running bridge
 //! process, and their notices through the recipient's own daemon (PRD §17.6, §17.3 I-1, §25 E3). The bridge is the shipped `BridgeServiceWorker` over a real broker,
 //! with a real custodian behind its own socket; Alice's and Bob's daemons run their shipped
 //! workers. Telephone calls (feature `voice`) are in `phone/calls.rs`, with real media processes. Each provider is a fake of its documented API that accepts a call only with the
@@ -104,6 +104,13 @@ const DISCORD: Terms = Terms {
     workspace: known::GUILD,
     target: known::CHANNEL,
 };
+const SLACK: Terms = Terms {
+    provider: Provider::Slack,
+    platform: Platform::Slack,
+    role: BridgePlatform::Slack,
+    workspace: known::TEAM,
+    target: known::SLACK_CHANNEL,
+};
 const TELNYX: Terms = Terms {
     provider: Provider::Telnyx,
     platform: Platform::Sms,
@@ -153,6 +160,7 @@ impl Terms {
         match self.provider {
             Provider::GitHub => known::REPOSITORY.into(),
             Provider::Discord => "bridge".into(),
+            Provider::Slack => known::TEAM.into(),
             Provider::Telnyx if self.platform == Platform::Voice => {
                 format!("{}/{}", known::APPLICATION, known::NUMBER)
             }
@@ -167,7 +175,7 @@ impl Terms {
     fn calls(&self) -> bool {
         !matches!(
             self.provider,
-            Provider::Discord | Provider::Telegram | Provider::Matrix
+            Provider::Discord | Provider::Slack | Provider::Telegram | Provider::Matrix
         )
     }
 }
@@ -185,6 +193,8 @@ struct Running {
     /// What `service` was started with, to start it again.
     #[allow(dead_code)]
     role: Role,
+    /// The credential that opens Slack's socket, which the operator has yet to configure.
+    socket: Option<rtk_types::SecretHandleId>,
     alice: Daemon,
     alice_worker: BridgeWorker,
     bob: Daemon,
@@ -292,7 +302,7 @@ impl Running {
             fake.matrix_joined(terms.target);
         }
         let mut origins = vec![fake.url(), fake.media_url()];
-        if terms.provider == Provider::Discord {
+        if matches!(terms.provider, Provider::Discord | Provider::Slack) {
             origins.push(fake.gateway().0);
         }
         origins.dedup();
@@ -326,6 +336,26 @@ impl Running {
             &url,
         )
         .await;
+        let socket = if terms.provider == Provider::Slack {
+            let (gateway, gateway_pin) = fake.gateway();
+            let reading = Use {
+                operation: "receive",
+                platform: "slack",
+                account: terms.account(),
+                gateway,
+                gateway_pin,
+                origin: fake.url(),
+                pin: fake.spki(),
+            };
+            let token = fake.app_token();
+            Some(
+                custody
+                    .credential(state.path(), &base.member, provisioning, &token, &[reading])
+                    .await,
+            )
+        } else {
+            None
+        };
         remote_broker(&base, &base.member, state.path());
         let bridge_daemon = Daemon::start_in(
             &base,
@@ -429,6 +459,7 @@ impl Running {
             bridge_daemon,
             service,
             role,
+            socket,
             alice,
             alice_worker,
             bob,
@@ -481,6 +512,8 @@ impl Running {
         };
         let mut uses: Vec<Use> = ["send", "upload", "download", "receive"]
             .into_iter()
+            // Slack reads with another token, which its test configures.
+            .filter(|operation| terms.provider != Provider::Slack || *operation != "receive")
             .map(|operation| using(operation, gateway.clone(), pin))
             .collect();
         if terms.provider == Provider::Twilio {
@@ -942,8 +975,13 @@ impl Running {
                 .await
                 .reply,
         );
+        let late = "said on Slack after the detach";
+        if self.socket.is_some() {
+            self.fake.slack_says("U0ANN", late, false);
+        }
         self.bob_says("after the detach").await;
         tokio::time::sleep(ROUND).await;
+        assert!(!self.heard_texts().await.contains(&late.to_owned()));
         let since: Vec<_> = self.fake.posts()[before..]
             .iter()
             .map(|post| post.text.clone())
@@ -1616,6 +1654,103 @@ async fn discord() {
         r.fake.posts()[0].deleted
     })
     .await;
+    r.detach().await;
+    r.close().await;
+}
+
+#[test]
+fn a_slack_channel_is_bridged_with_a_token_for_posting_and_one_for_the_socket() {
+    world::on_large_stack(slack);
+}
+async fn slack() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&SLACK).await;
+
+    // With the bot's token alone the bridge posts, and does not try it at the socket.
+    r.fake.fail_next(Fault::RateLimited);
+    let message = r.bob_says("standup in <five> & \"ready\"").await;
+    r.shows("standup in <five> & \"ready\"").await;
+    assert_eq!(r.fake.posts().len(), 1);
+    assert_eq!(r.fake.posts()[0].to, known::SLACK_CHANNEL);
+    r.fake.slack_says("U0ANN", "on my way", false);
+    tokio::time::sleep(ROUND).await;
+    assert!(r.heard_texts().await.is_empty());
+    assert_eq!(r.fake.sessions().0, 0);
+
+    // The operator names the app-level token, and the running bridge takes it up.
+    let socket = r.socket.unwrap();
+    completed(
+        r.bridge_daemon
+            .call::<ops::ConfigSet>(&rtk_api::dto::ConfigDocument {
+                toml: format!("[credentials]\nslack-socket = \"{socket}\"\n"),
+            })
+            .await
+            .reply,
+    );
+    let heard = r.hears("on my way").await;
+    assert_eq!(heard["account"]["user"], "U0ANN");
+
+    // Slack tells of the bridge's own post, and sends an event again under another envelope:
+    // neither adds anything.
+    r.fake.slack_echoes(&r.fake.posts()[0]);
+    r.fake.slack_says("U0ANN", "here now", false);
+    r.fake.slack_repeats();
+    r.hears("here now").await;
+    awaited("everything to be acknowledged", || async {
+        r.fake.slack_acknowledged().1 == 0
+    })
+    .await;
+
+    // Slack ends each connection after some hours. What was said meanwhile comes over the next.
+    let opened = r.fake.sessions().0;
+    r.fake.disconnect(false);
+    r.fake
+        .slack_says("U0BEN", "said while you were gone", false);
+    r.hears("said while you were gone").await;
+    assert!(r.fake.sessions().0 > opened);
+    assert_eq!(
+        r.heard_texts().await,
+        ["on my way", "here now", "said while you were gone"]
+    );
+
+    // Files go both ways with the bot's token.
+    r.bob_sends("the plan", &[("plan.txt", "text/plain", b"step one")])
+        .await;
+    r.shows("plan.txt").await;
+    r.fake.slack_sends(
+        "U0ANN",
+        "the answer",
+        false,
+        Some(("a.txt", "text/plain", b"yes")),
+    );
+    r.hears("the answer").await;
+    assert_eq!(r.file_with("the answer", 3).await, b"yes");
+
+    // Bob links his account; the code is said to him alone, and what he says carries his name.
+    r.links_bob(known::TEAM, "U0BOB", "D0BOB").await;
+    r.fake.slack_says("U0BOB", "this is Bob", false);
+    let heard = r.hears("this is Bob").await;
+    assert_eq!(
+        heard["trust"]["Linked"]["principal"],
+        serde_json::to_value(r.base.bob.principal).unwrap()
+    );
+    r.fake.slack_command("U0BOB", "/deploy", "web");
+    awaited("the proposal to reach Bob", || async {
+        r.heard()
+            .await
+            .iter()
+            .any(|message| message["operation"]["name"] == "deploy")
+    })
+    .await;
+
+    r.burn(message).await;
+    awaited("the message to be deleted", || async {
+        r.fake.posts()[0].deleted
+    })
+    .await;
+    // Whoever has just heard something waits at the socket for more, and there the end finds it.
+    r.fake.slack_says("U0ANN", "last words", false);
+    r.hears("last words").await;
     r.detach().await;
     r.close().await;
 }
