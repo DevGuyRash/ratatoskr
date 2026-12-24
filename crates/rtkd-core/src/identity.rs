@@ -253,6 +253,11 @@ pub async fn maintain_with(
     client: &BrokerClient,
     authority: Option<&SigningKey>,
 ) -> Result<Option<KtPublished>> {
+    // A change of a space whose answer never came holds up everything else there, the removals below
+    // among it. It goes first, so that no journal that cannot be read now holds it up in turn.
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
+    }
     let published = publish_with(endpoint, client, authority).await;
     let _ = endpoint.finish_device_rotation(client).await;
     // A space whose state only one member has vouched for to this device is asked for a second
@@ -299,11 +304,6 @@ async fn publish_with(
         .sync_member_identities(client)
         .await
         .map_err(domain)?;
-    // A change of a space whose answer never came holds up everything else there. It goes first,
-    // because the removals below wait for it too.
-    if let Err(error) = endpoint.finish_native_changes(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "unanswered changes of spaces were not looked for");
-    }
     // A member that those journals say was revoked leaves the spaces this device may remove it from
     // (§4.7). What stops that now is tried again next round.
     if let Err(error) = endpoint.remove_departed(client).await {
