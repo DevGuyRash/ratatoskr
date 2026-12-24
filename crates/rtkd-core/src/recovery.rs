@@ -280,10 +280,8 @@ pub async fn backup_key(principal: PrincipalId) -> Result<()> {
     print(&serde_json::json!({
         "rendered": format!("Backups of principal {principal} will be sealed to your recovery code. Type the recovery code."),
     }))?;
-    print(&said_of_backups(
-        principal,
-        &signer(&typed_code(&mut input).await?)?,
-    )?)
+    let code = typed_code(&mut input).await?;
+    print(&said_of_backups(principal, &signer(&code)?)?)
 }
 
 /// The same for a code that `device finish` just showed.
@@ -349,7 +347,8 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
     print(&serde_json::json!({
         "rendered": format!("{holds} Type the recovery code that was in force when it was made."),
     }))?;
-    let recovery = signer(&typed_code(&mut input).await?)?.backup_key();
+    let code = typed_code(&mut input).await?;
+    let recovery = signer(&code)?.backup_key();
     let key = match &carried {
         Carried::Endpoint(envelope) => envelope.unwrap_key(&recovery).map_err(domain),
         Carried::Custody(custody) => rtk_custodian::backup::unwrap_key(custody, &recovery)
@@ -480,19 +479,6 @@ pub async fn change(sealed: Option<&Sealed>) -> Result<()> {
     let at = dated(request.not_before)?;
     let rotation = handed_over(&old, request.principal, &next, at)?;
     print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
-}
-
-/// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
-/// of the code has to be dated later, so one far ahead would leave the person without another.
-fn dated(not_before: Timestamp) -> Result<Timestamp> {
-    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    if not_before > now.saturating_add(DurationMs::from_hours(1)) {
-        return Err(Error::refused(
-            Outcome::PolicyInputStale,
-            "the daemon asks for a date far ahead of this device's clock: compare the two clocks and start again",
-        ));
-    }
-    Ok(now.max(not_before))
 }
 
 /// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
