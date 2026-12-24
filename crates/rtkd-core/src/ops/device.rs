@@ -118,12 +118,16 @@ pub(super) async fn dispatch(
                     Some(left.as_deref().unwrap_or(CONFIRM)),
                 );
             }
-            let committed =
+            let (committed, spaces) =
                 crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
                     .await?;
-            match left {
-                Some(left) => crate::api::done_but(operation, committed, &left),
-                None => crate::api::completed(operation, committed),
+            let follows = (spaces > 0).then(|| {
+                format!("The device is removed from your identity and can no longer connect. It is still listed in {spaces} of your spaces, and this daemon goes on taking it out there by itself. Until then `rtk space get` names it under `leaving`.")
+            });
+            let left: Vec<_> = follows.into_iter().chain(left).collect();
+            match left.as_slice() {
+                [] => crate::api::completed(operation, committed),
+                left => crate::api::done_but(operation, committed, &left.join(" ")),
             }
         }
         (OperationId::DeviceRotate, Request::DeviceRotate(input)) => {

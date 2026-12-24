@@ -379,14 +379,13 @@ async fn a_removal_without_an_answer_is_finished(by: By, unanswered: Unanswered)
                     .unwrap(),
                 Outcome::DurablyQueued,
             ),
-            By::Revoke => {
-                api::completed(
-                    a.client
-                        .call::<ops::DeviceRevoke>(&first, WAIT * 3)
-                        .await
-                        .unwrap(),
-                );
-            }
+            By::Revoke => reported(
+                a.client
+                    .call::<ops::DeviceRevoke>(&first, WAIT * 3)
+                    .await
+                    .unwrap(),
+                Outcome::DurablyQueued,
+            ),
         }
     };
     match unanswered {
@@ -452,6 +451,28 @@ async fn a_revocation_that_the_broker_failed_to_take_is_finished() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revocation_whose_connection_was_lost_is_finished() {
     a_removal_without_an_answer_is_finished(By::Revoke, Unanswered::Cut).await;
+}
+
+/// The broker is slow to take a device out of both its spaces. Whoever revoked it has an answer before
+/// the command line gives up, and it says that the spaces follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_does_not_wait_for_one_space_after_the_other() {
+    let _serial = FAILPOINTS.lock().await;
+    let lost = Lost::new().await;
+    let first = DeviceRequest {
+        device: lost.first.device(),
+    };
+    // Longer than one request waits for its answer.
+    let slow = Held::until(Held::UNTAKEN, 25_000);
+    let asked = std::time::Instant::now();
+    let revoked = lost.a.client.call::<ops::DeviceRevoke>(&first, WAIT * 3);
+    reported(revoked.await.unwrap(), Outcome::DurablyQueued);
+    let took = asked.elapsed();
+    assert!(took < std::time::Duration::from_secs(35), "{took:?}");
+    drop(slow);
+    assert!(!lost.left().await.contains(&first.device));
+    lost.maintain_until_out().await;
+    lost.close().await;
 }
 
 /// The broker fails while it takes a change that Alice makes. It may still be made, so she is told

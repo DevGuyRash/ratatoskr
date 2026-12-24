@@ -19,9 +19,21 @@ const THREAD_RETENTION: &str = "thread-retention-policy";
 const NATIVE_COMMIT: &str = "native-space-commit";
 /// How long one round takes at most over the commits that were cut off.
 const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
+/// together. Whoever asked the daemon gives up after a minute, and the revocation came before this.
+const TAKING_OUT: std::time::Duration = std::time::Duration::from_secs(20);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct NativeCommit {
     carrier: Option<OutboxId>,
+}
+
+/// What became of revoked devices in the spaces they were in ([`Endpoint::take_out_revoked`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TakenOut {
+    /// The last commit that removed one.
+    pub at: Option<Seq>,
+    /// How many spaces still have one of them as a member.
+    pub left: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1307,14 +1319,61 @@ impl Endpoint {
                 return;
             };
             match self.send_native_change(client, id).await {
-                Ok(_) => tracing::info!(target: "rtk_sdk", %space, "finished a change of a space that was cut off"),
+                Ok(_) => tracing::info!(target: "rtk_service", %space, "finished a change of a space that was cut off"),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
+                    tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
                 }
             }
         });
         let _ = tokio::time::timeout(FINISHING, futures::future::join_all(finished)).await;
         Ok(())
+    }
+    /// Take this principal's revoked devices out of the spaces they are in, as far as that goes
+    /// within [`TAKING_OUT`]. The spaces go side by side, so that one whose broker does not answer
+    /// keeps none of the others waiting. The revocation stands without it, and what is left here
+    /// follows in the rounds of maintenance (§4.7).
+    pub async fn take_out_revoked(
+        &self,
+        client: &crate::BrokerClient,
+        members: impl IntoIterator<Item = (SpaceId, DeviceId)>,
+    ) -> TakenOut {
+        let mut spaces: BTreeMap<SpaceId, Vec<DeviceId>> = BTreeMap::new();
+        for (space, device) in members {
+            spaces.entry(space).or_default().push(device);
+        }
+        let limit = tokio::time::Instant::now() + TAKING_OUT;
+        let spaces = spaces.into_iter().map(async |(space, devices)| {
+            let mut taken = TakenOut::default();
+            for device in devices {
+                let removal = async {
+                    let commit = self.queue_native_removal(space, device).await?;
+                    self.commit_native_change(client, commit).await
+                };
+                let outcome = match tokio::time::timeout_at(limit, removal).await {
+                    Ok(Ok(at)) => {
+                        taken.at = Some(at);
+                        continue;
+                    }
+                    Ok(Err(error)) => rtk_types::HasOutcome::outcome(&error),
+                    Err(_) => Outcome::TimedOut,
+                };
+                // Another member knows of the revocation by now, and may have been first.
+                let inside = self.run(move |ctx| {
+                    let members = space::roster(ctx, space)?;
+                    Ok(members.iter().any(|member| member.device == device))
+                });
+                if inside.await.unwrap_or(true) {
+                    tracing::warn!(target: "rtk_service", %space, %device, %outcome, "a revoked device is still in a space");
+                    taken.left = 1;
+                }
+            }
+            taken
+        });
+        let spaces = futures::future::join_all(spaces).await;
+        TakenOut {
+            at: spaces.iter().filter_map(|taken| taken.at).next_back(),
+            left: spaces.iter().map(|taken| taken.left).sum(),
+        }
     }
     async fn send_native_change(
         &self,

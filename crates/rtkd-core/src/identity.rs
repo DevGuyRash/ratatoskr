@@ -33,6 +33,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after start the first round runs, once the broker session had time to attach.
 const FIRST_MAINTENANCE: Duration = Duration::from_secs(5);
+/// How long a round of maintenance may keep the answer to a decision waiting.
+const AFTER_DECISION: Duration = Duration::from_secs(20);
 
 /// The adopted WebAuthn verifier for the relying party this daemon is configured with (§4.2,
 /// §4.11): a human's first device enrolls only with a passkey assertion it verifies, made with
@@ -686,8 +688,9 @@ pub(crate) async fn confirm(
         expel(runtime, &org_authority(runtime).await?, member).await?;
     }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
-    // retried by the next maintenance round, so it does not undo the completed decision.
-    let _ = maintain(runtime).await;
+    // retried by the next maintenance round, so it does not undo the completed decision. A space
+    // whose broker does not answer does not keep whoever decided it waiting either.
+    let _ = tokio::time::timeout(AFTER_DECISION, maintain(runtime)).await;
     match outcome {
         IdentityOutcome::Bound(ControllerWrite::Pending(change)) => reported(
             OperationId::Confirm,

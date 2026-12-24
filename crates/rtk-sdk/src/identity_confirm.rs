@@ -266,7 +266,7 @@ impl Endpoint {
                 Ok(spaces) => leaving.extend(spaces.into_iter().map(|space| (space, *device))),
                 // It keeps none of the others in.
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not revoked");
+                    tracing::warn!(target: "rtk_service", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not revoked");
                     refused.get_or_insert(error);
                 }
             }
@@ -310,15 +310,7 @@ impl Endpoint {
                 },
             )
             .await?;
-        for (space, device) in leaving {
-            let removed = async {
-                let outbox = self.queue_native_removal(space, device).await?;
-                self.commit_native_change(client, outbox).await
-            };
-            if let Err(error) = removed.await {
-                tracing::warn!(target: "rtk_sdk", %space, %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not removed now");
-            }
-        }
+        self.take_out_revoked(client, leaving).await;
         state
             .recoveries
             .iter()
