@@ -85,6 +85,9 @@ impl Statement for StartupEvidence {
     }
 }
 const CHALLENGE: &[u8] = b"startup-challenge";
+/// The highest generation a partner's broker named that this device has answered by rejoining, by
+/// org.
+const ANSWERED: &[u8] = b"partner-named-generation/";
 
 pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
     if *ctx
@@ -336,8 +339,13 @@ impl Endpoint {
 
     /// Compare this device with what the broker of `partner` has seen of it, before anything goes on
     /// in the spaces it sequences. The device registers with its home broker, which alone can tell
-    /// that it lost something. This broker knows only what the device sent there, so its record
-    /// proves one thing: where it is ahead, this database is an older copy (§4.6 step 1).
+    /// that it lost something. This broker knows only what the device sent there: where its record
+    /// is ahead, this database is an older copy (§4.6 step 1).
+    ///
+    /// It is another org's word, and nothing proves it. So it counts for the spaces of that broker
+    /// and for nothing else. The number it names is kept beside the device's own, never in it: the
+    /// device would run out of numbers above one that was made up, and each later start would find
+    /// the same copy older once more.
     pub(crate) async fn compare_with_partner(
         &self,
         partner: Partner,
@@ -356,18 +364,21 @@ impl Endpoint {
                 return Err(Outcome::PolicyInputStale.into());
             }
             let local = local_state(ctx, Some(&partner))?;
-            let mut older = value.generation > local.generation;
+            let seen = [ANSWERED, partner.org.as_bytes()].concat();
+            let answered: u64 = ctx.tx.get(kind::SINGLETON, &seen)?.unwrap_or(0);
+            let mut older = value.generation > local.generation.max(answered);
             for (space, epoch) in &local.epochs {
-                let seen = value
+                let told = value
                     .epochs
                     .iter()
-                    .find(|seen| seen.space == *space)
+                    .find(|told| told.space == *space)
                     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                older |= seen.epoch.saturating_sub(*epoch) > seen.queued_handshakes;
+                older |= told.epoch.saturating_sub(*epoch) > told.queued_handshakes;
             }
             if older {
-                crate::rejoin::restored_by_evidence(ctx)?;
-                crate::rejoin::go_on_above(ctx, value.generation)?;
+                crate::rejoin::give_up_with(ctx, &partner)?;
+                let told = value.generation.max(answered);
+                ctx.tx.put(kind::SINGLETON, &seen, &told)?;
             }
             crate::sequencer::compared(ctx, &partner);
             Ok(())

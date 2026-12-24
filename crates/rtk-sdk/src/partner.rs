@@ -44,17 +44,22 @@ impl Statement for PartnerList {
 }
 
 impl PartnerList {
-    /// Check that every entry holds together and that no org is named twice, or is the own one.
+    /// Check that every entry holds together, and that no org is named twice or is the own one. Nor
+    /// is a domain: a name would lead to whichever of the two answers.
     /// Who signed the list is for its reader to check.
     pub fn validate(&self) -> Result<()> {
         if self.partners.len() > MAX_PARTNERS {
             return Err(Outcome::Malformed.into());
         }
         let mut named = BTreeSet::from([self.org]);
+        let mut domains = BTreeSet::new();
         for partner in &self.partners {
             partner.validate()?;
             partner.broker.anchor.org_root()?;
-            if !named.insert(partner.broker.anchor.org) {
+            let domain = partner.domain().map(str::to_ascii_lowercase);
+            if !named.insert(partner.broker.anchor.org)
+                || domain.is_some_and(|domain| !domains.insert(domain))
+            {
                 return Err(Outcome::Malformed.into());
             }
         }
@@ -429,9 +434,18 @@ fn accept(ctx: &Ctx<'_>, list: &Signed<PartnerList>) -> Result<()> {
         return Err(Outcome::NotAdmitted.into());
     }
     let partners = &list.statement.partners;
+    // A partner's root can sign any domain, this org's as well.
+    let mut domains = BTreeSet::new();
+    for root in &trust.org_roots {
+        let live = crate::trust::root(ctx, root.org())?;
+        for root in [root, &live] {
+            domains.extend(root.namespace().map(str::to_ascii_lowercase));
+        }
+    }
+    let taken = |domain: &str| domains.contains(&domain.to_ascii_lowercase());
     if partners
         .iter()
-        .any(|partner| own(partner.broker.anchor.org))
+        .any(|partner| own(partner.broker.anchor.org) || partner.domain().is_some_and(taken))
     {
         return Err(Outcome::Malformed.into());
     }
@@ -443,6 +457,35 @@ fn accept(ctx: &Ctx<'_>, list: &Signed<PartnerList>) -> Result<()> {
         SignedBy::Live | SignedBy::Earlier => Ok(()),
         SignedBy::Replaced | SignedBy::Unknown => Err(Outcome::SignatureInvalid.into()),
     }
+}
+
+/// `newcomer` joins `space` only where that leaves it with people of two orgs at most;
+/// `capability-absent` otherwise. A member can check the people of a third org only if its own
+/// administrator lists that org as well. Whoever adds them does not know that, and such a member
+/// would wait at the commit for good.
+pub(crate) fn require_two_orgs(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    newcomer: PrincipalId,
+) -> Result<()> {
+    if orgs(ctx.tx)?.is_empty() {
+        return Ok(());
+    }
+    let members = crate::space::roster(ctx, space)?;
+    let trust = &ctx.inner.trust;
+    let mut found = BTreeSet::new();
+    for principal in members.iter().map(|m| m.principal).chain([newcomer]) {
+        if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
+            let org = facts.credential.statement.org;
+            let own = trust.org_roots.iter().any(|root| root.org() == org);
+            found.insert((!own).then_some(org));
+        }
+    }
+    if found.len() > 2 {
+        tracing::warn!(target: "rtk_sdk", %space, principal = %newcomer, "a space takes people of two organizations at most");
+        return Err(Outcome::CapabilityAbsent.into());
+    }
+    Ok(())
 }
 
 /// The partner orgs that have a member in `space`.

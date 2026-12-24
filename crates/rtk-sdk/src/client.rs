@@ -301,6 +301,9 @@ const EVIDENCE_ACK_DEADLINE: Duration = Duration::from_secs(30);
 /// again.
 pub const MAX_APPLY_ATTEMPTS: u32 = 8;
 
+/// How long one round with one partner's broker takes at most.
+const PARTNER_LIMIT: Duration = Duration::from_secs(20);
+
 impl BrokerClient {
     /// Fetch a nonce-bound authority snapshot from the live native broker, then apply its
     /// signature and monotonic-head checks through the SDK's existing feed evaluator.
@@ -428,54 +431,69 @@ impl BrokerClient {
                 challenge,
             )
             .await?;
-        let state = self
-            .endpoint
+        self.endpoint
             .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
-            .await?;
-        if state == crate::StartupState::Normal {
-            self.follow_partners().await?;
-        }
-        Ok(self.endpoint.startup_state())
+            .await
     }
 
-    /// Take part in the spaces that partners' brokers sequence (§18.1): compare this device's state
-    /// with what each has seen of it, once in the life of this process, and read each one's
-    /// authority feeds. Until both are done the spaces of that broker wait, and only those. A
-    /// broker that cannot be reached is asked again with the next refresh. Returns whether a burn
-    /// the feeds named still waits for the burn feed's own replay.
-    pub async fn follow_partners(&self) -> Result<bool> {
+    /// Take part in the spaces that partners' brokers sequence (§18.1): read each one's authority
+    /// feeds and burns, compare this device's state with what it has seen of it, once in the life of
+    /// this process, and return to spaces that an older copy of the state gave up. Until that is
+    /// done the spaces of that broker wait.
+    ///
+    /// Nothing of the own broker's waits for it, so a driver calls this apart from the upkeep of
+    /// home, when [`Endpoint::partners_due`] says so. The partners are asked at the same time, and
+    /// each has [`PARTNER_LIMIT`]; one that is away is asked again with the next call.
+    pub async fn follow_partners(&self) -> Result<()> {
         let partners = self
             .endpoint
-            .run(|ctx| {
-                let mut due = Vec::new();
-                for partner in crate::sequencer::partners(ctx)? {
-                    let compared = crate::sequencer::is_compared(ctx, &partner);
-                    due.push((partner, compared));
-                }
-                Ok(due)
-            })
+            .run(|ctx| crate::sequencer::partners(ctx))
             .await?;
-        let mut waiting = false;
-        for (partner, compared) in partners {
-            let followed = async {
-                // The feeds come first: what waited in those spaces is judged under them as it
-                // comes in, and it comes once the comparison is done.
-                let burns =
-                    crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await?;
-                if !compared {
-                    self.compare_with(partner).await?;
-                }
-                Ok(burns)
-            };
-            match followed.await {
-                Ok(burns) => waiting |= burns,
+        let followed = futures::future::join_all(partners.into_iter().map(|partner| async move {
+            let done = tokio::time::timeout(PARTNER_LIMIT, self.follow(partner)).await;
+            (partner, done.unwrap_or(Err(Outcome::TimedOut.into())))
+        }));
+        for (partner, done) in followed.await {
+            match done {
+                Ok(()) => {}
                 Err(error) if receive::item_error(&error) => {
                     tracing::info!(target: "rtk_sdk", org = %partner.org, outcome = %error.outcome(), "a partner's server did not answer; its spaces wait");
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(waiting)
+        Ok(())
+    }
+
+    async fn follow(&self, partner: crate::sequencer::Partner) -> Result<()> {
+        let spaces = self
+            .endpoint
+            .run(move |ctx| crate::sequencer::spaces_of(ctx, &partner))
+            .await?;
+        self.synchronize_burns_in(spaces).await?;
+        // The feeds come before the comparison: what waited in those spaces is judged under them as
+        // it comes in, and it comes once the comparison is done.
+        let fed = crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await;
+        // A space that removed this device while it was away refuses the question about all of them,
+        // until the device has read its removal there. So it reads on under what it has.
+        let refused = matches!(&fed, Err(error) if error.outcome() == Outcome::NotFound);
+        self.endpoint
+            .run_changed(move |ctx| {
+                crate::sequencer::set_unfed(ctx, &partner, refused);
+                Ok(())
+            })
+            .await?;
+        if !refused {
+            fed?;
+        }
+        if !self
+            .endpoint
+            .run(move |ctx| Ok(crate::sequencer::is_compared(ctx, &partner)))
+            .await?
+        {
+            self.compare_with(partner).await?;
+        }
+        self.endpoint.return_to_partner(self, partner).await
     }
 
     async fn compare_with(&self, partner: crate::sequencer::Partner) -> Result<()> {
@@ -1699,6 +1717,7 @@ async fn resume<T: FrameTransport>(
                 ) || subscribed.get(&record.space) == Some(&record.joined_at)
                     || later.contains(&record.space)
                     || !crate::sequencer::followed(ctx, record.space)?
+                    || crate::secret_gate::feeds_first(ctx, record.space)?
                     || !crate::device_rotation::resumable(ctx, &record)?
                 {
                     continue;

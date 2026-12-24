@@ -346,6 +346,19 @@ pub(crate) fn read_before_messages(ctx: &mut Ctx<'_>) -> Result<bool> {
     Ok(ctx.tx.exists(FEED_CURSORS, b"")? && crate::facts::authority_due(ctx.tx, ctx.now)?)
 }
 
+/// Whether what waits in `space` waits for the feeds of the partner's broker that sequences it, as
+/// [`read_before_messages`] says of the home broker's.
+pub(crate) fn feeds_first(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(match crate::sequencer::partner(ctx.tx, space)? {
+        Some(partner) => {
+            ctx.tx.exists(FEED_CURSORS, b"")?
+                && !crate::sequencer::is_unfed(ctx, &partner)
+                && crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
+        }
+        None => false,
+    })
+}
+
 /// Where the cursors of the home broker's feeds are kept, or of a partner's.
 fn cursors_of(at: Option<&Partner>) -> Vec<u8> {
     at.map_or_else(Vec::new, |partner| partner.org.as_bytes().to_vec())
@@ -448,8 +461,7 @@ pub(crate) async fn refresh_authority(
     client: &crate::BrokerClient,
     burns_replayed: bool,
 ) -> Result<bool> {
-    let mut waiting = read_feeds_of(endpoint, client, None).await?;
-    waiting |= client.follow_partners().await?;
+    let waiting = read_feeds_of(endpoint, client, None).await?;
     // The query above leaves out a space still waiting for its readmission: it has had none of
     // its feeds replayed, so the hold on E2/E3 work stays until the refresh after
     // its fresh leaf (§4.6 step 5).
