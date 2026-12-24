@@ -1006,8 +1006,11 @@ async fn appealed(env: Env) {
     assert_eq!(again.err(), Some(Outcome::PolicyDenied));
 
     // Whoever objects too late is told so, and nobody else learns that there was anything.
+    // The clock stands still, so each entry is a millisecond later than the one before it: a second
+    // more takes the time past the window's end.
     clock.advance(rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW);
-    for (late, status) in [(&further, 410), (&stranger, 404)] {
+    clock.advance(rtk_types::DurationMs::from_secs(1));
+    for (late, status) in [(&phone, 410), (&stranger, 404)] {
         let body = rtk_codec::to_vec(&object(late, digest)).unwrap();
         let reply = https.request("POST", "/v1/recovery", body, &[]).await;
         assert_eq!(reply.status, status);
