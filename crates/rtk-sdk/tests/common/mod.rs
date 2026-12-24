@@ -1223,6 +1223,36 @@ pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Me
 
 /// Admit `b` into `space` (created by `a`).
 pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
+    let admit = async |offer| a.endpoint.admit(offer).await.unwrap();
+    join_by(a, a_client, b, space, admit).await;
+}
+
+/// The same while a change of the space by `a` itself may be on its way: until `a` has applied it,
+/// it judges nobody by what the change replaces, and has to be asked again.
+pub async fn join_beside_a_change(a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
+    let admit = async |offer: rtk_sdk::JoinOffer| {
+        let admitted = async {
+            loop {
+                match a.endpoint.admit(offer.clone()).await {
+                    Err(rtk_sdk::SdkError::Outcome(rtk_types::Outcome::CasConflict)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    admitted => break admitted.unwrap(),
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, admitted).await.unwrap()
+    };
+    join_by(a, a_client, b, space, admit).await;
+}
+
+async fn join_by(
+    a: &Member,
+    a_client: &BrokerClient,
+    b: &Member,
+    space: SpaceId,
+    admit: impl AsyncFnOnce(rtk_sdk::JoinOffer) -> rtk_sdk::PendingAdmission,
+) {
     let invitation = a.endpoint.invite(space, b.principal).await.unwrap();
     let offer = match b.endpoint.consider_invitation(invitation).await.unwrap() {
         JoinDecision::Offer(offer) => *offer,
@@ -1234,7 +1264,7 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
         .prepare_introductions(a_client, None, space, b.principal)
         .await
         .unwrap();
-    let pending = a.endpoint.admit(offer).await.unwrap();
+    let pending = admit(offer).await;
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = a.endpoint.welcome(pending).await.unwrap();
     b.endpoint.accept_welcome(welcome).await.unwrap();
