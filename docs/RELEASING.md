@@ -9,8 +9,8 @@ A release is a set of packages that a threshold of signers signed and a witnesse
 | Party | Holds | Runs |
 |---|---|---|
 | Release workflow | No key | [`release.yml`](../.github/workflows/release.yml), on request, for a tag |
-| Each release signer | One signing key, on a machine of their own | `rtkd release signer-key`, `sign`, `sign-conformance`, `sign-rotation` |
-| Log operator | The log key, and no signing key | `rtkd release log-key`, `channel`, `publish` |
+| Each release signer | One signing key, on a machine of their own | `rtkd release signer-key`, `sign`, `sign-conformance`, `sign-rotation`, `sign-trust` |
+| Log operator | The log key, and no signing key | `rtkd release log-key`, `channel`, `publish`, `change-trust` |
 | Each witness | One witness key | `rtkd witness-configure`, `rtkd witness` |
 
 No signer may also operate a broker for others or a witness. No witness may share its owner, administrators, hosting account, state storage or infrastructure with another witness or with the log operator. What passes between the parties is public: keys, records and signatures, as the JSON that the commands print.
@@ -36,9 +36,16 @@ Build the Linux packages on the oldest distribution they should run on. A packag
 
 ## Before you start: what cannot be replaced
 
-An installation pins the log key and the list of witnesses for good. Neither can be changed by an update yet. Signers can be changed, but only while enough of them are left to reach the threshold.
+An installation pins the signers, the log key and the witnesses. Each of them can be replaced by an update, but only while enough of the others are left:
 
-So the log key has exactly one copy. The command that makes the key writes the copy, encrypted, and shows its passphrase once. Store the copy offline, in another place than the machine, and the passphrase apart from both. Use it only if the machine is lost. After every publication, also copy the `release-lines` directory of the log operator's state somewhere else. It holds the logs and is public, but nobody can continue a log without it.
+| Replaced | By | Needs |
+|---|---|---|
+| Signers | [a rotation](#replace-a-signer) | the threshold, from signers who stay |
+| Log key, witnesses | [a change of trust](#change-the-log-or-the-witnesses) | the threshold of the signers in force, and the required number of the witnesses that are replaced |
+
+With too few signers or witnesses left, only a new installation helps ([steps](#too-few-signers-or-witnesses-are-left)). So keep more of both than are required.
+
+The log key has exactly one copy. The command that makes the key writes the copy, encrypted, and shows its passphrase once. Store the copy offline, in another place than the machine, and the passphrase apart from both. Use it only if the machine is lost. After every publication, also copy the `release-lines` directory of the log operator's state somewhere else. It holds the logs and every change so far. It is public, but nobody can continue a log without it.
 
 **The log's machine is lost.** Nothing is compromised, and installations notice only that updates fail once the last witnessed head is older than the channel allows.
 
@@ -47,22 +54,54 @@ So the log key has exactly one copy. The command that makes the key writes the c
 3. Run `rtkd release publish` for each line without a package. If the witnesses refuse, the copy of the logs is older than what they have seen. Find a newer one. Never start the log again from an old state.
 4. Keep the copy where it was. This command makes no new one.
 
-**Somebody else has the log key.** They cannot make a release, because that takes the signers. They can stop every update, by adding an entry that is not a release, and they can bring a release back that a later one replaced ([what each party could do](#what-each-party-could-do-alone)). Treat the logs as finished.
+If the copy of the key is lost as well, go on as after a theft.
 
-1. Take the machine offline. Keep its disk: nothing on it needs to be deleted.
-2. Ask the witnesses to stop co-signing these logs. No command does that for one log yet. A witness can only be stopped as a whole, which also ends its service to every other log.
-3. Make a new log key, with a new copy, in a state directory of its own beside the old one. Use new origins, and have the witnesses register them.
-4. Follow the next case from its third step. The signers stay the same.
+**Somebody else has the log key.** They cannot make a release, because that takes the signers, and they cannot replace the log, because that takes the signers and the witnesses. They can stop every update, by adding an entry that is not a release, and they can bring a release back that a later one replaced ([what each party could do](#what-each-party-could-do-alone)). Treat the logs as finished.
 
-**Too few signers are left, or as many keys as the threshold are in other hands.** In the second case, whoever has them can release anything that the log's operator and the witnesses let through. Stop publishing at once, and take `package.rce` off the server.
+1. Take the machine offline. Keep its disk: the copy of `release-lines` on it is needed below.
+2. [Change the log](#change-the-log-or-the-witnesses) of every line, with a new log key in a state directory of its own.
+3. Tell every user to update. Until an installation has taken on the new log, a thief who also controls what it downloads can keep it on an older signed release.
+4. Then ask the witnesses to stop co-signing the old logs. No installation needs that to follow the change. No command does that for one log yet. A witness can only be stopped as a whole, which also ends its service to every other log.
 
-1. Choose new signers. Make new keys, and a new signer set without `--replaces`.
+## Change the log or the witnesses
+
+A change of trust brings installations another log, other witnesses, or both, with their next update. No single party can make one. The threshold of the release signers signs the old and the new trust in full. The change is the first thing they see in the new log, and as many witnesses of the **old** list as a release needed have to co-sign it there. So plan the replacement of a witness while it still runs. It may also be the one that is missing: with two of three required, the other two are enough.
+
+An installation that takes on the change keeps the version it has, so the new log cannot bring an older release back. Nothing leads back to a trust that was given up. Installations that were away follow all changes in order, however old they are.
+
+Do this for every line, that is, for every name in `packages.json`:
+
+1. For another log, make the key in a new state directory: `rtkd release log-key --state-dir NEWLOG --origin NEWORIGIN --copy FILE`. The new log needs a new name, for example the old one with `/2` behind it, because releases are signed for the name. If only witnesses change, keep the log, its key and its name.
+2. The log operator writes the new channel file with `rtkd release channel`, with the **same first `signers.json`** as before, and for `rtkd` also `release-trust.rce`. Leave the address it is served at as it was: installations keep the address of the file they have.
+3. **Each signer reads both files** with `rtkd release show --channel FILE`, and compares every new key with the party it belongs to, by voice or in person. Whoever is wrongly named here can take part in what installations accept. A signed change cannot be taken back, only followed by another, so sign one draft and not two.
+4. At least the threshold of the signers each run `rtkd release sign-trust --state-dir DIR --current OLD.rce --next NEW.rce > NAME.trust`, with `--signers` and the set in force once the signers were rotated.
+5. The log operator runs `rtkd release change-trust --state-dir NEWLOG --previous-state-dir OLDLOG --signature A.trust --signature B.trust`. `OLDLOG` only has to hold the `release-lines` of the old log, and is left out where the log stays. If the command finds too few witnesses, run it again.
+6. The signers sign the next release, or the current one once more, with the new channel file, and the log operator publishes it from `NEWLOG` ([steps](#release-a-version)). From then on use only the new channel files. Every published package carries the change.
+7. Serve the new `package.rce` at the old address, for as long as installations may still have to follow.
+
+If a signer is replaced later who signed a change of trust, `publish` may refuse the rotation: installations count only the signers in force, for older changes as well. Then a signer who stays signs the same change with `sign-trust`, and the log operator adds it with `change-trust`.
+
+### What an installation has to do
+
+Nothing but its next update, whichever channel file it has:
+
+| Installation | Takes on the change with |
+|---|---|
+| Packages, and a user install (`rtk install`) | `rtkd release-update`, as in [Update](#update). The command says that the log changed |
+| Gateway under a daemon | `rtk gateway install` |
+| System install (`rtk install --system`) | the next `rtk install --system --executable RTKD --release release.rce`. `--release-trust` can be left out, or name the new one. The installer says that the log changed. The services keep their keys and secrets |
+
+A new channel file or `--release-trust` alone moves no installation to another trust. If the signers' change is missing, the update is refused.
+
+### Too few signers or witnesses are left
+
+This is so when fewer signers than the threshold, or fewer of the old witnesses than required, can still sign. It is also so when somebody else has as many signing keys as the threshold. They can then release anything that the log's operator and the witnesses let through. In that case stop publishing at once, and take `package.rce` off the server.
+
+1. Choose new signers if they are what is missing. Make new keys, and a new signer set without `--replaces`.
 2. Use new origins, so that nothing signed for the old logs counts.
-3. Write new channel files. Give `--package-version` with the version you release next, and make that higher than every version ever released. An installation that takes on a new trust has forgotten which versions it saw, and this number is all that then refuses the old releases.
+3. Write new channel files. Give `--package-version` with the version you release next, and make that higher than every version ever released. An installation that pins a trust anew has forgotten which versions it saw, and this number is all that then refuses the old releases.
 4. Release packages with these channel files.
-5. Tell every user, through a way that does not depend on the old channel, to install the new package by hand and then to follow [Take on a new trust](#take-on-a-new-trust). No update can do this for them: an installation refuses any other trust than the one it pinned.
-
-### Take on a new trust
+5. Tell every user, through a way that does not depend on the old channel, to install the new package by hand and then to follow the steps below. No update can do this for them: an installation refuses a trust that its signers did not sign.
 
 An installation remembers its trust and the newest version in three files: `release.db`, `release.db-wal` and `release.db-shm`. Only these may go. The empty `release.lock` beside them stays. **Never empty or delete the directory they are in.** On a user install it is the daemon's own state, with the identity, its keys and every message, and nothing brings those back. Nobody has rehearsed these steps yet.
 
@@ -76,7 +115,7 @@ An installation remembers its trust and the newest version in three files: `rele
 - **Packages.** Move the three files to another directory while no update runs. The next update uses the channel file of the new package.
 - **User install.** Move nothing by hand. Run `rtk install --remove`, which stops the service and deletes the installed programs, the local credential and the three files, and keeps everything else. Install the new package, and run `rtk install`. It pins the new trust.
 - **Gateway.** Stop it with `rtk gateway stop`. Move the three files, `channel.rce` and the program `rtk-gateway` out of `gateway`, and leave everything else in that directory. With the new package installed, run `rtk install` on a user install, which brings the new channel file, and then `rtk gateway install`.
-- **System install.** There is no safe way yet. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services, which its custodian refuses to back up. Do not uninstall to get around this. The services keep running on the installed version, without updates ([open point](FOLLOWUPS.md#the-release-and-its-evidence)).
+- **System install.** There is no safe way in this case. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services. Do not uninstall to get around this. The services keep running on the installed version, without updates ([open point](FOLLOWUPS.md#the-release-and-its-evidence)).
 
 ## What each party could do alone
 
@@ -84,8 +123,8 @@ An installation remembers its trust and the newest version in three files: `rele
 |---|---|
 | Download server | Withhold an update for at most 24 hours. Then the check fails visibly |
 | One signer | Make somebody believe that a build proved something it did not, if that person's `daemon.toml` names the signer's key in `[trust] release_signers` |
-| One witness | Nothing |
-| Log operator, or a thief of the log key | Stop every update. Bring back a signed release that a later one replaced, for installations that have not seen the later one. An installation that has is safe, also after a downgrade |
+| One witness | Nothing. With one of three missing, it could also hold up a change of trust, but not make one |
+| Log operator, or a thief of the log key | Stop every update. Bring back a signed release that a later one replaced, for installations that have not seen the later one. An installation that has is safe, also after a downgrade, and so is one that has taken on another log |
 | Log operator with one of three witnesses, where two are required | Show one victim a log of their own and keep them on an older signed release, with fresh confirmations. The victim never gets anything the signers did not release |
 
 Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses fewer than a majority of the witnesses, because the log operator could then split the witnesses between two logs without any accomplice.
@@ -161,7 +200,7 @@ A first package brings the trust files that everything later is checked against.
 3. Get the SHA-256 of that same file from **two release signers**, or as many as a release needs if that is more, each from the signer's own place. A value beside the download, or two copies of one page, proves nothing. Neither does a link on the download page: learn where the signers publish from somebody you trust who already uses Ratatoskr, or ask a signer by voice.
 4. Compare all 64 characters with both. Capital letters make no difference. If one differs, or you cannot get two, do not install: delete the file and tell the signers.
 
-This shows that both signers released exactly this file. Do it again on every machine that installs for the first time, or carry the compared file there, and also before you [take on a new trust](#take-on-a-new-trust). Nothing on your system enforces it. An [update](#update) needs none of this, because the installed program checks it.
+This shows that both signers released exactly this file. Do it again on every machine that installs for the first time, or carry the compared file there, and also before you [install anew under a new trust](#too-few-signers-or-witnesses-are-left). Nothing on your system enforces it. An [update](#update) needs none of this, because the installed program checks it.
 
 ### Install
 
@@ -212,7 +251,7 @@ The remaining signers must still reach the threshold.
 2. Each signer who stays runs `rtkd release sign-rotation --state-dir DIR --current signers.json --next next.json`.
 3. The next set signs a release, with `--signers next.json`, because the channel files keep naming the first set. The log operator publishes it with `--rotation` for each statement from step 2. Installations take on the change with that release.
 
-Keep the first `signers.json` in the channel files. Every published package carries all changes since then, and an installation refuses a channel file whose signers, log or witnesses differ from the one it pinned. Replacing a witness therefore needs a newly pinned installation: the logged change of witnesses that §25 A2 describes is in `rtk-kt`, but the update command does not follow it yet.
+Keep the first `signers.json` in the channel files, also in those of a [change of trust](#change-the-log-or-the-witnesses). Every published package carries all changes since then.
 
 ## Reproducibility
 
@@ -232,7 +271,7 @@ This is the one list of what needs a person, an account or a machine that this r
 The witnesses take longest, so start with them.
 
 3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Nothing checks these terms for you yet. `rtk-kt` can (`WitnessList::validate_genesis`), but no command collects the signed review it reads.
-4. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one.
+4. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one. They alone make their keys, with `rtkd release signer-key`. The same people sign when the log or a witness is replaced. That was only tried with test keys, so rehearse it once with the real parties on a line that nobody uses.
 5. **A log operator** with the log key, a server for the packages, a domain for the origins, and the CA certificate of that server.
 6. **One official place for downloads, and a place of each signer's own** for the [SHA-256 that a first installation is compared with](#before-the-first-installation). Name the download place in README.md and in that section. The signers' places have to become known in some other way than through it.
 7. **A decision on two advisories.** RUSTSEC-2026-0387 and RUSTSEC-2026-0620 pass `cargo xtask ci` through reviewed exceptions in `deny.toml`. Accept those for a public release, or wait for the [upgrade that removes them](FOLLOWUPS.md#the-release-and-its-evidence).
