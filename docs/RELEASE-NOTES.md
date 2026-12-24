@@ -86,6 +86,7 @@ Do not rely on these.
 
 ### Known faults
 
+- **If you lift a block, everybody you share a space with can find out whom else you still block,** those people included; the same happens when you loosen or replace your consent rules in another way (`rtk consent loosen`, `rtk consent replace`). Until this is repaired, lift no block and loosen nothing if somebody must not learn that they are blocked; blocking somebody tells nobody.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **A second computer of your own refuses the invitation into your own notes,** every time, and the first computer says that it was accepted. Invitations into other spaces get through ([more](FOLLOWUPS.md#not-proven-yet)).
 - **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
