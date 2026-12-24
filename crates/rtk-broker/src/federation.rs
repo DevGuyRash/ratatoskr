@@ -933,7 +933,9 @@ impl Federation {
         probationary: bool,
         authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
     ) -> BrokerResult<Vec<Frame>> {
-        self.require_trust(peer)?;
+        // This says nothing about an earlier try of the same request, which the peer may have taken.
+        self.require_trust(peer)
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         let device = session.caller.device;
         let route = Route::new(
             self.id,

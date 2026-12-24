@@ -543,9 +543,10 @@ async fn principal_probation(env: Env) {
     );
     let release = env.org.principal_status(linked_id.principal, 2, false);
     open_or_refusal::<AuthorityAck>(&issuer.call(&release).await).unwrap();
+    // The same reason answers a request that was under way, and nobody knows how that one ended.
     assert_eq!(
         linked.ended(WAIT).await,
-        Some(Some(Outcome::PolicyInputStale))
+        Some(Some(Outcome::OutcomeUnknown { reason: None }))
     );
     let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
     open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
