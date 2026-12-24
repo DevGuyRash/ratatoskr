@@ -250,3 +250,208 @@ impl BoundUses {
         Ok((call, record))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::endpoint::{EndpointRuntime, EnrollAs};
+    use rtk_secrets::{
+        budget::{BudgetMode, BudgetPolicy},
+        custody::CapabilityEvidence,
+        policy::{Acknowledgments, ContainedForm, Destination, Reveal, UseForm, UsePolicy},
+    };
+    use rtk_types::*;
+    use std::sync::Arc;
+
+    /// A custodian that must not hear of the use.
+    struct Unasked;
+    impl UseGate for Unasked {
+        async fn ask(&self, _: GateCall) -> Result<GateAnswer> {
+            panic!("the custodian was asked")
+        }
+    }
+
+    const NAME: &str = "bound:bridge-platform:send";
+
+    /// A secret somebody sealed to this endpoint, whose use has the name of a bridge's bound one and
+    /// the form of a tool's: names are the creator's.
+    fn received(space: SpaceId, me: PrincipalId, now: Timestamp) -> secret_state::Received {
+        let handle = SecretHandleId::from_bytes([1; 16]);
+        let expires = now.saturating_add(DurationMs::from_hours(1));
+        let seed = zeroize::Zeroizing::new([2; 32]);
+        secret_state::Received {
+            gift: rtk_sdk::SecretGift {
+                space,
+                handle,
+                creator: me,
+                device: DeviceId::from_bytes([3; 16]),
+                generation: Generation(1),
+                after: Seq(0),
+                expires,
+            },
+            message: MessageRef {
+                space,
+                seq: Seq(1),
+                header_digest: HeaderDigest::from_bytes([4; 32]),
+            },
+            accepted: true,
+            policy: UsePolicy {
+                handle,
+                lineage: LineageId::from_bytes([1; 16]),
+                creator: me,
+                generation: Generation(1),
+                evidence: CapabilityEvidence {
+                    kind: SecretKind::Token,
+                    recognized_kind: None,
+                    policy_decrypts: false,
+                    policy_mints: false,
+                    destination_mints: false,
+                    issuer_scope_mints: false,
+                    creator_declares_minting: false,
+                    production: false,
+                },
+                recipients: Vec::new(),
+                uses: vec![UseClause {
+                    name: NAME.into(),
+                    form: UseForm::Contained {
+                        form: ContainedForm::HttpHeader,
+                        position: "authorization".into(),
+                        method: None,
+                        path_prefix: None,
+                    },
+                    destination: Destination::Origin {
+                        origin: "https://example.org".into(),
+                        identity_pin: [3; 32],
+                    },
+                    class: UseClass::Mediated(MraClass::Mra4),
+                    parameters: Default::default(),
+                    effect: EffectClass::E1,
+                    charged: false,
+                    response_alphabet: rtk_secrets::ledger::Charge::bits(1).unwrap(),
+                    rate: None,
+                    twin: None,
+                }],
+                relay: None,
+                depth: 0,
+                budget: BudgetPolicy {
+                    carry: None,
+                    mode: BudgetMode::None,
+                    count: None,
+                    slices: Vec::new(),
+                },
+                expires,
+                reveal: Reveal::Never,
+                acknowledgments: Acknowledgments::default(),
+                high_value: false,
+                require_charged: false,
+                require_attested: false,
+                q_l: None,
+                revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
+            },
+            payload: Some(rtk_proto::SecretPayload {
+                handle: SecretHandle::new(
+                    handle,
+                    "credential".into(),
+                    SecretKind::Token,
+                    Vec::new(),
+                    None,
+                    expires,
+                    Vec::new(),
+                ),
+                envelopes: Vec::new(),
+                policy: Vec::new(),
+                authority: None,
+            }),
+            facts: rtk_custodian::protocol::AcceptFacts {
+                creator_root: rtk_policy::CapabilityIssuer::from_bytes(&seed)
+                    .root()
+                    .unwrap(),
+                space,
+                sequencer: None,
+                twin_of: None,
+                origin: rtk_proto::IngestOrigin::Import,
+                relay_signers: Vec::new(),
+                activation: None,
+                recipient_root: None,
+                held_before: false,
+            },
+            grants: Vec::new(),
+            issuer: rtk_crypto::HpkeEnvelope {
+                enc: [0; 32],
+                ciphertext: Vec::new(),
+            },
+        }
+    }
+
+    /// §17.5: the form of a use decides, and not what it is called. Another endpoint gets past this
+    /// rule to the next one: the secret is of a space it is not in, so it is over.
+    #[tokio::test]
+    async fn a_bridge_signs_no_use_that_only_has_the_name_of_a_bound_one() {
+        let bridge = EnrollAs::Bridge("Acme Bridges".parse().unwrap());
+        for (who, refused) in [
+            (
+                bridge,
+                Outcome::SecretUseDenied {
+                    reason: Some(SecretUseDeniedReason::OutsideAdapter),
+                },
+            ),
+            (EnrollAs::Agent, Outcome::SecretUseDenied { reason: None }),
+        ] {
+            let state = rtk_testkit::private_tempdir().unwrap();
+            let runtime = EndpointRuntime::open_as(state.path(), &who).await.unwrap();
+            let secret = received(
+                SpaceId::from_bytes([5; 16]),
+                runtime.principal(),
+                runtime.endpoint().now(),
+            );
+            secret_state::save_received(state.path(), &secret).unwrap();
+            let pool = rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap());
+            let context = DispatchContext {
+                endpoint: Some(Arc::new(runtime)),
+                config: crate::config::ConfigStore::open(
+                    state.path().join("daemon.toml"),
+                    Default::default(),
+                    Arc::new(pool.unwrap()),
+                )
+                .unwrap(),
+                classes: rtk_api::dto::ClassReport {
+                    construction_id: None,
+                    enforcement: EnforcementClass::X0,
+                    custodian: CustodianClass::Sc3,
+                    controller: ControllerSeparation::Cc3,
+                    delegate: DelegateClass::D2,
+                    basis: rtk_api::dto::ClassBasis::Declared,
+                    s2_guidance: None,
+                    unavailable: vec![],
+                },
+                running: vec![],
+                peers: vec![],
+                custodian: None,
+                state_dir: state.path().to_owned(),
+                embedded_broker: false,
+                gateway: Default::default(),
+                delegates: Default::default(),
+                join_driver: Default::default(),
+                changes: tokio::sync::watch::channel(0).0,
+                tokens: rtk_ipc::TokenRegistry::new(),
+                agents: Default::default(),
+                caller: None,
+                lifecycle: Default::default(),
+            };
+            let call = BoundUses::default()
+                .call(
+                    &context,
+                    &Unasked,
+                    secret.policy.handle,
+                    NAME,
+                    Vec::new(),
+                    None,
+                    UseEffect::Internal,
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(call.err().unwrap().outcome(), refused, "{who:?}");
+        }
+    }
+}

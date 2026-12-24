@@ -1445,17 +1445,27 @@ async fn present(
     ticket: rtk_identity::EnrollmentTicket,
     first: FirstDevice,
 ) -> Result<TicketPresented> {
-    // Every member of a bridge's spaces sees who operates it (§17.6), so it takes no ticket that
-    // would make it an ordinary agent, or somebody else's service.
-    if matches!(runtime.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_))
-        && !runtime
-            .enrolls_as()
-            .accepts(rtk_proto::PrincipalKind::Service, &ticket.custody)
-    {
-        return Err(Error::refused(
-            Outcome::NotAdmitted,
-            "a bridge enrolls with a ticket for a service of the operator its configuration names: `rtk enroll --issue-ticket --operated-by OPERATOR`",
-        ));
+    use crate::endpoint::EnrollAs;
+    match runtime.enrolls_as() {
+        // Every member of a bridge's spaces sees who operates it (§17.6), so it takes no ticket that
+        // would make it an ordinary agent, or somebody else's service.
+        bridge @ EnrollAs::Bridge(_) => {
+            if !bridge.accepts(rtk_proto::PrincipalKind::Service, &ticket.custody) {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "a bridge enrolls with a ticket for a service of the operator its configuration names: `rtk enroll --issue-ticket --operated-by OPERATOR`",
+                ));
+            }
+        }
+        // As a service it would not start again: only a bridge's daemon opens such a state.
+        EnrollAs::Agent | EnrollAs::Person => {
+            if ticket.custody != rtk_types::KeyCustody::PrincipalHeld {
+                return Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "this ticket is for a service, and this daemon is none. Use it with the bridge's own daemon, which `rtk install --system` with `--bridge PLATFORM=FILE` sets up, or with the gateway it is for. For this device ask for a ticket without `--operated-by`",
+                ));
+            }
+        }
     }
     let confirmation = first
         .confirmation

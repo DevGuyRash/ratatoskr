@@ -96,6 +96,33 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
     );
 }
 
+/// A program that reads the answer as JSON is told there why the daemon does not start.
+#[tokio::test]
+async fn the_reason_a_daemon_does_not_start_is_in_the_answer() {
+    use rtkd_core::endpoint::{EndpointRuntime, EnrollAs};
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let bridge = EnrollAs::Bridge("Acme Bridges".parse().unwrap());
+    drop(
+        EndpointRuntime::open_as(state.path(), &bridge)
+            .await
+            .unwrap(),
+    );
+    let answer = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+        .args(["--json", "--state-dir"])
+        .arg(state.path())
+        .arg("up")
+        .output()
+        .await
+        .unwrap();
+    let answer = String::from_utf8(answer.stdout).unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
+    assert!(
+        answer.to_string().contains("belongs to a bridge"),
+        "{answer}"
+    );
+}
+
 /// PRD §5 and §13.1. A malformed query must not initiate the first direct directory fetch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_search_validates_before_the_first_direct_fetch() {
