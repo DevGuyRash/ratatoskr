@@ -1178,7 +1178,10 @@ pub(crate) fn marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
     Ok(Marks {
         revocation: read.revocation,
         burn: read.burn,
-        ..home
+        revoked: home.revoked.into_iter().chain(read.revoked).collect(),
+        kt: home.kt,
+        kt_at: home.kt_at,
+        kt_witnesses: home.kt_witnesses,
     })
 }
 

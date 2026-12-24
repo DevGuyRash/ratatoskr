@@ -16,6 +16,7 @@ use crate::endpoint::{Endpoint, IDENTITY, Identity, LOCAL, LocalDevice, TrustAnc
 use crate::error::{Result, SdkError};
 use crate::facts;
 use crate::outbox::{self, EntryState};
+use crate::sequencer::Partner;
 use crate::space::{self, PendingAdmission, SpaceState};
 use crate::store::{Tx, kind};
 
@@ -423,8 +424,9 @@ impl Endpoint {
             .await
     }
 
-    /// The spaces this restored device has not been readmitted to yet. While there is one, E2/E3 work
-    /// and secret use stay held in every space (§4.6 step 5). Nobody may be left to readmit it: it
+    /// The spaces this restored device has not been readmitted to yet. While there is one that the own
+    /// broker sequences, E2/E3 work and secret use stay held in every space (§4.6 step 5); one of a
+    /// partner's holds up only itself. Nobody may be left to readmit it: it
     /// was removed there since its snapshot, or only members it never knew remain. Then
     /// [`abandon_rejoin`](Self::abandon_rejoin) gives that space up and ends its part of the hold.
     pub async fn awaited_readmissions(&self) -> Result<Vec<SpaceId>> {
