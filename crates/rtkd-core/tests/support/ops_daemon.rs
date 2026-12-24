@@ -149,6 +149,27 @@ impl Daemon {
         )
     }
 
+    /// The message with this text, once the daemon's broker sequenced it. A daemon that keeps
+    /// running answers a send with `durably-queued` and does not wait for that.
+    pub async fn sequenced(&self, space: rtk_types::SpaceId, text: &str) -> rtk_types::MessageRef {
+        let search = rtk_api::dto::SearchRequest {
+            space: Some(space),
+            query: text.into(),
+            page: page(Some(space), 10),
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let found = completed(self.call::<rtk_api::ops::MessageSearch>(&search).await);
+                if let Some(found) = found.items.into_iter().next() {
+                    return found.message;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the broker sequences the message")
+    }
+
     pub async fn restart(&mut self) {
         self.stop();
         let (child, client, authorization, authorization_seed) =
