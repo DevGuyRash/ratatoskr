@@ -703,7 +703,7 @@ async fn what_a_message_takes_over_is_not_chosen_by_its_sender() {
         ),
         "{edited:?}"
     );
-    until(async || life.find(1, "code").await.is_some()).await;
+    until(async || life.find(1, "the code").await.is_some()).await;
     life.close().await;
 }
 
