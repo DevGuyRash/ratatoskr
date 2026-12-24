@@ -115,19 +115,30 @@ fn unfinished() -> Error {
     )
 }
 
-/// Object to the recovery shown under `proposal`, after `read` ended so. What this device knows of
-/// already it can object to, however that went.
+/// Object to the recovery shown under `proposal`, after `read` ended so and the journal refused the
+/// objection with `refusal`. What this device knows of already it can object to, however that went.
+/// Where `proposal` is no recovery, the refusal stands.
 pub(crate) async fn object(
     runtime: &EndpointRuntime,
     proposal: ProposalId,
     read: Result<bool>,
+    refusal: Error,
 ) -> Result<()> {
+    let known = open(runtime).await?;
+    if !known
+        .iter()
+        .any(|(record, _)| self::proposal(record) == Some(proposal))
+    {
+        return Err(match read {
+            Ok(false) => unfinished(),
+            _ => refusal,
+        });
+    }
     let objection = runtime
         .endpoint()
         .objection(proposal)
         .await
-        .map_err(domain)
-        .or_else(|error| Err(if read? { error } else { unfinished() }))?;
+        .map_err(domain)?;
     post(runtime, RecoveryAppeal::Object(objection)).await?;
     Ok(())
 }
