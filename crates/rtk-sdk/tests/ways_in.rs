@@ -741,6 +741,37 @@ async fn the_owner_and_the_givers_other_device_end_what_he_permitted() {
     }
 }
 
+/// §13.9: whoever became an administrator after the key for requests was shared has not read it.
+/// That says nothing against the card, which goes on naming the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_administrator_leaves_the_key_that_requests_are_sealed_to() {
+    let world = world().await;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let alice = &world.alice.endpoint;
+    let carol = Member::enroll(&world.pki, 9811, PrincipalKind::Human).await;
+    let client = session(&world, &carol).await;
+    common::introduce(&world.alice, &carol).await;
+    let asks = async || client.space_join_key(&carol.endpoint, space, None).await;
+    eventually(alice, || async {
+        alice.maintain_admission_keys(&world.client).await.is_ok() && asks().await.is_ok()
+    })
+    .await;
+
+    let (bob, theirs) = second_member(&world, space, 9812).await;
+    give_role(&world, space, &bob, &["space:admin"]).await;
+    eventually(&bob.endpoint, || async {
+        let held = rights_of(&bob.endpoint, space, bob.principal).await.rights;
+        held.unwrap().contains(&Right::new("space:admin").unwrap())
+    })
+    .await;
+    for _ in 0..20 {
+        let upkeep = bob.endpoint.maintain_admission_keys(&theirs).await;
+        upkeep.unwrap();
+        asks().await.expect("the space can be asked");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// Carol asked to come in, and was invited as well. The invitation is withdrawn; what she asked was
 /// decided by nobody yet, so it waits on, and can be approved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

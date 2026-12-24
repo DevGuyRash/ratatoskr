@@ -246,18 +246,24 @@ pub async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member,
 
 /// Give `member` the role that creates links at L1: no member may by default (§13.8).
 pub async fn let_create_links(world: &World, space: SpaceId, member: &Member) {
+    let rights = ["link:create:L1", "declassify", "request:root"];
+    give_role(world, space, member, &rights).await;
+}
+
+/// Alice gives `member` a role with `rights` in `space`.
+pub async fn give_role(world: &World, space: SpaceId, member: &Member, rights: &[&str]) {
     let role = rtk_sdk::RoleWrite {
-        role: "publishers".into(),
+        role: "helpers".into(),
         expected: rtk_types::Generation(0),
-        rights: ["link:create:L1", "declassify", "request:root"]
-            .into_iter()
-            .map(|right| rtk_policy::Right::new(right).unwrap())
+        rights: rights
+            .iter()
+            .map(|right| rtk_policy::Right::new(*right).unwrap())
             .collect(),
         constraints: Default::default(),
         holders: [member.principal].into(),
         parents: Vec::new(),
         expires: None,
-        reason: "they publish for us".into(),
+        reason: "they help us".into(),
         stop: Default::default(),
     };
     let id = world

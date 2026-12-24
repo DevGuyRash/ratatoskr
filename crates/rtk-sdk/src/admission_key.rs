@@ -400,8 +400,9 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         {
             return Ok(Step::Card);
         }
-    } else if publisher && broker.card.is_some() {
-        // Withdraw the old key even if this publisher lost the last admission right.
+    } else if publisher && broker.card.is_some() && ctx.tx.exists(KEY, space.as_bytes())? {
+        // Withdraw the old key even if this publisher lost the last admission right. One that
+        // joined after the key was shared has not read it, and cannot tell that it is old.
         return Ok(Step::Card);
     } else if holder {
         if !ctx
