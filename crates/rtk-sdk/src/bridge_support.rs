@@ -628,8 +628,8 @@ impl Endpoint {
     ///
     /// The general derivative decision is the author's own and is carried through unchanged: a
     /// bridge opt-in is a separate, scoped grant and never widens it, and withdrawing the opt-in
-    /// leaves exactly the narrower decision that was there. An author who published no general
-    /// decision has made none, which is `deny`. A projection older than half the consent
+    /// leaves exactly the decision that was there. An author who published no general decision has
+    /// made none, which is the default, `within-space`. A projection older than half the consent
     /// freshness bound is published again with the same content and the next generation, so a
     /// stable opt-in does not lapse into withholding while its rule is live (PRD §17.6: each
     /// post uses the author's fresh projection). Returns `None` when there is nothing to
@@ -671,7 +671,7 @@ impl Endpoint {
                     .map_or(0, |p| p.cg)
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                value: old.map_or(rtk_proto::DerivativeValue::Deny, |p| p.value),
+                value: old.map_or(rtk_proto::DerivativeValue::WithinSpace, |p| p.value),
                 bridge_attachments: named,
                 published_at: ctx.now,
             };
