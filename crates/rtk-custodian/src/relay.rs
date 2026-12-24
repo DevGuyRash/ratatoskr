@@ -282,7 +282,7 @@ impl Custodian {
                         reveal_equivalent: false,
                         echo_detected: false,
                         attempt: None,
-                        on_behalf_of: request.on_behalf_of,
+                        on_behalf_of: None,
                     },
                 )?;
                 Ok((record, decided, entry))
