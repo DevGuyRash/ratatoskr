@@ -4709,6 +4709,21 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         .flatten()
         .max_by_key(|head| head.position)
         .unwrap_or(crate::chain::ChainState::GENESIS);
+    // Nor did its human agree to anybody by its return: who came since they last did is growth like
+    // any other (§4.3), and one they had not agreed to yet stays open.
+    let (acknowledged_devices, membership_generation, acknowledged_generation, grown_at) = match own
+    {
+        Some(own) => {
+            let grew = !roster.is_subset(&own.acknowledged_devices);
+            (
+                own.acknowledged_devices.clone(),
+                own.membership_generation.saturating_add(grew.into()),
+                own.acknowledged_generation,
+                if grew { Some(ctx.now) } else { own.grown_at },
+            )
+        }
+        None => (roster, 0, 0, None),
+    };
     let record = SpaceRecord {
         space,
         policy: statement.policy.clone(),
@@ -4721,10 +4736,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         chain_link: chain.link,
         pending_commit: None,
         issuer: previous.and_then(|p| p.issuer),
-        membership_generation: 0,
-        acknowledged_generation: 0,
-        acknowledged_devices: roster,
-        grown_at: None,
+        membership_generation,
+        acknowledged_generation,
+        acknowledged_devices,
+        grown_at,
         erasure_pending: false,
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),

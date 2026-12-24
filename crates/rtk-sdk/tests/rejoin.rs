@@ -840,6 +840,64 @@ async fn a_backup_with_an_unsent_message_ends_no_space() {
     b.close().await;
 }
 
+/// §4.3 and §4.6: what a person wrote before somebody joined waits for their word on the larger
+/// audience, also when their device lost its state in between and was admitted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_readmission_agrees_to_no_larger_audience() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 151, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 152, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 153, PrincipalKind::Human).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = space.await.unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    b.close().await;
+
+    let draft = "for the two of us";
+    let draft_id = bob.endpoint.send_text(space, thread, draft.into()).await;
+    let draft_id = draft_id.unwrap();
+    let snapshot = bob.snapshot();
+    let later = "lost with the disk";
+    let lost = bob.endpoint.send_text(space, thread, later.into()).await;
+    lost.unwrap();
+    common::join(&pki, &alice, &a, &carol, space).await;
+
+    let b = put_back(&pki, &broker, (&alice, &a), (&mut bob, &snapshot), space).await;
+    let changes = bob.endpoint.membership_changes(space).await.unwrap();
+    let added: Vec<_> = changes.added.iter().map(|added| added.device).collect();
+    assert_eq!(added, [carol.device]);
+    assert!(changes.proposal.is_some());
+    // Bob's session is at work, and the draft stays.
+    let id = alice
+        .endpoint
+        .send_text(space, thread, "welcome back".into());
+    a.wait_accepted(id.await.unwrap(), WAIT).await.unwrap();
+    reads(&bob, space, "welcome back").await;
+    let status = bob.endpoint.outbox_status(draft_id).await.unwrap();
+    assert!(!matches!(status, rtk_sdk::OutboxStatus::Accepted { .. }));
+
+    common::confirm_growth(&bob, space).await;
+    b.flush();
+    for reader in [&alice, &carol] {
+        reads(reader, space, draft).await;
+    }
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_recorded_after_a_snapshot_is_never_usable_again_after_its_restore() {
     let pki = common::system_pki();
