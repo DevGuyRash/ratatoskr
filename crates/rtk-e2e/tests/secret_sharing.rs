@@ -363,7 +363,7 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
     }
 
     // ---- What arrives while a custodian's program is updated waits for its new statement ----
-    let c_custodian = c_serving.update().await;
+    let c_custodian = c_serving.update(c_custodian).await;
     let during = given(&person, &[(who(&c), 3)], None).await;
     eventually("the new statement at the daemon", || async {
         c.daemon.context.current_classes().await.custodian == CustodianClass::Sc3

@@ -99,7 +99,10 @@ pub struct Serving {
     client: rtk_testkit::ServerCert,
     port: u16,
     elsewhere: bool,
-    task: Option<tokio::task::JoinHandle<rtk_custodian::Result<()>>>,
+    running: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<rtk_custodian::Result<()>>,
+    )>,
 }
 impl Serving {
     /// Serve `custodian` until the test's runtime ends, or the next build is installed.
@@ -109,7 +112,8 @@ impl Serving {
             .unwrap();
         self.port = listener.local_addr().unwrap().port();
         let elsewhere = self.elsewhere;
-        self.task = Some(tokio::spawn(serve_remote(
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_remote(
             custodian,
             listener,
             TlsIdentity::from_pkcs8(
@@ -127,15 +131,22 @@ impl Serving {
                     rtkd_core::second_device::host_mark(name)
                 }
             },
-            std::future::pending::<()>(),
-        )));
+            // A test that keeps nothing of this lets it serve on.
+            async {
+                if stopped.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            },
+        ));
+        self.running = Some((stop, task));
     }
     /// The same custodian started again with the next build of its program, which states another
-    /// statement.
-    pub async fn update(&mut self) -> Custodian {
-        let task = self.task.take().unwrap();
-        task.abort();
-        let _ = task.await;
+    /// statement. `before` is the test's own hold on it: one process at a time has its keys.
+    pub async fn update(&mut self, before: Custodian) -> Custodian {
+        let (stop, task) = self.running.take().unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        drop(before);
         let custodian = opened(&self.directory, [8; 32]).await;
         self.serve(custodian.clone()).await;
         custodian
@@ -165,7 +176,7 @@ pub async fn served_custodian(
         ca,
         port: 0,
         elsewhere,
-        task: None,
+        running: None,
     };
     serving.serve(custodian.clone()).await;
     let Serving {
