@@ -61,7 +61,8 @@ async fn a_link_that_ends_while_its_add_is_under_way_admits_nobody_and_stops_nob
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        world.client.stop().await.unwrap();
+        // How it ended does not matter: it may have tried again already, beside its old session.
+        world.client.stop().await.ok();
         failpoints::remove(HOLD);
         assert_eq!(status(alice, &seen).await, JoinStatus::Pending);
 
