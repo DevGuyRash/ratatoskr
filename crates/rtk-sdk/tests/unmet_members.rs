@@ -995,3 +995,69 @@ async fn a_stranger_joins_300_members() {
     client.stop().await.ok();
     shutdown(world).await;
 }
+
+/// An invitation a bridge finds at the broker and its answer say who made them, because the two may
+/// never have met. What is meant for somebody else, or brings more than that, introduces nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_and_its_answer_introduce_the_two_who_made_them() {
+    use rtk_sdk::{JoinDecision, JoinHandoff};
+    use rtk_types::{HasOutcome, Outcome};
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 9771, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9772, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9773, PrincipalKind::Human).await;
+    let create = async || {
+        let team = pki.template(SpaceTemplate::Team);
+        let created = alice.endpoint.create_space(team, SpaceKind::Group).await;
+        created.unwrap()
+    };
+    let (space, elsewhere) = (create().await, create().await);
+    let handoff = alice
+        .endpoint
+        .invite_handoff(None, space, bob.principal)
+        .await
+        .unwrap();
+    let JoinHandoff::Invitation(invitation, cards) = handoff.clone() else {
+        panic!("an invitation");
+    };
+    let many = vec![cards[0].clone(); 4];
+    for (invitee, space, handoff, expected) in [
+        (&carol, space, handoff.clone(), Outcome::NotAdmitted),
+        (&bob, elsewhere, handoff.clone(), Outcome::NotAdmitted),
+        (
+            &bob,
+            space,
+            JoinHandoff::Invitation(invitation.clone(), many),
+            Outcome::Malformed,
+        ),
+        (
+            &bob,
+            space,
+            JoinHandoff::Invitation(invitation, Vec::new()),
+            Outcome::NotAdmitted,
+        ),
+    ] {
+        let considered = invitee.endpoint.consider_handoff(None, space, handoff);
+        assert_eq!(considered.await.unwrap_err().outcome(), expected);
+        let met = invitee.endpoint.identity_facts(alice.principal).await;
+        assert!(met.is_err(), "nobody was introduced");
+    }
+
+    let considered = bob.endpoint.consider_handoff(None, space, handoff).await;
+    let offer = match considered.unwrap() {
+        JoinDecision::Offer(offer) => *offer,
+        _ => common::accept_from_airlock(&bob, space).await,
+    };
+    let card = bob.endpoint.own_card(None).await.unwrap();
+    // It is taken only as the card of whoever was invited.
+    let other = alice.endpoint.meet_invitee(carol.principal, card.clone());
+    assert_eq!(other.await.unwrap_err().outcome(), Outcome::NotAdmitted);
+    let met = alice.endpoint.identity_facts(bob.principal).await;
+    assert!(met.is_err(), "nobody was introduced");
+    alice
+        .endpoint
+        .meet_invitee(bob.principal, card)
+        .await
+        .unwrap();
+    alice.endpoint.admit(offer).await.unwrap();
+}

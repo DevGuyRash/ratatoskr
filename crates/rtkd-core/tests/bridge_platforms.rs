@@ -1974,6 +1974,7 @@ fn a_text_to_the_bridge_starts_a_conversation_with_a_member() {
 async fn start_talking() {
     let _serial = SERIAL.lock().await;
     let r = Running::start(&TELNYX).await;
+    r.base.bridge_knows_handles().await;
     let caller = "+15550100055";
     let ask = r.fake.text_message(
         &r.url,
@@ -2446,6 +2447,7 @@ async fn matrix() {
     // Someone opens a conversation with the bridge's account and asks for Bob in it, before the
     // bridge has joined: it joins, reads what was said, and answers there.
     let dan = "@dan:other.example";
+    r.base.bridge_knows_handles().await;
     let asked = r
         .fake
         .matrix_opens(dan, &format!("talk {}", world::BOB_HANDLE));
@@ -2824,7 +2826,13 @@ mod person {
             controller.on_agent_host = true;
         }
         let posture = Signed::sign(posture, &pki.root).unwrap();
-        for reader in [&base.alice, &base.bob, &base.carol, &base.member] {
+        // The bridge has met nobody before it joins. Whoever admits it hands this over then.
+        let bridge = base.member.endpoint.identity_facts(member.principal).await;
+        let bridge = bridge.is_ok().then_some(&base.member);
+        for reader in [&base.alice, &base.bob, &base.carol]
+            .into_iter()
+            .chain(bridge)
+        {
             reader
                 .endpoint
                 .record_posture(posture.clone())

@@ -350,11 +350,23 @@ pub async fn begin(
     Ok(registration)
 }
 
+/// How a bridge answers its invitation. Whoever attached it may never have met it, so it says who it
+/// is.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Answer {
+    pub offer: rtk_sdk::JoinOffer,
+    pub card: rtk_sdk::IdentityCard,
+}
+
 /// Invite the bridge endpoint and leave the invitation for it at the broker. The bridge
 /// answers with a signed offer of its own consent; nothing is admitted by this call.
+///
+/// The bridge may never have met this endpoint, so the invitation says who made it: `kt` is where
+/// this endpoint reads what the log shows of itself.
 pub async fn invite(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
+    kt: Option<&rtk_sdk::KtSource>,
     registration: &Registration,
 ) -> Result<()> {
     let config = registration.config();
@@ -363,7 +375,7 @@ pub async fn invite(
         .await?
         .ok_or(Error(Outcome::NotFound))?;
     let invitation = endpoint
-        .invite(config.space, bridge)
+        .invite_handoff(kt, config.space, bridge)
         .await
         .map_err(mapped)?;
     let _: rtk_broker::wire::Accepted = client
@@ -398,6 +410,7 @@ pub async fn admit_offers(
         .await
         .map_err(mapped)?;
     let mut admitted = Vec::new();
+    let mut waits = None;
     for (registration, bytes) in handoffs.offers {
         // Only an attachment this endpoint made, and that is still live, admits anyone.
         let Ok(held) = Registration::open(store.clone(), registration).await else {
@@ -406,53 +419,52 @@ pub async fn admit_offers(
         if held.config().space != space || held.admitted().await? {
             continue;
         }
-        // One refused or undecodable offer never blocks the offers after it; only a fault
-        // that may clear (the journal or broker unavailable) stops the pass.
-        let welcome = match admit_offer(endpoint, client, kt, &held, &bytes).await {
-            Ok(Some(welcome)) => welcome,
-            Ok(None) => continue,
+        // One offer that cannot be taken never blocks the offers after it: whoever sent it may have
+        // made it so. A fault that may clear is returned after the pass.
+        match admit_offer(endpoint, client, kt, &held, &bytes).await {
+            Ok(true) => admitted.push(registration),
+            Ok(false) => {}
             Err(error) if !crate::bridge::transient(&error.0) => {
                 tracing::debug!(outcome = %error.0, "bridge offer refused");
-                continue;
             }
-            Err(error) => return Err(error),
-        };
-        let _: rtk_broker::wire::Accepted = client
-            .request(
-                &rtk_broker::wire::BridgeHandoffSubmit {
-                    space,
-                    registration,
-                    invitation: None,
-                    offer: None,
-                    welcome: Some(rtk_codec::to_vec(&welcome).map_err(malformed)?),
-                    recipient: None,
-                },
-                WAIT,
-            )
-            .await
-            .map_err(mapped)?;
-        held.mark_admitted().await?;
-        admitted.push(registration);
+            Err(error) => {
+                waits.get_or_insert(error);
+            }
+        }
     }
-    Ok(admitted)
+    waits.map_or(Ok(admitted), Err)
 }
 
-/// Admit the bridge whose join offer `bytes` answers `held`: its Welcome, or `None` when the
-/// offer is from someone else.
+/// Admit the bridge whose join offer `bytes` answers `held`, and leave its Welcome at the broker.
+/// Returns whether it did: an offer from someone else, or one that answers the invitation to another
+/// space, admits nobody.
 async fn admit_offer(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
     kt: Option<&rtk_sdk::KtSource>,
     held: &Registration,
     bytes: &[u8],
-) -> Result<Option<rtk_sdk::Welcome>> {
+) -> Result<bool> {
     held.admit(endpoint.now()).await?;
-    let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(bytes).map_err(malformed)?;
+    let Answer { offer, card } = rtk_codec::from_slice(bytes).map_err(malformed)?;
     let bridge = held.bridge().await?.ok_or(Error(Outcome::NotFound))?;
-    if offer.invitation.statement.invitee != bridge {
-        return Ok(None);
+    let invitation = &offer.invitation.statement;
+    if invitation.invitee != bridge || invitation.space != held.config().space {
+        return Ok(false);
     }
-    admit(endpoint, client, kt, offer).await.map(Some)
+    endpoint.meet_invitee(bridge, card).await.map_err(mapped)?;
+    let welcome = admit(endpoint, client, kt, offer).await?;
+    let submit = rtk_broker::wire::BridgeHandoffSubmit {
+        space: held.config().space,
+        registration: held.config().id,
+        invitation: None,
+        offer: None,
+        welcome: Some(rtk_codec::to_vec(&welcome).map_err(malformed)?),
+        recipient: None,
+    };
+    let _: rtk_broker::wire::Accepted = client.request(&submit, WAIT).await.map_err(mapped)?;
+    held.mark_admitted().await?;
+    Ok(true)
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can
