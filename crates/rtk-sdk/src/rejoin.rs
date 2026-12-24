@@ -809,17 +809,20 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
-        let held = self
-            .run(move |ctx| ctx.tx.exists(PARTNER_HELD, space.as_bytes()))
-            .await?;
-        if !held {
-            return Ok(());
-        }
-        let away = self
-            .run(move |ctx| space::returns(ctx.tx, &space::load(ctx.tx, space)?))
+        // A device that stopped because it missed a control is not held, and comes back all the same.
+        let (held, away) = self
+            .run(move |ctx| {
+                Ok((
+                    ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
+                    space::returns(ctx.tx, &space::load(ctx.tx, space)?)?,
+                ))
+            })
             .await?;
         if away {
             return self.rejoin_space(client, space).await;
+        }
+        if !held {
+            return Ok(());
         }
         client.synchronize_evidence(space).await?;
         self.run(move |ctx| {
