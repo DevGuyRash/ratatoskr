@@ -15,8 +15,8 @@ use rtk_kt::{
 };
 use rtk_proto::{
     Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
-    CustodianKeyCertificate, CustodianRecipient, DeviceCertificate, IngestOrigin, KeyMaterial,
-    SecretPayload, Signed,
+    ControllerSet, CustodianKeyCertificate, CustodianRecipient, DeviceCertificate, IngestOrigin,
+    KeyMaterial, SecretPayload, Signed,
 };
 use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal, UsePolicy};
 use rtk_types::{
@@ -122,8 +122,14 @@ impl Org {
         }
     }
 
-    /// Put `principal`'s devices into the log.
-    fn publish(&mut self, principal: PrincipalId, devices: &[&Device], now: Timestamp) {
+    /// Put `principal`'s devices and its controller in force into the log.
+    fn publish(
+        &mut self,
+        principal: PrincipalId,
+        devices: &[&Device],
+        controller: &SigningKey,
+        now: Timestamp,
+    ) {
         let entry = KtEntry {
             principal,
             devices: devices
@@ -144,7 +150,15 @@ impl Org {
                 .map(|certificate| certificate.statement)
                 .collect(),
             credentials: vec![],
-            controller_set: None,
+            controller_set: Some(
+                ControllerSet::new(
+                    1,
+                    vec![KeyMaterial::Ed25519(controller.verifying_key())],
+                    1,
+                    1,
+                )
+                .unwrap(),
+            ),
             attributes: vec![],
         };
         self.log
@@ -346,7 +360,7 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
         now,
     };
     let mut org = Org::new();
-    org.publish(me, &[&laptop, &phone], now);
+    org.publish(me, &[&laptop, &phone], &controller, now);
     let good = org.names(me, &phone, &[&controller], now);
     let on_phone = |evidence| reveals.on(phone.id, &phone.key, &controller, evidence);
 
@@ -388,7 +402,7 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     );
     // A log that does list it, without the org's authority.
     let mut other = Org::new();
-    other.publish(me, &[&laptop, &forged], now);
+    other.publish(me, &[&laptop, &forged], &controller, now);
     let named = other.names(me, &forged, &[&controller], now);
     assert_eq!(
         refused(
@@ -405,7 +419,7 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
 
     // The laptop itself, and another device it let in: both named and listed, neither decides.
     let planted = Device::new(21, None);
-    org.publish(me, &[&laptop, &phone, &planted], now);
+    org.publish(me, &[&laptop, &phone, &planted], &controller, now);
     for device in [&laptop, &planted] {
         assert_eq!(
             refused(
@@ -478,7 +492,18 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     .unwrap();
     assert_eq!(opened.as_slice(), value.as_slice());
 
+    // The person moved their controllers: the old name still stands, and counts for nothing.
+    let replaced = key(KeyClass::Controller);
+    org.publish(me, &[&laptop, &phone, &planted], &replaced, now);
+    let old_name = org.names(me, &phone, &[&controller], now);
+    assert_eq!(
+        refused(&custodian, on_phone(Some(old_name))).await,
+        Outcome::PolicyInputStale
+    );
+
     // A log head nobody dated for longer than `kt-max-staleness`.
+    let newer = org.names(me, &phone, &[&replaced], now);
+    let on_phone = |evidence| reveals.on(phone.id, &phone.key, &replaced, evidence);
     env.clock.advance(DurationMs::from_mins(61));
     assert_eq!(
         refused(&custodian, on_phone(Some(newer))).await,
@@ -501,7 +526,7 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     let phone = Device::new(3, None);
     let controller = key(KeyClass::Controller);
     let mut org = Org::new();
-    org.publish(me, &[&laptop, &desktop, &phone], now);
+    org.publish(me, &[&laptop, &desktop, &phone], &controller, now);
 
     let policy = own_policy(&creator, target, now);
     let value = token();
@@ -596,4 +621,60 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     assert_eq!(payload.envelopes.len(), 1);
     assert_eq!(payload.envelopes[0].custodian_key, target);
     assert_eq!(payload.envelopes[0].device, desktop.id);
+}
+
+/// The policy the person confirms says the value is theirs, and the request beside it names another
+/// member, whose genuine custodian it is.
+#[tokio::test]
+async fn a_custodian_confirmed_as_ones_own_is_not_somebody_elses() {
+    let (here, there) = (Env::new(), Env::new());
+    let custodian = here.open().await;
+    let target = there.open().await.identity().custodian_key;
+    let creator = Creator::new(1);
+    let me = creator.principal;
+    let mallory = principal(66);
+    let now = here.now();
+    let laptop = Device::new(20, Some(custodian.identity().custodian_key));
+    let phone = Device::new(3, None);
+    let theirs = Device::new(67, Some(target));
+    let controller = key(KeyClass::Controller);
+    let mut org = Org::new();
+    org.publish(me, &[&laptop, &phone], &controller, now);
+    org.publish(mallory, &[&theirs], &key(KeyClass::Controller), now);
+    custodian.pin_keys(org.pins());
+
+    let policy = own_policy(&creator, target, now);
+    let value = token();
+    let mut request = creator.request(
+        &policy,
+        IngestOrigin::ImportFromDevice,
+        target,
+        value.len(),
+        now,
+    );
+    request.recipients = vec![CustodianRecipient {
+        principal: mallory,
+        device: theirs.id,
+        custodian_key: target,
+    }];
+    assert!(matches!(
+        custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let answer = custodian
+        .activate_named(
+            &creator.context(),
+            policy.handle,
+            &creator.confirm_with_grants(&phone.key, &policy, &[], now),
+            &phone.key.verifying_key(),
+            &[],
+            &[
+                org.names(me, &phone, &[&controller], now),
+                org.names(mallory, &theirs, &[], now),
+            ],
+        )
+        .await;
+    assert_eq!(answer, IngestAnswer::Refused(Outcome::PolicyDenied));
 }

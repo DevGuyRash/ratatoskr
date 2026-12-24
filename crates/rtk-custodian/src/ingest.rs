@@ -508,9 +508,19 @@ impl Custodian {
             self.deciding_device(creator.principal, statement.device, device_key, confirming)
                 .await?;
             for recipient in &pending.recipients {
-                if self.names_others(std::slice::from_ref(recipient)) {
-                    self.named_recipient(recipient, evidence).await?;
+                if !self.names_others(std::slice::from_ref(recipient)) {
+                    continue;
                 }
+                // The person confirmed the policy: whom it names, not whom the request did.
+                if !pending.bundle.policy.recipients.iter().any(|named| {
+                    named.principal == recipient.principal
+                        && named.custodian == recipient.custodian_key.into()
+                }) {
+                    return Err(Error::policy(
+                        "the confirmed policy names another recipient for this custodian",
+                    ));
+                }
+                self.named_recipient(recipient, evidence).await?;
             }
         }
         if pending.origin == IngestOrigin::ImportFromDevice {

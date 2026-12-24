@@ -109,6 +109,27 @@ pub(super) async fn admit(
     }
 }
 
+/// Refuse, before anybody is asked to confirm, what `custodian` will refuse whatever they confirm: a
+/// key it is named without an authority that says whose it is.
+pub(super) async fn checkable(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    custodian: &crate::custody::CustodianPeer,
+) -> Result<()> {
+    custodian.checks_named_keys()?;
+    if custodian.stands_apart()
+        && !endpoint
+            .endpoint()
+            .deciding_device_named()
+            .await
+            .map_err(domain)?
+    {
+        return Err(Error::absent(
+            "your organization has not said which device you decide on, so this custodian cannot check whose key it is named; link one with `rtk enroll --add-device` if you have none, and otherwise read the value at its source, where it was issued",
+        ));
+    }
+    Ok(())
+}
+
 /// The evidence for whose key the key of `principal`'s `device` is, which a custodian apart from
 /// this daemon checks itself (§7.11 zero-trust table).
 pub(super) async fn evidence(

@@ -9,8 +9,9 @@
 //! - the org's identity authority says whose key the device's key is, and which controller keys the
 //!   device holds apart from the agents ([`NamedDevice`]). Neither a lying endpoint nor the log's
 //!   broker can sign that;
-//! - the principal's current entry in the log lists the device with that key, and the custodian
-//!   certificate, so the authority cannot say it to this custodian alone.
+//! - the principal's current entry in the log lists the device with that key, the custodian
+//!   certificate and those controllers, so the authority cannot say it to this custodian alone, and
+//!   what was replaced since does not count.
 //!
 //! The newest log head accepted is kept with the custodian's state, and an older one or another
 //! one of the same size is refused. That the log only grows is what its witnesses cosign; this
@@ -132,6 +133,16 @@ impl Custodian {
             && !entry.custodian_keys.contains(&custodian.statement)
         {
             return unlisted("the log does not list the named custodian");
+        }
+        // The name outlives a change of the controllers; the log's entry does not.
+        let in_force = |key: &rtk_proto::KeyMaterial| {
+            entry
+                .controller_set
+                .as_ref()
+                .is_some_and(|set| set.keys().contains(key))
+        };
+        if !named.controllers.iter().all(in_force) {
+            return unlisted("the named device holds controllers that are not in force");
         }
         self.accept_head(evidence.checkpoint.head()).await?;
         Ok(named.clone())

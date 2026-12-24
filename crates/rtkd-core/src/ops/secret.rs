@@ -500,7 +500,7 @@ async fn prepare_put(
         match metadata.origin {
             // It waits at this custodian until its creator confirms whom it goes to.
             IngestOrigin::Import | IngestOrigin::ImportFromDevice => {
-                peer(&context)?.checks_named_keys()?;
+                recipients::checkable(&endpoint, peer(&context)?).await?;
             }
             IngestOrigin::Generate | IngestOrigin::Exchange => {
                 peer(&context)?.releases_to_named_keys()?;
@@ -2288,7 +2288,7 @@ async fn reveal(
             "secret reveal recipient",
         ));
     }
-    peer(&context)?.checks_named_keys()?;
+    recipients::checkable(&endpoint, peer(&context)?).await?;
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     endpoint
