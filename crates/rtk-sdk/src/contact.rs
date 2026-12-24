@@ -106,6 +106,8 @@ pub struct SentIntroduction {
     pub recipient: PrincipalId,
     pub until: Timestamp,
     pub status: IntroductionStatus,
+    /// Whether the recipient's broker has it. Until then nobody was asked.
+    pub submitted: bool,
     /// Who ended it through the space, if somebody did.
     pub ended_by: Option<PrincipalId>,
     /// The recipient was added before and nothing was heard of it since: unless something is, its
@@ -808,6 +810,7 @@ impl Endpoint {
                             .ended_by
                             .filter(|_| matches!(status, IntroductionStatus::Ended(_))),
                         status,
+                        submitted: !matches!(sent.phase, Phase::Seal(_) | Phase::Submit(_)),
                         replaces: matches!(sent.phase, Phase::Remove(_, Next::Again)),
                     });
                 }

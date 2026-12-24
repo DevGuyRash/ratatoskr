@@ -655,6 +655,17 @@ async fn introduced(
             ),
         );
     }
+    // Nobody thinks about what never left this machine (§12.9).
+    if !sent.submitted {
+        return crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some(
+                "nobody was asked yet: the introduction has not left this machine. It goes out by itself once your server can be reached and your organization's key-transparency log shows this device. Repeat this command to see what came of it",
+            ),
+        );
+    }
     crate::api::reported(
         operation,
         Outcome::CeremonyRequired,
