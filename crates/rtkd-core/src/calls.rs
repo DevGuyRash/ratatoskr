@@ -86,7 +86,7 @@ enum Act {
         result: Result<MessageRef>,
     },
     /// One turn of the voice bridge's own exchange with the call.
-    #[cfg(feature = "voice")]
+    #[cfg(all(unix, feature = "voice"))]
     Voice(MessageRef, Vec<rtk_calls::audio::PcmFrame>),
 }
 /// What the actor made of a step.
@@ -97,7 +97,7 @@ enum Turn {
         id: OutboxId,
         then: Then,
     },
-    #[cfg(feature = "voice")]
+    #[cfg(all(unix, feature = "voice"))]
     Voice(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>),
 }
 /// How an operation goes on once the sequencer has answered.
@@ -200,14 +200,14 @@ impl CallDriver {
                     let result = self.settle(id, deadline).await;
                     act = Act::Settled { then, id, result };
                 }
-                #[cfg(feature = "voice")]
+                #[cfg(all(unix, feature = "voice"))]
                 Turn::Voice(..) => return Err(Error::malformed("call operation mismatch")),
             }
         }
     }
     /// Send `frames`, when this device is heard, and take what the others said since the last
     /// time: `call.audio_write` and `call.audio_read` in one step.
-    #[cfg(feature = "voice")]
+    #[cfg(all(unix, feature = "voice"))]
     pub(crate) async fn voice(
         &self,
         announcement: MessageRef,
@@ -482,7 +482,7 @@ impl Worker {
             }
             Act::Begin(request) => self.begin(op, *request).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
-            #[cfg(feature = "voice")]
+            #[cfg(all(unix, feature = "voice"))]
             Act::Voice(announcement, frames) => {
                 rtk_env::failpoint!("calls.voice").map_err(domain)?;
                 let (media, voice) = self.media(announcement).await?;
