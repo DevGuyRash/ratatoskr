@@ -334,6 +334,51 @@ async fn a_removal_that_another_commit_overtook_is_made_again() {
     f.close().await;
 }
 
+/// Bob removes Alice, who has two devices in the space. While the removal of the first waits, he
+/// has not heard yet that the second was taken out and let in again. That is a newer decision than
+/// his, so the second stays, and he is told that somebody else changed the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
+    let _serial = FAILPOINTS.lock().await;
+    let lost = Lost::new().await;
+    let (f, alice, first) = (&lost.f, lost.alice(), &lost.first);
+    let bob = f.members[1].endpoint();
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let has = async |who: &rtk_sdk::Endpoint, device| {
+        let info = who.space_info(f.space).await.unwrap();
+        info.devices.contains(&device)
+    };
+    until(async || has(bob, first.device()).await).await;
+    let client = f.members[0].sequencer().await.unwrap();
+
+    let unheard = Held::until(Held::UNHEARD, 3000);
+    let out = alice.queue_native_removal(f.space, first.device()).await;
+    alice
+        .commit_native_change(&client, out.unwrap())
+        .await
+        .unwrap();
+    let invitation = alice.invite(f.space, f.members[0].principal()).await;
+    let asked = first.endpoint().consider_invitation(invitation.unwrap());
+    let rtk_sdk::JoinDecision::Offer(offer) = asked.await.unwrap() else {
+        panic!("the device's manifest allows the join");
+    };
+    let pending = alice.admit(*offer).await.unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    assert!(has(bob, first.device()).await);
+    let order = RemoveRequest {
+        space: f.space,
+        principal: f.members[0].principal(),
+        device: None,
+    };
+    let removed = b.client.call::<ops::SpaceRemove>(&order, WAIT * 3).await;
+    reported(removed.unwrap(), Outcome::CasConflict);
+    drop(unheard);
+    assert!(!has(bob, f.members[0].device()).await);
+    assert!(has(bob, first.device()).await);
+    b.close().await;
+    lost.close().await;
+}
+
 /// What stands between Alice's device and an answer about the removal it sent.
 enum Unanswered {
     /// The broker fails to take it, which is no answer for good.

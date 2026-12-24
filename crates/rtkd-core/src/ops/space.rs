@@ -1043,6 +1043,13 @@ async fn remove(
             "this device of theirs is not in the space",
         ));
     }
+    // The order is about their membership as it is now. While one device is taken out, somebody may
+    // let another one in again.
+    let mut members = Vec::new();
+    for device in devices {
+        let since = endpoint.endpoint().admitted_at(space, device).await;
+        members.push((device, since.map_err(domain)?));
+    }
     let client = endpoint.sequencer().await?;
     // This decision is the later one: an open invitation does not bring them back.
     endpoint
@@ -1057,9 +1064,8 @@ async fn remove(
         .map_err(domain)?
         .policy_generation;
     let mut seq = rtk_types::Seq(0);
-    for device in devices {
+    for (device, since) in members {
         let sdk = endpoint.endpoint();
-        let since = sdk.admitted_at(space, device).await.map_err(domain)?;
         let mut tries = 0;
         seq = loop {
             let queued = sdk.queue_removal_of(space, device, since).await;
