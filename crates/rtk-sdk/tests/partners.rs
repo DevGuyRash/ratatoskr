@@ -214,6 +214,7 @@ async fn the_real_person_replaces_one_a_partner_made_up() {
     let made_up = Signed::sign(made_up, &key).unwrap();
     forged.chain.truncate(1);
     forged.chain[0].certificate = made_up.clone();
+    forged.chain[0].signer = key.verifying_key();
     forged.recovery_key = None;
     forged.recovery_binding = None;
     // A log of its own for this, which grows past the one of Carol's org.
