@@ -583,11 +583,43 @@ fn kernel_confinement() {
     let pid = child.id();
     child.terminate().unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    a_program_gets_all_of_its_input(&launcher);
     sandbox_lifetime_follows_the_process(&launcher);
     println!(
         "active confined report: {}",
         serde_json::to_string(&report).unwrap()
     );
+}
+/// What follows the bootstrap belongs to the program, even where both arrive at once.
+#[cfg(target_os = "linux")]
+fn a_program_gets_all_of_its_input(launcher: &SandboxLauncher) {
+    let (mut gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    gate.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut child = launcher
+        .launch_proxy(SandboxRequest::new("/usr/bin/cat"), inside)
+        .unwrap();
+    // The descriptor of its loopback listener travels with one byte, which is all there is here.
+    gate.read_exact(&mut [0]).unwrap();
+    let mut sent = Vec::new();
+    ToolBootstrap {
+        environment: Default::default(),
+        files: Default::default(),
+    }
+    .send(&mut sent)
+    .unwrap();
+    let input: Vec<u8> = (0..20_000u32).flat_map(|n| n.to_be_bytes()).collect();
+    sent.extend_from_slice(&input);
+    let mut writer = gate.try_clone().unwrap();
+    let writing = std::thread::spawn(move || {
+        writer.write_all(&sent).unwrap();
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let mut echoed = Vec::new();
+    gate.read_to_end(&mut echoed).unwrap();
+    writing.join().unwrap();
+    assert!(echoed == input, "{} of {} bytes", echoed.len(), input.len());
+    assert!(child.wait().unwrap().success());
 }
 #[cfg(target_os = "linux")]
 fn sandbox_lifetime_follows_the_process(launcher: &SandboxLauncher) {
