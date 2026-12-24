@@ -1520,6 +1520,23 @@ pub(crate) fn leaving(
         .collect())
 }
 
+/// The spaces this device is leaving, because its principal asked to and until it is out.
+pub(crate) fn leaving_here(ctx: &mut Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
+    let mut spaces = BTreeSet::new();
+    for (key, request) in ctx.tx.scan::<LeaveRequest>(LEAVING, &[])? {
+        if request.devices.contains(&ctx.inner.device) {
+            let space = SpaceId::from_bytes(crate::store::exact(
+                key.get(..16).unwrap_or_default(),
+                "leave request",
+            )?);
+            if space::load(ctx.tx, space)?.state == crate::SpaceState::Leaving {
+                spaces.insert(space);
+            }
+        }
+    }
+    Ok(spaces)
+}
+
 /// Forget the requests to leave that commits carried out.
 pub(crate) fn drop_left(
     tx: &crate::store::Tx<'_>,
@@ -1573,6 +1590,23 @@ pub(crate) fn replace_leaving(
     Ok(())
 }
 impl Endpoint {
+    /// Whether this principal administers `space` and nobody else of its other members does: once
+    /// it left, nobody could. Nothing is said of a space it is not at work in.
+    pub async fn administers_alone(&self, space: SpaceId) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let administers = |member| administers(&record.policy, member, ctx.now);
+            let mut others = record.policy.rights.keys().filter(|member| **member != me);
+            Ok(record.state == crate::SpaceState::Active
+                && record.policy.kind == SpaceKind::Group
+                && administers(me)
+                && record.policy.rights.len() > 1
+                && !others.any(|member| administers(*member)))
+        })
+        .await
+    }
+
     /// Request removal by another committer. MLS cannot create a commit that removes its own
     /// signing leaf; a leave remains pending until a peer sequences that Remove.
     pub async fn request_space_leave(&self, space: SpaceId) -> Result<OutboxId> {

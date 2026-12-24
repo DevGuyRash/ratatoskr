@@ -690,7 +690,7 @@ catalogue! {
     SpaceList: "space.list", 6, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
     SpaceGet: "space.get", 6, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
     SpaceUpdate: "space.update", 8, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
-    SpaceLeave: "space.leave", 3, SpaceRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody.";
+    SpaceLeave: "space.leave", 4, SpaceLeaveRequest => Departure, Identity, false, "Leave a space, reporting pending removal honestly and how many secrets you shared there end for everybody. Its only administrator is told so first, and hands the space over or says to leave it without one.";
     SpaceClose: "space.close", 1, SpaceRequest => Committed, Identity, false, "Close a space for good with a signed statement: nothing new is sent or admitted, and messages that burn with the space burn.";
     SpaceInvite: "space.invite", 3, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.";
     SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation that has admitted nobody yet: one this principal sent, or with space:admin anybody's.";

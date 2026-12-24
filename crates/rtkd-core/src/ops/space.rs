@@ -273,6 +273,19 @@ pub(super) async fn dispatch(
             remove(operation, input.space, input.principal, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
+            let sdk = endpoint.endpoint();
+            if !input.leave_unadministered
+                && sdk.administers_alone(input.space).await.map_err(domain)?
+            {
+                return crate::api::reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some(
+                        "nothing changed: you are the only one who administers this space, and once you left nobody could invite, remove members or change roles there. Give somebody a role with the right `space:admin` first (`rtk role create`), or leave all the same with `rtk space leave SPACE --unadministered`",
+                    ),
+                );
+            }
             remove(
                 operation,
                 input.space,

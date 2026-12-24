@@ -69,6 +69,8 @@ pub mod ops {
     pub const READMITTERS_READ: &str = "space.readmitters";
     /// [`Readmitters`](super::Readmitters).
     pub const READMITTERS: &str = "space.readmitters-list";
+    /// [`SpaceLeave`](super::SpaceLeave).
+    pub const LEAVE: &str = "space.leave";
     /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
     pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
     /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
@@ -610,6 +612,13 @@ pub struct JoinCardRead {
 /// device cannot know who joined or left since its snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadmittersRead {
+    pub space: SpaceId,
+}
+/// The calling member device leaves the space (PRD §12.4). A commit can't remove its own sender, so
+/// another member makes it: once asked, the sequencer takes the removal of that device from any of
+/// them, until it is out. It answers [`Accepted`] without a position, and the same to a repetition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceLeave {
     pub space: SpaceId,
 }
 /// The principals to ask, best first; empty when the space has no other device that could.
@@ -1207,6 +1216,7 @@ frame_body!(
     ops::READMITTERS_READ
 );
 frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
+frame_body!(SpaceLeave, caps::SIGNATURE_BINDING, ops::LEAVE);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
 frame_body!(

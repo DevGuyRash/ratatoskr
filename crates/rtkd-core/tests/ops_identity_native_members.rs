@@ -286,7 +286,10 @@ async fn members() {
             .contains(&bob.runtime.principal())
     );
     let left = alice
-        .call::<ops::SpaceLeave>(&SpaceRequest { space: space.space })
+        .call::<ops::SpaceLeave>(&SpaceLeaveRequest {
+            space: space.space,
+            leave_unadministered: true,
+        })
         .await;
     assert!(matches!(
         left.reply,
