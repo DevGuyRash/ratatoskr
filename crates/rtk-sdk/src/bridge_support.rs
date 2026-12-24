@@ -689,9 +689,8 @@ impl Endpoint {
     ) -> Result<rtk_proto::DerivativePolicy> {
         let candidates = self
             .run(move |ctx| {
-                let attached = crate::bridge_approval::held(ctx.tx, space)?
-                    .into_values()
-                    .filter(|row| row.ended.is_none() && ctx.now < row.attachment.expires)
+                let attached = crate::bridge_approval::standing(ctx, space)?
+                    .into_iter()
                     .map(|row| {
                         let attachment = row.attachment;
                         BridgeCandidate::new(
@@ -768,9 +767,9 @@ impl Endpoint {
         bridge: PrincipalId,
     ) -> Result<()> {
         self.run(move |ctx| {
-            let attachment = crate::bridge_approval::held(ctx.tx, via)?
-                .into_values()
-                .find(|row| row.attachment.bridge == bridge && row.ended.is_none())
+            let attachment = crate::bridge_approval::standing(ctx, via)?
+                .into_iter()
+                .find(|row| row.attachment.bridge == bridge)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?
                 .attachment;
             // An agent's opt-in is a rule its controller signed, and nothing else (PRD §25 F3).

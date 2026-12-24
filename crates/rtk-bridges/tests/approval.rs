@@ -662,6 +662,97 @@ async fn what_came_before_stays_the_members() {
     }
 }
 
+/// A revocation is in the journal before any commit has taken Alice out of the space (PRD §4.7). From
+/// there on the bridge she attached speaks for nobody on the platform, and what it brought before
+/// stays theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_attachers_bridge_vouches_for_nothing_new() {
+    let _serial = SERIAL.lock().await;
+    for of_device in [true, false] {
+        let s = Scenario::new().await;
+        s.adopted().await;
+        let (space, bridges) = (s.space, world::bridges_word(s.platform));
+        let says = async |text| {
+            world::seals_as_bridge(&s.member, &s.m, space, s.platform, text).await;
+        };
+        says("in time").await;
+        for reader in [&s.bob, &s.carol] {
+            world::vouched_as(reader, space, "in time", &bridges).await;
+        }
+        let records = if of_device {
+            device_removal(&s).await
+        } else {
+            vec![expulsion(&s)]
+        };
+        for record in records {
+            let submit = rtk_broker::wire::IdentitySubmit {
+                event: rtk_identity::IdentityEvent::Record(record)
+                    .to_authority()
+                    .unwrap(),
+                authority: None,
+            };
+            let _: rtk_broker::wire::IdentityReceipt =
+                s.a.request(&submit, sdk::WAIT).await.unwrap();
+        }
+        says("too late").await;
+        for (reader, client) in [(&s.bob, &s.b), (&s.carol, &s.c)] {
+            reader
+                .endpoint
+                .sync_member_identities(client)
+                .await
+                .unwrap();
+            let info = reader.endpoint.space_info(space).await.unwrap();
+            assert!(info.members.contains(&s.alice.principal));
+            world::vouched_as(reader, space, "too late", world::MEMBERS_WORD).await;
+            world::vouched_as(reader, space, "in time", &bridges).await;
+            let standing = reader.endpoint.bridge_attachments(space).await.unwrap();
+            assert!(standing.is_empty());
+        }
+    }
+}
+/// Alice links a second device, and removes with it the one she attached the bridge on.
+async fn device_removal(s: &Scenario) -> Vec<rtk_identity::IdentityRecord> {
+    use rtk_identity::{DeviceSetChange, IdentityRecord};
+    let now = s.world.pki.now();
+    let mut rng = rtk_crypto::SeededRng::from_u64(9311);
+    let key = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+    let second = rtk_proto::DeviceCertificate {
+        device: rtk_types::DeviceId::from_bytes([93; 16]),
+        device_key: key.verifying_key(),
+        admitted_by: rtk_proto::Admitter::Device(s.alice.device),
+        issued_at: now,
+        ..s.alice.facts.chain[0].certificate.statement.clone()
+    };
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: s.alice.principal,
+        device: s.alice.device,
+        removed_at: now,
+    };
+    vec![
+        IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+            certificate: s.alice.endpoint.certify_device(second).await.unwrap(),
+            signer: s.alice.endpoint.device_key(),
+        }),
+        IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: rtk_proto::Signed::sign(removal, &key).unwrap(),
+            signer: key.verifying_key(),
+        }),
+    ]
+}
+/// Alice's org expels her.
+fn expulsion(s: &Scenario) -> rtk_identity::IdentityRecord {
+    let pki = &s.world.pki;
+    let expulsion = rtk_identity::Expulsion {
+        principal: s.alice.principal,
+        org: pki.org,
+        at: pki.now(),
+    };
+    rtk_identity::IdentityRecord::Expulsion {
+        expulsion: rtk_proto::Signed::sign(expulsion, &pki.authority).unwrap(),
+        authority: pki.authority_cert.clone(),
+    }
+}
+
 /// Bob takes his opt-in back while somebody who joined waits to be confirmed, with other words of his
 /// already waiting for that. The withdrawal goes out at once, ahead of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
