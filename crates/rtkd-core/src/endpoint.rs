@@ -1587,9 +1587,6 @@ impl EndpointRuntime {
         runtime.installed = self.installed;
         runtime.trust = Some(self.agent_trust()?);
         runtime.partners = self.partners.clone();
-        if let Some(confines) = self.endpoint.confines_secret_uses() {
-            runtime.endpoint.set_confines_secret_uses(confines);
-        }
         runtime.save_bootstrap(runtime.endpoint.identity().await.map_err(domain)?)?;
         Ok(runtime)
     }

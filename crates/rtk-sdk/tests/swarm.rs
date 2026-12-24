@@ -512,11 +512,13 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
     b.close().await;
 }
 
-/// §6.15, §12.6, §7.11: a `swarm` takes S2 secrets for X2 members only. A device that declares X1
-/// and can confine what uses a secret has X2 on that path. What journals its use is a request it
-/// alone reads, which needs no budget of the swarm; one that asks somebody else does.
+/// §6.15, §12.6, §7.11: a `swarm` takes S2 secrets for X2 members only, which is the class the
+/// member's device declares, and lets each use happen on an X2 path only. What journals a use is a
+/// request its sender alone reads, which needs no budget of the swarm; one that asks somebody else
+/// does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_that_confines_what_uses_a_secret_may_have_one_in_a_swarm() {
+async fn a_swarm_takes_secrets_by_the_class_a_member_declares_and_the_path_of_each_use() {
+    use rtk_types::EnforcementClass::{X1, X2};
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 6721, PrincipalKind::Agent).await;
@@ -544,16 +546,21 @@ async fn a_member_that_confines_what_uses_a_secret_may_have_one_in_a_swarm() {
         refused.unwrap_err().outcome(),
         Outcome::UnsupportedForRecipient
     );
-    bob.endpoint.set_confines_secret_uses(|| true);
+    let posture = bob.endpoint.posture(bob.device).await.unwrap().unwrap();
+    let mut posture = posture.statement;
+    posture.generation = Generation(2);
+    posture.declaration.enforcement = X2;
+    posture.declaration.custodian = rtk_types::CustodianClass::Sc1;
+    let posture = Signed::sign(posture, &pki.root).unwrap();
+    bob.endpoint.record_posture(posture).await.unwrap();
     bob.endpoint
         .require_secret_enforcement(space)
         .await
         .unwrap();
-    // Its driver holds each use to the class it really has, and to the uses its authority names.
+    // Each use is held to the class its path really has, and to the uses its authority names.
     let limits = bob.endpoint.secret_delivery_constraints(space).await;
     let limits = limits.unwrap();
     let contained = rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4);
-    use rtk_types::EnforcementClass::{X1, X2};
     for (path, class, expected) in [
         (
             X1,

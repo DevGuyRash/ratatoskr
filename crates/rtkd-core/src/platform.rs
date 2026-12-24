@@ -64,23 +64,6 @@ pub fn probe_host(launcher: &SandboxLauncher) -> Result<HostProbe> {
     let _ = launcher;
     Ok(host)
 }
-/// Whether this host can confine a tool that uses a secret, as `rtk run` does (§12.6 X2). It is
-/// tried once for each process, when it is first asked, in children of the running program, which
-/// therefore has to be `rtkd` ([`crate::sandbox::reexec_entry`]).
-pub fn confines_uses() -> bool {
-    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-    {
-        static CONFINES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::current_exe()
-                .map_err(crate::Error::from)
-                .and_then(|program| probe_host(&SandboxLauncher::new(program)))
-                .is_ok_and(|host| host.sandbox.complete_construction)
-        });
-        *CONFINES
-    }
-    #[cfg(not(all(target_os = "linux", feature = "egress-proxy")))]
-    false
-}
 /// Whether this host shows signs of being a container, where the §17.5 container row applies
 /// instead of the local-install ones.
 #[cfg(target_os = "linux")]

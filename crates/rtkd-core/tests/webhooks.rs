@@ -3022,11 +3022,44 @@ async fn host_ingest() {
 /// policy pins it, have a veiled program run and read its one symbol, and spend a budget that is
 /// shared through the sequencer. The value is in nothing the endpoint keeps, what is outside the
 /// policy reaches nobody, and a space that takes secrets only for X2 members refuses it, because
-/// this path is X1 (§6.15, §12.6).
+/// this device declares X1 (§6.15, §12.6).
 #[cfg(all(feature = "test-support", feature = "egress-proxy"))]
 #[test]
 fn a_caller_makes_contained_veiled_and_counted_uses_through_the_local_api() {
     world::on_large_stack(uses_of_every_form);
+}
+/// One `secret.use` of the local API, under the request ID that `id` stands for.
+#[cfg(all(
+    feature = "test-support",
+    any(feature = "egress-proxy", feature = "adapter-llm")
+))]
+async fn use_through_api(
+    context: &Arc<rtkd_core::ops::DispatchContext>,
+    space: SpaceId,
+    handle: rtk_types::SecretHandleId,
+    id: u8,
+    use_name: &str,
+    args: serde_json::Value,
+) -> Reply<rtk_api::dto::SecretUseResult> {
+    let endpoint = context.endpoint().unwrap();
+    let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
+        space,
+        request: rtk_types::RequestId::from_bytes([id; 16]),
+        handle,
+        use_name: use_name.into(),
+        args,
+        deadline: endpoint
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(5)),
+    });
+    let answer =
+        rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
+            .await
+            .unwrap();
+    serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
+        .unwrap()
+        .reply
 }
 #[cfg(all(feature = "test-support", feature = "egress-proxy"))]
 fn contained(origin: &str) -> UseClause {
@@ -3104,31 +3137,8 @@ async fn uses_of_every_form() {
             )
             .await
     };
-    let call = async |space: SpaceId,
-                      handle: rtk_types::SecretHandleId,
-                      id: u8,
-                      use_name: &str,
-                      args: serde_json::Value| {
-        let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
-            space,
-            request: rtk_types::RequestId::from_bytes([id; 16]),
-            handle,
-            use_name: use_name.into(),
-            args,
-            deadline: r
-                .base
-                .alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_mins(5)),
-        });
-        let answer =
-            rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
-                .await
-                .unwrap();
-        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
-            .unwrap()
-            .reply
+    let call = async |space, handle, id, use_name: &str, args| {
+        use_through_api(&context, space, handle, id, use_name, args).await
     };
     let done = |reply: Reply<rtk_api::dto::SecretUseResult>| match reply {
         Reply::Completed { result } => result,
@@ -3300,10 +3310,180 @@ async fn uses_of_every_form() {
         panic!("a use of the class X1 in a swarm: {refused:?}")
     };
     assert_eq!(outcome, Outcome::UnsupportedForRecipient);
-    assert!(reason.is_some_and(|reason| reason.contains("rtk run")));
+    assert!(reason.is_some_and(|reason| reason.contains("agents are confined")));
     assert_eq!(r.sink.deliveries().len(), 3);
 
     assert!(!holds(&context.state_dir, token.as_bytes()));
+    drop(context);
+    r.close().await;
+}
+
+/// A call to a model's provider through the local API (PRD §14.3): it reserves its defensible
+/// maximum against the ledger the caller names, settles on the usage the provider reported, and
+/// costs nothing where the custodian refused it. One whose answer is lost holds the maximum, and
+/// asking again never calls the provider a second time.
+#[cfg(all(feature = "test-support", feature = "adapter-llm"))]
+#[test]
+fn a_provider_call_through_the_local_api_settles_its_reservation() {
+    world::on_large_stack(provider_call);
+}
+#[cfg(all(feature = "test-support", feature = "adapter-llm"))]
+async fn provider_call() {
+    use rtk_custodian::adapter::llm::{Conversation, Message, Role};
+    use rtk_delivery::{BudgetCommand, BudgetId};
+    use rtk_testkit::credential_api::{COMPLETION_TOKENS, CredentialApi, PROMPT_TOKENS};
+    let _serial = SERIAL.lock().await;
+    let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
+    r.grant(&["secret:use"]).await;
+    let key = data_encoding::HEXLOWER.encode(&random());
+    let api = CredentialApi::start(&r.base.world.ca, key.as_bytes()).await;
+    let origin = api.origin();
+    let custody = Custody::claiming(
+        rtk_types::CustodianClass::Sc1,
+        &r.base.world.ca,
+        std::slice::from_ref(&origin),
+    )
+    .await;
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+        custody.remote(&context.state_dir, true).await,
+    )));
+    let context = Arc::new(context);
+    let space = r.base.space;
+    let generate = |uses| {
+        let mut clause = bound(
+            "openai",
+            "generate",
+            &origin,
+            &[
+                ("model", ParameterRule::Text { max_bytes: 32 }),
+                ("max_tokens", ParameterRule::Integer { min: 1, max: 4096 }),
+                ("reservation_sha256", ParameterRule::Text { max_bytes: 64 }),
+            ],
+            EffectClass::E3,
+        );
+        clause.form = UseForm::Bound {
+            adapter: "openai".into(),
+            operation: "generate".into(),
+            domain: "llm".into(),
+        };
+        clause.rate = Some(rtk_secrets::budget::Rate {
+            count: uses,
+            per: DurationMs::from_hours(1),
+        });
+        clause
+    };
+    let made = async |uses| {
+        custody
+            .secret(
+                &context.state_dir,
+                &r.base.alice,
+                space,
+                rtk_types::SecretKind::Token,
+                key.as_bytes(),
+                vec![generate(uses)],
+            )
+            .await
+    };
+    let handle = made(2).await;
+    let ledger = BudgetId([7; 16]);
+    let endpoint = &r.base.alice.endpoint;
+    for command in [
+        BudgetCommand::Create {
+            ledger,
+            mode: rtk_delivery::BudgetMode::Strict,
+            control: rtk_delivery::CredentialControl::Controlled,
+            ceiling: 10_000_000,
+            concurrency: 4,
+        },
+        BudgetCommand::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: rtk_types::Generation(1),
+                input_price: 1,
+                output_price: 10,
+            },
+        },
+    ] {
+        endpoint.monetary_budget(command).await.unwrap();
+    }
+    let conversation = rtk_codec::to_vec(&Conversation {
+        messages: vec![Message {
+            role: Role::User,
+            text: "say hello".into(),
+        }],
+    })
+    .unwrap();
+    let arguments = |budgeted: bool| {
+        let mut arguments = serde_json::json!({
+            "parameters": {"model": "gpt-test", "max_tokens": 64},
+            "content_base64": data_encoding::BASE64.encode(&conversation),
+        });
+        if budgeted {
+            arguments["budget"] = serde_json::to_value(Rce::new(&ledger).unwrap()).unwrap();
+        }
+        arguments
+    };
+    let call = async |id, budgeted| {
+        let arguments = arguments(budgeted);
+        use_through_api(
+            &context,
+            space,
+            handle,
+            id,
+            "bound:openai:generate",
+            arguments,
+        )
+        .await
+    };
+    let amounts = async || {
+        let view = endpoint.monetary_budget_view(ledger).await.unwrap();
+        (view.reserved, view.settled, view.disputed)
+    };
+
+    assert_eq!(outcome(call(1, false).await), Outcome::BudgetDenied);
+    assert!(api.completions().is_empty(), "no ledger, no call");
+
+    let usage = PROMPT_TOKENS + 10 * COMPLETION_TOKENS;
+    let answered = serde_json::json!({
+        "text": "hello",
+        "input_tokens": PROMPT_TOKENS,
+        "output_tokens": COMPLETION_TOKENS,
+    });
+    for _ in 0..2 {
+        assert_eq!(completed(call(2, true).await).output, answered);
+        assert_eq!(amounts().await, (0, usage, 0));
+        assert_eq!(api.completions(), [64], "called once, with its limit");
+    }
+
+    // The provider did the work, and its answer never comes.
+    api.hold_completion();
+    let (lost, maximum) = tokio::join!(call(3, true), async {
+        api.completion_accepted().await;
+        amounts().await.0
+    });
+    assert!(matches!(outcome(lost), Outcome::OutcomeUnknown { .. }));
+    assert!(maximum > usage);
+    let held = (0, usage + maximum, maximum);
+    assert_eq!(amounts().await, held);
+    api.release_completion();
+    assert!(matches!(
+        outcome(call(3, true).await),
+        Outcome::OutcomeUnknown { .. }
+    ));
+    assert_eq!(api.completions(), [64, 64]);
+    assert_eq!(amounts().await, held);
+
+    // The third use within the hour is refused by the custodian, before anything is sent.
+    let refused = outcome(call(4, true).await);
+    assert!(
+        !matches!(refused, Outcome::OutcomeUnknown { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(api.completions(), [64, 64]);
+    assert_eq!(amounts().await, held, "its reservation is released");
+
+    assert!(!holds(&context.state_dir, key.as_bytes()));
     drop(context);
     r.close().await;
 }
