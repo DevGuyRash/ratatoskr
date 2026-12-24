@@ -705,13 +705,17 @@ impl Endpoint {
     /// ([`refresh_authority`](crate::BrokerClient::refresh_authority)) for this endpoint to stay
     /// ready: before they are too old to act on, not after.
     pub async fn authority_due(&self) -> Result<bool> {
+        self.run(|ctx| crate::facts::authority_due(ctx.tx, ctx.now))
+            .await
+    }
+    /// Whether a partner's broker has to be asked again
+    /// ([`follow_partners`](crate::BrokerClient::follow_partners)) for the spaces it sequences.
+    pub async fn partners_due(&self) -> Result<bool> {
         self.run(|ctx| {
-            if crate::facts::authority_due(ctx.tx, ctx.now)? {
-                return Ok(true);
-            }
             for partner in crate::sequencer::partners(ctx)? {
                 if !crate::sequencer::is_compared(ctx, &partner)
                     || crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
+                    || !crate::rejoin::held_with(ctx, &partner)?.is_empty()
                 {
                     return Ok(true);
                 }

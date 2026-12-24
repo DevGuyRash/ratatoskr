@@ -500,6 +500,10 @@ impl PrincipalFacts {
     /// histories that part are left for [`record`] to refuse.
     pub(crate) fn joined(self, held: &Self, now: Timestamp) -> Self {
         let (own, other) = (&self.credential.statement, &held.credential.statement);
+        // Two orgs that both claim somebody have no history in common ([`record_verified`]).
+        if own.org != other.org {
+            return self;
+        }
         // One that a clock ran ahead for was issued again with an earlier date.
         let later = own.issued_at > other.issued_at
             && own.issued_at <= now
@@ -1142,26 +1146,23 @@ const MARKS: &[u8] = b"marks";
 
 /// What is kept once for the feeds of each broker that sequences spaces of this endpoint: under
 /// `name` for the home broker's, and by its org for a partner's.
-fn kept_at(name: &[u8], at: Option<&Partner>) -> Vec<u8> {
+fn kept_at(name: &[u8], at: Option<rtk_types::OrgId>) -> Vec<u8> {
     match at {
         None => name.to_vec(),
-        Some(partner) => [name, b"/", partner.org.as_bytes()].concat(),
+        Some(org) => [name, b"/", org.as_bytes()].concat(),
     }
 }
 
 /// How far this endpoint has read the feeds of the partner's broker `at`; none for one never read.
 fn partner_marks(tx: &Tx<'_>, at: &Partner) -> Result<Marks> {
     Ok(tx
-        .get(kind::SINGLETON, &kept_at(MARKS, Some(at)))?
+        .get(kind::SINGLETON, &kept_at(MARKS, Some(at.org)))?
         .unwrap_or_default())
 }
 
-/// Forget how current the partners' feeds are: a restored device reads them anew.
-pub(crate) fn forget_partner_marks(tx: &Tx<'_>) -> Result<()> {
-    for org in crate::partner::orgs(tx)? {
-        tx.delete(kind::SINGLETON, &[MARKS, b"/", org.as_bytes()].concat())?;
-    }
-    Ok(())
+/// Forget how current the feeds of the partner `org`'s broker are: a restored device reads them anew.
+pub(crate) fn forget_partner_marks(tx: &Tx<'_>, org: rtk_types::OrgId) -> Result<()> {
+    tx.delete(kind::SINGLETON, &kept_at(MARKS, Some(org)))
 }
 
 /// [`marks`] as they count in `space` (§18.1). Its revocations and burns are journaled by the broker
@@ -1322,6 +1323,23 @@ fn record_verified(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     let log = crate::partner::log_of(tx, trust, credential.org)?;
+    // A principal has one org for good (§4.1), and a first device that certified itself names none,
+    // so any authority could vouch for its person. Whoever is held as one org's stays that. Only what
+    // a partner claimed gives way, where this endpoint's own log says that the person is its org's.
+    let old = match old {
+        Some(old) if old.credential.statement.org != credential.org => {
+            let own = |org| trust.org_roots.iter().any(|root| root.org() == org);
+            if !own(credential.org)
+                || own(old.credential.statement.org)
+                || !facts.kt.iter().any(KtProof::of_principal)
+            {
+                tracing::warn!(target: "rtk_sdk", principal = %credential.principal_id, org = %credential.org, "refused another org's claim to somebody");
+                return Err(SdkError::Outcome(Outcome::NotAdmitted));
+            }
+            None
+        }
+        old => old,
+    };
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != log.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -1805,7 +1823,10 @@ fn apply_heads(
         None => marks(ctx.tx)?,
         Some(partner) => partner_marks(ctx.tx, partner)?,
     };
-    let private_heads = kept_at(b"private-authority-heads-v2", from);
+    let private_heads = kept_at(
+        b"private-authority-heads-v2",
+        from.map(|partner| partner.org),
+    );
     let (mut revocation_private, mut burn_private): (bool, bool) = ctx
         .tx
         .get(kind::SINGLETON, &private_heads)?
@@ -1864,7 +1885,11 @@ fn apply_heads(
             marks.kt_witnesses = 0;
         }
     }
-    ctx.tx.put(kind::SINGLETON, &kept_at(MARKS, from), &marks)?;
+    ctx.tx.put(
+        kind::SINGLETON,
+        &kept_at(MARKS, from.map(|partner| partner.org)),
+        &marks,
+    )?;
     for tombstone in feeds.tombstones {
         if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
             ctx.tx.put(
@@ -1945,7 +1970,10 @@ pub(crate) fn fresh_marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
         return Ok(home);
     }
     let marks = marks_in(ctx, space)?;
-    if !crate::sequencer::followed(ctx, space)? || !feeds_fresh(&marks, ctx.now) {
+    if !crate::sequencer::followed(ctx, space)?
+        || crate::rejoin::resync_held(ctx.tx, space)?
+        || !feeds_fresh(&marks, ctx.now)
+    {
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     Ok(marks)

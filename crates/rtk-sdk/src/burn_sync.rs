@@ -243,17 +243,27 @@ pub(crate) fn settle(
 }
 
 impl BrokerClient {
+    /// Replay the burn feeds of the spaces the own broker sequences. Those of a partner's are read
+    /// with the rest of what its broker says ([`Self::follow_partners`]).
     pub async fn synchronize_burns(&self) -> Result<()> {
         let spaces = self
             .endpoint
             .run(|ctx| {
-                Ok(crate::space::all(ctx.tx)?
-                    .into_iter()
-                    .filter(|s| s.is_followed())
-                    .map(|s| s.space)
-                    .collect::<Vec<_>>())
+                let mut spaces = Vec::new();
+                for record in crate::space::all(ctx.tx)? {
+                    if record.is_followed()
+                        && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
+                    {
+                        spaces.push(record.space);
+                    }
+                }
+                Ok(spaces)
             })
             .await?;
+        self.synchronize_burns_in(spaces).await
+    }
+
+    pub(crate) async fn synchronize_burns_in(&self, spaces: Vec<SpaceId>) -> Result<()> {
         for space in spaces {
             let result = self.synchronize_space_burns(space).await;
             self.endpoint
