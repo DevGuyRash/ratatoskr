@@ -1117,4 +1117,17 @@ fn steps(proof: &mut Proof) {
     result(proof.install(&["--uninstall".into()]));
     nothing_is_there();
     proof.step("removal leaves no service, account, key or file");
+
+    // ---- A person's own command, on a Mac that has nothing ----
+    let mut install = vec!["--json", "install", "--system"];
+    install.extend(first.iter().map(String::as_str));
+    let (status, _, said) = run(as_user("root", &proof.program("rtk")).args(&install));
+    assert!(status.success(), "{said}");
+    for told in ["do not count the keys as separated", "Full Disk Access"] {
+        assert!(said.contains(told), "{told}: {said}");
+    }
+    proof.stays_sc3("conformance record");
+    result(proof.install(&["--uninstall".into()]));
+    nothing_is_there();
+    proof.step("`rtk install --system` installs at once, and tells whoever runs it what the installation does not keep apart");
 }

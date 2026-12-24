@@ -2802,7 +2802,10 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
             Some("rtkd is not beside this command"),
         );
     };
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
+        // What this installation does not keep apart, and why.
+        eprint!("{diagnostics}");
         return ops::Install::response(Reply::Completed { result: Empty {} })
             .ok()
             .and_then(|response| serde_json::to_value(response).ok())
@@ -2815,7 +2818,6 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
             });
     }
     // The installer ends with `outcome: reason`; anything a system tool said comes before it.
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
     let last = diagnostics.trim_end().lines().last().unwrap_or_default();
     match last.split_once(": ") {
         Some((outcome, reason)) if outcome.parse::<Outcome>().is_ok() => {
