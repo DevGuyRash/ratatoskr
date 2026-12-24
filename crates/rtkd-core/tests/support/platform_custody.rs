@@ -538,6 +538,7 @@ fn record(
         replaced: bool,
         outbox: Option<()>,
         held: bool,
+        exchanging: Option<()>,
     }
     const WRAP: &str = "rtkd.secret-policy-wrap";
     let authority = state.join("secret-authority");
@@ -595,6 +596,7 @@ fn record(
         outbox: None,
         // The custodian activated it above.
         held: true,
+        exchanging: None,
     };
     let directory = state.join("secret-policies");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
