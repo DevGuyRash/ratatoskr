@@ -541,30 +541,8 @@ impl Team {
             .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
             .await
             .unwrap();
-        alice.endpoint.publish_space(&a, space).await.unwrap();
-        a.flush();
         b.flush();
-        let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
-        let rtk_sdk::JoinDecision::Offer(offer) =
-            bob.endpoint.consider_invitation(invitation).await.unwrap()
-        else {
-            panic!("fixture consent")
-        };
-        let pending = alice.endpoint.admit(*offer).await.unwrap();
-        alice.endpoint.bind_native_admission(pending).await.unwrap();
-        alice
-            .endpoint
-            .commit_native_change(&a, pending.commit)
-            .await
-            .unwrap();
-        bob.endpoint
-            .accept_welcome(alice.endpoint.welcome(pending).await.unwrap())
-            .await
-            .unwrap();
-        eventually(&bob.endpoint, || async {
-            bob.endpoint.create_space_locator(space).await.is_ok()
-        })
-        .await;
+        join_native(&alice, &a, &bob, space).await;
         let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
         Self {
             pki,
@@ -609,6 +587,34 @@ impl Team {
     }
 }
 
+/// Publish `alice`'s new space at a real broker, and admit `bob` into it.
+async fn join_native(alice: &Member, a: &BrokerClient, bob: &Member, space: SpaceId) {
+    alice.endpoint.publish_space(a, space).await.unwrap();
+    a.flush();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let offer = match bob.endpoint.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(bob, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("fixture consent"),
+    };
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    alice.endpoint.bind_native_admission(pending).await.unwrap();
+    alice
+        .endpoint
+        .commit_native_change(a, pending.commit)
+        .await
+        .unwrap();
+    bob.endpoint
+        .accept_welcome(alice.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.create_space_locator(space).await.is_ok()
+    })
+    .await;
+}
+
+#[track_caller]
 fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
     match response.reply {
         Reply::Completed { result } => result,
@@ -1609,7 +1615,8 @@ async fn approve(
 /// cannot do it at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_good() {
-    let team = Team::new().await;
+    // A burn takes the real broker: the one in memory knows none.
+    let team = Team::native().await;
     let sealed = team
         .alice
         .endpoint
@@ -1619,14 +1626,14 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
         )
         .await
         .unwrap();
-    join(&team.pki, &team.alice, &team.a, &team.bob, sealed).await;
+    join_native(&team.alice, &team.a, &team.bob, sealed).await;
     let forum = team
         .alice
         .endpoint
         .create_space(team.pki.template(SpaceTemplate::Forum), SpaceKind::Group)
         .await
         .unwrap();
-    join(&team.pki, &team.alice, &team.a, &team.bob, forum).await;
+    join_native(&team.alice, &team.a, &team.bob, forum).await;
     let destination = team.alice.endpoint.space_info(forum).await.unwrap();
     let (a, b) = team.sockets().await;
     let mut copies = Vec::new();

@@ -507,12 +507,21 @@ async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
     assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
     // Bob's manifest lets their org invite them; for this space they are asked all the same.
     let mut held = Value::Null;
-    until(async || {
-        let (_, airlock) = bob.cli(&["airlock", "list"], None).await;
-        held = airlock["reply"]["result"]["held"][0].clone();
-        !held.is_null()
+    let asked_in = tokio::time::timeout(WAIT, async {
+        while held.is_null() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let (_, airlock) = bob.cli(&["airlock", "list"], None).await;
+            held = airlock["reply"]["result"]["held"][0].clone();
+        }
     })
     .await;
+    if asked_in.is_err() {
+        let progress = json!({"space": space, "request": asked});
+        let seen = rtk(&bob, &["request", "get"], &progress).await;
+        let left = rtk(&alice, &["join", "list"], &waiting).await;
+        let (_, airlock) = bob.cli(&["airlock", "list"], None).await;
+        panic!("no invitation: Bob sees {seen}, {airlock}; Alice sees {left}");
+    }
     assert_eq!(held["confidentiality"], "transparent");
     let proposal = held["proposal"].as_str().unwrap();
     let (_, shown) = bob.cli(&["confirm", proposal], None).await;
