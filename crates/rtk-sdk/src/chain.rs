@@ -26,7 +26,7 @@ pub(crate) struct ChainState {
 }
 
 impl ChainState {
-    const GENESIS: ChainState = ChainState {
+    pub(crate) const GENESIS: ChainState = ChainState {
         position: 0,
         link: ChainLink::GENESIS,
     };

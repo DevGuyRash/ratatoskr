@@ -758,6 +758,88 @@ async fn a_whole_machine_restore_is_caught_by_the_endpoints_own_messages() {
     b.close().await;
 }
 
+/// `bob`, whose disk came back from `snapshot`, takes a fresh leaf from `alice` and completes his
+/// resynchronization.
+async fn put_back(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    (alice, a): (&Member, &BrokerClient),
+    (bob, snapshot): (&mut Member, &[u8]),
+    space: rtk_types::SpaceId,
+) -> BrokerClient {
+    bob.restore(pki, snapshot).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let request = bob
+        .endpoint
+        .rejoin_request(space, alice.principal)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.readmit(request).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    bob.endpoint.accept_welcome(welcome).await.unwrap();
+    bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    broker.replay_evidence(&bob.endpoint, space).await;
+    bob.endpoint.complete_resync().await.unwrap();
+    b.flush();
+    b
+}
+
+/// Wait until `reader` holds `text` in `space`.
+async fn reads(reader: &Member, space: rtk_types::SpaceId, text: &str) {
+    eventually(&reader.endpoint, || async {
+        let found = reader.endpoint.search(space, text.into(), 1).await;
+        !found.unwrap().is_empty()
+    })
+    .await;
+}
+
+/// §4.6 and §8.6: a backup may hold a message that was signed and that the broker never got. Put
+/// back, the device signs it anew from where the space last saw its chain, and the others miss
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_with_an_unsent_message_ends_no_space() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 141, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 142, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let say = async |bob: &Member, text: &str| {
+        let sent = bob.endpoint.send_text(space, thread, text.into()).await;
+        sent.unwrap()
+    };
+    let id = say(&bob, "sequenced").await;
+    b.wait_accepted(id, WAIT).await.unwrap();
+    b.close().await;
+
+    say(&bob, "unsent").await;
+    let signed = bob.endpoint.outbox_batch(16).await.unwrap();
+    assert_eq!(signed.len(), 1, "signed, and never given to the broker");
+    let snapshot = bob.snapshot();
+    say(&bob, "lost with the disk").await;
+    bob.endpoint.outbox_batch(16).await.unwrap();
+
+    let b = put_back(&pki, &broker, (&alice, &a), (&mut bob, &snapshot), space).await;
+    reads(&alice, space, "unsent").await;
+    let id = say(&bob, "afterwards").await;
+    b.wait_accepted(id, WAIT).await.unwrap();
+    reads(&alice, space, "afterwards").await;
+    for member in [&alice, &bob] {
+        let info = member.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.state, SpaceState::Active);
+    }
+    a.close().await;
+    b.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_recorded_after_a_snapshot_is_never_usable_again_after_its_restore() {
     let pki = common::system_pki();
