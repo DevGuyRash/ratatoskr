@@ -3780,22 +3780,17 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     use serde_json::json;
     let mut org = Org::new();
     let (provision, kt) = org.enrollment_broker();
-    let bundle = org.directory().join("public-kt.rce");
-    std::fs::write(&bundle, rtk_codec::to_vec(&kt).unwrap()).unwrap();
     let service = start_enrollment_host(&org).await;
+    // As the organization sets its machines up: they know its server and its log.
     let machine = || {
         let state = tempfile::tempdir().unwrap();
         let file = state.path().join("remote-broker.rce");
         std::fs::write(file, rtk_codec::to_vec(&provision).unwrap()).unwrap();
+        let file = state.path().join("kt-trust.rce");
+        std::fs::write(file, rtk_codec::to_vec(&kt).unwrap()).unwrap();
         state
     };
     let (creator, agents) = (machine(), machine());
-    for state in [&creator, &agents] {
-        let daemon = Daemon::start(state.path()).await;
-        let install = ["install", "--kt-trust", bundle.to_str().unwrap()];
-        assert_eq!(ask(&daemon, state.path(), &install)["status"], "completed");
-        daemon.stop().await;
-    }
     let human = enroll_approver(&mut org, &service, creator.path()).await;
     // Whoever this authority enrolls gets the word of its log with the identity. The new machine
     // believes the link's creator by that alone.
