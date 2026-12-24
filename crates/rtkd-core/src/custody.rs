@@ -121,7 +121,7 @@ impl StagedCodes {
     }
 }
 
-/// Where a custody backup opened with its recovery key waits for the custodian's next start.
+/// Where a custody backup opened with its own key waits for the custodian's next start.
 const RESTORE_FILE: &str = "restore.rce";
 /// Written once the original store is wholly set aside for a restore.
 const RESTORE_STARTED: &str = "restore.started";
@@ -129,7 +129,7 @@ const RESTORE_STARTED: &str = "restore.started";
 const STORE_FILES: [&str; 3] = ["custodian.db", "custodian.db-wal", "custodian.db-shm"];
 
 /// The custody backup staged for a restore (§7.9, §7.11 "Backups"), held in the custodian child
-/// until the CLI streams the recovery key for it; a newer one replaces it. Opening it writes it,
+/// until the CLI streams its key; a newer one replaces it. Opening it writes it,
 /// sealed under the restored identity's own keys, where the custodian adopts it on its next
 /// start, and then restarts the custodian.
 #[derive(Clone)]
@@ -158,7 +158,7 @@ impl Restores {
         *self.staged.lock().await = Some((id, backup));
         Ok(id)
     }
-    /// Open the backup staged as `id` with the recovery seed, keep it for the next start, and
+    /// Open the backup staged as `id` with its own key, keep it for the next start, and
     /// restart the custodian, which then adopts it. Refused (`policy-denied`) while the
     /// custodian holds a secret: a restore replaces its whole store. The custodian stops,
     /// together with that check, before the restore is kept, and takes no secret until the
@@ -587,7 +587,7 @@ enum Command {
         #[serde(with = "serde_bytes")]
         ciphertext: Vec<u8>,
     },
-    /// An opt-in custody backup sealed to this recovery key (§7.9, §7.11 "Backups").
+    /// An opt-in custody backup for the holder of this recovery key (§7.9, §7.11 "Backups").
     Backup {
         recovery: rtk_crypto::X25519Public,
         declaration: String,
@@ -945,20 +945,22 @@ impl CustodianPeer {
             _ => Err(Error::malformed("custodian proxy reply")),
         }
     }
-    /// Whether this custodian exports its keys and secrets, or takes on others', for the caller of
-    /// this daemon's API. An installed one does neither: the custodian refuses it itself.
-    pub fn exports_custody(&self) -> Result<()> {
+    /// Whether this custodian takes on the keys and secrets of a backup, for the caller of this
+    /// daemon's API. An installed one does not: whoever asks may be an agent of the operator's
+    /// account with a custody of its own making. The custodian refuses it itself.
+    pub fn replaces_custody(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Self::Service(_) = self {
             return Err(Error::refused(
                 Outcome::CapabilityAbsent,
-                "an installed custodian exports and replaces no keys until a recovery key of the principal's own is bound to them",
+                "an installed custodian takes on no backup: restore it where you run rtkd yourself",
             ));
         }
         Ok(())
     }
-    /// The custodian's opt-in backup of its keys and held secrets, sealed to `recovery`, with
-    /// the secrets in it and their spaces (§7.9, §7.11 "Backups").
+    /// The custodian's opt-in backup of its keys and held secrets, sealed for the holder of
+    /// `recovery`, with the secrets in it and their spaces (§7.9, §7.11 "Backups"). An installed
+    /// custodian seals one only to the key root gave it.
     pub async fn backup(
         &self,
         recovery: rtk_crypto::X25519Public,
@@ -978,6 +980,13 @@ impl CustodianPeer {
                 .await?,
         )? {
             Answer::Backup(backup) => Ok(*backup),
+            #[cfg(target_os = "linux")]
+            Answer::Refused(Outcome::CapabilityAbsent) if matches!(self, Self::Service(_)) => {
+                Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "root has not given the installed custodian the key of your recovery code in force: keep what `rtkd recovery backup-key` prints in a file and run `sudo /opt/ratatoskr/rtkd install --system --backup-key SERVICE=FILE`",
+                ))
+            }
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custody backup")),
             _ => Err(Error::malformed("custody backup reply")),
         }
@@ -1385,11 +1394,11 @@ struct Calls {
     tokens: TokenRegistry,
     token: ClientToken,
     /// Whether this is a system install's custodian. It leaves a creator's token beside its socket,
-    /// because the client cannot write to its directory, and it neither exports nor replaces its
-    /// keys: what asks for either may be an agent of the operator's account, which SC-2 is
-    /// against, and no recovery key is bound to the principal yet (§7.9, §17.5).
+    /// because the client cannot write to its directory, and it never replaces its keys: what asks
+    /// for that may be an agent of the operator's account, which SC-2 is against (§17.5). For the
+    /// same reason it seals a backup only to the key that root gave it (§7.9).
     #[cfg(target_os = "linux")]
-    installed: bool,
+    installed: Option<service::Administered>,
     cancellation: CancellationToken,
     sessions: TaskTracker,
     failed: mpsc::UnboundedSender<Error>,
@@ -1520,7 +1529,12 @@ impl Calls {
                 ))
             }
             #[cfg(target_os = "linux")]
-            Ok(Command::Backup { .. }) if self.installed => {
+            Ok(Command::Backup { recovery, .. })
+                if self
+                    .installed
+                    .as_ref()
+                    .is_some_and(|installed| !installed.seals_to(recovery)) =>
+            {
                 Answer::Refused(Outcome::CapabilityAbsent)
             }
             Ok(Command::Backup {
@@ -1626,7 +1640,7 @@ impl Calls {
                 )
                 .await?;
                 #[cfg(target_os = "linux")]
-                if self.installed {
+                if self.installed.is_some() {
                     service::hand_off(&socket, &token)?;
                 }
                 self.session(async move {
@@ -1776,7 +1790,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         tokens: context.tokens.clone(),
         token: context.token.clone(),
         #[cfg(target_os = "linux")]
-        installed: false,
+        installed: None,
         cancellation: context.cancellation.clone(),
         sessions: TaskTracker::new(),
         failed,

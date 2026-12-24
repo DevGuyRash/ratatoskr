@@ -26,7 +26,8 @@ pub struct BackupPlan {
     pub space: SpaceId,
     /// Empty means metadata only. Only these explicitly opted-in messages are copied.
     pub history: Vec<MessageRef>,
-    /// The recovery key that opens it, where there is one; a passphrase opens it otherwise.
+    /// The key of the recovery code that opens it, where there is one; a passphrase opens it
+    /// otherwise.
     pub recovery: Option<X25519Public>,
     pub expires: Timestamp,
 }
@@ -217,8 +218,23 @@ fn decode(
     })
 }
 impl BackupEnvelope {
-    fn expires(&self) -> Timestamp {
+    pub fn expires(&self) -> Timestamp {
         self.plan.expires
+    }
+    /// This backup's own key, unwrapped with the key of the recovery code it was sealed to (§7.9).
+    /// It opens this backup and no other, so it is what goes to the machine that restores it.
+    /// Refused (`decrypt-failed`) with the key of any other code.
+    pub fn unwrap_key(&self, recovery: &X25519Secret) -> Result<Zeroizing<Vec<u8>>> {
+        let wrapped = self
+            .recovery_wrap
+            .as_ref()
+            .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?;
+        Ok(rtk_crypto::hpke_open(
+            recovery,
+            b"ratatoskr.endpoint-backup",
+            &bound(self)?,
+            wrapped,
+        )?)
     }
 }
 pub struct BackupSystem {
@@ -360,20 +376,18 @@ impl Endpoint {
         envelope: BackupEnvelope,
         recovery: X25519Secret,
     ) -> Result<RestoredBackup> {
+        let key = envelope.unwrap_key(&recovery)?;
+        self.open_backup_with_key(envelope, key).await
+    }
+    /// Open a backup with its own key, as [`BackupEnvelope::unwrap_key`] gave it.
+    pub async fn open_backup_with_key(
+        &self,
+        envelope: BackupEnvelope,
+        key: Zeroizing<Vec<u8>>,
+    ) -> Result<RestoredBackup> {
         let now = self.now();
         self.pool
-            .submit(move || {
-                let key = rtk_crypto::hpke_open(
-                    &recovery,
-                    b"ratatoskr.endpoint-backup",
-                    &bound(&envelope)?,
-                    envelope
-                        .recovery_wrap
-                        .as_ref()
-                        .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?,
-                )?;
-                decode(envelope, key, now)
-            })?
+            .submit(move || decode(envelope, key, now))?
             .await?
     }
     pub async fn open_backup_with_passphrase(
@@ -595,7 +609,7 @@ fn restore_contacts(
 /// §12.9): somebody the controller had blocked stays blocked on a replacement device, whatever
 /// manifest that one started with. What the backup allowed is not restored. It is no evidence that
 /// an allowance still stands, or that the controller ever gave it: anyone who knows the public
-/// recovery key can make a backup.
+/// key of the recovery code can make a backup.
 fn restore_consent(
     ctx: &mut crate::endpoint::Ctx<'_>,
     manifest: Option<rtk_proto::ConsentManifest>,

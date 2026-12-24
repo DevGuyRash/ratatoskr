@@ -39,7 +39,7 @@ The additional adapter features are `adapter-aws` (published-model S3 SigV4), `a
 
 `remote-custodian` provides the mTLS 1.3 `remote::serve_remote` driver and `RemoteClient`. Both sides pin SPKIs, and the client checks the signed SC-1 conformance statement and identity selected from KT before any gate call. The remote API contains no ingest operation. `rtkd` can connect to such a peer that the `[custodian]` table of its configuration names, and calls it SC-3. No program serves one or puts a secret into it, so no installation has SC-1 custody in this version ([what is missing](../../docs/FOLLOWUPS.md#rtk-secrets)).
 
-`backup_custody` seals the custodian's keys and held secrets, never a secret with a partitioned slice, to the user's recovery key on the opt-in declaration; `backup::RestoredCustody::open` opens a backup with the recovery key and `Custodian::open_restored` adopts it in a custodian without state, retiring every handle the backup left out and giving each restored lineage no charged-channel budget.
+`backup_custody` seals the custodian's keys and held secrets, never a secret with a partitioned slice, to a key of that backup's own, which the user's recovery key wraps, on the opt-in declaration; `backup::unwrap_key` recovers it, `backup::RestoredCustody::open` opens a backup with it and `Custodian::open_restored` adopts it in a custodian without state, retiring every handle the backup left out and giving each restored lineage no charged-channel budget.
 
 ## Unavailable constructions and integration seams
 

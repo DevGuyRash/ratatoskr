@@ -594,6 +594,7 @@ fn a_system_installation_requires_root_before_mutation() {
         networks: Default::default(),
         brokers: Default::default(),
         kt_trust: Default::default(),
+        backup_keys: Default::default(),
     };
     for result in [
         installer.apply(),

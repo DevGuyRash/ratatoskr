@@ -1,6 +1,6 @@
 //! Recovery signer/code use, objection windows and safe-rejoin decisions.
 
-use rtk_crypto::{KeyClass, Rng, VerifyingKey};
+use rtk_crypto::{KeyClass, Rng, StatementClass, VerifyingKey, X25519Public, X25519Secret};
 use rtk_proto::{Signed, Statement};
 use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -81,10 +81,65 @@ impl RecoveryCode {
         Ok(rtk_crypto::Signature::from_bytes(&signature.to_bytes()))
     }
 
+    /// The key that opens what is sealed to this code: the wrap of each backup's own key (§7.9,
+    /// §4.11). It is derived under a label of its own, so the signer never encrypts, and whoever
+    /// holds it can sign nothing.
+    pub fn backup_key(&self) -> X25519Secret {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rtk_crypto::hkdf_sha256(
+            b"ratatoskr-recovery-backup-salt",
+            &self.0,
+            b"ratatoskr-recovery-backup-v1",
+            seed.as_mut(),
+        )
+        .expect("HKDF output length is fixed");
+        X25519Secret::generate(&mut rtk_crypto::SeededRng::from_seed(*seed))
+    }
+
+    /// This code's own word that backups of `principal` are sealed to [`Self::backup_key`].
+    pub fn bind_backup_key(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Signed<BackupKeyBinding>, IdentityError> {
+        let statement = BackupKeyBinding {
+            principal,
+            key: self.backup_key().public_key(),
+        };
+        Ok(Signed {
+            signature: self.sign(&statement)?,
+            statement,
+        })
+    }
+
     /// Returns the public identifier derived locally from this code.  The code bytes remain in
     /// the zeroizing container and never cross an API boundary.
     pub fn signer_id(&self) -> RecoverySignerId {
         RecoverySignerId(self.digest())
+    }
+}
+
+/// The recovery signer's word for the key a principal's backups are sealed to (§7.9).
+pub const BACKUP_KEY_BINDING: StatementClass = StatementClass::new(
+    "ratatoskr.identity.backup-key-binding",
+    KeyClass::RecoverySigner,
+);
+
+/// The key a principal's backups are sealed to, named by its recovery signer (§7.9, §4.11).
+///
+/// Only the holder of the recovery code can make one, so a device that checks it against the signer
+/// in force seals a backup to nobody else, whoever hands it the binding. It ends with the signer: a
+/// replaced code names no key any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupKeyBinding {
+    /// Whose backups.
+    pub principal: PrincipalId,
+    /// What they are sealed to.
+    pub key: X25519Public,
+}
+
+impl Statement for BackupKeyBinding {
+    fn statement_class(&self) -> StatementClass {
+        BACKUP_KEY_BINDING
     }
 }
 

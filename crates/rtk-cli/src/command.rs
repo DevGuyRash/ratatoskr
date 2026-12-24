@@ -1032,16 +1032,15 @@ pub struct SecretPutArgs {
     pub webhook_secret: bool,
 }
 
-/// `rtk secret restore`: the sealed backup, and the recovery key that opens it, which goes
-/// straight to the custodian.
+/// `rtk secret restore`: the sealed backup, and its own key, which goes straight to the custodian.
 #[derive(Args, Debug)]
 pub struct SecretRestoreArgs {
     /// A file holding the backup `secret backup` returned (its base64 `backup`).
     #[arg(long = "backup")]
     pub backup: PathBuf,
-    /// A file holding the 32-byte recovery key seed.
-    #[arg(long = "recovery-key-file")]
-    pub recovery_key_file: PathBuf,
+    /// The file with the backup's key that `rtkd recovery open-backup` wrote.
+    #[arg(long = "key-file")]
+    pub key_file: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -1466,10 +1465,11 @@ simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => Egres
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
-    /// Back up contacts, consent and verification state, and history when asked to.
+    /// Back up contacts, consent and verification state, and history when asked to. Your recovery
+    /// code opens it.
     Create {
-        /// An X25519 public recovery key to seal it to, in hexadecimal. No command makes one
-        /// yet: use --passphrase-file.
+        /// The `recovery_key` that `rtkd recovery backup-key` printed. It is needed once for each
+        /// recovery code, and only where this device does not know what your code seals to.
         #[arg(long)]
         recovery_key: Option<String>,
         /// Take history from this space only; its ledger records the backup.
@@ -1478,7 +1478,8 @@ pub enum BackupCommand {
         /// Opt in to plaintext history: the newest 1024 messages of every space, or of --space.
         #[arg(long)]
         with_history: bool,
-        /// A file holding the passphrase that opens the backup.
+        /// A file holding a passphrase that opens the backup too. It is needed where you have no
+        /// recovery code.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
         /// How long the backup stays readable.
@@ -1492,11 +1493,11 @@ pub enum BackupCommand {
     Restore {
         #[arg(long)]
         backup: PathBuf,
-        /// A file holding the 32-byte recovery key seed. No command makes one yet.
+        /// The file with the backup's key that `rtkd recovery open-backup` wrote.
         #[arg(long)]
-        recovery_key_file: Option<PathBuf>,
+        key_file: Option<PathBuf>,
         /// A file holding the passphrase the backup was made with.
-        #[arg(long, conflicts_with = "recovery_key_file")]
+        #[arg(long, conflicts_with = "key_file")]
         passphrase_file: Option<PathBuf>,
     },
     /// Read the history restored from a backup.
@@ -1533,9 +1534,10 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         } => {
             let lifetime = crate::link::parse_expiry(&expire).ok_or(SurfaceError::Malformed)?;
             let passphrase = passphrase_file.as_deref().map(private).transpose()?;
-            if recovery_key.is_none() && passphrase.is_none() {
-                return Err(SurfaceError::NoRecoveryKey);
-            }
+            let recovery_key = recovery_key
+                .map(|text| serde_json::from_value(Value::String(text.trim().to_owned())))
+                .transpose()
+                .map_err(|_| SurfaceError::Malformed)?;
             let request = BackupCreateRequest {
                 space,
                 history: if with_history {
@@ -1556,7 +1558,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         }
         BackupCommand::Restore {
             backup,
-            recovery_key_file,
+            key_file,
             passphrase_file,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
@@ -1566,7 +1568,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 backup
             };
             let backup = stage(crate::transfer::Source::File(backup));
-            let (key, upload) = match (recovery_key_file, passphrase_file) {
+            let (key, upload) = match (key_file, passphrase_file) {
                 (Some(path), None) => {
                     let upload = private(&path)?;
                     (BackupKey::Recovery { upload: upload.id }, upload)
@@ -1575,7 +1577,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
-                (None, None) => return Err(SurfaceError::NoRecoveryKey),
+                (None, None) => return Err(SurfaceError::NoBackupKey),
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
@@ -3186,12 +3188,12 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
     Ok(invocation)
 }
 
-/// `secret.restore` carries only the sealed backup; the recovery key seed is read here and
+/// `secret.restore` carries only the sealed backup; the backup's own key is read here and
 /// streamed to the custodian's handoff, never sent to the daemon.
 fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, SurfaceError> {
     let backup = std::fs::read_to_string(&args.backup).map_err(|_| SurfaceError::Malformed)?;
     let request = serde_json::json!({"backup": backup.trim()});
-    let seed = read_secret_value_with_capacity(Some(args.recovery_key_file.as_path()), Some(32))?;
+    let seed = read_secret_value_with_capacity(Some(args.key_file.as_path()), Some(32))?;
     if seed.len() != 32 {
         return Err(SurfaceError::Malformed);
     }

@@ -96,6 +96,9 @@ pub struct SystemInstaller {
     /// The key-transparency log of the organization a service enrolls in (`KtTrust`), when that
     /// is another than the one it makes for itself.
     pub kt_trust: BTreeMap<Service, PathBuf>,
+    /// The text `rtkd recovery backup-key` printed for the person a service acts for: what its
+    /// custodian may seal a backup to (§7.9).
+    pub backup_keys: BTreeMap<Service, PathBuf>,
 }
 
 /// A file to put in place, by absolute path.
@@ -268,7 +271,7 @@ fn decoded<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(bytes: &[u8])
 /// The configuration an administrator gave earlier, which stays unless this run replaces it.
 fn configured(path: &Path) -> bool {
     path.parent() == Some(Path::new(CONFIGURATION))
-        && ["bridge-", "network-", "broker-", "kt-trust-"]
+        && ["bridge-", "network-", "broker-", "kt-trust-", "backup-key-"]
             .iter()
             .any(|kind| {
                 path.file_name()
@@ -426,6 +429,21 @@ impl SystemInstaller {
                 .map_err(|outcome| Error::refused(outcome, "key-transparency trust"))?;
             put(service.configured("kt-trust", "rce"), bytes, 0o644);
         }
+        for (service, path) in &self.backup_keys {
+            let bytes = source(path, MAX_FILE)?;
+            let binding = crate::recovery::printed_backup_key(&bytes)?;
+            // An agent may have changed the file, and only the person can tell.
+            eprintln!(
+                "rtkd: backups of principal {} will open with the recovery code that `rtkd recovery backup-key` showed as {}. If it showed another, run this again with the right file",
+                binding.statement.principal,
+                crate::recovery::backup_key_name(&binding.statement.key),
+            );
+            put(
+                service.configured("backup-key", "rce"),
+                rtk_codec::to_vec(&binding).map_err(crate::ops::domain)?,
+                0o644,
+            );
+        }
         let generated = SystemInstall::generate(&SystemInstallRequest {
             executable: executable(),
             services: services.clone(),
@@ -488,6 +506,7 @@ impl SystemInstaller {
             .keys()
             .chain(self.brokers.keys())
             .chain(self.kt_trust.keys())
+            .chain(self.backup_keys.keys())
             .any(|service| !services.contains(service))
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));

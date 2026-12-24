@@ -23,6 +23,8 @@ mod installation;
 #[cfg(target_os = "linux")]
 pub use install::{SystemInstaller, uninstall};
 #[cfg(target_os = "linux")]
+pub(crate) use installation::backup_key;
+#[cfg(target_os = "linux")]
 pub use installation::{
     Access, Installation, administered, adopt, credential, notify_ready, own_installer,
 };

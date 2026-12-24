@@ -127,6 +127,22 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
     }
 }
 
+/// The service whose custodian this is, as root configured it.
+pub(super) struct Administered(Service);
+impl Administered {
+    /// Whether root gave this custodian `key` as the one the person's recovery code opens (§7.9).
+    /// Read at every use, so that a replaced code counts as soon as root says so.
+    pub(super) fn seals_to(&self, key: rtk_crypto::X25519Public) -> bool {
+        match crate::service::backup_key(self.0) {
+            Ok(given) => given.is_some_and(|given| given.statement.key == key),
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %error, "the backup key root gave is unreadable");
+                false
+            }
+        }
+    }
+}
+
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
     let installation = Arc::new(Installation::for_service()?);
@@ -172,7 +188,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         creator_uid: installation.operator_uid(),
         tokens,
         token,
-        installed: true,
+        installed: Some(Administered(service)),
         cancellation: cancellation.clone(),
         sessions: TaskTracker::new(),
         failed,

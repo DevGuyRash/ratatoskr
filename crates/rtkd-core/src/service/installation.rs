@@ -432,6 +432,20 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What the person's recovery code says their backups are sealed to, as root gave it for `service`
+/// (§7.9). Nothing here knows the signer in force: root vouches for it, and the daemon checks it.
+pub(crate) fn backup_key(
+    service: Service,
+) -> Result<Option<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>> {
+    match read_root_owned(&service.configured("backup-key", "rce"), MAX_FILE) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| Error::malformed("backup key")),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The installed service whose state is `state` and whose remote broker the administrator set:
 /// [`adopt`] writes that over the service's own at every start.
 pub fn administered(state: &Path) -> Result<Option<Service>> {
