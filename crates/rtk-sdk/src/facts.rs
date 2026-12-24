@@ -1260,15 +1260,24 @@ pub(crate) fn verify_tombstone_with(
         envelope.retention,
         statement.signed_header.statement.retention_class,
     )?;
-    // A request made in time may be decided a moment after the right to it ran out.
-    let asked = match &statement.burn_authorization {
-        rtk_proto::BurnAuthorization::Explicit(request) => {
-            let asked = request.statement.requested_at;
-            (statement.time.saturating_since(asked) <= DECISION_GRACE).then_some(asked)
-        }
-        _ => None,
-    };
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
+    burners.extend(
+        record
+            .policy
+            .rights
+            .keys()
+            // The right counts when the burn was decided, whenever this endpoint learns of it.
+            .filter(|principal| {
+                let header = &statement.signed_header.statement;
+                crate::reporting::burns_as_reader(
+                    &record.policy,
+                    header,
+                    **principal,
+                    statement.time,
+                )
+            })
+            .copied(),
+    );
     if verified_generation.is_some()
         && let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
         && let Some(requester) = roster.get(&request.statement.requester)
@@ -1292,18 +1301,6 @@ pub(crate) fn verify_tombstone_with(
         && let Some(key) = replaced_key(ctx.tx, requester.principal, request, statement.time)?
     {
         requester.key = key;
-    }
-    // Who asked had to hold the right when the burn was decided, whenever this endpoint learns of
-    // it. A right that a role gives for a while is in no table of rights, so it is asked for by
-    // name.
-    if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
-        && let Some(requester) = roster.get(&request.statement.requester)
-        && std::iter::once(statement.time).chain(asked).any(|at| {
-            let header = &statement.signed_header.statement;
-            crate::reporting::burns_as_reader(&record.policy, header, requester.principal, at)
-        })
-    {
-        burners.insert(requester.principal);
     }
     let closure = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::SpaceClose { .. } => Some(
@@ -1475,9 +1472,8 @@ fn missing(
     .into())
 }
 
-/// How long a burn request may take to be decided: what its signer could do when it asked, with the
-/// right or the device key it had then, counts for that long.
-const DECISION_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+/// How long a burn request signed before a key rotation may take to be decided.
+const REPLACED_KEY_GRACE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
 
 /// The principal and key of `device` as they were at `at`, if it was active then.
 fn device_at(
@@ -1523,7 +1519,7 @@ fn replaced_key(
             rotation.device == request.statement.requester
                 && request.statement.requested_at <= rotation.rotated_at
                 // The burn, too, was decided about then: the old key burns nothing later.
-                && at <= rotation.rotated_at.saturating_add(DECISION_GRACE)
+                && at <= rotation.rotated_at.saturating_add(REPLACED_KEY_GRACE)
                 && request.verify(&rotation.old_key).is_ok()
         })
         .map(|rotation| rotation.old_key))
