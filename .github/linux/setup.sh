@@ -20,6 +20,8 @@ printf '%s\n' "$RUNNER_TEMP/openssl" >> "$GITHUB_PATH"
 # The guest boots the same kernel with this machine's /usr, so it reads the setting there and not in /etc.
 echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /usr/lib/sysctl.d/99-rtk-user-namespaces.conf
 sudo sysctl -p /usr/lib/sysctl.d/99-rtk-user-namespaces.conf
+# The guest makes its accounts from this machine's lists, and Ubuntu's message bus is not in them.
+grep -rqs messagebus /usr/lib/sysusers.d || echo 'u messagebus - "System Message Bus"' | sudo tee /usr/lib/sysusers.d/rtk-messagebus.conf
 # The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.
 # GitHub has machines of two clouds; a kernel without its 9p modules in the image has them in a package.
 kernel="$(uname -r)"
