@@ -3933,3 +3933,69 @@ async fn an_executors_result_does_not_hide_its_unknown_outcome_from_others() {
     t.b.close().await;
     t.c.close().await;
 }
+
+/// §§10.2, 20.1. The executor's clock is set back between an attempt that was settled and the
+/// re-run it allowed. The journal says which came later, and the inbox names that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_set_back_hides_no_second_unknown() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4241, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let request = effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, 19).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    let attempt = async || {
+        fake.queue(Disposition::FailAfter(503));
+        assert_eq!(
+            bob.run(&t.b, t.space, request, &system).await.unwrap(),
+            EffectOutcome::OutcomeUnknown { reason: None }
+        );
+        bob.journaled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement
+    };
+    t.clock.advance(DurationMs::from_secs(1));
+    let first = attempt().await;
+    EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedNotDone,
+            String::new(),
+        )
+        .await
+        .unwrap();
+    eventually(&t.bob.endpoint, || async {
+        bob.unreconciled_attempt(t.space, request)
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    t.clock
+        .set(Timestamp::from_millis(first.time.as_millis() - 1));
+    let second = attempt().await;
+    assert!(second.time < first.time && second.attempt_id != first.attempt_id);
+    t.a.synchronize_evidence(t.space).await.unwrap();
+    let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
+    assert_eq!(
+        inbox
+            .effects
+            .iter()
+            .map(|effect| effect.attempt)
+            .collect::<Vec<_>>(),
+        [Some(second.attempt_id)]
+    );
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}

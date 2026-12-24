@@ -1925,10 +1925,10 @@ impl EffectRunner {
     }
 }
 
-/// The latest of a request's attempts. The claim's generation orders those of different devices,
-/// whose clocks say nothing about each other. Attempts of the same moment are in the order of the
-/// journal where it was read here, one not read there being later; failing that, the one a
-/// reconciler settled came before the re-run it allowed.
+/// The latest of a request's attempts. The claim's generation orders those of different devices.
+/// Under one claim the journal does, where it was read here, and an attempt not read there is
+/// later. Only among those does the executor's clock count, which may have been set back; of the
+/// same moment, the one a reconciler settled came before the re-run it allowed.
 fn latest_of<'a>(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -1948,9 +1948,9 @@ fn latest_of<'a>(
         )?;
         let order = (
             attempt.claim_generation,
-            attempt.time,
             position.is_none(),
             position,
+            attempt.time,
             !settled.contains(&attempt.attempt_id),
         );
         ordered.push((order, record));
