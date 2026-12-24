@@ -2320,6 +2320,15 @@ pub fn replay_identity(
             })) => {
                 replay.removed(removal.statement.device, signer, entry.point());
             }
+            IdentityEvent::Record(IdentityRecord::DeviceSet(
+                DeviceSetChange::RecoveryRotated { rotation, .. },
+            )) => {
+                // A void code hands over to none that counts.
+                let mut void = replay.void_codes.iter();
+                if void.any(|code| rotation.verify(code).is_ok()) {
+                    replay.void_codes.push(rotation.statement.new_key);
+                }
+            }
             IdentityEvent::Record(IdentityRecord::BindingRevocation { proof, revocation }) => {
                 replay.revocation(proof, revocation, entry.position, entry.sequenced_at);
             }

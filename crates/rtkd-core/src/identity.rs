@@ -1636,6 +1636,40 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
+        EnrollLink::AskCodeChange => {
+            crate::recovery::require_changeable(runtime).await?;
+            let client = runtime.sequencer().await?;
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            let request = endpoint.code_change_request().await.map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    handover: Some(
+                        data_encoding::BASE64.encode(&rtk_codec::to_vec(&request).map_err(domain)?),
+                    ),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::ChangeCode { rotation } => {
+            let rotation = rotation
+                .decode()
+                .map_err(|_| Error::malformed("change of the recovery code"))?;
+            crate::recovery::require_changeable(runtime).await?;
+            let client = runtime.sequencer().await?;
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            endpoint
+                .change_recovery_code(&client, rotation)
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some("The new recovery code counts from now on: destroy the old one, and every copy of it that a security key seals.".into()),
+                    ..result(runtime)
+                },
+            )
+        }
         EnrollLink::ReplaceDevice => completed(
             operation,
             EnrollmentResult {

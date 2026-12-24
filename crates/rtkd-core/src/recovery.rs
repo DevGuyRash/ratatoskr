@@ -6,6 +6,8 @@
 //! - [`save`], on a device that decides without having been linked that way: the daemon releases the
 //!   code its device made at enrollment, sealed to a key made here, once the person confirmed that
 //!   here.
+//! - [`change`], on any device of the person that hosts no agent, while they still have the code and
+//!   their devices: the code hands over to a fresh one, and a device agrees to it.
 //! - [`spend`], on any device of the person that hosts no agent, when every device of the principal
 //!   is lost: the new device's request and the code go in; a certificate for that device and the
 //!   change to a fresh code come out. The person has the fresh code before anything signed with the
@@ -27,13 +29,13 @@ use crate::{
 };
 use rtk_crypto::{HpkeEnvelope, OsRng, VerifyingKey, X25519Secret};
 use rtk_identity::{
-    ControllerRecovery, DeviceSetRecoveryRemoval, LinkApproval, RecoveredControllers,
-    RecoveryAdmission, RecoveryCode, RecoveryKeyRotation, RecoveryProof, RecoveryRequest,
-    RecoveryState, SettlementProof, SettlementRequest,
+    CodeChangeRequest, ControllerRecovery, DeviceSetRecoveryRemoval, LinkApproval,
+    RecoveredControllers, RecoveryAdmission, RecoveryCode, RecoveryKeyRotation, RecoveryProof,
+    RecoveryRequest, RecoveryState, SettlementProof, SettlementRequest,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
-use rtk_types::{ClientClass, KeyCustody, Outcome, PrincipalId};
+use rtk_types::{ClientClass, KeyCustody, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -156,7 +158,7 @@ fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
     serde_json::json!({
         "principal": principal,
         "code": written(code).as_str(),
-        "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery use` on a device of your own.",
+        "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery` on a device of your own.",
     })
 }
 
@@ -244,6 +246,62 @@ async fn asked(input: &mut DeviceInput) -> Result<RecoveryCode> {
     signer(&code)
 }
 
+/// The change of `principal`'s code from `old` to `next`, signed with the old one.
+fn handed_over(
+    old: &RecoveryCode,
+    principal: PrincipalId,
+    next: &[u8; CODE_BYTES],
+    at: Timestamp,
+) -> Result<Signed<RecoveryKeyRotation>> {
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: signer(next)?.verifying_key(),
+        rotated_at: at,
+    };
+    Ok(Signed {
+        signature: old.sign(&rotation).map_err(domain)?,
+        statement: rotation,
+    })
+}
+
+/// Refuse a change of the code where whoever admits a recovered device would not learn of it: the
+/// broker takes the old code no more then, and that authority not the new one.
+pub(crate) async fn require_changeable(runtime: &EndpointRuntime) -> Result<()> {
+    if crate::roles::enrollment::separate_authority(runtime).await? {
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "your organization runs its own authority service, which would not learn of a new recovery code: the one you have goes on counting",
+        ));
+    }
+    Ok(())
+}
+
+/// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
+/// request comes first on the input, with the code typed after it.
+pub async fn change() -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let request: CodeChangeRequest =
+        carried(&mut input, "handover", "request for a new recovery code").await?;
+    print(&serde_json::json!({
+        "rendered": format!(
+            "Replace the recovery code of principal {}, which device {} asks for. The code you have now is used up by it. Type the recovery code.",
+            request.principal, request.device,
+        ),
+    }))?;
+    let old = asked(&mut input).await?;
+    if old.verifying_key() != request.signer {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this is not the code that counts now, so nothing was changed: look for the one you wrote down last",
+        ));
+    }
+    let next = fresh();
+    written_down(&mut input, request.principal, &next).await?;
+    let at = rtk_env::Clock::now(&rtk_env::SystemClock).max(request.not_before);
+    let rotation = handed_over(&old, request.principal, &next, at)?;
+    print(&serde_json::json!({ "handover": text(&rotation)? }))
+}
+
 fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
     let mut next = Zeroizing::new([0; CODE_BYTES]);
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, next.as_mut());
@@ -287,20 +345,12 @@ pub async fn settle() -> Result<()> {
         device: request.removed,
         removed_at: at,
     };
-    let rotation = RecoveryKeyRotation {
-        principal: request.principal,
-        new_key: signer(&next)?.verifying_key(),
-        rotated_at: at,
-    };
     let proof = SettlementProof {
         consent: Signed {
             signature: old.sign(&consent).map_err(domain)?,
             statement: consent,
         },
-        rotation: Signed {
-            signature: old.sign(&rotation).map_err(domain)?,
-            statement: rotation,
-        },
+        rotation: handed_over(&old, request.principal, &next, at)?,
     };
     print(&serde_json::json!({ "handover": text(&proof)? }))
 }
@@ -338,11 +388,6 @@ async fn authorize(
         admitted_by: Admitter::RecoverySigner(request.principal),
         issued_at: at,
     };
-    let rotation = RecoveryKeyRotation {
-        principal: request.principal,
-        new_key: signer(&next)?.verifying_key(),
-        rotated_at: at,
-    };
     written_down(input, request.principal, &next).await?;
     let controllers = controllers
         .map(|set| {
@@ -363,10 +408,7 @@ async fn authorize(
             signature: old.sign(&certificate).map_err(domain)?,
             statement: certificate,
         },
-        rotation: Signed {
-            signature: old.sign(&rotation).map_err(domain)?,
-            statement: rotation,
-        },
+        rotation: handed_over(&old, request.principal, &next, at)?,
     };
     Ok((proof, controllers))
 }

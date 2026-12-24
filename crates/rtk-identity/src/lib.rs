@@ -107,9 +107,9 @@ pub use org::{
 };
 pub use pairing::pairing;
 pub use recovery::{
-    KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore, RecoveryDecision,
-    RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner, RecoverySignerId,
-    SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
+    CodeChangeRequest, KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore,
+    RecoveryDecision, RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner,
+    RecoverySignerId, SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
     member_visible_text_named, recovery_device_replacement_event, recovery_event,
     safe_rejoin_decision,
 };

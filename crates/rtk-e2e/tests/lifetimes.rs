@@ -694,8 +694,38 @@ impl Person {
         assert_eq!(self.decided_by(device, &daemon), "separation-required");
     }
 
+    /// What the daemon answers once the code `written` handed over to another, and that one.
+    fn changes_code(&self, written: &str) -> (Value, String) {
+        let ask = self.home.done(None, &["enroll", "--change-code"]);
+        let mut client = Client::start(self.phone.command(&self.rtkd, &["recovery", "change"]));
+        client.say(text(&ask, "handover"));
+        let rendered = client.next();
+        assert!(
+            text(&rendered, "rendered").contains(&self.principal),
+            "{rendered}"
+        );
+        let (sheet, proof) = client.spend(written);
+        let changed = ["enroll", "--changed-code", text(&proof, "handover")];
+        let (reply, _) = self.home.rtk(None, &changed);
+        (reply, text(&sheet, "code").to_owned())
+    }
+
     /// Put another device in the phone's place with the code `written`.
     fn recover(&self, name: &str, written: &str) -> Returned {
+        let mut returned = self.takes(name, written);
+        let (admitted, waiting) = self.ask(&returned);
+        assert!(
+            text(&admitted, "note").contains("can object until"),
+            "{admitted}"
+        );
+        assert_eq!(waiting["controllers"], json!([]), "{waiting}");
+        assert!(waiting["objection_until"].is_string(), "{waiting}");
+        returned.waiting = waiting;
+        returned
+    }
+
+    /// Another device takes the code `written` for a recovery that nobody admitted yet.
+    fn takes(&self, name: &str, written: &str) -> Returned {
         let ask = self.home.done(None, &["enroll", "--recover-device"]);
         let device =
             SecondDevice::new(&self.place.path().join(name), None).under(self.home.clock.starter());
@@ -710,21 +740,12 @@ impl Person {
         );
         let (sheet, admission) = client.spend(written);
         assert_ne!(text(&sheet, "code"), written, "a code works once");
-        let mut returned = Returned {
+        Returned {
             device,
             admission: text(&admission, "handover").to_owned(),
             written: text(&sheet, "code").to_owned(),
             waiting: Value::Null,
-        };
-        let (admitted, waiting) = self.ask(&returned);
-        assert!(
-            text(&admitted, "note").contains("can object until"),
-            "{admitted}"
-        );
-        assert_eq!(waiting["controllers"], json!([]), "{waiting}");
-        assert!(waiting["objection_until"].is_string(), "{waiting}");
-        returned.waiting = waiting;
-        returned
+        }
     }
 
     /// What the daemon says of `returned`, and what the device makes of it.
@@ -796,6 +817,38 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
         .rtk(None, &["device", "revoke", "--args", &taken]);
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
     person.removes(&person.phone_id, &next.device);
+    person.home.stop();
+}
+
+/// Somebody thinks that another person saw their recovery code, and still has it and their devices:
+/// they replace it. From then on the old one brings nobody back, and the new one does (PRD §4.6,
+/// §4.11).
+#[test]
+fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
+    let mut person = Person::new();
+    let (changed, written) = person.changes_code(&person.written);
+    assert_eq!(changed["status"], "completed", "{changed}");
+    assert_ne!(written, person.written);
+
+    // Whoever types the old one is told before anything new is shown.
+    let ask = person.home.done(None, &["enroll", "--change-code"]);
+    let mut client = Client::start(person.phone.command(&person.rtkd, &["recovery", "change"]));
+    client.say(text(&ask, "handover"));
+    client.next();
+    client.say(&person.written);
+    let refused = client.refusal();
+    assert!(
+        refused.contains("not the code that counts now"),
+        "{refused}"
+    );
+    let stolen = person.takes("stolen", &person.written);
+    let admit = ["enroll", "--admit-recovery", stolen.admission.as_str()];
+    let (refused, _) = person.home.rtk(None, &admit);
+    assert_ne!(refused["status"], "completed", "{refused}");
+
+    let next = person.recover("next", &written);
+    person.home.clock.pass(73 * HOUR);
+    person.decides(&next.device);
     person.home.stop();
 }
 

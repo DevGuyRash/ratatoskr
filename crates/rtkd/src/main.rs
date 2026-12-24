@@ -133,6 +133,9 @@ enum RecoveryStep {
         #[arg(long)]
         remove: bool,
     },
+    /// Replace the code while you still have it and your devices: the text of `rtk enroll
+    /// --change-code` comes on the input, with the code typed after it. Shows the new one.
+    Change,
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
     Settle,
@@ -729,6 +732,7 @@ fn entry() -> Result<()> {
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
+                RecoveryStep::Change => rtkd_core::recovery::change().await,
                 RecoveryStep::Settle => rtkd_core::recovery::settle().await,
                 RecoveryStep::Finish { state_dir } => rtkd_core::recovery::finish(&state_dir).await,
             }
