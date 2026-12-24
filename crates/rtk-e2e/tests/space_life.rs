@@ -85,8 +85,25 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         .await,
     );
     let send = async |daemon: &Daemon, key: u8, words: &str, burn: Option<BurnChoice>| {
-        completed(rtk::<ops::MessageSend>(daemon, &["send"], &text(space, key, words, burn)).await)
-            .message
+        // A busy machine answers that the message is saved and goes out by itself. Asking again
+        // with the same key sends nothing twice and tells which message it became.
+        let request = text(space, key, words, burn);
+        let asked = std::time::Instant::now();
+        loop {
+            match rtk::<ops::MessageSend>(daemon, &["send"], &request)
+                .await
+                .reply
+            {
+                Reply::Completed { result } => return result.message,
+                Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                } if asked.elapsed() < WAIT => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                refused => panic!("the message is sent: {refused:?}"),
+            }
+        }
     };
     let kept = send(&daemon, 1, "the minutes", None).await;
     let own = send(&daemon, 2, "a draft", None).await;
