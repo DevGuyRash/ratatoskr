@@ -196,12 +196,27 @@ impl Line {
     /// The person dials the bridge's number, is turned away and is called back.
     async fn calls_back(&self, event: &str) -> String {
         let before = self.placed().len();
-        let dialed = self.r.fake.dials(event, PHONE, seconds());
-        assert_eq!(self.r.delivers(&dialed).await, 200);
-        awaited("the telephone to ring", || async {
-            self.placed().len() > before
-        })
-        .await;
+        // Whoever dials while the bridge still ends the call before is only turned away, and dials
+        // again.
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        let mut dials = 0;
+        while self.placed().len() == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the telephone never rang, and its number was dialed {dials} times"
+            );
+            dials += 1;
+            let dial = match dials {
+                1 => event.to_owned(),
+                more => format!("{event}-{more}"),
+            };
+            let dialed = self.r.fake.dials(&dial, PHONE, seconds());
+            assert_eq!(self.r.delivers(&dialed).await, 200);
+            let again = tokio::time::Instant::now() + Duration::from_secs(5);
+            while self.placed().len() == before && tokio::time::Instant::now() < again {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
         assert_eq!(
             self.r.fake.leg(&format!("v3:{event}")).ended.as_deref(),
             Some("reject"),
