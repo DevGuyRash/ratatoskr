@@ -157,6 +157,21 @@ impl Daemon {
     pub async fn start() -> Self {
         Self::resume(tempfile::tempdir().unwrap()).await
     }
+    /// The daemon of a person, who decides in a shell what an agent's controller decides elsewhere.
+    pub async fn start_person() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let executable = binary("rtkd", "rtkd").await;
+        let (process, client, authorization) =
+            Self::launch(state.path(), &executable, None, true).await;
+        Self {
+            state,
+            process: Some(process),
+            client,
+            authorization,
+            executable,
+            failpoints: None,
+        }
+    }
     /// The `rtkd` executable this daemon runs.
     pub fn executable(&self) -> &std::path::Path {
         &self.executable
@@ -191,7 +206,7 @@ impl Daemon {
         failpoints: Option<String>,
     ) -> Self {
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, failpoints.as_deref()).await;
+            Self::launch(state.path(), &executable, failpoints.as_deref(), false).await;
         Self {
             state,
             process: Some(process),
@@ -205,6 +220,7 @@ impl Daemon {
         state: &Path,
         executable: &Path,
         failpoints: Option<&str>,
+        person: bool,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -216,6 +232,7 @@ impl Daemon {
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
+            .args(person.then_some("--person"))
             .env_clear();
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
@@ -286,7 +303,7 @@ impl Daemon {
     async fn relaunch(&mut self, failpoints: Option<&str>) {
         drop(self.process.take());
         let (process, client, authorization) =
-            Self::launch(self.state.path(), &self.executable, failpoints).await;
+            Self::launch(self.state.path(), &self.executable, failpoints, false).await;
         self.process = Some(process);
         self.client = client;
         self.authorization = authorization;
@@ -312,7 +329,7 @@ impl Daemon {
         let value = serde_json::from_slice(&bytes).expect("CLI returned its JSON envelope");
         (status, value)
     }
-    /// Expel `member` from the organization this daemon runs, as its operator who confirms it here.
+    /// Expel `member` from the organization this daemon runs, as its operator, a person who confirms it here.
     pub async fn expel(&self, member: &str) {
         let [proposal, code] = self.asked_to_expel(member).await;
         let confirm = ["confirm", &proposal, "--code", &code];
