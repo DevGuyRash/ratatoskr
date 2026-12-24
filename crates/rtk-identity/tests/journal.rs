@@ -2623,9 +2623,9 @@ fn a_device_and_the_code_together_settle_a_contested_recovery() {
     // Neither alone, and not whom the recovery brought.
     let code = c.codes[0].verifying_key();
     let check = |settlement: &RecoverySettlement| settlement.check(&c.devices, &code);
-    let stranger = SigningKey::generate(&mut SeededRng::from_u64(4611), KeyClass::Device);
-    assert!(check(&c.settlement(&c.p.device, &stranger)).is_err());
-    assert!(check(&c.settlement(&stranger, &c.codes[0])).is_err());
+    let stranger = |class| SigningKey::generate(&mut SeededRng::from_u64(4611), class);
+    assert!(check(&c.settlement(&c.p.device, &stranger(KeyClass::RecoverySigner))).is_err());
+    assert!(check(&c.settlement(&stranger(KeyClass::Device), &c.codes[0])).is_err());
     assert!(check(&c.settlement(&c.new.key, &c.codes[0])).is_err());
     assert!(check(&c.settlement(&c.p.device, &c.p.recovery)).is_err());
     // What the code agreed to for one device says nothing about another.
