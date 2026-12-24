@@ -5,6 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
+use common::broker::JournalPage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_env::{Clock, ManualClock, SystemClock};
@@ -305,6 +306,7 @@ async fn a_recovered_device_comes_in_with_its_announcement_alone() {
 async fn a_code_hands_over_to_the_next_one() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(JournalPage::Kept);
     let mut alice = Member::enroll(&pki, 9_521, PrincipalKind::Agent).await;
     let principal = alice.principal;
     let code = with_code(&mut alice).await;
@@ -359,6 +361,7 @@ async fn a_code_hands_over_to_the_next_one() {
 async fn the_first_of_two_changes_of_a_code_counts_on_every_device() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(JournalPage::Kept);
     let mut alice = Member::enroll(&pki, 9_531, PrincipalKind::Agent).await;
     let principal = alice.principal;
     let code = with_code(&mut alice).await;
