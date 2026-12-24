@@ -165,7 +165,7 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
     let d_runtime = Arc::new(EndpointRuntime::open(d_dir.path()).await.unwrap());
     assert_eq!(d_runtime.principal(), principal);
     assert_eq!(d_runtime.device(), device);
-    d_runtime.start_remote_broker(&f.address).await.unwrap();
+    support::connect(&d_runtime, &f.address).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
 
     // §12.9 path 2: one key signs, the change is journaled and broadcast when proposed.
@@ -1431,6 +1431,7 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
     .unwrap();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let confirm = async |proposal| {
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -1697,6 +1698,7 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
             a.call::<ops::KeyBind>(&request).await,
             Outcome::CeremonyRequired,
         );
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -1931,6 +1933,7 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
     let endpoint = f.members[0].endpoint();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let confirm = async |proposal| {
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -2101,8 +2104,10 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
         })
         .unwrap();
     let revocation = state.revocations.last().unwrap();
-    assert_eq!(authorized.sequenced_at, instant);
-    assert_eq!(revocation.sequenced_at, instant);
+    // The clock stood still: the journal dates each entry a millisecond after the one before.
+    let shortly = instant.saturating_add(DurationMs::from_millis(100));
+    assert!(instant <= authorized.sequenced_at && revocation.sequenced_at < shortly);
+    assert!(authorized.sequenced_at < revocation.sequenced_at);
     assert!(authorized.position < revocation.position);
     assert_eq!(revocation.state, rtk_identity::RevocationState::Authorized);
     assert!(matches!(revoked_at(&external).await, Some(Some(_))));
@@ -2153,6 +2158,7 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
         .await,
         Outcome::CeremonyRequired,
     );
+    declare_as_is(&f).await;
     reported(
         a.call::<ops::Confirm>(&ConfirmRequest {
             secret_grants: vec![],
@@ -2233,7 +2239,8 @@ async fn a_controller_revoked_in_the_same_instant_keeps_the_binding_it_authorize
             )
             .await
             .unwrap();
-        assert_eq!(receipt.receipt.statement.sequenced_at, instant);
+        let at = receipt.receipt.statement.sequenced_at;
+        assert!(instant <= at && at < instant.saturating_add(DurationMs::from_millis(100)));
     }
     clock.resume();
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
@@ -2258,6 +2265,7 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     let endpoint = f.members[0].endpoint();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let confirm = async |proposal| {
+        declare_as_is(&f).await;
         reported(
             a.call::<ops::Confirm>(&ConfirmRequest {
                 secret_grants: vec![],
@@ -2451,7 +2459,8 @@ async fn a_compromised_keys_loosening_is_reverted_and_explained() {
     );
     let client = f.members[0].sequencer().await.unwrap();
     let published = async || {
-        rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+        // The daemon's own round may publish at the same time, and one of the two is refused.
+        until(async || rtkd_core::identity::maintain(&f.members[0]).await.is_ok()).await;
         let kt: KtCurrent = client
             .request(&KtRead { principal }, REQUEST)
             .await
@@ -2706,6 +2715,19 @@ async fn a_confirmed_decision_whose_step_failed_completes_when_retried() {
     a.close().await;
     drop(d_runtime);
     f.close().await;
+}
+
+/// The org's classifier declares the first member's device again, with the controllers it has now.
+/// What the member's own identity authority declares after each change of the set names a device
+/// that holds them next to agents, which confirms nothing (§12.9).
+async fn declare_as_is(f: &Fixture) {
+    let endpoint = f.members[0].endpoint();
+    let (principal, device) = (f.members[0].principal(), f.members[0].device());
+    let controllers = endpoint.controller_set().await.unwrap();
+    endpoint
+        .record_posture(posture(f, principal, device, &controllers, endpoint.now()))
+        .await
+        .unwrap();
 }
 
 /// Admit `principal`'s device behind `joiner` into `space`, created by `owner`, through the
@@ -4040,7 +4062,7 @@ async fn a_device_rotates_its_key_through_its_spaces_and_kt() {
         &f.dirs[0].path().join("broker").join("evidence.db"),
     )
     .await;
-    runtime.start_remote_broker(&f.address).await.unwrap();
+    support::connect(&runtime, &f.address).await;
     f.members[0] = runtime.clone();
     let a = api::Api::start(f.dirs[0].path(), runtime).await;
     say(&a, f.space, "said after a restart", 4).await;
@@ -5742,7 +5764,8 @@ async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
     let endpoint = f.members[0].endpoint();
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let before = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
-    assert_eq!(before.state, SelfMonitorState::Unchecked);
+    // The daemon asked the log once, and none of its witnesses answers here.
+    assert_eq!(before.state, SelfMonitorState::Stale);
 
     let proof = endpoint
         .identity_facts(f.members[0].principal())
