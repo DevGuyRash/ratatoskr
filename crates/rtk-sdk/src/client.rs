@@ -1186,6 +1186,9 @@ async fn recv_within<T: FrameTransport>(transport: &mut T, deadline: Duration) -
     if frame.is::<Refused>() {
         return Err(SdkError::Outcome(frame.open::<Refused>()?.outcome));
     }
+    if frame.is::<Overloaded>() {
+        return Err(SdkError::Outcome(Outcome::Overloaded));
+    }
     if frame.is::<SessionClose>() {
         return Err(SdkError::Outcome(
             frame
