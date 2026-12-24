@@ -1108,14 +1108,15 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
 }
 
 /// One person with two computers: the second is linked, asks to come into a space the first is in,
-/// and the first lets it in (PRD §13.9). Each daemon runs the exchange by itself, so the first
-/// polls for the answer before the second has given one.
+/// and the first lets it in (PRD §13.9). A person is asked before they are added to a space, also when
+/// the invitation answers their own request (PRD §12.9), so they accept it on the second. Each daemon
+/// runs the exchange by itself, so the first polls for the answer before the second has given one.
 async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
-    let f = Fixture::community().await;
+    let f = Fixture::community_of_a_person().await;
     f.publish_card().await;
     let first = &f.members[0];
     let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
-    let (d_dir, d_runtime) = new_device(&f).await;
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = linked(&f, &a, &d).await;
     rtkd_core::identity::maintain(first).await.unwrap();
@@ -1124,6 +1125,14 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
     let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
     f.list(&d_runtime).await;
     assert_eq!(d_runtime.principal(), first.principal());
+    let identity = first.endpoint().identity().await.unwrap();
+    let controllers = identity.credential.statement.controller_set.unwrap();
+    let endpoint = d_runtime.endpoint();
+    let (principal, device, now) = (first.principal(), d_runtime.device(), endpoint.now());
+    endpoint
+        .record_posture(posture(&f, principal, device, &controllers, now))
+        .await
+        .unwrap();
 
     let join = JoinRequest {
         space: Some(f.space),
@@ -1148,6 +1157,22 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
             request,
             approve: true,
             proposal: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let asked = async || {
+        let airlock = api::completed(d.call::<ops::AirlockList>(&Empty {}).await);
+        airlock.held.into_iter().find(|held| held.space == f.space)
+    };
+    until(async || asked().await.is_some()).await;
+    let proposal = asked().await.unwrap().proposal;
+    let accepted = confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await;
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(accepted),
+            proposal,
         })
         .await,
         Outcome::DurablyQueued,
