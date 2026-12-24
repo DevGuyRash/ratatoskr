@@ -1403,7 +1403,8 @@ fn a_daemon_command_that_waits_for_another_daemon_can_be_stopped() {
     let written = Command::new("sh")
         .args([
             "-c",
-            "printf '#!/bin/sh\\n: > \"$0.ran\"\\nexit 1\\n' > \"$0\" && chmod 700 \"$0\"",
+            "printf '#!/bin/sh\\n: > \"$0.ran\"\\nuntil [ -e \"$0.end\" ]; do sleep 0.1; done\\nexit 1\\n' \
+             > \"$0\" && chmod 700 \"$0\"",
         ])
         .arg(&second)
         .status();
@@ -1425,6 +1426,8 @@ fn a_daemon_command_that_waits_for_another_daemon_can_be_stopped() {
     std::fs::create_dir_all(&keys).unwrap();
     let first = std::fs::File::create(keys.join("keys.rce.lock")).unwrap();
     first.lock().unwrap();
+    // Only now does the second end, or the command would find nobody to wait for.
+    std::fs::write(machine.work.path().join("rtkd.end"), "").unwrap();
     let waits = said.any(|line| {
         line.unwrap()
             .contains("Another daemon has this installation")
