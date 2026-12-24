@@ -573,7 +573,21 @@ fn lifetime(level: LinkLevel, ticket: bool, settings: &OperationalDefaults) -> (
         LinkLevel::L3 => (Param::LinkL3Lifetime, settings.link_l3_lifetime),
     }
 }
+/// The journaled disclosure of a link that is being made: nobody has said yet how it ended.
 pub(crate) fn check_ledger(
+    ledger: &DisclosureLedger,
+    declaration: &Declaration,
+    path: DisclosurePath,
+    now: Timestamp,
+) -> Result<()> {
+    check_disclosed(ledger, declaration, path, now)?;
+    match ledger.entry(declaration.ledger) {
+        Some(entry) if entry.state() == DisclosureState::Possible => Ok(()),
+        _ => Err(Error::denied()),
+    }
+}
+/// The journaled disclosure of a link, whether or not its creator has recorded that it was made.
+pub(crate) fn check_disclosed(
     ledger: &DisclosureLedger,
     declaration: &Declaration,
     path: DisclosurePath,
@@ -584,7 +598,6 @@ pub(crate) fn check_ledger(
         .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing disclosure intent"))?;
     let intent = entry.intent();
     if entry.exported_object() != Some(rtk_labels::ledger::ExportedObjectId::Link(declaration.link))
-        || entry.state() != DisclosureState::Possible
         || !entry.live(now)
         || intent.space != declaration.space
         || intent.actor != declaration.device

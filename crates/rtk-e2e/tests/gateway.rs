@@ -305,7 +305,6 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
 
 /// §13.5, §17.4 (R1): somebody who can send a header and a body, and nothing else, leaves a message
 /// in a drop box that the gateway serves for its creator.
-#[ignore = "a drop box served by a gateway does not work yet: the gateway refuses the link when it starts (`policy-denied`), whoever posts gets 404, and the cause is not known"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let ca = rtk_testkit::TestCa::new();
