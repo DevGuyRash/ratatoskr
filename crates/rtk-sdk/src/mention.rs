@@ -27,6 +27,23 @@ pub(crate) fn track(
 ) -> Result<()> {
     tx.put(APPEARED, &rtk_codec::to_vec(&(space, thread, sender))?, &())
 }
+
+/// The threads of `space` this device read or sent a message in.
+pub(crate) fn threads(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeSet<ThreadId>> {
+    tx.scan::<()>(APPEARED, &rtk_codec::to_vec(&space)?)?
+        .into_iter()
+        .map(|(key, ())| {
+            let (_, thread, _): (SpaceId, ThreadId, PrincipalId) = rtk_codec::from_slice(&key)?;
+            Ok(thread)
+        })
+        .collect()
+}
+
+/// Whether this device read or sent a message in `thread`.
+pub(crate) fn in_use(tx: &Tx<'_>, space: SpaceId, thread: ThreadId) -> Result<bool> {
+    let prefix = rtk_codec::to_vec(&(space, thread))?;
+    Ok(!tx.scan_after::<()>(APPEARED, &prefix, None, 1)?.is_empty())
+}
 /// The reserved role of a group mention: everybody in the roster of the epoch it is sent in.
 pub const ALL_MEMBERS_ROLE: &str = "@all";
 

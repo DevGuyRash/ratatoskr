@@ -1908,28 +1908,14 @@ impl Endpoint {
         .await
     }
 
-    /// The sealed title of a thread.
+    /// The sealed title of a thread. It is empty where this member knows the thread only by its
+    /// messages: a title announced before it joined is history (§7.3), and one may have burned.
+    /// `None` for a thread it does not know.
     pub async fn thread_title(&self, space: SpaceId, thread: ThreadId) -> Result<Option<String>> {
-        self.run(move |ctx| {
-            let key = thread_key(space, thread);
-            let source =
-                ctx.tx.get(kind::THREAD_TITLE_SOURCE, &key)?.or(ctx
-                    .tx
-                    .get::<rtk_types::MessageRef>(kind::THREAD_ORIGIN, &key)?);
-            if let Some(source) = source
-                && crate::dispatch::retention_gate(ctx, source)?.is_err()
-            {
-                return Ok(None);
-            }
-            Ok(ctx
-                .tx
-                .get::<ThreadAnnouncement>(kind::THREAD, &key)?
-                .map(|a| a.title))
-        })
-        .await
+        self.run(move |ctx| title(ctx, space, thread)).await
     }
 
-    /// List locally held thread announcements after the same retention gate as `thread_title`.
+    /// The threads of `space` this member knows, each titled as [`Self::thread_title`] has it.
     /// The main thread has no announcement; its display title is `main`.
     pub async fn threads(&self, space: SpaceId) -> Result<Vec<(ThreadId, String)>> {
         self.run_changed(move |ctx| {
@@ -1937,26 +1923,38 @@ impl Endpoint {
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
-            let mut threads = vec![(record.main_thread, String::from("main"))];
+            let mut known = crate::mention::threads(ctx.tx, space)?;
             for (_, announcement) in ctx
                 .tx
                 .scan::<ThreadAnnouncement>(kind::THREAD, space.as_bytes())?
             {
-                let key = thread_key(space, announcement.thread);
-                let source = ctx
-                    .tx
-                    .get::<rtk_types::MessageRef>(kind::THREAD_TITLE_SOURCE, &key)?
-                    .or(ctx.tx.get(kind::THREAD_ORIGIN, &key)?);
-                if let Some(source) = source
-                    && crate::dispatch::retention_gate(ctx, source)?.is_err()
-                {
-                    continue;
-                }
-                threads.push((announcement.thread, announcement.title));
+                known.insert(announcement.thread);
             }
-            threads.sort_by_key(|(thread, _)| *thread);
-            threads.dedup_by_key(|(thread, _)| *thread);
+            known.insert(record.main_thread);
+            let mut threads = Vec::new();
+            for thread in known {
+                if thread == record.main_thread {
+                    threads.push((thread, String::from("main")));
+                } else if let Some(title) = title(ctx, space, thread)? {
+                    threads.push((thread, title));
+                }
+            }
             Ok(threads)
+        })
+        .await
+    }
+
+    /// The message that gave `thread` its title here, for sharing it with somebody who joined
+    /// later (§7.3).
+    pub async fn thread_announcement(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+    ) -> Result<rtk_types::MessageRef> {
+        self.run(move |ctx| {
+            ctx.tx
+                .get(kind::THREAD_TITLE_SOURCE, &thread_key(space, thread))?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))
         })
         .await
     }
@@ -2131,9 +2129,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = load(ctx.tx, space)?;
             for thread in &threads {
-                if *thread != record.main_thread
-                    && !ctx.tx.exists(kind::THREAD, &thread_key(space, *thread))?
-                {
+                if !knows_thread(ctx.tx, &record, *thread)? {
                     return Err(Outcome::NotFound.into());
                 }
             }
@@ -5516,6 +5512,49 @@ pub(crate) fn record_admission_data(
         )?;
     }
     ctx.tx.put(kind::ADMISSION_DATA, &key, &data)
+}
+
+/// Whether this device knows `thread`: its title, or a message in it.
+pub(crate) fn knows_thread(tx: &Tx<'_>, record: &SpaceRecord, thread: ThreadId) -> Result<bool> {
+    Ok(thread == record.main_thread
+        || tx.exists(kind::THREAD, &thread_key(record.space, thread))?
+        || crate::mention::in_use(tx, record.space, thread)?)
+}
+
+fn title(ctx: &mut Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<Option<String>> {
+    let key = thread_key(space, thread);
+    let source = ctx
+        .tx
+        .get::<rtk_types::MessageRef>(kind::THREAD_TITLE_SOURCE, &key)?
+        .or(ctx.tx.get(kind::THREAD_ORIGIN, &key)?);
+    let readable = match source {
+        Some(source) => crate::dispatch::retention_gate(ctx, source)?.is_ok(),
+        None => true,
+    };
+    if readable && let Some(announcement) = ctx.tx.get::<ThreadAnnouncement>(kind::THREAD, &key)? {
+        return Ok(Some(announcement.title));
+    }
+    Ok(crate::mention::in_use(ctx.tx, space, thread)?.then(String::new))
+}
+
+/// Take the title of a thread from `copy`, in which a member shared the announcement `original`
+/// (§7.3). A thread that has a title here keeps it.
+pub(crate) fn record_shared_thread(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    announcement: &ThreadAnnouncement,
+    original: rtk_types::MessageRef,
+    copy: rtk_types::MessageRef,
+) -> Result<()> {
+    let key = thread_key(space, announcement.thread);
+    if tx.exists(kind::THREAD, &key)? {
+        return Ok(());
+    }
+    // The members' locators name the original (§6.12).
+    if !tx.exists(kind::THREAD_ORIGIN, &key)? {
+        tx.put(kind::THREAD_ORIGIN, &key, &original)?;
+    }
+    record_thread(tx, space, &rtk_codec::to_vec(announcement)?, copy)
 }
 
 /// Record a thread announcement.

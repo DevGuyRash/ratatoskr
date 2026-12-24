@@ -1462,6 +1462,55 @@ fn a_team_fills_with_agents_that_never_met() {
     machine.stop_daemon();
 }
 
+/// PRD §7.3, §6.1: whoever joins a space is not told which threads there were. They can follow and
+/// name one as soon as somebody writes in it, and its title stays with those it was told to.
+#[test]
+fn somebody_new_finds_the_thread_that_goes_on() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    let plain = ["space", "create", "--name", "build"];
+    let space = machine.done(None, &[&plain[..], &["--without-separation"]].concat());
+    let id = text(&space, "space");
+    let create = json!({"space": id, "title": "the release", "retention": null}).to_string();
+    let thread = machine.done(None, &["thread", "create", "--args", &create])["thread"].clone();
+    assert_eq!(machine.done(None, &["invite", id, "bob"])["accepted"], true);
+    let page = json!({"space": id, "cursor": null, "limit": 20}).to_string();
+    let titles = || {
+        let reply = machine.rtk(Some("bob"), &["thread", "list", "--args", &page]);
+        let items = reply["result"]["items"].as_array()?.clone();
+        let views = items.into_iter();
+        Some(
+            views
+                .map(|view| (view["thread"].clone(), text(&view, "title").to_owned()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let first = machine.eventually("the newcomer has the space", titles);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].1, "main");
+    let follow = json!({"space": id, "thread": thread}).to_string();
+    let follow = ["thread", "follow", "--args", &follow];
+    assert_eq!(machine.refused(Some("bob"), &follow), "not-found");
+
+    let said = json!({
+        "space": id, "thread": thread, "text": "shipping tonight",
+        "idempotency_key": rtk_types::RequestId::from_bytes([0x61; 16]),
+        "reply_to": null, "quote": null, "wake": "none", "wake_targets": [],
+        "retention": null, "burn": null, "derivative_policy": null,
+    });
+    machine.done(None, &["send", "--args", &said.to_string()]);
+    assert_eq!(
+        machine.receives(Some("bob"), "shipping tonight")["thread"],
+        thread
+    );
+    let now = titles().unwrap();
+    assert!(now.contains(&(thread, String::new())), "{now:?}");
+    machine.done(Some("bob"), &follow);
+    machine.stop_daemon();
+}
+
 /// §12.9: a person is asked, and may be asked in vain. The agent that invited them learns that
 /// they declined and nothing else, and an invitation it takes back disappears from their airlock.
 #[test]

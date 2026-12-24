@@ -230,7 +230,9 @@ pub(crate) fn enqueue(
     history_only: bool,
 ) -> Result<()> {
     let header = validated.header().statement.clone();
-    if applied_only(&header.kind) && !announced(&validated.body().payload) {
+    if applied_only(&header.kind) && !announced(&validated.body().payload)
+        || crate::reshare::announces(validated.body())?
+    {
         return Ok(());
     }
     let me = ctx.principal()?;
