@@ -589,7 +589,16 @@ async fn a_commit_refused_for_what_the_host_damaged_names_nobody() {
         .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
         .await
         .unwrap();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
     join(&pki, &alice, &a, &bob, space).await;
+    let head = alice.endpoint.space_info(space).await.unwrap().cursor;
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= head
+    })
+    .await;
+    // Bob reads the rest as the host hands it to him.
+    b.close().await;
     let before = bob.endpoint.space_info(space).await.unwrap();
     let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
     let JoinDecision::Offer(offer) = carol

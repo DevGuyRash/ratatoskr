@@ -829,6 +829,9 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
         let space = w.spaces[0];
         let target = w.says(space, "lost, and gone when it comes back").await;
         let later = w.says(space, "lost, and still there").await;
+        // Whoever burns it does so before Alice's device knows of the loss: from then on it burns
+        // nothing here itself.
+        let request = w.alice.endpoint.request_burn(target).await.unwrap();
         let (waiting, log) = w.loses_from(target.seq).await;
         w.broker.tell_instead(space, target.seq, None);
         let sequenced = w.broker.log(space).await;
@@ -846,7 +849,6 @@ async fn a_loss_ends_only_when_every_position_is_accounted_for() {
             )),
         };
         if let Some((header, annotation)) = burned {
-            let request = w.alice.endpoint.request_burn(target).await.unwrap();
             let tombstone = w.broker.signs(rtk_proto::Tombstone {
                 seq: target.seq,
                 signed_header: header,
