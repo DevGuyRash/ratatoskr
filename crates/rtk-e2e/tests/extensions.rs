@@ -2865,8 +2865,10 @@ impl Keyed {
     async fn start(
         mode: rtk_testkit::ExternalMode,
         lookup: Option<&str>,
-        budgets: Budgets,
+        mut budgets: Budgets,
     ) -> Self {
+        // One call can wait for two sends and three lookups.
+        budgets.invocation.wall_clock = DurationMs::from_secs(15);
         let ca = rtk_testkit::TestCa::new();
         let fake = rtk_testkit::ExternalFake::start(&ca, mode).await;
         let url = fake.effect_url();
@@ -2931,6 +2933,35 @@ async fn an_e2_effect_whose_answer_was_lost_is_looked_up_and_happens_once() {
     assert_eq!((counts.requests, counts.performed), (3, 2));
     assert_eq!((counts.duplicates, counts.replayed), (0, 0));
     assert!(k.unknown().await.effects.is_empty());
+}
+
+/// PRD §10.2: a second send that the system refuses says nothing about the first, which may still
+/// be on its way. Nobody is told that the effect did not happen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_effect_whose_second_send_is_refused_stays_unknown() {
+    use rtk_testkit::Disposition;
+    let k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.fake.queue(Disposition::FailBefore(503));
+    k.fake.queue(Disposition::FailBefore(403));
+    let outcome = outcome_of(k.call(10).await);
+    assert!(
+        matches!(outcome, Outcome::OutcomeUnknown { .. }),
+        "{outcome}"
+    );
+    assert_eq!(k.fake.counts().requests, 2);
+    let inbox = k.unknown().await;
+    assert_eq!(inbox.effects.len(), 1, "{inbox:?}");
+
+    // Refused at the first send, it certainly did not happen, and nobody has to look into it.
+    k.fake.queue(Disposition::FailBefore(403));
+    let refused = k.call(20).await;
+    assert!(
+        !matches!(&refused, Reply::Reported { outcome, .. }
+            if matches!(outcome, Outcome::OutcomeUnknown { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(k.fake.counts().requests, 3);
+    assert_eq!(k.unknown().await.effects.len(), 1);
 }
 
 /// PRD §10.2, §16.4: the capability to send ends with the invocation. The same request invoked again

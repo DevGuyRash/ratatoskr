@@ -15,7 +15,8 @@
 use rtk_proto::{OutcomeStatus, Resolution};
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
-    Endpoint, ExternalDeclaration, ExternalSystem, HttpSystem, LookupAnswer, Shown,
+    Endpoint, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem, LookupAnswer,
+    Shown,
 };
 use rtk_types::{
     DurationMs, EffectClass, Generation, HasOutcome, MessageRef, Outcome, Param, RegistrationId,
@@ -26,7 +27,7 @@ use rtk_wasm::{
     ipc::{EffectAnswer, EffectCall},
     lookup_origin,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use zeroize::Zeroizing;
 
 /// What the endpoint admitted for one invocation. The child's effect call must match it.
@@ -128,18 +129,23 @@ pub(crate) async fn looked_up(
     })
 }
 
-struct NetworkSystem {
+struct NetworkSystem<'a> {
+    endpoint: &'a Endpoint,
+    admitted: &'a Admitted,
     http: HttpSystem,
-    operation: OperationDescriptor,
+    /// The origin of `target`.
+    origin: String,
     target: String,
     body: Zeroizing<Vec<u8>>,
-    message: MessageRef,
     /// How often this run may still send.
     sends: AtomicU32,
+    /// An earlier send under this key has no known outcome: the system was asked and had not acted
+    /// on it, which does not say that it never will.
+    earlier_open: AtomicBool,
 }
-impl ExternalSystem for NetworkSystem {
+impl ExternalSystem for NetworkSystem<'_> {
     fn declaration(&self) -> ExternalDeclaration {
-        declaration(&self.operation)
+        declaration(&self.admitted.operation)
     }
     fn target(&self) -> &str {
         &self.target
@@ -147,7 +153,7 @@ impl ExternalSystem for NetworkSystem {
     fn disclosure(&self) -> Option<Disclosure> {
         // The message plaintext leaves the group to the pinned destination (§7.10, §16.2a).
         Some(Disclosure {
-            object: rtk_proto::DisclosedObject::Message(self.message),
+            object: rtk_proto::DisclosedObject::Message(self.admitted.message),
             path: rtk_proto::DisclosurePath::Projection,
             recipient_class: rtk_proto::RecipientClass::NamedSink,
             host_operated: false,
@@ -155,40 +161,97 @@ impl ExternalSystem for NetworkSystem {
         })
     }
     async fn call(&self, permit: &EffectPermit, operation: &str, _: &[u8]) -> CallResult {
-        if self
+        let may_send = self
             .sends
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(1)
             })
-            .is_err()
-        {
-            return CallResult::NotSent;
-        }
+            .is_ok();
         // The body is the guest's; the attempt commits to the request's own arguments and target.
-        match self.http.call(permit, operation, &self.body).await {
+        let result = if may_send {
+            self.http.call(permit, operation, &self.body).await
+        } else {
+            CallResult::NotSent
+        };
+        let earlier_open = self.earlier_open.load(Ordering::Relaxed);
+        match result {
             // A 2xx says the sink accepted the request, and nothing follows about what it did
             // with it (§17.3). Only the operation's own contract makes a response completion;
             // without that, the outcome is unknown and never recorded as success (§10.2, P8).
             CallResult::Done(response)
                 if !response
                     .status
-                    .is_some_and(|status| self.operation.completion.contains(&status)) =>
+                    .is_some_and(|status| self.admitted.operation.completion.contains(&status)) =>
             {
                 CallResult::Ambiguous(response)
             }
+            // That this send failed for certain says nothing about the one before it, and the
+            // effect is one: it stays unknown until the system shows it or a person settles it.
+            CallResult::Refused(response) if earlier_open => CallResult::Ambiguous(response),
+            CallResult::NotSent if earlier_open => CallResult::Ambiguous(ExternalResponse {
+                status: None,
+                body: Vec::new(),
+            }),
             result => result,
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
         match asked(&self.http, permit).await {
-            // "Not acted on" is what permits another send. Where none is left the outcome stays
-            // open: for the reconciler, for the request to be invoked again, or for a person.
-            LookupAnswer::NotFound if self.sends.load(Ordering::Relaxed) == 0 => {
-                LookupAnswer::Unknown
+            // "Not acted on" is what permits another send. Where none is left, or the invocation
+            // lost its authority to send meanwhile, the outcome stays open: for the reconciler,
+            // for the request to be invoked again, or for a person.
+            LookupAnswer::NotFound => {
+                self.earlier_open.store(true, Ordering::Relaxed);
+                if self.sends.load(Ordering::Relaxed) == 0
+                    || authorized(self.endpoint, self.admitted, &self.origin)
+                        .await
+                        .is_err()
+                {
+                    LookupAnswer::Unknown
+                } else {
+                    LookupAnswer::NotFound
+                }
             }
             answer => answer,
         }
     }
+}
+
+/// Whether the invocation may send to `origin` now: the request, and a grant that confers exactly
+/// this origin, verify, and the space allows the destination.
+async fn authorized(endpoint: &Endpoint, admitted: &Admitted, origin: &str) -> Result<(), Outcome> {
+    endpoint
+        .verified_request(admitted.scope.space, admitted.scope.request)
+        .await
+        .map_err(|error| error.outcome())?;
+    // A grant that has expired since admission confers nothing either, however long the
+    // request itself stays valid: a process that waits for its grant to lapse gains nothing.
+    let wanted = Capability::Network {
+        origin: origin.to_owned(),
+    };
+    let mut named = false;
+    for grant in admitted
+        .grants
+        .iter()
+        .filter(|grant| grant.capability == wanted)
+    {
+        named = true;
+        endpoint
+            .verified_request(admitted.scope.space, grant.source)
+            .await
+            .map_err(|error| error.outcome())?;
+    }
+    if !named {
+        return Err(Outcome::CapabilityAbsent);
+    }
+    if !admitted.holds(&wanted, endpoint.now()) {
+        return Err(Outcome::PolicyDenied);
+    }
+    endpoint
+        .authorize_egress_destination(admitted.scope.space, super::service::fetch_service(origin)?)
+        .await
+        .map_err(|error| error.outcome())?;
+    Ok(())
 }
 
 /// Perform the effect the child asked for, or refuse it. Refusal is always typed.
@@ -234,44 +297,10 @@ async fn run(
     {
         return Err(Outcome::PolicyDenied);
     }
-    // Authority is decided first, at the action boundary: the request, and a grant that
-    // confers exactly this origin, must verify now. A name no held grant confers is never
+    // Authority is decided first, at the action boundary. A name no held grant confers is never
     // resolved, because a lookup is itself a way to send data out (§16.2), and it is never
     // journaled or sent.
-    endpoint
-        .verified_request(admitted.scope.space, admitted.scope.request)
-        .await
-        .map_err(|error| error.outcome())?;
-    // A grant that has expired since admission confers nothing either, however long the
-    // request itself stays valid: a process that waits for its grant to lapse gains nothing.
-    let wanted = Capability::Network {
-        origin: origin.clone(),
-    };
-    let mut named = false;
-    for grant in admitted
-        .grants
-        .iter()
-        .filter(|grant| grant.capability == wanted)
-    {
-        named = true;
-        endpoint
-            .verified_request(admitted.scope.space, grant.source)
-            .await
-            .map_err(|error| error.outcome())?;
-    }
-    if !named {
-        return Err(Outcome::CapabilityAbsent);
-    }
-    if !admitted.holds(&wanted, endpoint.now()) {
-        return Err(Outcome::PolicyDenied);
-    }
-    endpoint
-        .authorize_egress_destination(
-            admitted.scope.space,
-            super::service::fetch_service(&origin)?,
-        )
-        .await
-        .map_err(|error| error.outcome())?;
+    authorized(endpoint, admitted, &origin).await?;
     // Only then does the network policy decide, before anything is journaled: a destination it
     // refuses (a private address the operator did not allow, a port, a name that resolves
     // badly) never becomes an attempt. The send validates again, so a changed DNS answer is
@@ -301,11 +330,13 @@ async fn run(
             body.len(),
             limit,
         ),
-        operation: admitted.operation.clone(),
+        endpoint,
+        admitted,
+        origin,
         target: call.network.destination.clone(),
         body,
-        message: admitted.message,
         sends: AtomicU32::new(sends),
+        earlier_open: AtomicBool::new(false),
     };
     let runner = EffectRunner::new(endpoint.clone());
     // A sink that forgets its keys before this endpoint's retries and redrives end is not E2

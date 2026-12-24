@@ -492,6 +492,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 - **Limits of an extension's E2 effects** (PRD §10.2, §16.4; `rtkd-core/src/extension/effect.rs`, `reconciler.rs`):
   - *That the outside system keeps its keys and answers lookups is the operator's word*, given in the module's manifest. Nothing here tests it. A system that breaks it can do an effect twice.
   - *Decided:* an invocation sends at most twice. After it ended the daemon only asks, because the capability to send ended with it (§16.4). If the system then says "not found", the effect stays unknown. *By hand:* before the request's deadline invoke it again with fresh grants, which looks first and sends under the same key, or settle it with `rtk reconcile`.
+  - *An operation that needs an approval is not sent a second time.* The first send spends the approval, so an effect the system never acted on stays unknown until somebody settles it.
   - *A request whose effect the daemon settled later gets no result message.* The space gets the sealed resolution. Invoking the request again before its deadline fetches the result without another call.
   - *`rtk explain` shows such an operation as E3,* which promises less than it does (`rtk-sdk/src/preflight.rs`).
   - *Catalogs written before this version cannot be read* (`extensions.rce`, `metadata-extension.rce`): the manifest has a new field. Move the file away and run `rtk ext provision` again.
