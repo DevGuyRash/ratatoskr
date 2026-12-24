@@ -134,11 +134,6 @@ pub(super) async fn dispatch(
     }
 }
 
-/// `secret.forward` (§7.11 S1 carry): the carrier, holding `secret:share` under fresh authority
-/// where the message is (the library's forwarding enforces it, for every surface), forwards its
-/// envelopes and the creator-signed policy unchanged into a space with the final recipient.
-/// Neither the endpoint nor any custodian opens anything: the final custodian verifies the
-/// creator's policy signature and its own key on acceptance.
 /// One bound use, for the caller itself or for its local delegate `behalf` (§12.5).
 pub(super) async fn use_secret(
     input: rtk_api::dto::SecretUseRequest,
@@ -169,6 +164,11 @@ pub(super) async fn use_secret(
     }
 }
 
+/// `secret.forward` (§7.11 S1 carry): the carrier, holding `secret:share` under fresh authority
+/// where the message is (the library's forwarding enforces it, for every surface), forwards its
+/// envelopes and the creator-signed policy unchanged into a space with the final recipient.
+/// Neither the endpoint nor any custodian opens anything: the final custodian verifies the
+/// creator's policy signature and its own key on acceptance.
 async fn forward(
     input: rtk_api::dto::SecretForwardRequest,
     context: Arc<DispatchContext>,

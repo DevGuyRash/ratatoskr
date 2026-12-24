@@ -435,7 +435,8 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
         Request::SecretUse(input) => {
             space(input.space)?;
             handed(live, input.handle)?;
-            super::secret::use_secret(input, context.clone(), Some(live.clone())).await
+            let using = super::secret::use_secret(input, context.clone(), Some(live.clone()));
+            context.delegates.carry_through(live, using).await
         }
         Request::Run(input) => {
             for mount in &input.secrets {
@@ -457,7 +458,8 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
                     "a delegate names a program of /usr/bin or /bin without its path",
                 ));
             }
-            crate::secret_run::run(input, context.clone(), Some(live.clone())).await
+            let using = crate::secret_run::run(input, context.clone(), Some(live.clone()));
+            context.delegates.carry_through(live, using).await
         }
         _ => Err(Error::denied("an operation outside a delegate's reach")),
     }

@@ -1018,8 +1018,8 @@ pub struct DelegateCreateRequest {
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
     /// Handles of secrets of this space that the delegate may have used for it, with
-    /// `secret.use` or `run`. The caller holds `secret:use` itself; the delegate never gets a
-    /// value, and the space reads in the journal and the use ledger that it asked. Not for `GD`.
+    /// `secret.use` or `run`. The caller holds `secret:use` itself. The delegate is
+    /// not given the value, but a contained use hands it the ability to extract it (§12.5), and the space reads in the journal and the use ledger that it asked. Not for `GD`.
     #[serde(default)]
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,

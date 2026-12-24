@@ -25,6 +25,8 @@ const MAX_LIVE: usize = 32;
 const MAX_FINISHED: usize = 32;
 /// Requests a delegate can make within one signature window.
 const REPLAY_ENTRIES: usize = 16 * 1024;
+/// Uses of secrets one delegate has under way. They outlive its connections, so those bound none.
+const MAX_USES: usize = 8;
 const PROOF_WINDOW: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
 
 /// Where a delegate's requests go.
@@ -140,6 +142,7 @@ pub struct Live {
     /// D1: only requests that come through its own listener are its own.
     confined: bool,
     replay: Mutex<ReplayCache>,
+    uses: Arc<tokio::sync::Semaphore>,
     pub(crate) credential_file: Option<PathBuf>,
     pub(crate) isolation_unavailable: Option<String>,
     /// Cancelled when it can no longer act. Its connections close with it.
@@ -275,6 +278,28 @@ impl Delegates {
         for live in live {
             self.record(&live, DelegateEnd::Revoked).await;
         }
+    }
+
+    /// Carry a delegate's use of a secret through, though the delegate ends or hangs up meanwhile:
+    /// what the custodian did for it is always told to the space (§7.11 step 8).
+    pub(crate) async fn carry_through<T: Send + 'static>(
+        &self,
+        live: &Live,
+        using: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let slot = live
+            .uses
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::refused(Outcome::Overloaded, "a delegate's uses of secrets"))?;
+        self.0
+            .tasks
+            .spawn(async move {
+                let _slot = slot;
+                using.await
+            })
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "secret use task"))?
     }
 
     /// End a delegate and wait until its process is gone.
@@ -504,6 +529,7 @@ impl Delegates {
             token: token.id(),
             confined: cell.is_some(),
             replay: Mutex::new(ReplayCache::new(REPLAY_ENTRIES).map_err(crate::ops::domain)?),
+            uses: Arc::new(tokio::sync::Semaphore::new(MAX_USES)),
             isolation_unavailable,
             ended: CancellationToken::new(),
             gone: CancellationToken::new(),
