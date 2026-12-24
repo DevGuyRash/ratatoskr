@@ -481,7 +481,21 @@ impl Endpoint {
             return Ok(());
         };
         let (inviter, device) = (invitation.inviter, invitation.inviter_device);
-        if !self.refresh_aged_lookup(kt, inviter).await? {
+        let answered = match self.refresh_aged_lookup(kt, inviter).await {
+            // Whoever answers for the log is not trusted. What the log did not sign is no word of it,
+            // so it ends nothing either.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::SignatureInvalid | Outcome::Malformed
+                ) =>
+            {
+                tracing::debug!(%inviter, outcome = %error.outcome(), "answer is not the log's");
+                false
+            }
+            answered => answered?,
+        };
+        if !answered {
             return Err(Outcome::PolicyInputStale.into());
         }
         self.run(move |ctx| {

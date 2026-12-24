@@ -1521,16 +1521,18 @@ pub(crate) fn leaving(
 /// far it has read each: its stay there began before that.
 pub(crate) fn leaving_here(ctx: &mut Ctx<'_>) -> Result<BTreeMap<SpaceId, Seq>> {
     let mut spaces = BTreeMap::new();
-    for (key, request) in ctx.tx.scan::<LeaveRequest>(LEAVING, &[])? {
-        if request.devices.contains(&ctx.inner.device) {
-            let space = SpaceId::from_bytes(crate::store::exact(
-                key.get(..16).unwrap_or_default(),
-                "leave request",
-            )?);
-            let record = space::load(ctx.tx, space)?;
-            if record.state == crate::SpaceState::Leaving {
-                spaces.insert(space, record.cursor);
-            }
+    if !ctx.tx.any_with_prefix(LEAVING, &[])? {
+        return Ok(spaces);
+    }
+    // The requests of a space that this device stays in are for the pass that carries them out,
+    // which names the space where one cannot be read.
+    for record in space::all(ctx.tx)? {
+        if record.state == crate::SpaceState::Leaving
+            && leaving(ctx.tx, record.space)?
+                .values()
+                .any(|request| request.devices.contains(&ctx.inner.device))
+        {
+            spaces.insert(record.space, record.cursor);
         }
     }
     Ok(spaces)

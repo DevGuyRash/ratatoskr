@@ -1146,6 +1146,33 @@ pub fn controllers(principal: PrincipalId) -> rtk_proto::ControllerSet {
 
 pub const WAIT: Duration = Duration::from_secs(20);
 
+/// The body of a state anchor, as the endpoint would encode it, whose digest nobody holds. Its sender
+/// says that it missed nothing: one that names what it missed contradicts nobody (§7.7).
+pub fn false_anchor(epoch: u64) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Anchor {
+        epoch: u64,
+        digest: [u8; 32],
+        missed: Missed,
+    }
+    #[derive(serde::Serialize)]
+    struct Missed {
+        named: std::collections::BTreeSet<rtk_types::Seq>,
+        more: bool,
+    }
+    let missed = Missed {
+        named: Default::default(),
+        more: false,
+    };
+    let digest = [0; 32];
+    rtk_codec::to_vec(&Anchor {
+        epoch,
+        digest,
+        missed,
+    })
+    .unwrap()
+}
+
 /// Create a direct space from `a` to `b` through the consent-gated join flow and return it once
 /// `b` has joined.
 pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member) -> SpaceId {

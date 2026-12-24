@@ -1090,28 +1090,8 @@ async fn an_unchecked_newcomer_vouches_for_nobody_and_only_incriminates_itself()
     assert!(!t.is_confirmed(&dave).await);
     assert_eq!(t.state(&t.alice).await, SpaceState::Active);
 
-    // The body of a false anchor, as the endpoint would encode it.
-    #[derive(serde::Serialize)]
-    struct Missed {
-        named: BTreeSet<Seq>,
-        more: bool,
-    }
-    #[derive(serde::Serialize)]
-    struct Anchor {
-        epoch: u64,
-        digest: [u8; 32],
-        missed: Missed,
-    }
     let epoch = carol.endpoint.space_info(t.space).await.unwrap().epoch;
-    let forged = rtk_codec::to_vec(&Anchor {
-        epoch,
-        digest: [7; 32],
-        missed: Missed {
-            named: BTreeSet::new(),
-            more: false,
-        },
-    })
-    .unwrap();
+    let forged = common::false_anchor(epoch);
     let forged = t.send_raw(&carol, ANCHOR, forged).await;
     let _ = c.wait_accepted(forged, WAIT).await;
     t.contradicted(&t.alice).await;

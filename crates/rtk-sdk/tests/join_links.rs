@@ -643,17 +643,6 @@ async fn a_removed_guest_does_not_come_back_by_the_same_link() {
 /// false statement about the space's state would halt the space if a member made it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
-    #[derive(serde::Serialize)]
-    struct Missed {
-        named: BTreeSet<rtk_types::Seq>,
-        more: bool,
-    }
-    #[derive(serde::Serialize)]
-    struct Anchor {
-        epoch: u64,
-        digest: [u8; 32],
-        missed: Missed,
-    }
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 373).await;
@@ -670,17 +659,9 @@ async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
     let refusal = carol_client.wait_accepted(sent, WAIT).await;
     assert_eq!(refused(refusal), Outcome::PolicyDenied);
 
-    let lie = Anchor {
-        epoch: info.epoch,
-        digest: [9; 32],
-        missed: Missed {
-            named: BTreeSet::new(),
-            more: false,
-        },
-    };
     let lie = Payload::Control(rtk_proto::ControlPayload::Domain {
         name: "rtk-sdk.state-anchor/1".into(),
-        body: rtk_codec::to_vec(&lie).unwrap(),
+        body: common::false_anchor(info.epoch),
     });
     let sent = carol
         .endpoint

@@ -97,8 +97,21 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
     let space = bare_space_of(&world, SpaceTemplate::Community).await;
     let mut members = Vec::new();
     for seed in 9711..9720 {
-        let mut member = Member::enroll(&world.pki, seed, PrincipalKind::Human).await;
-        // An entry in the log as large as those of many members together.
+        members.push(Member::enroll(&world.pki, seed, PrincipalKind::Human).await);
+    }
+    let alice = &world.alice;
+    let mut clients = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        introduce(alice, member).await;
+        for other in &members[index + 1..] {
+            introduce(member, other).await;
+        }
+        clients.push(session(&world, member).await);
+        join(&world.pki, alice, &world.client, member, space).await;
+    }
+    // Nobody is added with a card of more than 64 KiB, but what the log holds of a member grows. Now
+    // each entry is as large as those of many members together.
+    for member in &mut members {
         let certificate = member.endpoint.identity().await.unwrap().certificate;
         let attributes = (0..1500u32)
             .map(|n| rtk_kt::KtAttribute::IdentityAttestation {
@@ -111,24 +124,13 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
             .kt_with_attributes(certificate.statement, attributes);
         member.facts.kt = vec![proof];
         let facts = member.facts.clone();
-        member.endpoint.record_principal(facts).await.unwrap();
-        members.push(member);
+        alice.endpoint.record_principal(facts).await.unwrap();
     }
     let size: usize = members
         .iter()
         .map(|member| rtk_codec::to_vec(&member.facts).unwrap().len())
         .sum();
     assert!(size > 900 * 1024, "one frame does not carry {size}");
-    let alice = &world.alice;
-    let mut clients = Vec::new();
-    for (index, member) in members.iter().enumerate() {
-        introduce(alice, member).await;
-        for other in &members[index + 1..] {
-            introduce(member, other).await;
-        }
-        clients.push(session(&world, member).await);
-        join(&world.pki, alice, &world.client, member, space).await;
-    }
     eventually(&alice.endpoint, || async {
         let upkeep = alice.endpoint.maintain_admission_keys(&world.client).await;
         upkeep.is_ok() && alice.endpoint.admission_public_key(space).await.is_ok()

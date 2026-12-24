@@ -708,6 +708,13 @@ impl EndpointRuntime {
         Ok(None)
     }
 
+    /// The remote broker that the present session goes to.
+    pub(crate) async fn attached_remote(&self) -> Option<String> {
+        let broker = self.broker.lock().await;
+        let route = broker.as_ref()?.remote.as_ref()?;
+        Some(route.endpoint.clone())
+    }
+
     /// Attach an installed service to the remote broker its administrator provisioned, at every
     /// start and without a session behind it, trying again until it can or `stop` is cancelled;
     /// the broker client then keeps the session. The custodian's class waits for this
