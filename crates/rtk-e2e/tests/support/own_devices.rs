@@ -56,6 +56,14 @@ async fn link(device: &Daemon, step: Value) -> Value {
     rtk(device, &["enroll", "--args", &request.to_string()]).await
 }
 
+/// The end of what `device`'s daemon logged since its last start.
+fn logged(device: &Daemon) -> Vec<String> {
+    let bytes = device.process.as_ref().unwrap().stderr();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+    lines[lines.len().saturating_sub(60)..].to_vec()
+}
+
 /// The person reads `proposal` of `device` on their phone and confirms it there.
 async fn confirmed(desk: &secret::Fixture, device: &Daemon, proposal: &Value) {
     let ask = json!({ "proposal": proposal }).to_string();
@@ -124,7 +132,11 @@ pub async fn joins(desk: &secret::Fixture, laptop: &mut Daemon) {
         let held = done(laptop, &["airlock", "list"]).await;
         match &held["held"][0]["proposal"] {
             proposal @ Value::String(_) => Ok(proposal.clone()),
-            _ => Err(json!([held, rtk(&desk.daemon, &["airlock", "list"]).await])),
+            _ => Err(json!([
+                held,
+                rtk(&desk.daemon, &["airlock", "list"]).await,
+                {"laptop": logged(laptop), "desk": logged(&desk.daemon)},
+            ])),
         }
     })
     .await;

@@ -220,6 +220,10 @@ impl Daemon {
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
+        // What the daemon logs, for whoever looks for the cause of a failure.
+        if let Some(filter) = std::env::var_os("RTK_E2E_LOG") {
+            command.env("RUST_LOG", filter);
+        }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
             .child
