@@ -168,6 +168,29 @@ impl DelegatedEndpoint {
             })
             .await
     }
+    /// [`Self::request_info`] for a delegate at a gateway, before it takes the request or answers it:
+    /// a request that [`Self::prepare_read`] would keep from it is refused with the same outcome. What
+    /// this gateway asked itself, for a delegate, is no other author's to open.
+    pub async fn open_request_info(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<crate::DelegateRequestInfo> {
+        self.endpoint
+            .run_changed(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                let info = crate::delegate::request_info(ctx, &held)?;
+                if held.requester == ctx.principal()? {
+                    return Ok(Ok(info));
+                }
+                let message = held.message();
+                let message = crate::receive::message(ctx.tx, message.space, message.seq)?
+                    .ok_or(Outcome::NotFound)?;
+                Ok(opened(ctx, &message)?.map(|_| info))
+            })
+            .await?
+            .map_err(SdkError::from)
+    }
 }
 /// What a gateway does for the L3 links it serves (§13.5). A link's reader is no delegate: it holds
 /// the link's own credential, which GatewayStore checks.

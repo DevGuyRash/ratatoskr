@@ -418,7 +418,7 @@ impl Gateway {
                 let endpoint = self.endpoint.delegate(auth.context(args.request)?);
                 // What it may not see answers like what does not exist (§13.9).
                 let info = endpoint
-                    .request_info(args.space, args.request)
+                    .open_request_info(args.space, args.request)
                     .await
                     .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {
@@ -505,7 +505,7 @@ impl Gateway {
                 );
                 let endpoint = self.endpoint.delegate(auth.context(idempotency)?);
                 let info = endpoint
-                    .request_info(args.space, args.result.request)
+                    .open_request_info(args.space, args.result.request)
                     .await
                     .map_err(private_error)?;
                 if !registration.threads.contains(&info.thread) {

@@ -35,7 +35,7 @@ An operator does this with the shipped programs alone. `crates/rtk-e2e/tests/gat
 
    When an author's daemon has been away for more than an hour, their `allow` no longer counts until it is back. `inbox` and `inbox.watch` then stop before the first message that waits for it, so that the delegate does not lose it, and deliver nothing after it, whoever wrote that. One member whose computer sleeps for days can therefore hold up everybody's later messages for a delegate that has not read past theirs. `closed` names that member. It ends when their daemon renews the decision, when they decide otherwise, or when they leave the space.
 
-**Requests for work.** The gateway declines what members request until a delegate with the right `claim` exists; from then on it takes in requests for the operation `send`, which such a delegate can claim and answer.
+**Requests for work.** The gateway declines what members request until a delegate with the right `claim` exists; from then on it takes in requests for the operation `send`, which such a delegate can claim and answer. A request whose author did not open their words (step 8) is `not-found` to it. Taking in requests holds for every space of the gateway and is not withdrawn: once the last such delegate has ended, after at most an hour, requests are still taken in, but nobody claims them until you create another.
 
 `rtk-gateway status` shows the gateway, `stop` ends it, and `call` also takes `request.get`, `delegate.revoke` and `space.leave`. These commands use a private socket in the state directory that only the gateway's own user can open. SIGTERM and SIGINT stop it cleanly.
 
