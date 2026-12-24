@@ -302,14 +302,12 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
 
 /// The broker of `partner` saw a later state of this device than the one it has: the database is an
 /// older copy. That is the word of one partner. So it ends this device's part in the spaces that
-/// partner sequences, where a readmission brings it back, and in no other (§4.6, §18.1). A space
-/// already given up since the start is not given up again.
+/// partner sequences, where a readmission brings it back, and in no other (§4.6, §18.1).
 pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner) -> Result<()> {
     for record in space::all(ctx.tx)? {
         let space = record.space;
         if record.state != SpaceState::Active
             || crate::sequencer::partner(ctx.tx, space)?.as_ref() != Some(partner)
-            || ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true)
         {
             continue;
         }
@@ -319,6 +317,7 @@ pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner
         views_unknown(ctx.tx, Some(space))?;
         ctx.tx.delete(FLOW, space.as_bytes())?;
         ctx.tx.delete(READMITTERS, space.as_bytes())?;
+        crate::permission::forget_in(ctx.tx, space)?;
         ctx.tx.put(PARTNER_HELD, space.as_bytes(), &true)?;
         rejoin_anew(ctx.tx, record)?;
     }
@@ -789,25 +788,20 @@ impl Endpoint {
         self.run(move |ctx| resync_held(ctx.tx, space)).await
     }
 
-    /// What [`drive_rejoin`](Self::drive_rejoin) and
-    /// [`complete_resync`](Self::complete_resync) do for home, for the spaces that `partner`
-    /// sequences, each by itself: a fresh leaf where the old state was given up, then the replay of
-    /// the journal, which ends the hold on effects there.
+    /// What [`drive_rejoin`](Self::drive_rejoin) and [`complete_resync`](Self::complete_resync) do
+    /// for home, for one `space` that a partner sequences: a fresh leaf where the old state was
+    /// given up, then the replay of the journal, which ends the hold on effects there.
     pub(crate) async fn return_to_partner(
         &self,
         client: &crate::BrokerClient,
-        partner: Partner,
+        space: SpaceId,
     ) -> Result<()> {
-        let mut failure = None;
-        for space in self.run(move |ctx| held_with(ctx, &partner)).await? {
-            if let Err(error) = self.return_to_space(client, space).await {
-                failure.get_or_insert(error);
-            }
+        let held = self
+            .run(move |ctx| ctx.tx.exists(PARTNER_HELD, space.as_bytes()))
+            .await?;
+        if !held {
+            return Ok(());
         }
-        failure.map_or(Ok(()), Err)
-    }
-
-    async fn return_to_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
         let away = self
             .run(move |ctx| Ok(space::load(ctx.tx, space)?.state == SpaceState::Rejoining))
             .await?;

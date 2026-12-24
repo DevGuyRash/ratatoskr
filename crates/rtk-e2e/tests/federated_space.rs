@@ -235,10 +235,44 @@ async fn together(world: &World, group: bool) -> (Seat, Seat, SpaceId) {
             SpaceKind::Direct { peer },
         ),
     };
+    if group {
+        // As a daemon does at its start: the invitation to a group hands on what the server says
+        // of itself.
+        let statement = rtk_kt::sign_operator_statement(operator(), &world.a_pki.broker).unwrap();
+        let endpoint = &alice.member.endpoint;
+        endpoint
+            .record_broker_operator_statement(statement, None, None)
+            .await
+            .unwrap();
+    }
     let space = opened(world, &alice, template, kind).await;
     bob.client.flush();
     joins(&alice, &bob, space).await;
     (alice, bob, space)
+}
+
+/// What A's server says of itself.
+fn operator() -> rtk_kt::OperatorStatement {
+    rtk_broker::operator_statement(&rtk_broker::config::OperatorConfig {
+        independence: Default::default(),
+        gateway_configs: Vec::new(),
+        operator: "Operator of A".into(),
+        jurisdiction: "test".into(),
+        client_ip_retention: "test lifetime".into(),
+        session_log_retention: "test lifetime".into(),
+        audit_log_retention: "test lifetime".into(),
+        delivery_record_retention: "test lifetime".into(),
+        link_webhook_log_retention: "test lifetime".into(),
+        join_request_retention: "test lifetime".into(),
+        call_metadata_retention: "test lifetime".into(),
+        at_rest_encryption: "test fixture only".into(),
+        backup_retention_days: None,
+        legal_demand_policy: "test fixture only".into(),
+        transparency_report_cadence: "test fixture only".into(),
+        roles: Vec::new(),
+        inclusion: None,
+        moderators: Vec::new(),
+    })
 }
 
 /// Each says something, and both have it.
@@ -604,5 +638,122 @@ async fn a_space_has_people_of_two_orgs_at_most() {
     let refused = endpoint.invite(space, carol.principal).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
     talk(&alice, &bob, space).await;
+    world.close([alice, bob]).await;
+}
+
+/// The invitation to a group carries what the server of the space says of itself, under its own key.
+/// Somebody at another server takes it for that server's word, and for nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_from_another_server_learns_who_runs_the_space() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let endpoint = &bob.member.endpoint;
+    let told = endpoint.space_inventories(space).await.unwrap();
+    assert!(
+        told.operator_statements
+            .iter()
+            .any(|statement| statement.contains("Operator of A"))
+    );
+    // As the word of his own server it does not count.
+    let statement = rtk_kt::sign_operator_statement(operator(), &world.a_pki.broker).unwrap();
+    let refused = endpoint
+        .record_broker_operator_statement(statement, None, None)
+        .await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
+    talk(&alice, &bob, space).await;
+    world.close([alice, bob]).await;
+}
+
+/// A connection on which every answer about the state of a space takes its time.
+struct Slow<C>(C);
+struct SlowTransport<T> {
+    transport: T,
+    /// What came and is not due yet. It stays here when whoever waits for it stops waiting.
+    held: Option<(tokio::time::Instant, rtk_proto::Frame)>,
+}
+const PAUSE: std::time::Duration = std::time::Duration::from_secs(4);
+
+impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Slow<C> {
+    type Transport = SlowTransport<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (transport, exporter) = self.0.connect().await?;
+        let transport = SlowTransport {
+            transport,
+            held: None,
+        };
+        Ok((transport, exporter))
+    }
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for SlowTransport<T> {
+    fn max_frame_len(&self) -> usize {
+        self.transport.max_frame_len()
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        self.transport.send(frame).await
+    }
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        if self.held.is_none() {
+            let frame = self.transport.recv().await?;
+            let slow = frame.op == "burn.sync" || frame.op.starts_with("endpoint.");
+            let pause = if slow { PAUSE } else { Default::default() };
+            self.held = Some((tokio::time::Instant::now() + pause, frame));
+        }
+        if let Some((due, _)) = &self.held {
+            tokio::time::sleep_until(*due).await;
+        }
+        let (_, frame) = self.held.take().expect("a frame is held");
+        Ok(frame)
+    }
+}
+
+/// Bob shares six spaces with a server that is slow. After a restart one round cannot ask about each.
+/// All of them are read again after its first two answers, and the rounds after it go on where it
+/// stopped until nothing is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_server_leaves_no_space_waiting() {
+    logged();
+    let world = World::peered().await;
+    let (alice, mut bob, first) = together(&world, true).await;
+    let mut spaces = vec![first];
+    for _ in 0..5 {
+        let (template, kind) = (rtk_policy::SpaceTemplate::Team, SpaceKind::Group);
+        let space = opened(&world, &alice, template, kind).await;
+        joins(&alice, &bob, space).await;
+        spaces.push(space);
+    }
+    bob.client.close().await;
+    for space in &spaces {
+        say(&alice.member, &alice.client, *space, "while he was away").await;
+    }
+    bob.member.reopen(&world.b_pki).await;
+    let address = world.bobs().addr;
+    let connector = rtk_sdk::WssConnector::new(
+        sdk::loopback_network(&world.env.ca, world.b_pki.clock.clone(), &[address.port()]),
+        rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
+        rtk_net::Limits {
+            request_bytes: rtk_proto::MAX_FRAME_LEN,
+            response_bytes: rtk_proto::MAX_FRAME_LEN,
+            ..Default::default()
+        },
+    );
+    bob.client = BrokerClient::start_bootstrap(bob.member.endpoint.clone(), Slow(connector));
+    bob.client.connected(sdk::WAIT).await.unwrap();
+    bob.client.flush();
+    bob.client.follow_partners().await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    assert!(
+        endpoint.partners_due().await.unwrap(),
+        "one round does not get through all of them"
+    );
+    for space in &spaces {
+        has(&bob, *space, &["while he was away"]).await;
+    }
+    for _ in 0..4 {
+        if endpoint.partners_due().await.unwrap() {
+            bob.client.follow_partners().await.unwrap();
+        }
+    }
+    assert!(!endpoint.partners_due().await.unwrap());
     world.close([alice, bob]).await;
 }

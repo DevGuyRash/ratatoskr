@@ -136,17 +136,43 @@ pub(crate) fn partners(ctx: &Ctx<'_>) -> Result<Vec<Partner>> {
     Ok(partners)
 }
 
-/// The spaces that `partner` sequences and this endpoint still reads.
-pub(crate) fn spaces_of(ctx: &Ctx<'_>, of: &Partner) -> Result<Vec<SpaceId>> {
+/// The spaces that `of` sequences and this endpoint is still in, for one round of what is asked
+/// about each: from the one after the last that a round got to ([`reached`]).
+pub(crate) fn round(ctx: &Ctx<'_>, of: &Partner) -> Result<Vec<SpaceId>> {
     let mut spaces = Vec::new();
     for record in elsewhere(ctx)? {
         if partner(ctx.tx, record.space)?.as_ref() == Some(of)
-            && crate::rejoin::reads_feeds(ctx, &record)?
+            && record.state != crate::SpaceState::Removed
         {
             spaces.push(record.space);
         }
     }
+    spaces.sort_unstable();
+    let reached = lock(&ctx.inner.partners_reached);
+    if let Some(last) = reached.get(&BrokerId::from_key(&of.key)) {
+        let next = spaces.partition_point(|space| space <= last);
+        spaces.rotate_left(next);
+    }
     Ok(spaces)
+}
+
+/// A round got to `space` and has more to ask, or it is through.
+pub(crate) fn reached(ctx: &Ctx<'_>, partner: &Partner, space: Option<SpaceId>) {
+    let mut reached = lock(&ctx.inner.partners_reached);
+    let id = BrokerId::from_key(&partner.key);
+    match space {
+        Some(space) => reached.insert(id, space),
+        None => reached.remove(&id),
+    };
+}
+
+/// Whether the last round with `partner` ended before it was through.
+pub(crate) fn is_open(ctx: &Ctx<'_>, partner: &Partner) -> bool {
+    lock(&ctx.inner.partners_reached).contains_key(&BrokerId::from_key(&partner.key))
+}
+
+fn lock<T>(of: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// This process has compared its state with `partner`'s record of this device, or began with that
