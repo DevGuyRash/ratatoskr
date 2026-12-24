@@ -564,6 +564,9 @@ impl Endpoint {
     /// Consider an invitation to `space` that [`invite_handoff`](Self::invite_handoff) made, from
     /// somebody this endpoint may never have met. One to another space or for another principal
     /// introduces nobody.
+    ///
+    /// The caller answers for `space`: a service's operator named it as one the service serves, so
+    /// the operator is not asked again. A rule in the service's manifest still decides.
     pub async fn consider_handoff(
         &self,
         kt: Option<&KtSource>,
@@ -578,7 +581,18 @@ impl Endpoint {
             return Err(Outcome::NotAdmitted.into());
         }
         self.meet_inviter(kt, &invitation.statement, cards).await?;
-        self.consider_invitation(invitation).await
+        self.run(move |ctx| crate::space::consider_named(ctx, invitation))
+            .await
+    }
+
+    /// Join `space` by the Welcome that answers what [`consider_handoff`](Self::consider_handoff)
+    /// accepted. The caller answers for `space` as it did there.
+    pub async fn accept_handoff(&self, space: SpaceId, welcome: crate::Welcome) -> Result<SpaceId> {
+        if welcome.invitation.statement.space != space {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        self.run_changed(move |ctx| crate::space::accept_named_welcome(ctx, welcome))
+            .await
     }
 
     /// Get ready to admit `newcomer` to `space`: read from `kt` what the log has to show of it and

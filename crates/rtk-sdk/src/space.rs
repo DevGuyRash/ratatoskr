@@ -3291,15 +3291,27 @@ fn admission_consent(
     invitation: &Invitation,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let now = ctx.now;
-    admission_consent_at(ctx, invitation, now)
+    admission_consent_at(ctx, invitation, now, Asked::Anyhow)
+}
+
+/// How an invitation or a Welcome reached this endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Anyhow,
+    /// To a service, for a space its operator named as one it serves.
+    ForNamed,
 }
 
 /// [`admission_consent`] where a request of this device's own has to stand `at` that time, as in
 /// [`verify_invitation_signature`].
+///
+/// A service whose operator named the space has been answered for already, so its default does not
+/// ask the operator again. That holds for a group, and every rule of a manifest stands above it.
 fn admission_consent_at(
     ctx: &mut Ctx<'_>,
     invitation: &Invitation,
     at: Timestamp,
+    asked: Asked,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let identity = ctx.identity()?;
     // A restored device returns to the space it was in under the consent given when it joined.
@@ -3356,14 +3368,21 @@ fn admission_consent_at(
     {
         return Ok((rtk_proto::ConsentDecision::Deny, true));
     }
-    let result = rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        action,
-        &world,
-        identity.credential.statement.kind,
-        policy.as_ref(),
-    );
+    let kind = identity.credential.statement.kind;
+    let named = asked == Asked::ForNamed
+        && kind == rtk_proto::PrincipalKind::Service
+        && matches!(invitation.group.membership, MembershipLock::Unlocked);
+    let ruled = manifest.as_ref().and_then(|manifest| {
+        rtk_policy::ruled_consent(ctx.now, manifest, action, &world, kind, policy.as_ref())
+    });
+    let result = ruled.unwrap_or_else(|| {
+        match rtk_policy::default_consent(action, kind, &world, policy.as_ref()) {
+            rtk_policy::ConsentResult::Ask if named => {
+                rtk_policy::ConsentResult::Allow { ceiling: None }
+            }
+            default => default,
+        }
+    });
     // Everyone who joins a transparent space is told that it is one (§6.2). A person is told by
     // the ceremony that accepts it, so a standing allowance does not stand in for it.
     let untold = invitation.group.is_transparent()
@@ -3439,6 +3458,46 @@ pub(crate) fn accepted_in_ceremony(tx: &Tx<'_>, space: SpaceId) -> Result<bool> 
 }
 
 pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Result<JoinDecision> {
+    consider_by(ctx, invitation, Asked::Anyhow)
+}
+
+/// [`consider`] an invitation to a space that the operator of this service named as one it serves.
+///
+/// Whoever finds it again on every round until it is answered asks the controller once: the
+/// question goes on waiting, and what the controller accepted is the answer.
+pub(crate) fn consider_named(
+    ctx: &mut Ctx<'_>,
+    invitation: Signed<Invitation>,
+) -> Result<JoinDecision> {
+    verify_invitation(ctx, &invitation)?;
+    let now = ctx.now;
+    let (decision, _) = admission_consent_at(ctx, &invitation.statement, now, Asked::ForNamed)?;
+    if decision == rtk_proto::ConsentDecision::Ask {
+        let accepted = accepted_join(ctx.tx, invitation.statement.space)?.filter(|accepted| {
+            accepted.invitation.as_ref() == Some(&invitation)
+                && accepted.consent.statement.expiry > now
+        });
+        if let Some(accepted) = accepted
+            && let Some(offer) = offer_of(ctx, accepted)?
+        {
+            return Ok(JoinDecision::Offer(Box::new(offer)));
+        }
+        burn_lapsed_airlock(ctx)?;
+        let key = airlock_key(&invitation.statement);
+        if let Some(held) = ctx.tx.get::<AirlockEntry>(kind::AIRLOCK, &key)?
+            && held.invitation == invitation
+        {
+            return Ok(JoinDecision::Held { until: held.until });
+        }
+    }
+    consider_by(ctx, invitation, Asked::ForNamed)
+}
+
+fn consider_by(
+    ctx: &mut Ctx<'_>,
+    invitation: Signed<Invitation>,
+    asked: Asked,
+) -> Result<JoinDecision> {
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
     verify_invitation(ctx, &invitation)?;
@@ -3451,7 +3510,8 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
     burn_lapsed_airlock(ctx)?;
     let key = airlock_key(&invitation.statement);
     let previous: Option<AirlockEntry> = ctx.tx.get(kind::AIRLOCK, &key)?;
-    let (decision, introduction) = admission_consent(ctx, &invitation.statement)?;
+    let now = ctx.now;
+    let (decision, introduction) = admission_consent_at(ctx, &invitation.statement, now, asked)?;
     if let Some(previous) = &previous {
         burn(ctx, &key, previous)?;
     }
@@ -4616,7 +4676,16 @@ pub(crate) fn remove_device(
     Ok(id)
 }
 
-pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<SpaceId> {
+pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
+    accept_welcome_by(ctx, welcome, Asked::Anyhow)
+}
+
+/// [`accept_welcome`] to a space that the operator of this service names as one it serves.
+pub(crate) fn accept_named_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<SpaceId> {
+    accept_welcome_by(ctx, welcome, Asked::ForNamed)
+}
+
+fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> Result<SpaceId> {
     let introduced = crate::identity_card::introduced(ctx, &welcome)?;
     for card in std::mem::take(&mut welcome.introductions) {
         card.take_member(ctx)?;
@@ -4697,7 +4766,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     crate::withdrawal::require_usable(ctx.tx, &statement.group.required)?;
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
-    let (decision, _) = admission_consent_at(ctx, &statement, added_at)?;
+    let (decision, _) = admission_consent_at(ctx, &statement, added_at, asked)?;
     // A space this restored device is to return to takes a stranger to it only on its controller's
     // word. One that removed it invites it like anybody else.
     let stranger = match &previous {

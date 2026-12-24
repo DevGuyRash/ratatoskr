@@ -505,7 +505,7 @@ impl<T> Bridge<T> {
                 continue;
             }
             let joined = match rtk_codec::from_slice::<rtk_sdk::Welcome>(&bytes) {
-                Ok(welcome) => self.accept_welcome(welcome).await,
+                Ok(welcome) => self.accept_welcome(space, welcome).await,
                 Err(_) => Err(crate::Error(Outcome::Malformed)),
             };
             match joined {
@@ -649,12 +649,16 @@ impl<T> Bridge<T> {
             rtk_sdk::JoinDecision::Declined => Err(Outcome::DeclinedByRecipientPolicy.into()),
         }
     }
-    pub async fn accept_welcome(&self, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
+    /// Join `space`, a space this bridge's operator serves, by the Welcome its attacher left.
+    async fn accept_welcome(&self, space: SpaceId, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
         self.endpoint
             .meet_members(&welcome, &*self.client, self.kt.as_ref())
             .await
             .map_err(mapped)?;
-        self.endpoint.accept_welcome(welcome).await.map_err(mapped)
+        self.endpoint
+            .accept_handoff(space, welcome)
+            .await
+            .map_err(mapped)
     }
 }
 

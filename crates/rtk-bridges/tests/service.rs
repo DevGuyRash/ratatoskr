@@ -293,6 +293,105 @@ async fn answered_with(sent: Sent) {
     }
 }
 
+/// A bridge has no manifest of its own. It joins the spaces its operator named and no others, also
+/// when the operator takes one back between the bridge's answer and its Welcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_joins_the_spaces_its_operator_named_and_no_others() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let bridge = &s.member.endpoint;
+    assert!(
+        bridge
+            .consent_manifest(s.member.principal)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let platform = Arc::new(Platform_::default());
+    let named = |spaces| Service {
+        bridge: s.bridge.clone(),
+        source: Connection(platform.clone()),
+        files: NoFiles,
+        spaces,
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    let admitted = async || {
+        let (endpoint, store) = (&s.alice.endpoint, &s.attacher_store);
+        rtk_bridges::attach::admit_offers(endpoint, &s.a, None, store, s.space)
+            .await
+            .unwrap()
+    };
+    assert!(named(Vec::new()).round().await.handoffs.is_empty());
+    assert!(admitted().await.is_empty(), "nothing was answered");
+    let answered = named(vec![s.space]).round().await;
+    assert_eq!(answered.handoffs[0].1.as_ref().unwrap().answered, [s.id]);
+    assert_eq!(admitted().await, [s.id]);
+    // The operator takes the space out and starts the bridge again: the Welcome is left unread.
+    assert!(named(Vec::new()).round().await.handoffs.is_empty());
+    assert!(bridge.space_info(s.space).await.is_err());
+    // A Welcome that comes any other way is no word of the operator's.
+    let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
+    let left: rtk_broker::wire::BridgeHandoffs = s.m.request(&read, sdk::WAIT).await.unwrap();
+    let welcome: rtk_sdk::Welcome = rtk_codec::from_slice(&left.welcomes[0].1).unwrap();
+    assert!(bridge.accept_welcome(welcome).await.is_err());
+    let joined = named(vec![s.space]).round().await;
+    assert!(joined.handoffs[0].1.as_ref().unwrap().joined);
+}
+
+/// Whoever wrote a rule for the bridge stands above the list of spaces: a `deny` refuses, and an
+/// `ask` puts one question that goes on waiting, whose answer reaches the attacher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_for_the_bridge_stands_above_the_spaces_its_operator_named() {
+    use rtk_proto::ConsentDecision;
+    let _serial = SERIAL.lock().await;
+    for decision in [ConsentDecision::Deny, ConsentDecision::Ask] {
+        let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+        let bridge = &s.member.endpoint;
+        let rule = rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            rtk_proto::ConsentAction::Admission,
+            decision,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        );
+        let manifest = rtk_proto::ConsentManifest {
+            principal: s.member.principal,
+            version: 1,
+            base_version: None,
+            rules: vec![rule.unwrap()],
+            issued_at: bridge.now(),
+        };
+        bridge
+            .configure_consent(Some(manifest), None)
+            .await
+            .unwrap();
+        let mut asked = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+            assert!(served.answered.is_empty(), "{decision:?}");
+            let waiting = bridge.airlock().await.unwrap();
+            asked.extend(waiting.into_iter().map(|held| held.proposal));
+        }
+        if decision == ConsentDecision::Deny {
+            assert!(asked.is_empty());
+            continue;
+        }
+        assert_eq!(asked.len(), 1, "one question, not one for each round");
+        sdk::accept_from_airlock(&s.member, s.space).await;
+        let served = s.bridge.serve_handoffs(s.space).await.unwrap();
+        assert_eq!(served.answered, [s.id]);
+        let (endpoint, store) = (&s.alice.endpoint, &s.attacher_store);
+        let admitted =
+            rtk_bridges::attach::admit_offers(endpoint, &s.a, None, store, s.space).await;
+        assert_eq!(admitted.unwrap(), [s.id]);
+        assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+    }
+}
+
 /// Time passes for members that read the broker's own feeds meanwhile, as every running member does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn time_passes_beside_the_brokers_own_feeds() {
