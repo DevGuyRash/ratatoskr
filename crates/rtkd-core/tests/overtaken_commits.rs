@@ -454,6 +454,43 @@ async fn a_revocation_whose_connection_was_lost_is_finished() {
     a_removal_without_an_answer_is_finished(By::Revoke, Unanswered::Cut).await;
 }
 
+/// The broker fails while it takes a change that Alice makes. It may still be made, so she is told
+/// that nobody knows yet, and her daemon finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_without_an_answer_is_said_to_be_unknown_and_is_finished() {
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let alice = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    admit(&f.members[0], &f.members[2], &f.members[1], f.space).await;
+    let unknown = Outcome::OutcomeUnknown { reason: None };
+    let maintain = async || {
+        let _ = rtkd_core::identity::maintain(&f.members[0]).await;
+        alice.space_info(f.space).await.unwrap()
+    };
+
+    let before = alice.space_info(f.space).await.unwrap().policy_generation;
+    let update: SpaceUpdateRequest = serde_json::from_value(serde_json::json!({
+        "space": f.space, "if_generation": before, "required_capabilities": ["link.l2"],
+    }))
+    .unwrap();
+    let failing = Held::failing();
+    reported(a.call::<ops::SpaceUpdate>(&update).await, unknown.clone());
+    drop(failing);
+    until(async || maintain().await.policy_generation > before).await;
+
+    let carol = MemberRequest {
+        space: f.space,
+        principal: f.members[2].principal(),
+    };
+    let failing = Held::failing();
+    reported(a.call::<ops::SpaceRemove>(&carol).await, unknown);
+    drop(failing);
+    until(async || !maintain().await.members.contains(&carol.principal)).await;
+    a.close().await;
+    f.close().await;
+}
+
 /// Another device of Alice's removed the first lost one before. That is no reason to leave the
 /// second in, and the recovery succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

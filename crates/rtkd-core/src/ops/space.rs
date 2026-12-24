@@ -757,7 +757,7 @@ pub(super) async fn commit_policy(
     change: rtk_sdk::space_management::PolicyChange,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
-    let committed = apply_policy(operation, space, base, change, endpoint).await?;
+    let committed = apply_policy(space, base, change, endpoint).await?;
     if matches!(
         operation,
         OperationId::SpaceUpdate | OperationId::SpaceAutoAdmit
@@ -780,7 +780,6 @@ pub(super) async fn commit_policy(
 const GOES_PUBLIC: &str = "Listing this transparent space makes public everything said in it from now on: anyone can search it and read it in a feed. What was said before stays with the members and the host. To list it, repeat the change with \"goes_public\": true.";
 /// Sequence one policy change of a space and bring the broker in line with it.
 pub(super) async fn apply_policy(
-    operation: OperationId,
     space: rtk_types::SpaceId,
     base: rtk_types::Generation,
     change: rtk_sdk::space_management::PolicyChange,
@@ -811,11 +810,11 @@ pub(super) async fn apply_policy(
         .await
         .map_err(domain)?;
     client.flush();
-    let seq = endpoint
-        .endpoint()
-        .commit_native_change(&client, outbox)
-        .await
-        .map_err(|error| pending_error(operation, error))?;
+    let sdk = endpoint.endpoint();
+    let seq = match sdk.commit_native_change(&client, outbox).await {
+        Ok(seq) => seq,
+        Err(error) => return Err(not_done(sdk, outbox, error).await),
+    };
     endpoint
         .endpoint()
         .publish_managed_policy(&client, space)
@@ -1066,7 +1065,8 @@ async fn remove(
                     tries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
-                done => break done.map_err(|error| pending_error(operation, error))?,
+                Ok(at) => break at,
+                Err(error) => return Err(not_done(sdk, outbox, error).await),
             }
         };
     }
@@ -1135,26 +1135,23 @@ async fn close(
     }
 }
 
-fn pending_error(operation: OperationId, error: rtk_sdk::SdkError) -> Error {
-    if error.outcome() == Outcome::DurablyQueued {
-        Error::refused(
-            if matches!(
-                operation,
-                OperationId::SpaceLeave | OperationId::SpaceRemove
-            ) {
-                Outcome::LeavePending
-            } else {
-                Outcome::OutcomeUnknown { reason: None }
-            },
-            "broker commit acknowledgment pending",
-        )
-    } else if error.outcome() == Outcome::EpochStale {
-        Error::refused(
+/// What a person is told when the change that `commit` makes in a space did not go through.
+async fn not_done(
+    sdk: &rtk_sdk::Endpoint,
+    commit: rtk_sdk::OutboxId,
+    error: rtk_sdk::SdkError,
+) -> Error {
+    match sdk.is_undecided(commit).await {
+        Ok(true) => Error::refused(
+            Outcome::OutcomeUnknown { reason: None },
+            "the broker has not confirmed this, so whether it happened is not known yet. This daemon goes on trying by itself. Look at the space again in a minute or two before you repeat it",
+        ),
+        Ok(false) if error.outcome() == Outcome::EpochStale => Error::refused(
             Outcome::EpochStale,
             "somebody else changed this space at the same moment, so this was not carried out to the end. Repeat it in a few seconds",
-        )
-    } else {
-        domain(error)
+        ),
+        Ok(false) => domain(error),
+        Err(error) => domain(error),
     }
 }
 

@@ -1270,6 +1270,17 @@ impl Endpoint {
         let _one = one.lock().await;
         self.send_native_change(client, id).await
     }
+    /// Whether the change that `commit` makes may happen yet, although the call that waited for it
+    /// failed: the broker gave no final answer, and [`Self::finish_native_changes`] sends it again.
+    pub async fn is_undecided(&self, commit: OutboxId) -> Result<bool> {
+        self.run(move |ctx| {
+            let entry = crate::outbox::load(ctx.tx, commit)?;
+            let refused = entry
+                .is_none_or(|entry| matches!(entry.state, crate::outbox::EntryState::Failed(_)));
+            Ok(!refused && native_commit(ctx.tx, commit)?)
+        })
+        .await
+    }
     /// Send every commit of this device again whose fate it never learned, because the answer was
     /// lost or took too long, or this program stopped first. It is the same sealed commit, so one that
     /// the broker took after all counts once. One that a call is waiting for is left to that, and an
