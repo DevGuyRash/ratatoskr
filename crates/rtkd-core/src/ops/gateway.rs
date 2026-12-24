@@ -104,10 +104,11 @@ impl Manager {
                 )
             })?
         };
+        let held = crate::release::hold(&directory(state))?;
         let before = crate::release::installed(&directory(state), &program(state))
             .await
             .ok();
-        let release = crate::release::refresh(&directory(state), &channel, &program(state))
+        let release = crate::release::refresh(&held, &channel, &program(state))
             .await?
             .artifact;
         let restart_required = running && before.as_ref() != Some(&release);

@@ -188,6 +188,13 @@ impl UserService {
     /// executables with the release trust they pinned. The state directory keeps the identity, its
     /// keys and its messages.
     pub async fn remove(&self) -> Result<()> {
+        // No update may put a program back behind this.
+        let mut held = Vec::new();
+        for line in lines(&self.state) {
+            if line.records.is_dir() {
+                held.push(crate::release::hold(&line.records)?);
+            }
+        }
         // A shell without the user's session bus reaches no service manager. What is registered
         // there runs on, so nothing it needs may go.
         if manager::registered(self)? {
@@ -289,15 +296,15 @@ pub async fn install(state: &Path) -> Result<Vec<(&'static str, crate::release::
     rtk_ipc::ensure_secure_socket_dir(&state.join("bin"))?;
     let mut verified = Vec::new();
     for line in lines(state) {
+        rtk_ipc::ensure_secure_socket_dir(&line.records)?;
+        let held = crate::release::hold(&line.records)?;
         if line.program.try_exists()? {
             crate::release::installed(&line.records, &line.program).await?;
             continue;
         }
         match packaged_channel(line.name)? {
             Some(channel) => {
-                rtk_ipc::ensure_secure_socket_dir(&line.records)?;
-                let release =
-                    crate::release::refresh(&line.records, &channel, &line.program).await?;
+                let release = crate::release::refresh(&held, &channel, &line.program).await?;
                 verified.push((line.name, release));
             }
             None if line.name == "rtkd" => {
@@ -329,32 +336,29 @@ pub(crate) fn accepted_cell_init(state: &Path) -> Result<[u8; 32]> {
 }
 
 /// Refresh the release channel (§7.8) into `destination`. When that is the executable of the
-/// service registered for `state`, the service runs the accepted release afterwards.
+/// service registered for `state`, the service runs the accepted release afterwards. Another
+/// update of the same installation is refused until then.
 pub async fn update(
     state: &Path,
     channel: &Path,
     destination: &Path,
 ) -> Result<crate::release::Verified> {
-    let service = if state.is_dir() {
-        let service = UserService::new(state)?;
-        let runs = destination.canonicalize().is_ok_and(|path| {
-            service
-                .executable()
-                .canonicalize()
-                .is_ok_and(|own| own == path)
-        });
-        (runs && service.token_file().try_exists()?).then_some(service)
-    } else {
-        None
-    };
-    let Some(service) = service else {
-        return crate::release::refresh(state, channel, destination).await;
-    };
+    let held = crate::release::hold(state)?;
+    let service = UserService::new(state)?;
+    let runs = destination.canonicalize().is_ok_and(|path| {
+        service
+            .executable()
+            .canonicalize()
+            .is_ok_and(|own| own == path)
+    });
+    if !runs || !service.token_file().try_exists()? {
+        return crate::release::refresh(&held, channel, destination).await;
+    }
     // Windows does not replace the file of a running program.
     if cfg!(windows) {
         service.stop().await?;
     }
-    let accepted = crate::release::refresh(state, channel, destination).await;
+    let accepted = crate::release::refresh(&held, channel, destination).await;
     let restarted = if accepted.is_ok() {
         service.restart().await
     } else {
