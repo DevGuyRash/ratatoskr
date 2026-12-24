@@ -381,7 +381,8 @@ impl Endpoint {
             .run_changed(move |ctx| {
                 let identity = ctx.identity()?;
                 let certificate = identity.certificate.statement.clone();
-                let window = ctx.operational()?.airlock_window;
+                // The signed intent and the sealed request say the same, or the approver refuses them.
+                let expires = crate::admission_key::request_expiry(ctx)?;
                 let (encoded, key_package) = with_mls(ctx, |provider, validation| {
                     let key_package = KeyPackage::generate(
                         provider,
@@ -403,7 +404,7 @@ impl Endpoint {
                         space,
                         requester: ctx.principal()?,
                         device: ctx.inner.device,
-                        expires: ctx.now.saturating_add(window),
+                        expires,
                     },
                     ctx.inner.keys().signing(),
                 )?;
@@ -423,8 +424,13 @@ impl Endpoint {
                         egress: ctx.tx.get("prepared-join-egress", space.as_bytes())?,
                     },
                 )?;
-                let sealed =
-                    crate::admission_key::seal_join_request_ctx(ctx, key, key_package, note)?;
+                let sealed = crate::admission_key::seal_join_request_ctx(
+                    ctx,
+                    key,
+                    key_package,
+                    note,
+                    expires,
+                )?;
                 Ok(SealedJoinRequest {
                     request,
                     sealed,
