@@ -798,28 +798,34 @@ impl Endpoint {
         client: &crate::BrokerClient,
         partner: Partner,
     ) -> Result<()> {
+        let mut failure = None;
         for space in self.run(move |ctx| held_with(ctx, &partner)).await? {
-            let away = self
-                .run(move |ctx| Ok(space::load(ctx.tx, space)?.state == SpaceState::Rejoining))
-                .await?;
-            if away {
-                self.rejoin_space(client, space).await?;
-                continue;
+            if let Err(error) = self.return_to_space(client, space).await {
+                failure.get_or_insert(error);
             }
-            client.synchronize_evidence(space).await?;
-            self.run(move |ctx| {
-                if ctx.tx.exists("burn-sync-error", space.as_bytes())? {
-                    return Err(SdkError::Outcome(Outcome::PolicyInputStale));
-                }
-                if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {
-                    crate::effect::adopt_journaled_attempts(ctx, Some(space))?;
-                }
-                crate::effect::mark_evidence_gaps(ctx, Some(space))?;
-                ctx.tx.delete(PARTNER_HELD, space.as_bytes())
-            })
-            .await?;
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn return_to_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
+        let away = self
+            .run(move |ctx| Ok(space::load(ctx.tx, space)?.state == SpaceState::Rejoining))
+            .await?;
+        if away {
+            return self.rejoin_space(client, space).await;
+        }
+        client.synchronize_evidence(space).await?;
+        self.run(move |ctx| {
+            if ctx.tx.exists("burn-sync-error", space.as_bytes())? {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {
+                crate::effect::adopt_journaled_attempts(ctx, Some(space))?;
+            }
+            crate::effect::mark_evidence_gaps(ctx, Some(space))?;
+            ctx.tx.delete(PARTNER_HELD, space.as_bytes())
+        })
+        .await
     }
 
     /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to

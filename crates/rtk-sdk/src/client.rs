@@ -473,7 +473,19 @@ impl BrokerClient {
         self.synchronize_burns_in(spaces).await?;
         // The feeds come before the comparison: what waited in those spaces is judged under them as
         // it comes in, and it comes once the comparison is done.
-        crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await?;
+        let fed = crate::secret_gate::read_feeds_of(&self.endpoint, self, Some(partner)).await;
+        // A space that removed this device while it was away refuses the question about all of them,
+        // until the device has read its removal there. So it reads on under what it has.
+        let refused = matches!(&fed, Err(error) if error.outcome() == Outcome::NotFound);
+        self.endpoint
+            .run_changed(move |ctx| {
+                crate::sequencer::set_unfed(ctx, &partner, refused);
+                Ok(())
+            })
+            .await?;
+        if !refused {
+            fed?;
+        }
         if !self
             .endpoint
             .run(move |ctx| Ok(crate::sequencer::is_compared(ctx, &partner)))

@@ -205,3 +205,26 @@ pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, partner: Option<Partner>) ->
         None => ctx.tx.delete(ELSEWHERE, space.as_bytes()),
     }
 }
+
+/// `partner`'s broker answered, and refused its feeds or not.
+pub(crate) fn set_unfed(ctx: &Ctx<'_>, partner: &Partner, refused: bool) {
+    let mut unfed = ctx
+        .inner
+        .partners_unfed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = BrokerId::from_key(&partner.key);
+    if refused {
+        unfed.insert(id);
+    } else {
+        unfed.remove(&id);
+    }
+}
+
+pub(crate) fn is_unfed(ctx: &Ctx<'_>, partner: &Partner) -> bool {
+    ctx.inner
+        .partners_unfed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&BrokerId::from_key(&partner.key))
+}

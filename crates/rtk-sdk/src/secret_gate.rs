@@ -352,6 +352,7 @@ pub(crate) fn feeds_first(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     Ok(match crate::sequencer::partner(ctx.tx, space)? {
         Some(partner) => {
             ctx.tx.exists(FEED_CURSORS, b"")?
+                && !crate::sequencer::is_unfed(ctx, &partner)
                 && crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
         }
         None => false,
