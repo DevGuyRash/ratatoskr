@@ -17,6 +17,9 @@ use zeroize::Zeroizing;
 /// the destination, so a retry under the same key cannot duplicate anything.
 pub(crate) const NOT_SENT: &str = "request not sent";
 
+/// The diagnostic of a reply that is not released because it is [`coded`].
+pub(crate) const CODED: &str = "the destination answered compressed, which cannot be scrubbed";
+
 /// How a failed call ended, in the effect machine's terms (`rtk_delivery::ExternalResult`):
 /// before any byte was sent, possibly with an effect at the destination, or without one.
 pub(crate) fn external_result(error: &Error) -> rtk_delivery::ExternalResult {
@@ -25,6 +28,25 @@ pub(crate) fn external_result(error: &Error) -> rtk_delivery::ExternalResult {
         _ if error.reason == NOT_SENT => rtk_delivery::ExternalResult::PreCallFailure,
         _ => rtk_delivery::ExternalResult::FailedDefinite,
     }
+}
+
+/// Whether a reply's body came compressed, or coded in any other way: its bytes then do not show
+/// what it holds, so no scrubber can release it. The custodian asks for no such reply.
+pub(crate) fn coded(headers: &::http::HeaderMap, body: &[u8]) -> bool {
+    let only = |name, plain: &str| {
+        headers.get_all(name).iter().all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.split(',').map(str::trim).all(|coding| {
+                    coding.is_empty()
+                        || coding.eq_ignore_ascii_case("identity")
+                        || coding.eq_ignore_ascii_case(plain)
+                })
+            })
+        })
+    };
+    !body.is_empty()
+        && !(only(::http::header::CONTENT_ENCODING, "identity")
+            && only(::http::header::TRANSFER_ENCODING, "chunked"))
 }
 
 /// The operator's network policy, resolver and trust roots for the custodian's destinations.
@@ -119,6 +141,9 @@ impl Custodian {
         match sent {
             Ok(response) => {
                 received.keep_reply(&response.headers, &response.body);
+                if plan.credential && coded(&response.headers, &response.body) {
+                    return Err(Error::failed(CODED));
+                }
                 Ok((response.status.as_u16(), response.body))
             }
             Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
