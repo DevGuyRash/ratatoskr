@@ -510,19 +510,49 @@ pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxE
     }
 }
 
-/// Whether `entry` is content nothing of which was sealed yet. A sealed message was verified when
-/// it was sealed, and what follows is that send repeated.
+/// Whether `entry` is content nothing of which was sealed yet.
 fn unsealed_content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    if !matches!(
-        (&entry.kind, &entry.state),
-        (EntryKind::Message, EntryState::Queued)
-    ) {
+    Ok(matches!(entry.state, EntryState::Queued) && content(tx, entry)?)
+}
+
+/// Whether `entry` is content no transport was given yet. Once one was, the space was verified when
+/// it left, and what follows is that send repeated.
+fn unsent_content(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(entry.waits() && !crate::transmission::attempted(ctx, entry.id)? && content(ctx.tx, entry)?)
+}
+
+fn content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    if !matches!(entry.kind, EntryKind::Message) {
         return Ok(false);
     }
     match body(tx, entry)? {
         Some(bytes) => carries_content(&crate::store::stored_body(&bytes)?.payload),
         None => Ok(true),
     }
+}
+
+/// Sealing is not sending: content sealed while `space` was verified, and given to no transport
+/// since, waits as unsealed content does once the verification ran out (§7.7). It leaves the chain,
+/// so that what verifies the space again can go before it.
+fn hold_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    if crate::verification::hold(ctx, &record)?.is_none() {
+        return Ok(());
+    }
+    for entry in entries(ctx.tx, space)? {
+        if matches!(entry.state, EntryState::Prepared { .. }) && unsent_content(ctx, &entry)? {
+            // This queues every later one again.
+            return queue_again(ctx, entry);
+        }
+    }
+    Ok(())
+}
+
+/// Take a sealed `entry` the broker does not have out of the chain, and every later one with it.
+fn queue_again(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<()> {
+    unlink_refused(ctx, &entry)?;
+    entry.state = EntryState::Queued;
+    store(ctx.tx, &entry)
 }
 
 /// Whether `payload` says something to the members, as opposed to maintaining the space: who is
@@ -1341,6 +1371,7 @@ pub(crate) fn prepare_queued(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> 
     if crate::recovery_evidence::require_ready(ctx).is_err() {
         return Ok(false);
     }
+    hold_unsent(ctx, space)?;
     let mut record = space::load(ctx.tx, space)?;
     if record.pending_commit.is_some() || !record.is_operational() {
         return Ok(false);
@@ -1391,7 +1422,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
         return Ok(());
     }
-    if let Some(mut entry) = first_open(ctx, space)?
+    if let Some(entry) = first_open(ctx, space)?
         && held_by_pre_send(ctx, &entry)?
         && matches!(entry.state, EntryState::Prepared { .. })
     {
@@ -1399,9 +1430,7 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         // Its old ciphertext can no longer be accepted; any earlier accepted send was
         // already applied before that commit by the contiguous receive cursor. Relink the
         // unsent suffix only after maintenance, without sealing it to the larger audience.
-        unlink_refused(ctx, &entry)?;
-        entry.state = EntryState::Queued;
-        store(ctx.tx, &entry)?;
+        queue_again(ctx, entry)?;
     }
     Ok(())
 }
@@ -1776,6 +1805,7 @@ pub(crate) fn sendable(
         if unread.contains(&space.space) || crate::contradiction::lost(ctx.tx, space.space)? {
             continue;
         }
+        hold_unsent(ctx, space.space)?;
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
@@ -1856,13 +1886,10 @@ pub(crate) fn sendable(
 /// signed under an earlier one would be refused for good.
 pub(crate) fn sign_again(ctx: &mut Ctx<'_>, released: Vec<OutboxEntry>) -> Result<()> {
     let signed = |entry: &OutboxEntry| matches!(entry.state, EntryState::Prepared { .. });
-    if let Some(mut first) = released.into_iter().find(signed) {
-        // This queues every later one again.
-        unlink_refused(ctx, &first)?;
-        first.state = EntryState::Queued;
-        store(ctx.tx, &first)?;
-    }
-    Ok(())
+    released
+        .into_iter()
+        .find(signed)
+        .map_or(Ok(()), |first| queue_again(ctx, first))
 }
 
 /// Withdraw `withdrawn`, which this device has not sent.
@@ -2063,7 +2090,7 @@ impl Endpoint {
             // The entry stands whatever became of the space's record.
             if let Ok(record) = space::load(ctx.tx, entry.space)
                 && let Some(outcome) = crate::verification::hold(ctx, &record)?
-                && unsealed_content(ctx.tx, &entry)?
+                && unsent_content(ctx, &entry)?
             {
                 return Ok(OutboxStatus::Held(outcome));
             }
