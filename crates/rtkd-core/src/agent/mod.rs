@@ -694,7 +694,7 @@ impl Ended {
 
 /// A run that is ready to start, for its host.
 enum Ready {
-    Here(Activation, std::process::Command),
+    Here(Box<(Activation, std::process::Command)>),
     #[cfg(target_os = "linux")]
     Session(Arc<starter::Starter>, Box<starter::Order>),
 }
@@ -703,7 +703,8 @@ impl Ready {
     /// whether the agent can have run.
     async fn launch(self) -> Result<std::result::Result<Process, String>> {
         match self {
-            Self::Here(activation, keeper) => {
+            Self::Here(run) => {
+                let (activation, keeper) = *run;
                 Ok(
                     tokio::task::spawn_blocking(move || activation.launch(keeper))
                         .await
@@ -783,13 +784,13 @@ async fn prepare(
     )
     .map_err(domain)?;
     let ready = match &agent.host {
-        Host::Here => Ready::Here(
+        Host::Here => Ready::Here(Box::new((
             authorized.with(
                 settings(context, agent, token).await?,
                 directory(&agent.state_dir, run),
             ),
             keeper(&std::env::current_exe()?),
-        ),
+        ))),
         #[cfg(target_os = "linux")]
         Host::Session(starter) => {
             // Once the run counts as started, a session that is gone counts against its wakes.
