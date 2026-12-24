@@ -421,18 +421,20 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 [The guide](../crates/rtkd-core/README.md#linux-system-install) describes it. `rtk-e2e`'s `system_install` tries it in a disposable virtual machine.
 
-**Shown there:** only root can install, and only a properly signed release. An installation that was cut off is finished by the next run. A second device takes over the deciding keys, and a team space works on the installed service. SC-2 is reported once the record and the log entry exist, and not before. No other user, no agent under the operator's own account and no other service can read the custodian's keys, trace it, use its socket or replace what it runs, and nothing the operator's own token can ask for gives out a value or a key. The operator can give each service a credential that only that service can use, and it outlives the hour of its tokens. Damage takes the class away until it is repaired. A crash or restart keeps the secrets. Upgrades keep state and secrets, one that fails goes back, and an older version needs the signers' word. A bridge enrolls in an organization, and `rtkd run` and `rtkd bridge slack` post by themselves. A veiled use runs in a hardware cell. Removal leaves nothing behind.
+**Shown there:** only root can install, and only a properly signed release. An installation that was cut off is finished by the next run. A second device takes over the deciding keys, and a team space works on the installed service. SC-2 is reported once the record and the log entry exist, and not before. No other user, no agent under the operator's own account and no other service can read the custodian's keys, trace it, use its socket or replace what it runs, and nothing the operator's own token can ask for gives out a value or a key. The operator can give each service a credential that only that service can use, and it outlives the hour of its tokens. Damage takes the class away until it is repaired. A crash or restart keeps the secrets. Upgrades keep state and secrets, one that fails goes back, and an older version needs the signers' word. A bridge enrolls in an organization. Removal leaves nothing behind.
 
 Open:
 
+- **Veiled uses on an installed service** were never seen to work. In the guest the custodian starts no hardware cell, so `rtk secret put` answers a secret with a veiled use with `capability-absent`, and the service's log says why. The proof does not cover them, so no release record can name an `rtk-cell-init` and an installed service offers none. The part `veiled` of the test tries it.
+- **Installed `rtkd run` and `rtkd bridge slack` posting by themselves** were never seen. Two installed services join an organization and reach SC-2 there; the part `journey` of the test goes on from that and does not pass yet.
 - **A real host.** The guest is one kernel and one systemd version, without a security module, package manager, desktop or network.
-- **The workers of bridges and notices** ran as installed services for Slack alone. A bridge that is an organization of its own cannot enter its operator's spaces. With a custodian on another machine the workers have no path either.
+- **A bridge that is an organization of its own** cannot enter its operator's spaces. With a custodian on another machine the workers of bridges and notices have no path either.
 - **Two versions with different stores.** No two released versions exist, so going back was shown with files in place of a store.
 - **A release that changes what the installer writes.** The installed program upgrades and knows the units and accounts of its own version, so a release that cannot start without new ones is rolled back every time. *By hand:* put the new `rtkd` into a directory only root can write to, check it there, and run `install --system` with that file.
 - **One mark for all services.** When one service of a new version served and another cannot start, the new version stays, and the saved stores of both are given up.
 - **An authority or enrollment broker inside a service** starts before the service says that it serves, so going back could undo what it issued. The installer sets up neither.
 - **Removing one bridge** is not possible. `--uninstall` removes everything, with every key.
-- **The agents' token** can stop a service or revoke a secret. The guest does not try `backup.create` yet.
+- **The agents' token** can stop a service or revoke a secret.
 
 ## Links
 

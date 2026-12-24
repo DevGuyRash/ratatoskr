@@ -232,7 +232,8 @@ fn large_runtime<T: Send>(future: impl Future<Output = T> + Send) -> T {
 
 struct Report {
     build: String,
-    cell_init: String,
+    /// The cell init a veiled use ran with; none did unless this names it.
+    cell_init: Option<String>,
     steps: Vec<String>,
     started: Instant,
 }
@@ -585,9 +586,7 @@ pub fn guest() {
     let build = hex(&rtk_crypto::sha256(&fs::read(program("rtkd")).unwrap()));
     let mut report = Report {
         build,
-        cell_init: hex(&rtk_crypto::sha256(
-            &fs::read(program("rtk-cell-init")).unwrap(),
-        )),
+        cell_init: None,
         steps: Vec::new(),
         started: Instant::now(),
     };
@@ -620,7 +619,22 @@ pub fn guest() {
 
 /// The parts of the proof after [`base`]. Each starts in a guest of its own from what the base
 /// left, so that they can run beside one another and one's failure costs no other.
-pub const PARTS: [&str; 5] = ["custody", "upgrades", "organization", "removal", "journey"];
+pub const PARTS: [&str; 4] = ["custody", "upgrades", "organization", "removal"];
+
+/// What does not pass yet: the part that tries it, what it would show, and what is known. They run
+/// only when they are named, and the proof says that it does not cover them.
+pub const OPEN: [(&str, &str, &str); 2] = [
+    (
+        "veiled",
+        "a veiled use runs its program in a fresh KVM cell the installed custodian starts",
+        "the custodian starts no hardware cell in this guest and answers capability-absent; its log says why",
+    ),
+    (
+        "journey",
+        "the installed `rtkd run` and `rtkd bridge slack` post by themselves",
+        "two installed services join an organization and earn SC-2 there; nobody has seen a post yet",
+    ),
+];
 
 async fn part(name: &str, report: &mut Report) {
     // Everything in the journey is made by the people in it, from an empty machine on.
@@ -636,6 +650,14 @@ async fn part(name: &str, report: &mut Report) {
             report.step("a bridge that enrolls in an organization, through its device-code flow and under its authority, has its custodian published there and earns SC-2");
         }
         "removal" => Box::pin(removal(&world, report)).await,
+        "veiled" => {
+            veiled(&world.api, &world.value);
+            // Only now: whoever signs for this build names the cell init from here (§7.11).
+            report.cell_init = Some(hex(&rtk_crypto::sha256(
+                &fs::read(program("rtk-cell-init")).unwrap(),
+            )));
+            report.step(OPEN[0].1);
+        }
         _ => panic!("no such part"),
     }
 }
@@ -1267,8 +1289,6 @@ async fn custody(world: &World, report: &mut Report) {
     rtk_custodian::backup::unwrap_key(&backup, &persons_code().backup_key()).unwrap();
     use_once();
     report.step("an installed custodian backs up its secrets for the person's recovery code once root named it, and for nobody else");
-    veiled(api, value);
-    report.step("a veiled use runs its program in a fresh KVM cell the installed custodian starts");
 }
 
 async fn upgrades(world: &World, report: &mut Report) {
