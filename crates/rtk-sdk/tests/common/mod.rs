@@ -1172,18 +1172,34 @@ pub async fn confirmed(
     member: &Member,
     proposal: rtk_types::ProposalId,
 ) -> Signed<rtk_proto::CeremonyConfirmation> {
+    answered(
+        member,
+        member,
+        proposal,
+        rtk_proto::CeremonyDecision::Confirm,
+    )
+    .await
+}
+
+/// What the human behind `member` says to a pending proposal there, signed by their device `by`.
+pub async fn answered(
+    member: &Member,
+    by: &Member,
+    proposal: rtk_types::ProposalId,
+    decision: rtk_proto::CeremonyDecision,
+) -> Signed<rtk_proto::CeremonyConfirmation> {
     let rendered = member.endpoint.proposal(proposal).await.unwrap();
-    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+    let key = rtk_crypto::KeyStore::signing_key(&*by.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
     Signed::sign(
         rtk_proto::CeremonyConfirmation {
             proposal,
             class: rendered.proposal.class,
-            decision: rtk_proto::CeremonyDecision::Confirm,
+            decision,
             rendered: rendered.digest,
             channel: rtk_proto::CeremonyChannel::SeparateDevice,
-            device: member.device,
+            device: by.device,
             confirmed_at: member.endpoint.now(),
         },
         &key,

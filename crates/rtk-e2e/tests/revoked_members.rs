@@ -28,7 +28,7 @@ async fn team(owner: &Daemon) -> SpaceId {
     policy.discoverability = rtk_types::Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
-    // Nobody can let a requester into a space that is confidential from its host in this version.
+    // A host-confidential space takes a request only once both sides compared a code.
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     let space = json!({
         "name": "team", "template": "template.team", "confidentiality": policy.confidentiality,

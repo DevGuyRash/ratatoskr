@@ -139,7 +139,7 @@ pub(crate) fn stands(
         return Err(Outcome::NotAdmitted.into());
     }
     if let Some(asked) = asked {
-        crate::auto_admit::judge_request(ctx, record, person, asked.device, by_rule)?;
+        crate::auto_admit::judge_request(ctx, record, person, asked, by_rule)?;
     }
     Ok(())
 }

@@ -149,6 +149,8 @@ rtk join list --args "{\"space\":\"$space\",\"limit\":10}"
 rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
 ```
 
+Into a host-confidential space, `rtk join approve` first answers `ceremony-required` with a proposal ID. Compare the `comparison_code` that `rtk join get --args "{\"request\":\"$request\"}"` shows on both sides, and `rtk join` as `code`, in person or on a call, never through the space's server. If the codes are the same, confirm the proposal on another device of yours ([Confirming a decision](#confirming-a-decision)). That approves the request, and every member checks the confirmation before it accepts the newcomer. If they differ, decline with `"approve":false`.
+
 ### Admission by rule
 
 A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A member you remove can come straight back while the rule covers it: end the rule first, or take its org out of it. `rtk space remove` says so when it applies. A `rule` of `null` ends it.
@@ -157,7 +159,7 @@ A space can name one member that holds `admit` as its admission agent. Its daemo
 rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
 ```
 
-`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until the requester's answer is being carried out, `rtk join approve` with `"approve":false` takes the approval back, on the device that gave it, which `approved_by` names; after that, or on another device, it answers `cas-conflict`. What holds when the requester comes back decides, not what held when you approved: an approval ends with the rule it rested on, when the space becomes invite-only or host-confidential, and when the requester was a member since and left or was removed.
+`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until the requester's answer is being carried out, `rtk join approve` with `"approve":false` takes the approval back, on the device that gave it, which `approved_by` names; after that, or on another device, it answers `cas-conflict`. What holds when the requester comes back decides, not what held when you approved: an approval ends with the rule it rested on, when the space becomes invite-only, or host-confidential without a compared code, and when the requester was a member since and left or was removed.
 
 ## Reputation
 

@@ -9,9 +9,7 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::space::{self, SpacePolicy, SpaceRecord};
 use crate::{Result, SdkError};
 use rtk_labels::labels::AdmissionPolicy;
-use rtk_types::{
-    ConfidentialityLabel, DeviceId, OperatingParty, OrgId, Outcome, PrincipalId, SpaceId,
-};
+use rtk_types::{ConfidentialityLabel, OperatingParty, OrgId, Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,8 +84,28 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
             .is_some_and(|rule| rule.admits(org))
 }
 
-/// Judge the join request that `requester` made from `device` by what the space is now. `by_rule`
-/// says that the admission agent approved it, or is about to.
+/// Whether this device may admit a requester only after its human compared a short code with it
+/// (§13.9 step 4, §21.2): in a host-confidential space, unless it applies a rule there that the
+/// host cannot satisfy, which needs no person (§13.2).
+pub(crate) fn needs_comparison(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    #[cfg(feature = "test-support")]
+    if ctx.tx.exists(space::UNCOMPARED, record.space.as_bytes())? {
+        return Ok(false);
+    }
+    let host = crate::label_state::host_parties(ctx, record.space, &record.policy)?;
+    if is_agent(&record.policy, ctx.principal()?)
+        && admission(&record.policy, &host) == AdmissionPolicy::HostIndependent
+    {
+        return Ok(false);
+    }
+    Ok(
+        record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            || space::view(ctx, record.space)?.label == ConfidentialityLabel::HostConfidential,
+    )
+}
+
+/// Judge the join request that `requester` made in the exchange `asked` by what the space is now.
+/// `by_rule` says that the admission agent approved it, or is about to.
 ///
 /// [`crate::permission`] asks this when the request is approved, when it is answered, and after each
 /// change of the space, and ends the approval once it does not hold. What else ends an approval is
@@ -97,14 +115,14 @@ pub(crate) fn judge_request(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     requester: PrincipalId,
-    device: DeviceId,
+    asked: &crate::permission::Exchange,
     by_rule: bool,
 ) -> Result<()> {
     let me = ctx.principal()?;
     // Another device of a member may ask to come in as well.
     let inside = space::roster(ctx, record.space)?
         .iter()
-        .any(|member| member.device == device);
+        .any(|member| member.device == asked.device);
     if inside || record.policy.policy.join_mode == rtk_proto::JoinMode::InviteOnly {
         return Err(Outcome::NotAdmitted.into());
     }
@@ -121,16 +139,8 @@ pub(crate) fn judge_request(
             return Err(Outcome::NotAdmitted.into());
         }
     }
-    // Whoever approves a request into a host-confidential space first compares a short code with
-    // the requester, in a ceremony (§13.9, §21.2). This build has none for join requests, so it
-    // admits none there. A rule the host cannot satisfy needs no person to compare (§13.2).
-    let host = crate::label_state::host_parties(ctx, record.space, &record.policy)?;
-    let independent = agent && admission(&record.policy, &host) == AdmissionPolicy::HostIndependent;
-    if !independent
-        && (record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
-            || space::view(ctx, record.space)?.label == ConfidentialityLabel::HostConfidential)
-    {
-        return Err(Outcome::CapabilityAbsent.into());
+    if needs_comparison(ctx, record)? {
+        crate::join::comparison_proof(ctx, record.space, asked.request)?;
     }
     Ok(())
 }
