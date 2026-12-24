@@ -32,6 +32,30 @@ pub struct Leg {
     pub ended: Option<String>,
     /// What the bridge had said on it.
     pub said: Vec<String>,
+    /// Commands that came when it was already over.
+    pub late: usize,
+}
+/// What a telephone played. It plays on whether audio comes or not: what is more than a tenth of a
+/// second late is a silence.
+struct Heard {
+    since: std::time::Instant,
+    samples: Vec<i16>,
+}
+impl Heard {
+    const LATE: usize = 5 * FRAME;
+    fn start() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            samples: Vec::new(),
+        }
+    }
+    fn play(&mut self, samples: impl Iterator<Item = i16>) {
+        let now = (self.since.elapsed().as_secs_f64() * 8000.0) as usize;
+        if self.samples.len() + Self::LATE < now {
+            self.samples.resize(now, 0);
+        }
+        self.samples.extend(samples);
+    }
 }
 
 impl Inner {
@@ -68,6 +92,7 @@ impl Inner {
                     answered: false,
                     ended: None,
                     said: Vec::new(),
+                    late: 0,
                 });
                 Some(json_reply(
                     200,
@@ -82,6 +107,7 @@ impl Inner {
                     return refused("90015");
                 };
                 if leg.ended.is_some() {
+                    leg.late += 1;
                     return refused("90018");
                 }
                 match *action {
@@ -121,6 +147,7 @@ impl ProviderFake {
             answered: false,
             ended: None,
             said: Vec::new(),
+            late: 0,
         });
         self.reports_call(event, "call.initiated", "incoming", &id, from, now)
     }
@@ -177,7 +204,7 @@ impl ProviderFake {
             leg: leg.into(),
             url,
             hums: Arc::new(watch::channel(None).0),
-            heard: Arc::default(),
+            heard: Arc::new(Mutex::new(Heard::start())),
             chunk: Arc::new(Mutex::new(1)),
             line: None,
         };
@@ -236,7 +263,7 @@ pub struct Telephone {
     url: String,
     /// The tone it picks up, in hertz.
     hums: Arc<watch::Sender<Option<f64>>>,
-    heard: Arc<Mutex<Vec<i16>>>,
+    heard: Arc<Mutex<Heard>>,
     chunk: Arc<Mutex<u64>>,
     line: Option<(mpsc::UnboundedSender<Message>, tokio::task::JoinHandle<()>)>,
 }
@@ -310,7 +337,7 @@ impl Telephone {
                             assert_eq!(frame["event"], "media");
                             let payload = data_encoding::BASE64.decode(frame["media"]["payload"].as_str().expect("audio").as_bytes()).expect("base64");
                             assert!(payload.len() >= FRAME, "20 ms at least");
-                            heard.lock().unwrap_or_else(PoisonError::into_inner).extend(payload.into_iter().map(decode));
+                            heard.lock().unwrap_or_else(PoisonError::into_inner).play(payload.into_iter().map(decode));
                         }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => return,
@@ -355,12 +382,13 @@ impl Telephone {
     /// How loud each of `frequencies` is in what the telephone plays over the next `time`: a tone
     /// gives its amplitude.
     pub async fn hears<const N: usize>(&self, frequencies: [f64; N], time: Duration) -> [f64; N] {
-        self.heard
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Heard::start();
         tokio::time::sleep(time).await;
-        let heard = std::mem::take(&mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner));
+        let heard = std::mem::replace(
+            &mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner),
+            Heard::start(),
+        )
+        .samples;
         if heard.is_empty() {
             return [0.0; N];
         }

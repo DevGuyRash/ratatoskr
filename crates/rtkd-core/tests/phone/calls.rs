@@ -505,6 +505,19 @@ async fn faults() {
     line.carried(false).await;
     line.let_go(&telephone, "hangup").await;
 
+    // Callers who give up at once are no fault of the provider's: it is still trusted with the
+    // person's call.
+    for stranger in ["hasty-1", "hasty-2", "hasty-3"] {
+        let dialed = r.fake.dials(stranger, "+15550100042", seconds());
+        let leg = format!("v3:{stranger}");
+        r.fake.hangs_up(&leg);
+        assert_eq!(r.delivers(&dialed).await, 200);
+        awaited("the hasty caller to be turned away too late", || async {
+            r.fake.leg(&leg).late > 0
+        })
+        .await;
+    }
+
     // A provider that only talks nonsense is not listened to for long.
     let telephone = line.joins("nonsense").await;
     for _ in 0..60 {
@@ -540,6 +553,12 @@ async fn withdrawn() {
     let line = Line::start().await;
     let telephone = line.joins("detached").await;
     line.talks(&telephone).await;
+    // On a busy machine the bridge's exchange with its media takes far longer than the 20 ms of a
+    // frame. Everyone still hears everyone.
+    let slow = rtk_env::failpoints::Action::Sleep(200);
+    rtk_env::failpoints::set("calls.voice", slow);
+    line.talks(&telephone).await;
+    rtk_env::failpoints::remove("calls.voice");
     let _: Committed = completed(
         line.r
             .alice

@@ -467,11 +467,19 @@ impl Base {
         struct Anchor {
             epoch: u64,
             digest: [u8; 32],
+            missed: Missed,
+        }
+        /// He missed nothing, so it is not his own ignorance that speaks.
+        #[derive(Default, serde::Serialize)]
+        struct Missed {
+            named: BTreeSet<rtk_types::Seq>,
+            more: bool,
         }
         let info = self.bob.endpoint.space_info(self.space).await.unwrap();
         let body = rtk_codec::to_vec(&Anchor {
             epoch: info.epoch,
             digest: [0; 32],
+            missed: Missed::default(),
         })
         .unwrap();
         let mut compose = rtk_sdk::Compose::new(

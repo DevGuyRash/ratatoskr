@@ -11,8 +11,8 @@
 //!
 //! What reaches the telephone is what each speaker's own opt-in for this attachment allows, judged
 //! again every second. A call that ends, a space that no longer holds, a detached bridge, a lost
-//! stream or a stopping daemon all end the same way: audio stops here first, the device leaves the
-//! call, and the provider is told to hang up for as long as it has not.
+//! stream or a stopping daemon all end the same way: audio stops here first, then the device leaves
+//! the call while the provider is told to hang up, for as long as it has not.
 use crate::{
     Error, Result,
     bridge_callback::{Transport, refused},
@@ -90,8 +90,11 @@ const BEHIND: Duration = Duration::from_millis(200);
 const MALFORMED: u32 = 50;
 /// How long the last words to the space and the provider may take when the daemon stops.
 const FAREWELL: Duration = Duration::from_secs(5);
-/// Calls turned away at once. More than these keep ringing until their callers give up.
-const REFUSALS: usize = 8;
+/// Calls turned away at once, and within a minute. More than these keep ringing until their callers
+/// give up: strangers who dial take no more than this of what the provider and the custodian do for
+/// the person who is in the call.
+const REFUSALS: usize = 2;
+const REFUSALS_A_MINUTE: usize = 20;
 const JOIN_KEY: char = '1';
 
 type Socket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
@@ -373,6 +376,7 @@ async fn look<G: Gate + 'static>(
                 registration,
                 call: None,
                 refusals: JoinSet::new(),
+                refused: VecDeque::new(),
             });
         }
     }
@@ -503,6 +507,8 @@ struct Serving<G> {
     call: Option<Running>,
     /// Calls being turned away.
     refusals: JoinSet<()>,
+    /// When the last ones were.
+    refused: VecDeque<Instant>,
 }
 struct Running {
     stop: CancellationToken,
@@ -531,7 +537,10 @@ impl<G: Gate + 'static> Serving<G> {
         match event {
             // One telephone, once: any other caller is turned away beside the call that runs.
             Event::Incoming(incoming) if self.busy() || role.config.target != incoming.from => {
-                if self.refusals.len() < REFUSALS {
+                self.refused
+                    .retain(|at| at.elapsed() < Duration::from_secs(60));
+                if self.refusals.len() < REFUSALS && self.refused.len() < REFUSALS_A_MINUTE {
+                    self.refused.push_back(Instant::now());
                     self.refusals.spawn(async move {
                         let about = nothing(registration.config().space);
                         let leg = incoming.leg;
@@ -753,7 +762,7 @@ impl<G: Gate + 'static> Telephone<G> {
         let result = self.connected(&mut placed, &mut stream).await;
         // Nothing crosses from here on, whatever the provider and the space still have to be told.
         stream.close().await;
-        let farewell = async {
+        let leave = async {
             if let Ok(driver) = self.driver().await {
                 let _ = driver
                     .dispatch(
@@ -764,7 +773,10 @@ impl<G: Gate + 'static> Telephone<G> {
                     )
                     .await;
             }
-            self.hang_up(&placed).await;
+        };
+        // Nobody stays on a silent line until the space has answered.
+        let farewell = async {
+            tokio::join!(leave, self.hang_up(&placed));
         };
         if self.stop.is_cancelled() {
             let _ = timeout(FAREWELL, farewell).await;

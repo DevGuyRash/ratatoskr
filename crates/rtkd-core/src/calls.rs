@@ -484,6 +484,7 @@ impl Worker {
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
             #[cfg(feature = "voice")]
             Act::Voice(announcement, frames) => {
+                rtk_env::failpoint!("calls.voice").map_err(domain)?;
                 let (media, voice) = self.media(announcement).await?;
                 if voice == dto::CallVoice::Sending {
                     for frame in frames {

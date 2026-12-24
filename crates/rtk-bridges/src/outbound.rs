@@ -1183,7 +1183,13 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                 _ => CallResult::Refused(response.clone()),
             };
         }
-        worker.complete(matches!(result, CallResult::Done(_)), self.clock.now());
+        let healthy = match &result {
+            CallResult::Done(_) => true,
+            // Who ends a call that is already over learns nothing bad of the provider.
+            CallResult::Refused(response) => kind == OutboundKind::PhoneEnd && call_over(response),
+            _ => false,
+        };
+        worker.complete(healthy, self.clock.now());
         if let CallResult::Done(response) = &result
             && !matches!(self.delivery.body, Body::Delete { .. } | Body::Phone(_))
         {
@@ -1213,6 +1219,10 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         }
         result
     }
+}
+/// Whether the provider refused a command because it has no such telephone call any more.
+pub(crate) fn call_over(response: &ExternalResponse) -> bool {
+    matches!(response.status, Some(404 | 410 | 422))
 }
 pub fn post_id(platform: Platform, body: &[u8]) -> Result<Option<String>> {
     if body.len() > 64 * 1024 {

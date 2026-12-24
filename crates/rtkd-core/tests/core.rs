@@ -565,16 +565,23 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
             .is_err()
         );
     }
-    assert_eq!(
-        SystemInstall::generate(&SystemInstallRequest {
-            executable: "/usr/bin/true".into(),
-            services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
-            cells: false,
-        })
-        .unwrap_err()
-        .outcome(),
-        Outcome::CapabilityAbsent
-    );
+    // Telephones need call media, which not every build has (PRD §17.6).
+    let voice = SystemInstall::generate(&SystemInstallRequest {
+        executable: "/usr/bin/true".into(),
+        services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
+        cells: false,
+    });
+    if cfg!(feature = "voice") {
+        assert!(
+            voice
+                .unwrap()
+                .files
+                .iter()
+                .any(|file| file.text.contains("/usr/bin/true bridge voice --service"))
+        );
+    } else {
+        assert_eq!(voice.unwrap_err().outcome(), Outcome::CapabilityAbsent);
+    }
 }
 
 #[cfg(target_os = "linux")]

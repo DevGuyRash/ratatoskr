@@ -271,7 +271,12 @@ async fn run<G: Gate + 'static>(
     };
     let workers = match Workers::new(WorkerLimits {
         total: 16,
-        per_sink: 1,
+        // A telephone call is spoken to, and ended, while another caller is turned away.
+        per_sink: if platform == rtk_bridges::Platform::Voice {
+            4
+        } else {
+            1
+        },
         per_registrant: 4,
         max_sinks: 256,
         requests_per_minute: 60,
@@ -569,7 +574,6 @@ pub(crate) async fn assemble<G: Gate + 'static>(
         uses.clone(),
     ));
     let store = store(context)?;
-    let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
     // Twilio takes no files: it fetches them, from the endpoint it calls (PRD §17.6).
     let media = match &role.config.inbound {
         Some(inbound) if platform == rtk_bridges::Platform::Sms && inbound.public_key.is_none() => {
@@ -594,7 +598,7 @@ pub(crate) async fn assemble<G: Gate + 'static>(
             },
             transport.clone(),
             workers.clone(),
-            clock.clone(),
+            Arc::new(rtk_env::SystemClock),
             runtime.bridge_signer()?,
             crate::ops::notify::milestones()?,
         )

@@ -285,7 +285,7 @@ impl<T: PlatformTransport> Bridge<T> {
             },
             EffectOutcome::Recovered { .. } => Done::Taken { leg: None },
             EffectOutcome::FailedDefinite { response, .. }
-                if !rings && matches!(response.status, Some(404 | 410 | 422)) =>
+                if !rings && crate::outbound::call_over(&response) =>
             {
                 Done::Over
             }
