@@ -15,8 +15,8 @@ use std::collections::btree_map::Entry;
 
 use rtk_proto::{DeliveryAnnotation, Receipt, ReceiptKind, ReceiptSubject, Signed};
 use rtk_types::{
-    ActivationId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq,
-    SpaceId, ThreadId, Timestamp, WakeLevel, WakeTier,
+    ActivationId, DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId,
+    Seq, SpaceId, ThreadId, Timestamp, WakeLevel, WakeTier,
 };
 use serde::{Deserialize, Serialize};
 

@@ -2731,6 +2731,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let verified_within = crate::verification::required(ctx.tx, &record)?;
     let content_held = crate::verification::hold(ctx, &record)?.is_some();
     let size_buckets = record.policy.padding().to_vec();
+    let removal = crate::removal::of(ctx.tx, &record)?;
     Ok(SpaceInfo {
         name: record.shown_name(),
         space,
@@ -2761,7 +2762,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         content_held,
         size_buckets,
         closed: crate::space_close::view(ctx.tx, space)?,
-        removal: crate::removal::of(ctx.tx, &record)?,
+        removal,
     })
 }
 
