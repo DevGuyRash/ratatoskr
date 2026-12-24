@@ -292,9 +292,13 @@ async fn incomplete_and_expired_qr_sequences_never_report_a_successful_import() 
             .await,
     )
     .data;
-    let parts = rtk_proto::qr_parts([19; 16], &bytes, bytes.len().div_ceil(2)).unwrap();
-    assert_eq!(parts.len(), 2);
-    let uploads = [TransferId([20; 16]), TransferId([21; 16])];
+    // Cut as the export with `qr` cuts it: the space's own controls alone may take several parts.
+    let parts = rtk_proto::qr_parts([19; 16], &bytes, rtk_proto::MAX_QR_PART_LEN - 128).unwrap();
+    assert!(parts.len() >= 2);
+    let uploads: Vec<_> = (20u8..)
+        .take(parts.len())
+        .map(|id| TransferId([id; 16]))
+        .collect();
     completed(
         daemon
             .call::<ops::BlobWrite>(&BlobWriteRequest {
@@ -314,16 +318,18 @@ async fn incomplete_and_expired_qr_sequences_never_report_a_successful_import() 
     );
     assert_eq!((partial.accepted, partial.rejected), (0, 1));
     assert_eq!(partial.outcomes, vec![Outcome::Malformed]);
-    completed(
-        daemon
-            .call::<ops::BlobWrite>(&BlobWriteRequest {
-                upload: uploads[1],
-                offset: 0,
-                data: parts[1].encode().unwrap(),
-                complete: true,
-            })
-            .await,
-    );
+    for (upload, part) in uploads.iter().zip(&parts).skip(1) {
+        completed(
+            daemon
+                .call::<ops::BlobWrite>(&BlobWriteRequest {
+                    upload: *upload,
+                    offset: 0,
+                    data: part.encode().unwrap(),
+                    complete: true,
+                })
+                .await,
+        );
+    }
     assert_eq!(
         completed(
             daemon
