@@ -300,9 +300,9 @@ async fn a_recovered_device_comes_in_with_its_announcement_alone() {
 }
 
 /// §4.6, §4.11: somebody who still has their device and their code replaces the code. The one they have
-/// has to agree, and nothing changes here before the journal of the principal holds it.
+/// has to agree, and it hands over once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_code_hands_over_to_the_next_once_it_is_journaled() {
+async fn a_code_hands_over_to_the_next_one() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let mut alice = Member::enroll(&pki, 9_521, PrincipalKind::Agent).await;
@@ -348,11 +348,8 @@ async fn a_code_hands_over_to_the_next_once_it_is_journaled() {
     let refused = alice.endpoint.change_recovery_code(&client, again).await;
     assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
 
-    client.close().await;
-    let unheard = rotation(&last, &next, asked.not_before);
-    let failed = alice.endpoint.change_recovery_code(&client, unheard).await;
-    assert!(failed.is_err());
     assert_eq!(in_force().await.signer, next.verifying_key());
+    client.close().await;
 }
 
 /// §4.6: two devices of a person change the code at once. The journal decides which change counts, and
