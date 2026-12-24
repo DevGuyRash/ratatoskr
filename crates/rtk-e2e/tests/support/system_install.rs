@@ -1133,6 +1133,9 @@ async fn custody(world: &World, report: &mut Report) {
     let handle = handles[0];
     let use_once = || use_once("endpoint", api, &handle);
     report.step("the operator creates a credential straight into each service's custodian, and only that service can use it, by reference");
+    let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
+    use_through_the_api(&up, api, &handle, value);
+    report.step("an agent that runs nothing confined sends one request with the credential through `rtk secret use`, and a destination that returns the credential as it is does not get it to the agent");
 
     // ---- What the operator's own token can ask ----
     api_attacks(api, &handle, stranger);
@@ -1931,6 +1934,9 @@ fn veiled(api: &CredentialApi, value: &str) {
         serde_json::from_str::<Value>(ran["output"].as_str().unwrap().trim()).unwrap(),
         json!({"symbol": 2})
     );
+    // Without a tool of its own, through the local API.
+    let answer = result(secret_use(&up, &handle, "veiled-0", json!({})));
+    assert_eq!(answer["output"], json!({"symbol": 2}));
     assert_eq!(api.authorized(), before);
 }
 fn custody_root() -> PathBuf {
@@ -2074,6 +2080,59 @@ fn use_once(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
     });
     assert_eq!(ran["reply"]["result"]["exit"], 0, "{ran}");
     assert_eq!(api.authorized(), before + 1);
+}
+/// The operator's `rtk secret use` at the endpoint service, in the principal's own space.
+fn secret_use(up: &Value, handle: &SecretHandleId, name: &str, args: Value) -> Value {
+    let mut request = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
+    let ask = json!({
+        "space": up["solo"]["space"],
+        "request": rtk_types::RequestId::from_bytes(request),
+        "handle": handle,
+        "use_name": name,
+        "args": args,
+        "deadline": rtk_env::SystemClock.now().saturating_add(DurationMs::from_mins(5)),
+    })
+    .to_string();
+    rtk(
+        OPERATOR,
+        &["--service", "endpoint", "secret", "use", "--args", &ask],
+        b"",
+    )
+}
+/// A contained use without a confined tool (§7.11): the credential goes where the policy pins it,
+/// a destination that returns it as it is has it taken out of the answer, and a request outside the
+/// policy is never sent.
+fn use_through_the_api(up: &Value, api: &CredentialApi, handle: &SecretHandleId, value: &str) {
+    let id = handle.to_string();
+    let id = id.strip_prefix("secret:").unwrap();
+    let get = |path: &str| {
+        json!({"request": {
+            "method": "GET",
+            "path": path,
+            "headers": {"authorization": format!("Bearer {id}")},
+        }})
+    };
+    let before = api.authorized();
+    for path in ["/resource", "/resource/named"] {
+        let answer = result(secret_use(up, handle, "contained-0", get(path)));
+        assert_eq!(answer["output"]["status"], 200, "{path}");
+        assert_eq!(answer["reveal_equivalent"], true);
+        let body = data_encoding::BASE64
+            .decode(answer["output"]["body_base64"].as_str().unwrap().as_bytes())
+            .unwrap();
+        for shown in [answer.to_string().as_bytes(), &body] {
+            assert!(
+                !shown.windows(value.len()).any(|w| w == value.as_bytes()),
+                "the credential came back from {path}"
+            );
+        }
+    }
+    let sent = api.authorized();
+    assert_eq!(sent, before + 2);
+    let outside = secret_use(up, handle, "contained-0", get("/examplebucket/key"));
+    refused(&outside, "secret-use-denied");
+    assert_eq!(api.authorized(), sent);
 }
 fn refused_use(service: &str, api: &CredentialApi, handle: &SecretHandleId) {
     let before = api.authorized();
