@@ -779,7 +779,7 @@ fn validate_role_binding(
     rtk_types::defaults::Param::KtMaxStaleness
         .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
         .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
-    if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+    if !kt_head_at.is_fresh(now, kt_max_staleness) {
         return Err(IdentityError::PolicyInputStale);
     }
     if authorization.principal != attestation.principal {
@@ -1531,7 +1531,7 @@ impl ExternalRoleBinding {
         rtk_types::defaults::Param::KtMaxStaleness
             .check(rtk_types::defaults::Value::Duration(kt_max_staleness))
             .map_err(|_| IdentityError::BoundViolated(rtk_types::Param::KtMaxStaleness))?;
-        if kt_head_at > now || now.saturating_since(kt_head_at) > kt_max_staleness {
+        if !kt_head_at.is_fresh(now, kt_max_staleness) {
             return Err(IdentityError::PolicyInputStale);
         }
         if self.status_high_water.is_some_and(|at| at > now) {
