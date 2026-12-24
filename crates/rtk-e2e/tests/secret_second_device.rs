@@ -191,6 +191,44 @@ async fn a_credential_put_on_a_second_device_is_used_there_and_ends_there_when_r
     let ran = uses(&laptop, handle, &origin).await;
     assert_eq!(ran["result"]["exit"], 0, "{ran}");
     assert_eq!(desk.api.authorized(), 1);
+    let answer = "{\"authorized\":true}";
+    let output = ran["result"]["output"].as_str().unwrap();
+    assert!(output.contains(answer), "the tool has its answer: {ran}");
+
+    // ---- Which nobody else in the space reads ----
+    // The desk is another member device: what the laptop posts reaches it as it reaches everybody.
+    let (runtime, client) = desk.offline().await;
+    let space = desk.up.solo.space;
+    let posted = async || {
+        let endpoint = runtime.endpoint();
+        let mut posted = Vec::new();
+        for row in endpoint.history(space).await.unwrap() {
+            match endpoint.body(row.message).await.map(|body| body.payload) {
+                Ok(rtk_proto::Payload::Result(result)) => posted.push(result.output),
+                Ok(rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails {
+                    details,
+                    ..
+                })) => posted.push(details),
+                _ => {}
+            }
+        }
+        posted
+    };
+    let deadline = Instant::now() + WAIT;
+    while posted().await.len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let posted = posted().await;
+    assert!(posted.len() >= 2, "the outcome's details and the result");
+    for posted in posted {
+        assert!(
+            !posted
+                .windows(answer.len())
+                .any(|bytes| bytes == answer.as_bytes()),
+            "another member reads the answer"
+        );
+    }
+    desk.online(runtime, client).await;
 
     // ---- Revoked at the desk while the laptop is off ----
     drop(laptop.process.take());

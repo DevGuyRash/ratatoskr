@@ -491,6 +491,9 @@ impl ExternalSystem for Journaled<'_> {
     fn target(&self) -> &str {
         &self.target
     }
+    fn private(&self) -> bool {
+        true
+    }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if op != OPERATION || args != self.arguments {
             return CallResult::NotSent;

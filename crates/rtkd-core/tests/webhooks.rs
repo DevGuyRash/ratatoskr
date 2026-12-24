@@ -1166,6 +1166,40 @@ async fn local_use() {
         panic!("the same call again")
     };
     assert_eq!(again.output, first.output);
+    // What it returned is the caller's. Bob, another member, reads that the use was made and how it
+    // ended, and the digest of the answer.
+    let returned = serde_json::to_vec(&first.output).unwrap();
+    let digest = rtk_crypto::sha256(&returned);
+    let told = async || {
+        let bob = &r.base.bob.endpoint;
+        let mut told = Vec::new();
+        for row in bob.history(r.base.space).await.unwrap() {
+            match bob.body(row.message).await.map(|body| body.payload) {
+                Ok(rtk_proto::Payload::Result(result)) => told.push(result.output),
+                Ok(rtk_proto::Payload::Control(rtk_proto::ControlPayload::OutcomeDetails {
+                    details,
+                    ..
+                })) => told.push(details),
+                _ => {}
+            }
+        }
+        told
+    };
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while told().await.len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let told = told().await;
+    assert_eq!(told.len(), 2, "the outcome's details and the result");
+    for told in told {
+        assert!(told.windows(digest.len()).any(|bytes| bytes == digest));
+        assert!(
+            !told
+                .windows(returned.len())
+                .any(|bytes| bytes == returned.as_slice()),
+            "another member reads the answer"
+        );
+    }
     // Its deadline cannot make it a use that did not happen.
     let late = within(
         rtk_types::Timestamp::from_millis(1),
