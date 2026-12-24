@@ -256,6 +256,13 @@ pub(crate) fn misses_any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.all().next().is_some())
 }
 
+/// Whether this device missed a control of `space` and nobody has been seen to hold the same state
+/// since. Any member can cause that by one control that opens for nobody. It ends when the members
+/// compare after the next membership change, the removal of that member among them.
+pub(crate) fn may_be_behind(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(gaps(tx, space)?.open().is_some())
+}
+
 /// This device's own bookkeeping, which no digest covers.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct View {
