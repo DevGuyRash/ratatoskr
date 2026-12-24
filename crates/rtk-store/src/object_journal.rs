@@ -492,12 +492,16 @@ where
             return Ok(());
         }
         let name = format!("{series}/{count}");
-        let absent = Some(("if-none-match", "*".into()));
-        let mut there = self
-            .request(Method::PUT, &name, Some(Vec::new()), absent)
-            .await?;
+        let write = |condition| self.request(Method::PUT, &name, Some(Vec::new()), Some(condition));
+        let mut there = write(("if-none-match", "*".into())).await?;
         if there.status == StatusCode::PRECONDITION_FAILED {
             there = self.request(Method::GET, &name, None, None).await?;
+            if self.verify_retention(&there).is_err()
+                && let Some(tag) = there.tag.take()
+            {
+                // A number without its lock could be deleted for good.
+                there = write(("if-match", tag)).await?;
+            }
         }
         if !there.status.is_success() {
             return Err(StoreError::Unavailable);
@@ -806,6 +810,8 @@ where
             .known()
             .waypoints
             .get(&scope)
+            // The last page may end beyond the head, and a range must not run backwards.
+            .filter(|_| end < head.position)
             .and_then(|heads| heads.range(end..head.position).next())
         {
             head = *waypoint;
